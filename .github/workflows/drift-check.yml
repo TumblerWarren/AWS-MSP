@@ -143,6 +143,7 @@ jobs:
       - name: Store redacted drift report in S3
         env:
           ACCOUNT_ID: ${{ steps.report.outputs.account_id }}
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
         run: |
           python3 - <<'PY'
           import json
@@ -156,8 +157,10 @@ jobs:
           with (output / "report.json").open("w", encoding="utf-8") as file:
               json.dump(report, file, separators=(",", ":"))
           PY
+          bucket="${MSP_DRIFT_REPORT_BUCKET:-msp-drift-reports-${ACCOUNT_ID}-${AWS_REGION}}"
+          echo "Uploading redacted drift report to s3://$bucket"
           aws s3api put-object \
-            --bucket "msp-drift-reports-${ACCOUNT_ID}-${AWS_REGION}" \
+            --bucket "$bucket" \
             --expected-bucket-owner "$ACCOUNT_ID" \
             --key "drift-reports/${GITHUB_REPOSITORY,,}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}.json" \
             --body out/report.json \
