@@ -18,14 +18,13 @@ on:
       confirm:
         description: "Type 'destroy' to confirm removing sandbox AWS resources"
         required: true
-        default: "destroy"
 
 permissions:
   id-token: write
   contents: read
 
 concurrency:
-  group: terraform-sandbox-destroy-${{ inputs.scope || 'all' }}
+  group: terraform-sandbox-mutation
   cancel-in-progress: false
 
 env:
@@ -37,8 +36,11 @@ jobs:
     name: "0. Verify Confirmation"
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          if [[ "${{ inputs.confirm }}" != "destroy" && "${{ inputs.confirm }}" != "destroy ${{ inputs.scope }}" ]]; then
+      - env:
+          CONFIRM_VAL: ${{ inputs.confirm }}
+          SCOPE_VAL: ${{ inputs.scope }}
+        run: |
+          if [[ "$CONFIRM_VAL" != "destroy" && "$CONFIRM_VAL" != "destroy $SCOPE_VAL" ]]; then
             echo "Confirmation must be 'destroy'. Aborting." >&2
             exit 1
           fi
@@ -49,7 +51,7 @@ jobs:
   destroy-ec2:
     name: "1a. Approve & Destroy EC2"
     needs: [confirm]
-    if: ${{ !cancelled() && (inputs.scope == 'all' || inputs.scope == 'ec2') }}
+    if: ${{ !cancelled() && needs.confirm.result == 'success' && (inputs.scope == 'all' || inputs.scope == 'ec2') }}
     runs-on: ubuntu-latest
     environment: sandbox
     env:
@@ -58,10 +60,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          role-to-assume: ${{ secrets.AWS_ACCESS_KEY_ID == '' && secrets.AWS_CI_ROLE_ARN || '' }}
+          aws-access-key-id: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_APPLY_ROLE_ARN != '' && secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -71,7 +73,7 @@ jobs:
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
           terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="region=$AWS_REGION"
-          terraform destroy -input=false -auto-approve -no-color -var="aws_region=$AWS_REGION"
+          terraform destroy -input=false -lock-timeout=300s -auto-approve -no-color -var="aws_region=$AWS_REGION"
           echo "### Destroyed \`$TF_WORKING_DIR\`" >> "$GITHUB_STEP_SUMMARY"
 
   # -------------------------------------------------------------------------
@@ -80,7 +82,7 @@ jobs:
   destroy-database:
     name: "1b. Approve & Destroy Database"
     needs: [confirm]
-    if: ${{ !cancelled() && (inputs.scope == 'all' || inputs.scope == 'database') }}
+    if: ${{ !cancelled() && needs.confirm.result == 'success' && (inputs.scope == 'all' || inputs.scope == 'database') }}
     runs-on: ubuntu-latest
     environment: sandbox
     env:
@@ -89,10 +91,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          role-to-assume: ${{ secrets.AWS_ACCESS_KEY_ID == '' && secrets.AWS_CI_ROLE_ARN || '' }}
+          aws-access-key-id: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_APPLY_ROLE_ARN != '' && secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -102,7 +104,7 @@ jobs:
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
           terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="region=$AWS_REGION"
-          terraform destroy -input=false -auto-approve -no-color -var="aws_region=$AWS_REGION"
+          terraform destroy -input=false -lock-timeout=300s -auto-approve -no-color -var="aws_region=$AWS_REGION"
           echo "### Destroyed \`$TF_WORKING_DIR\`" >> "$GITHUB_STEP_SUMMARY"
 
   # -------------------------------------------------------------------------
@@ -120,10 +122,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          role-to-assume: ${{ secrets.AWS_ACCESS_KEY_ID == '' && secrets.AWS_CI_ROLE_ARN || '' }}
+          aws-access-key-id: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_APPLY_ROLE_ARN != '' && secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -143,7 +145,7 @@ jobs:
               exit 1
             fi
           fi
-          terraform destroy -input=false -auto-approve -no-color -var="aws_region=$AWS_REGION"
+          terraform destroy -input=false -lock-timeout=300s -auto-approve -no-color -var="aws_region=$AWS_REGION"
           echo "### Destroyed \`$TF_WORKING_DIR\`" >> "$GITHUB_STEP_SUMMARY"
 
   # -------------------------------------------------------------------------
@@ -152,7 +154,7 @@ jobs:
   destroy-legacy:
     name: "Approve & Destroy Legacy Stack"
     needs: [confirm]
-    if: ${{ !cancelled() && inputs.scope == 'legacy' }}
+    if: ${{ !cancelled() && needs.confirm.result == 'success' && inputs.scope == 'legacy' }}
     runs-on: ubuntu-latest
     environment: sandbox
     env:
@@ -161,10 +163,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          role-to-assume: ${{ secrets.AWS_ACCESS_KEY_ID == '' && secrets.AWS_CI_ROLE_ARN || '' }}
+          aws-access-key-id: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_APPLY_ROLE_ARN != '' && secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -174,5 +176,5 @@ jobs:
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
           terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="region=$AWS_REGION"
-          terraform destroy -input=false -auto-approve -no-color -var="aws_region=$AWS_REGION"
+          terraform destroy -input=false -lock-timeout=300s -auto-approve -no-color -var="aws_region=$AWS_REGION"
           echo "### Destroyed \`$TF_WORKING_DIR\`" >> "$GITHUB_STEP_SUMMARY"

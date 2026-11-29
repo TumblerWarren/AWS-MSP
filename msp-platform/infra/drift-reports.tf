@@ -37,6 +37,19 @@ resource "aws_s3_bucket_lifecycle_configuration" "drift_reports" {
   }
 
   rule {
+    id     = "expire-binary-deploy-plans"
+    status = "Enabled"
+
+    filter {
+      prefix = "deploy-plans/"
+    }
+
+    expiration {
+      days = 1
+    }
+  }
+
+  rule {
     id     = "expire-drift-reports"
     status = "Enabled"
 
@@ -48,4 +61,54 @@ resource "aws_s3_bucket_lifecycle_configuration" "drift_reports" {
       days = 14
     }
   }
+
+  rule {
+    id     = "expire-approval-records"
+    status = "Enabled"
+
+    filter {
+      prefix = "approvals/"
+    }
+
+    expiration {
+      days = 14
+    }
+  }
+}
+
+data "aws_iam_policy_document" "drift_reports_bucket_policy" {
+  statement {
+    sid    = "EnforceConditionalWriteOnApprovals"
+    effect = "Deny"
+    principals {
+      type        = "AWS"
+      identifiers = [aws_iam_role.platform_task.arn]
+    }
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.drift_reports.arn}/approvals/*"]
+    condition {
+      test     = "StringNotEquals"
+      variable = "s3:if-none-match"
+      values   = ["*"]
+    }
+  }
+
+  statement {
+    sid    = "DenyDeleteApprovals"
+    effect = "Deny"
+    principals {
+      type        = "AWS"
+      identifiers = [aws_iam_role.platform_task.arn]
+    }
+    actions = [
+      "s3:DeleteObject",
+      "s3:DeleteObjectVersion",
+    ]
+    resources = ["${aws_s3_bucket.drift_reports.arn}/approvals/*"]
+  }
+}
+
+resource "aws_s3_bucket_policy" "drift_reports" {
+  bucket = aws_s3_bucket.drift_reports.id
+  policy = data.aws_iam_policy_document.drift_reports_bucket_policy.json
 }

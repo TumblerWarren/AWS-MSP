@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import zipfile
@@ -128,3 +129,67 @@ class GitHubClient:
             if resp.status_code != 200:
                 raise GitHubError(f"get PR #{pr_number} failed ({resp.status_code}): {resp.text}")
             return resp.json()
+
+    async def get_pull_request_files(self, pr_number: int) -> list[dict[str, Any]]:
+        url = f"{self.base_url}/pulls/{pr_number}/files"
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(url, headers=self._headers(), params={"per_page": 100})
+            if resp.status_code != 200:
+                raise GitHubError(f"list PR #{pr_number} files failed ({resp.status_code}): {resp.text}")
+            return resp.json()
+
+    async def read_tf_files(
+        self,
+        root_dir: str,
+        ref: str | None = None,
+        max_total_chars: int = 80_000,
+    ) -> str:
+        """Fetch .tf files under root_dir via GitHub Contents API for cloud/ECS deployments."""
+        clean_root = root_dir.strip("/")
+        params = {"ref": ref or self.default_branch}
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                f"{self.base_url}/contents/{clean_root}",
+                headers=self._headers(),
+                params=params,
+            )
+            if resp.status_code != 200:
+                raise GitHubError(
+                    f"list {clean_root} contents failed ({resp.status_code}): {resp.text}",
+                    status_code=resp.status_code,
+                )
+            entries = resp.json()
+            if not isinstance(entries, list):
+                return ""
+            tf_entries = sorted(
+                (e for e in entries if isinstance(e, dict) and e.get("type") == "file" and str(e.get("name", "")).endswith(".tf")),
+                key=lambda e: str(e.get("name", "")),
+            )
+            chunks: list[str] = []
+            total = 0
+            for entry in tf_entries:
+                file_path = str(entry.get("path") or f"{clean_root}/{entry['name']}")
+                f_resp = await client.get(
+                    f"{self.base_url}/contents/{file_path}",
+                    headers=self._headers(),
+                    params=params,
+                )
+                if f_resp.status_code != 200:
+                    continue
+                payload = f_resp.json()
+                raw_b64 = payload.get("content")
+                if not isinstance(raw_b64, str):
+                    continue
+                try:
+                    content = base64.b64decode(raw_b64.encode("ascii"), validate=False).decode("utf-8", errors="replace")
+                except Exception:
+                    continue
+                block = f"### File: {file_path}\n```hcl\n{content}\n```"
+                if total + len(block) > max_total_chars:
+                    remaining = max(0, max_total_chars - total)
+                    if remaining > 100:
+                        chunks.append(block[:remaining] + "\n... (truncated)")
+                    break
+                chunks.append(block)
+                total += len(block)
+            return "\n\n".join(chunks)

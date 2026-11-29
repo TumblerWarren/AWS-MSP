@@ -12,7 +12,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { api } from "./api";
+import { api, getApiToken, setApiToken } from "./api";
 import { ActivityPage } from "./components/ActivityPage";
 import { FindingDetailView } from "./components/FindingDetail";
 import { ScanProgressBar } from "./components/ScanProgressBar";
@@ -52,7 +52,12 @@ export function App() {
   const [banner, setBanner] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [showCreds, setShowCreds] = useState(false);
   const [modelForm, setModelForm] = useState<ModelPreferences | null>(null);
-  const [restoreReview, setRestoreReview] = useState<{ anchor: string; rationale: string; fingerprints: Record<string, string> } | null>(null);
+  const [restoreReview, setRestoreReview] = useState<{
+    anchor: string;
+    rationale: string;
+    fingerprints: Record<string, string>;
+    targeted: boolean;
+  } | null>(null);
   const [activePage, setActivePage] = useState<"inbox" | "activity">("inbox");
   const [activeScan, setActiveScan] = useState<ScanProgress | null>(null);
   const [scanDismissed, setScanDismissed] = useState(false);
@@ -67,6 +72,7 @@ export function App() {
     aws_region: "ap-south-1",
     investigator_role_arn: "",
     github_token: "",
+    api_token: getApiToken(),
   });
 
   async function refreshList(preserveSelection = true) {
@@ -143,6 +149,34 @@ export function App() {
     }
   }, [selectedId]);
 
+  // Auto-poll active workspace restore status every 6 seconds
+  const activeRestoreId = detail?.remediations.find((remediation) =>
+    remediation.direction === "restore" && remediation.correlation_id.startsWith("restore-") &&
+    ["running", "awaiting_approval"].includes(remediation.status),
+  )?.id;
+
+  useEffect(() => {
+    if (!activeRestoreId || !detail?.id) return;
+    const fid = detail.id;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const updatedRem = await api.refreshRemediation(activeRestoreId);
+        if (cancelled) return;
+        if (updatedRem && !["running", "awaiting_approval"].includes(updatedRem.status)) {
+          await loadDetail(fid);
+          await refreshList();
+        }
+      } catch {
+        // transient poll error; retry next tick
+      }
+    }, 6000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeRestoreId, detail?.id]);
+
   const filtered = useMemo(() => {
     return findings.filter((f) => {
       if (filter !== "all" && f.status !== filter) return false;
@@ -164,7 +198,11 @@ export function App() {
     try {
       await fn();
     } catch (err) {
-      setBanner({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("API token")) {
+        setShowCreds(true);
+      }
+      setBanner({ kind: "error", text: msg });
     } finally {
       setBusyAction(null);
     }
@@ -194,7 +232,6 @@ export function App() {
     change?.actions?.some((action) => action !== "no-op" && action !== "read") &&
     !checkedFindings.some((finding) => finding.address === address)
   ));
-  const latestRestore = detail?.latest_remediation;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#09090b] text-zinc-100">
@@ -263,6 +300,7 @@ export function App() {
                   ...prev,
                   aws_region: config.aws_region || "ap-south-1",
                   investigator_role_arn: config.investigator_role_arn || prev.investigator_role_arn,
+                  api_token: getApiToken(),
                 }));
               }
               setShowCreds(true);
@@ -365,9 +403,9 @@ export function App() {
             <h2 id="model-settings-title" className="text-sm font-semibold text-zinc-100">AI model settings</h2>
             <div className="grid gap-4 sm:grid-cols-2">
               {modelFields.map(({ key, label }) => {
-                const activeId = key === "investigation" ? config.strands_model_id : config.claude_model;
-                const activeLabel = config.bedrock_models.find((model) => model.id === activeId)?.label ?? activeId;
-                const usesBedrock = key === "investigation" || config.claude_use_bedrock;
+                const models = key === "investigation" ? config.bedrock_models : config.patcher_models;
+                const activeId = key === "investigation" ? config.strands_model_id : config.patcher_model_id;
+                const activeLabel = models.find((model) => model.id === activeId)?.label ?? activeId;
                 return (
                   <div key={key} className="min-w-0 space-y-1.5">
                     <label htmlFor={`model-${key}`} className="block text-xs font-medium text-zinc-200">{label}</label>
@@ -375,15 +413,15 @@ export function App() {
                       id={`model-${key}`}
                       aria-describedby={`model-${key}-active`}
                       value={modelForm[key] ?? ""}
-                      disabled={!usesBedrock || busyAction === "models"}
+                      disabled={busyAction === "models"}
                       onChange={(event) => setModelForm({ ...modelForm, [key]: event.target.value || null })}
                       className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 [color-scheme:dark] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 disabled:opacity-60"
                     >
                       <option value="">Deployment default</option>
-                      {usesBedrock && config.bedrock_models.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
+                      {models.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
                     </select>
                     <p id={`model-${key}-active`} className="break-words text-xs text-zinc-400">
-                      {usesBedrock ? `Active model · ${activeLabel}` : `Configured by the deployment · ${activeId}`}
+                      Active model · {activeLabel}
                     </p>
                   </div>
                 );
@@ -459,7 +497,7 @@ export function App() {
             </div>
 
             <div className="flex items-center gap-1 overflow-x-auto">
-              {["all", "open", "investigated", "remediating", "resolved"].map((st) => (
+              {["all", "open", "investigated", "deferred", "remediating", "resolved"].map((st) => (
                 <button
                   key={st}
                   onClick={() => setFilter(st)}
@@ -556,37 +594,58 @@ export function App() {
                   ))}
                 </fieldset>
                 {unselectedChanges.length > 0 && (
-                  <div className="text-xs text-amber-300">
-                    <p>The workspace plan would also change these resources:</p>
-                    <ul className="mt-1 list-disc space-y-1 pl-4">
-                      {unselectedChanges.map(({ address }) => <li key={address} className="break-all font-mono">{address}</li>)}
-                    </ul>
+                  <div className="space-y-2 text-xs text-amber-300">
+                    <div>
+                      <p>The workspace plan would also change these unselected resources:</p>
+                      <ul className="mt-1 list-disc space-y-1 pl-4">
+                        {unselectedChanges.map(({ address }) => <li key={address} className="break-all font-mono">{address}</li>)}
+                      </ul>
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="accent-emerald-500"
+                        checked={reviewing.targeted}
+                        disabled={busyAction !== null}
+                        onChange={(event) => setRestoreReview({ ...reviewing, targeted: event.target.checked })}
+                      />
+                      <span>Restore only the selected resource(s) and leave other stack drift untouched</span>
+                    </label>
                   </div>
                 )}
                 {!detail.state_lineage && <p className="text-xs text-amber-300">Sync a new scan to capture this workspace’s state identity.</p>}
                 {staleSelections && <p role="alert" className="text-xs text-amber-300">The evidence changed. Reopen this review to see the latest findings.</p>}
                 <div className="flex flex-wrap justify-end gap-2">
-                  <button type="button" onClick={() => setRestoreReview(null)} disabled={busyAction !== null} className="rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200">Cancel</button>
-                  <button type="button" disabled={busyAction !== null || !config?.github_configured || !detail.state_lineage || checkedFindings.length === 0 || unselectedChanges.length > 0 || !!staleSelections}
-                    className="rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 disabled:opacity-50"
+                  <button type="button" onClick={() => setRestoreReview(null)} disabled={busyAction !== null} className="rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 cursor-pointer">Cancel</button>
+                  <button type="button" disabled={busyAction !== null || !config?.github_configured || !detail.state_lineage || checkedFindings.length === 0 || (unselectedChanges.length > 0 && !reviewing.targeted) || !!staleSelections}
+                    className="rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 disabled:opacity-50 cursor-pointer"
                     onClick={() => void runAction("restore", async () => {
-                      await api.restoreWorkspace({ rationale: reviewing.rationale,
-                        selections: checkedFindings.map(({ id }) => ({ finding_id: id, fingerprint: reviewing.fingerprints[id] })) });
+                      await api.restoreWorkspace({
+                        rationale: reviewing.rationale,
+                        selections: checkedFindings.map(({ id }) => ({ finding_id: id, fingerprint: reviewing.fingerprints[id] })),
+                        targeted: reviewing.targeted,
+                      });
                       setRestoreReview(null);
                       await loadDetail(detail.id);
                       await refreshList();
-                      setBanner({ kind: "info", text: "Workspace plan requested. Review the plan in GitHub Actions before authorizing apply." });
+                      setBanner({
+                        kind: "info",
+                        text: reviewing.targeted
+                          ? "Guarded targeted restore plan requested. Review in GitHub Actions before authorizing apply."
+                          : "Workspace plan requested. Review the plan in GitHub Actions before authorizing apply.",
+                      });
                     })}>
-                    {busyAction === "restore" ? "Requesting plan…" : `Prepare plan (${checkedFindings.length})`}
+                    {busyAction === "restore"
+                      ? "Requesting plan…"
+                      : `Prepare ${reviewing.targeted ? "targeted " : ""}plan (${checkedFindings.length})`}
                   </button>
                 </div>
               </section>
             )}
-            {latestRestore?.direction === "restore" && latestRestore.correlation_id.startsWith("restore-") &&
-              ["running", "awaiting_approval"].includes(latestRestore.status) && (
+            {activeRestoreId && (
                 <button type="button" disabled={busyAction !== null} className="mx-4 mt-4 rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200"
                   onClick={() => void runAction("restore-status", async () => {
-                    await api.refreshRemediation(latestRestore.id);
+                    await api.refreshRemediation(activeRestoreId);
                     await loadDetail(detail.id);
                     await refreshList();
                   })}>Refresh restore status</button>
@@ -603,18 +662,52 @@ export function App() {
                 })
               }
               onRestore={(rationale) => {
-                setRestoreReview({ anchor: detail.id, rationale, fingerprints: { [detail.id]: detail.fingerprint } });
+                setRestoreReview({ anchor: detail.id, rationale, fingerprints: { [detail.id]: detail.fingerprint }, targeted: false });
                 requestAnimationFrame(() => document.getElementById("restore-review-title")?.focus());
               }}
-              onUpdateTerraform={(rationale) =>
+              onUpdateTerraform={(rationale, adoptionPaths) =>
                 runAction("update", async () => {
                   const updated = await api.remediateUpdateTerraform(detail.id, {
                     decided_by: "engineer",
                     rationale,
                     expected_fingerprint: detail.fingerprint,
+                    adoption_paths: adoptionPaths,
                   });
                   setDetail(updated);
                   await refreshList();
+                })
+              }
+              onReconcile={(payload) =>
+                runAction("reconcile", async () => {
+                  const res = await api.reconcileFinding(detail.id, {
+                    decided_by: "engineer",
+                    rationale: payload.rationale,
+                    expected_fingerprint: detail.fingerprint,
+                    decision_version: payload.decision_version,
+                    confirm_full_resource_restore: payload.confirm_full_resource_restore,
+                    selections: payload.selections,
+                  });
+                  setDetail(res.finding);
+                  await refreshList();
+                  const extra = res.next_steps.length ? ` Next: ${res.next_steps.join(" ")}` : "";
+                  setBanner({ kind: "info", text: `${res.summary}${extra}` });
+                })
+              }
+              onReapproveRemediation={(remId, headSha, baseSha, note) =>
+                runAction("reapprove", async () => {
+                  const res = await api.reapproveRemediation(remId, {
+                    decided_by: "engineer",
+                    rationale: note ?? "",
+                    expected_head_sha: headSha,
+                    expected_base_sha: baseSha,
+                  });
+                  if (res.finding) {
+                    setDetail(res.finding);
+                  } else {
+                    await loadDetail(detail.id);
+                  }
+                  await refreshList();
+                  setBanner({ kind: "info", text: res.message });
                 })
               }
               onVerify={(simulateClean) =>
@@ -731,6 +824,22 @@ export function App() {
                   className="w-full rounded border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-zinc-200"
                 />
               </div>
+
+              <div>
+                <label className="block text-zinc-400 mb-1 font-mono">
+                  MSP_API_TOKEN{" "}
+                  <span className="text-zinc-500">
+                    ({config?.auth_required ? "required by server" : "optional bearer token"})
+                  </span>
+                </label>
+                <input
+                  type="password"
+                  value={credForm.api_token}
+                  onChange={(e) => setCredForm({ ...credForm, api_token: e.target.value })}
+                  placeholder="Bearer token stored in browser localStorage"
+                  className="w-full rounded border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-zinc-200"
+                />
+              </div>
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2">
@@ -743,12 +852,31 @@ export function App() {
               <button
                 onClick={() =>
                   runAction("creds", async () => {
-                    const updated = await api.updateCredentials(credForm);
+                    setApiToken(credForm.api_token);
+                    const hasCloudFields = Boolean(
+                      credForm.aws_access_key_id.trim() ||
+                        credForm.aws_secret_access_key.trim() ||
+                        credForm.aws_session_token.trim() ||
+                        credForm.github_token.trim() ||
+                        credForm.investigator_role_arn.trim()
+                    );
+                    const updated = hasCloudFields
+                      ? await api.updateCredentials({
+                          aws_access_key_id: credForm.aws_access_key_id,
+                          aws_secret_access_key: credForm.aws_secret_access_key,
+                          aws_session_token: credForm.aws_session_token,
+                          aws_region: credForm.aws_region,
+                          investigator_role_arn: credForm.investigator_role_arn,
+                          github_token: credForm.github_token,
+                        })
+                      : await api.config();
                     setConfig(updated);
                     setShowCreds(false);
                     setBanner({
                       kind: "info",
-                      text: `Updated AWS credentials (mode=${updated.aws_credential_mode ?? "configured"}, region=${updated.aws_region}).`,
+                      text: hasCloudFields
+                        ? `Updated AWS credentials (mode=${updated.aws_credential_mode ?? "configured"}, region=${updated.aws_region}).`
+                        : "Updated MSP API bearer token in browser storage.",
                     });
                   })
                 }

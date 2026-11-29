@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 from contextlib import closing
@@ -21,6 +22,9 @@ import httpx
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
 from msp_policy import drift_entries, drift_hash, evaluate, fingerprint, redact_plan
+from msp_policy.adoption import evidence_value, json_collection, known, leaves, unknown_at
+from msp_policy.stacks import CANONICAL_ROOTS, validate_root_dir
+from msp_policy.static_check import adoption_suppression_errors, scan_hcl_content, validate_changed_paths
 from starlette.concurrency import run_in_threadpool
 
 from ..agents.investigator import (
@@ -29,12 +33,22 @@ from ..agents.investigator import (
     investigate_finding,
 )
 from ..agents.patcher import (
+    PATCHER_ENGINE,
     SYSTEM_PROMPT as PATCHER_SYSTEM_PROMPT,
     build_patch_prompt,
     patch_terraform_workspace,
 )
 from ..config import Settings
-from ..models import Finding, Investigation, ModelTrace, Remediation, RestoreSelection
+from ..models import (
+    ExecuteDecisionSurfaceRequest,
+    Finding,
+    Investigation,
+    ModelTrace,
+    Remediation,
+    RestoreSelection,
+    SelectedItemDecision,
+)
+from ..services.a2ui_compiler import compile_decision_surface
 from ..services.github_client import GitHubClient, GitHubError
 from ..store import Store
 
@@ -43,6 +57,57 @@ logger = logging.getLogger(__name__)
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _approved_adoptions(finding: Finding, selected_paths: list[str] | None) -> list[dict[str, Any]]:
+    """Bind authorized display paths to literal keys and values in the observed plan."""
+    plan = json.loads(finding.redacted_plan_json)
+    matches = [
+        entry for entry in plan.get("resource_drift", [])
+        if entry.get("address") == finding.address and entry.get("mode", "managed") == "managed"
+    ]
+    if (
+        finding.drift_kind != "modified" or len(matches) != 1 or matches[0].get("deposed")
+        or matches[0].get("type") != finding.resource_type or not plan.get("msp_redacted")
+        or plan.get("errored") or plan.get("complete") is False
+        or drift_hash(plan, [finding.address]) != finding.drift_hash
+    ):
+        raise HTTPException(status_code=409, detail="Sync a fresh drift scan before approving Terraform adoption.")
+
+    change = matches[0].get("change", {})
+    reviewed = {item["path"] for item in json.loads(finding.changes_json)}
+    requested = selected_paths if selected_paths is not None else sorted(reviewed)
+    if not requested or len(set(requested)) != len(requested) or not set(requested) <= reviewed:
+        raise HTTPException(status_code=422, detail="Select at least one distinct attribute from the reviewed drift.")
+    all_paths = list(leaves(change.get("before"), change.get("after")))
+    approved: dict[tuple[str, ...], dict[str, Any]] = {}
+
+    for label in requested:
+        paths = [path for path in all_paths if ".".join(path) == label]
+        if len(paths) != 1:
+            raise HTTPException(status_code=422, detail=f"Cannot identify a unique Terraform attribute for {label}.")
+        path = paths[0]
+        authorized_paths = [path]
+        if len(path) == 2 and path[0] in ("tags", "tags_all"):
+            twin = ("tags_all" if path[0] == "tags" else "tags", path[1])
+            if twin in all_paths:
+                authorized_paths.append(twin)
+        for authorized_path in authorized_paths:
+            if any(unknown_at(change.get(mask), authorized_path) for mask in (
+                "before_sensitive", "after_sensitive", "after_unknown",
+            )):
+                raise HTTPException(status_code=422, detail=f"Cannot adopt an unknown or sensitive value for {label}.")
+            old = evidence_value(change.get("before"), authorized_path)
+            new = evidence_value(change.get("after"), authorized_path)
+            if not known(old) or not known(new):
+                raise HTTPException(status_code=422, detail=f"Cannot adopt an unknown or sensitive value for {label}.")
+            approved[authorized_path] = {
+                "address": finding.address,
+                "path": list(authorized_path),
+                "intended": old,
+                "live": new,
+            }
+    return list(approved.values())
 
 
 def _infer_severity(resource_type: str, changes: list[dict[str, Any]], drift_kind: str) -> str:
@@ -63,19 +128,24 @@ def _infer_severity(resource_type: str, changes: list[dict[str, Any]], drift_kin
     return "medium"
 
 
-def _resolve_tf_dir(base_root: Path, root_dir: str = "infra") -> tuple[Path, str]:
-    """Locate the sandbox Terraform directory whether base_root is a monorepo (AWS-MSP) or standalone."""
+def _resolve_tf_dir(base_root: Path, root_dir: str = "infra", *, strict: bool = False) -> tuple[Path, str]:
+    """Resolve an approved Terraform root directory without silent fallback to another stack."""
+    try:
+        cleaned = validate_root_dir(root_dir, allow_legacy_infra=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     for base in (base_root, base_root.parent):
-        for candidate in (root_dir, "msp-sandbox-infra/stacks/networking", "msp-sandbox-infra/infra", "infra"):
-            p = base / candidate
-            if p.is_dir():
-                return p, candidate
-    return base_root / root_dir, root_dir
+        p = base / cleaned
+        if p.is_dir():
+            return p, cleaned
+    if strict:
+        raise RuntimeError(f"Approved Terraform root directory '{cleaned}' not found in workspace.")
+    return base_root / cleaned, cleaned
 
 
 def _read_local_tf_context(infra_root: Path, root_dir: str = "infra") -> str:
     """Read Terraform .tf files from the local infra checkout to give agents full context."""
-    tf_dir, rel_dir = _resolve_tf_dir(infra_root, root_dir)
+    tf_dir, rel_dir = _resolve_tf_dir(infra_root, root_dir, strict=False)
     if not tf_dir.is_dir():
         return ""
     chunks: list[str] = []
@@ -142,11 +212,14 @@ class Orchestrator:
                 account_id=account_id, region=region, repo=repo, root_dir=root_dir,
                 state_lineage=state_lineage, drift_hash=d_hash, fingerprint=fp,
             )
+            identity_key = f"{account_id}:{region}:{entry.resource_id}" if entry.resource_id else ""
             existing = self.store.find_open_by_address(candidate)
             if existing:
                 changed_evidence = existing.fingerprint != fp
                 existing.repo = repo
                 existing.resource_id = entry.resource_id or existing.resource_id
+                if identity_key:
+                    existing.aws_identity_key = identity_key
                 existing.drift_kind = entry.kind
                 existing.severity = severity
                 existing.commit_sha = commit_sha
@@ -173,6 +246,7 @@ class Orchestrator:
                         resource_type=entry.type,
                         resource_name=entry.name,
                         resource_id=entry.resource_id,
+                        aws_identity_key=identity_key,
                         drift_kind=entry.kind,
                         severity=severity,
                         status="open",
@@ -597,13 +671,24 @@ class Orchestrator:
     # 2. AI Investigation (Strands Agents SDK + Official AWS MCP Servers)
     # ------------------------------------------------------------------
 
+    def latest_fresh_investigation(self, finding: Finding) -> Investigation | None:
+        invs = self.store.list_investigations(finding.id)
+        if not invs:
+            return None
+        inv = invs[0]
+        if inv.status != "completed":
+            return None
+        if inv.bound_fingerprint:
+            return inv if inv.bound_fingerprint == finding.fingerprint else None
+        return inv if finding.status == "investigated" else None
+
     async def run_investigation(self, finding_id: str) -> Finding:
         finding = self.store.get_finding(finding_id)
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found")
 
         model_id, region = self.settings.resolve_bedrock_model(
-            self.settings.strands_model_id, self.store.get_model_preferences().investigation
+            self.store.get_model_preferences().investigation
         )
         settings = self.settings.model_copy(update={"strands_model_id": model_id, "bedrock_region": region})
         finding.status = "investigating"
@@ -616,11 +701,32 @@ class Orchestrator:
         )
 
         tf_context = ""
+        tf_context_source = "none"
         if not self.settings.github_configured or finding.repo.lower() == self.settings.github_repo.strip().lower():
             tf_context = _read_local_tf_context(self.settings.resolved_local_infra_path, finding.root_dir)
+            if tf_context:
+                tf_context_source = "local"
+        if not tf_context and self.settings.github_configured:
+            try:
+                tf_context = await self._gh(finding.repo).read_tf_files(
+                    finding.root_dir, ref=finding.commit_sha or None
+                )
+                if tf_context:
+                    tf_context_source = "github"
+            except (GitHubError, httpx.RequestError) as exc:
+                logger.warning(
+                    "GitHub .tf context fetch failed for %s/%s: %s", finding.repo, finding.root_dir, exc
+                )
+                tf_context_source = f"github_error: {exc}"
         user_prompt = build_investigation_prompt(finding, tf_context)
         trace_events: list[dict[str, str]] = [
-            {"stage": "start", "detail": f"Sending drift context for {finding.address} to {model_id} ({region})."}
+            {
+                "stage": "start",
+                "detail": (
+                    f"Sending drift context for {finding.address} to {model_id} ({region}); "
+                    f"tf_context={tf_context_source} ({len(tf_context)} chars)."
+                ),
+            }
         ]
         trace = self.store.save_model_trace(
             ModelTrace(
@@ -642,6 +748,7 @@ class Orchestrator:
                 status="running",
                 engine="strands-bedrock-mcp",
                 model_id=model_id,
+                bound_fingerprint=finding.fingerprint,
             )
         )
 
@@ -834,17 +941,27 @@ class Orchestrator:
         return finding
 
     # ------------------------------------------------------------------
-    # 4. Engineer Decision B: Update Terraform (Claude Agent SDK -> PR)
+    # 4. Engineer Decision B: Update Terraform (OpenAI Agents SDK -> PR)
     # ------------------------------------------------------------------
 
     async def restore_workspace(
-        self, selections: list[RestoreSelection], rationale: str, decided_by: str = "engineer"
+        self,
+        selections: list[RestoreSelection],
+        rationale: str,
+        decided_by: str = "engineer",
+        *,
+        targeted: bool = False,
     ) -> tuple[list[Finding], Remediation]:
         async with self._restore_lock:
-            return await self._prepare_workspace_restore(selections, rationale, decided_by)
+            return await self._prepare_workspace_restore(selections, rationale, decided_by, targeted=targeted)
 
     async def _prepare_workspace_restore(
-        self, selections: list[RestoreSelection], rationale: str, decided_by: str
+        self,
+        selections: list[RestoreSelection],
+        rationale: str,
+        decided_by: str,
+        *,
+        targeted: bool = False,
     ) -> tuple[list[Finding], Remediation]:
         if not self.settings.github_configured:
             raise HTTPException(status_code=400, detail="Configure GitHub before preparing a workspace plan.")
@@ -873,10 +990,8 @@ class Orchestrator:
                 f.repo != first.repo or f.root_dir != first.root_dir
             ):
                 raise HTTPException(status_code=409, detail="This state is reported by multiple Terraform owners. Resolve the ownership conflict first.")
-            if workspace(f)[:5] == workspace(first)[:5]:
-                latest = self.store.list_remediations(f.id)
-                if latest and latest[0].direction == "restore" and latest[0].status in {"running", "awaiting_approval"}:
-                    raise HTTPException(status_code=409, detail="Refresh the workspace's existing restore before starting another.")
+            if workspace(f)[:5] == workspace(first)[:5] and self.store.has_active_restore(f.id):
+                raise HTTPException(status_code=409, detail="Refresh the workspace's existing restore before starting another.")
 
         plan = json.loads(first.redacted_plan_json)
         addresses = sorted({finding.address for finding in findings})
@@ -884,7 +999,16 @@ class Orchestrator:
             raise HTTPException(status_code=409, detail="Sync a fresh workspace scan before preparing a restore.")
 
         bound_hash = drift_hash(plan, addresses)
-        policy = evaluate(plan, mode="restore", allowed=addresses, expected_drift_hash=bound_hash)
+        plan_for_gate = plan
+        if targeted:
+            allowed_set = set(addresses)
+            plan_for_gate = {
+                **plan,
+                "resource_changes": [
+                    rc for rc in plan.get("resource_changes", []) if rc.get("address") in allowed_set
+                ],
+            }
+        policy = evaluate(plan_for_gate, mode="restore", allowed=addresses, expected_drift_hash=bound_hash)
         if policy["decision"] == "block":
             reasons = [
                 f"{check['message']} {', '.join(check['addresses'])}".strip()
@@ -894,14 +1018,22 @@ class Orchestrator:
 
         gh = self._gh(first.repo)
         correlation_id = f"restore-{uuid4().hex}"
+        workflow_inputs = {
+            "finding_id": first.id,
+            "correlation_id": correlation_id,
+            "allowed_addresses": json.dumps(addresses),
+            "expected_drift_hash": bound_hash,
+            "expected_commit": first.commit_sha,
+            "expected_account": first.account_id,
+            "expected_region": first.region,
+            "expected_root": first.root_dir,
+            "expected_lineage": first.state_lineage,
+            "expected_serial": str(first.state_serial),
+        }
+        if targeted:
+            workflow_inputs["targeted"] = "true"
         try:
-            run = await gh.dispatch_workflow("restore.yml", inputs={
-                "finding_id": first.id, "correlation_id": correlation_id,
-                "allowed_addresses": json.dumps(addresses), "expected_drift_hash": bound_hash,
-                "expected_commit": first.commit_sha, "expected_account": first.account_id,
-                "expected_region": first.region, "expected_root": first.root_dir,
-                "expected_lineage": first.state_lineage, "expected_serial": str(first.state_serial),
-            })
+            run = await gh.dispatch_workflow("restore.yml", inputs=workflow_inputs)
         except (GitHubError, httpx.RequestError) as exc:
             raise HTTPException(status_code=502, detail="GitHub could not start the workspace restore plan.") from exc
 
@@ -918,8 +1050,11 @@ class Orchestrator:
         self.store.save_restore_batch(findings, remediations)
         for finding in findings:
             self.store.record_audit(
-                finding.id, "workspace_restore_requested", f"Requested workspace restore plan for {len(addresses)} resources.",
-                actor=decided_by, details={"correlation_id": correlation_id, "addresses": addresses},
+                finding.id,
+                "workspace_restore_requested",
+                f"Requested {'targeted ' if targeted else ''}workspace restore plan for {len(addresses)} resource(s).",
+                actor=decided_by,
+                details={"correlation_id": correlation_id, "addresses": addresses, "targeted": targeted},
             )
         return findings, remediations[0]
 
@@ -972,6 +1107,154 @@ class Orchestrator:
         self.store.save_restore_batch(findings, records)
         return next(record for record in records if record.id == remediation_id)
 
+    def _validate_and_scan_patch_files(
+        self, work_dir: Path, root_dir: str, *, protect_adoption: bool = False
+    ) -> tuple[set[str], list[str]]:
+        """Enforce path containment, no symlinks, regular file modes, and static HCL safety rules."""
+        raw_out = subprocess.check_output(
+            ["git", "-C", str(work_dir), "diff", "--no-renames", "--raw", "-z", "HEAD"], text=True
+        )
+        tokens = [t for t in raw_out.split("\0") if t != ""]
+        files: set[str] = set()
+        added_files: set[str] = set()
+        errors: list[str] = []
+        i = 0
+        while i + 1 < len(tokens):
+            meta, rel = tokens[i], tokens[i + 1]
+            i += 2
+            files.add(rel)
+            parts = meta.lstrip(":").split()
+            if len(parts) >= 2:
+                if parts[0] == "000000":
+                    added_files.add(rel)
+                mode = parts[1]
+                if mode == "120000":
+                    errors.append(f"Symlink file mode forbidden: {rel}")
+                elif mode == "160000":
+                    errors.append(f"Submodule gitlink forbidden: {rel}")
+                elif mode == "100755":
+                    errors.append(f"Executable file mode forbidden: {rel}")
+
+        untracked_out = subprocess.check_output(
+            ["git", "-C", str(work_dir), "ls-files", "--others", "--exclude-standard", "-z"], text=True
+        )
+        untracked = {p for p in untracked_out.split("\0") if p}
+        files.update(untracked)
+        if not files:
+            raise RuntimeError("Patcher agent modified no files.")
+
+        path_res = validate_changed_paths(files, allowed_roots=[root_dir], work_dir=work_dir)
+        errors.extend(path_res["errors"])
+        warnings = list(path_res["warnings"])
+
+        for rel in sorted(files):
+            fp = work_dir / rel
+            full_content = ""
+            if (protect_adoption or rel in untracked) and fp.is_file() and not fp.is_symlink():
+                full_content = fp.read_text(encoding="utf-8", errors="replace")
+            if protect_adoption:
+                base_content = ""
+                if rel not in (untracked | added_files):
+                    result = subprocess.run(
+                        ["git", "-C", str(work_dir), "show", f"HEAD:{rel}"],
+                        capture_output=True, encoding="utf-8", check=True,
+                    )
+                    base_content = result.stdout
+                errors.extend(dict.fromkeys(
+                    adoption_suppression_errors(base_content, rel) + adoption_suppression_errors(full_content, rel)
+                ))
+            if rel in untracked:
+                content = full_content
+            else:
+                diff_txt = subprocess.check_output(
+                    ["git", "-C", str(work_dir), "diff", "-U0", "--no-renames", "HEAD", "--", rel], text=True
+                )
+                content = "\n".join(
+                    line[1:] for line in diff_txt.splitlines() if line.startswith("+") and not line.startswith("+++")
+                )
+            if content:
+                errors.extend(scan_hcl_content(content, rel))
+
+        if errors:
+            raise RuntimeError("Patch rejected by deterministic security checks: " + "; ".join(errors))
+        return files, warnings
+
+    @staticmethod
+    def _extract_added_tf_addresses(work_dir: Path, files: set[str]) -> set[str]:
+        import re
+
+        res_re = re.compile(r'^\s*resource\s+"([A-Za-z0-9_]+)"\s+"([A-Za-z0-9_-]+)"')
+        mod_re = re.compile(r'^\s*module\s+"([A-Za-z0-9_-]+)"')
+        imp_re = re.compile(r'^\s*to\s*=\s*([A-Za-z0-9_."\[\]-]+)')
+        untracked = set(subprocess.check_output(
+            ["git", "-C", str(work_dir), "ls-files", "--others", "--exclude-standard", "-z"], encoding="utf-8"
+        ).split("\0"))
+        found: set[str] = set()
+        for rel in sorted(files):
+            if not rel.endswith(".tf"):
+                continue
+            if rel in untracked:
+                lines = (work_dir / rel).read_text(encoding="utf-8").splitlines()
+            else:
+                diff_txt = subprocess.check_output(
+                    ["git", "-C", str(work_dir), "diff", "-U0", "--no-renames", "HEAD", "--", rel], text=True
+                )
+                lines = [line[1:] for line in diff_txt.splitlines() if line.startswith("+") and not line.startswith("+++")]
+            for line in lines:
+                code = line.lstrip()
+                if code.startswith("#") or code.startswith("//"):
+                    continue
+                if m := res_re.match(code):
+                    found.add(f"{m.group(1)}.{m.group(2)}")
+                elif m := mod_re.match(code):
+                    found.add(f"module.{m.group(1)}")
+                elif m := imp_re.match(code):
+                    found.add(m.group(1))
+        return found
+
+    def _write_s3_approval_record(
+        self, repo: str, branch: str, head_sha: str, base_sha: str, record: dict[str, Any]
+    ) -> str | None:
+        if not self.settings.drift_report_bucket:
+            if self.settings.github_configured:
+                raise HTTPException(
+                    status_code=500,
+                    detail="MSP_DRIFT_REPORT_BUCKET must be configured to store immutable S3 approval records.",
+                )
+            return None
+        key = f"approvals/{repo.strip().lower()}/{branch}/{head_sha}/{base_sha}.json"
+        body_bytes = json.dumps(record, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        try:
+            s3 = boto3.client("s3", region_name=self.settings.aws_region)
+            s3.put_object(
+                Bucket=self.settings.drift_report_bucket,
+                Key=key,
+                Body=body_bytes,
+                ContentType="application/json",
+                IfNoneMatch="*",
+            )
+            return key
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code")
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if code == "PreconditionFailed" or status == 412:
+                existing_obj = s3.get_object(Bucket=self.settings.drift_report_bucket, Key=key)
+                with closing(existing_obj["Body"]) as fh:
+                    existing = json.load(fh)
+                transient = {"created_at", "reapproved_at", "reapproved_by", "reapprove_rationale"}
+                norm_existing = {k: v for k, v in existing.items() if k not in transient}
+                norm_new = {k: v for k, v in record.items() if k not in transient}
+                if json.dumps(norm_existing, sort_keys=True, default=str) == json.dumps(
+                    norm_new, sort_keys=True, default=str
+                ):
+                    return key
+                raise HTTPException(status_code=409, detail="Immutable approval record already exists with different terms.") from exc
+            raise HTTPException(
+                status_code=502, detail=f"Could not write immutable S3 approval record ({code or exc})."
+            ) from exc
+        except BotoCoreError as exc:
+            raise HTTPException(status_code=502, detail=f"Could not write S3 approval record: {exc}") from exc
+
     async def decide_update_terraform(
         self,
         finding_id: str,
@@ -980,31 +1263,74 @@ class Orchestrator:
         rationale: str,
         expected_fingerprint: str | None = None,
         extra_instructions: str = "",
+        scoped_addresses: list[str] | None = None,
+        allow_scoped_changes: bool = False,
+        allow_create: bool = False,
+        approval_meta: dict[str, Any] | None = None,
+        adoption_paths: list[str] | None = None,
     ) -> Finding:
         finding = self.store.get_finding(finding_id)
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found")
+        if self.settings.github_configured and not expected_fingerprint:
+            raise HTTPException(status_code=422, detail="Review the finding's current evidence fingerprint before opening a PR.")
         self._assert_fresh_fingerprint(finding, expected_fingerprint)
 
-        branch_name = f"msp/drift-fix-{finding.id}"
-        rem = self.store.save_remediation(
-            Remediation(
-                finding_id=finding.id,
-                direction="update_terraform",
-                status="running",
-                decided_by=decided_by,
-                rationale=rationale,
-                bound_fingerprint=finding.fingerprint,
-                bound_drift_hash=finding.drift_hash,
-                branch_name=branch_name,
-            )
+        meta = dict(approval_meta or {})
+        dedicated_approval = allow_create or any(
+            meta.get(key) for key in ("allowed_imports", "approved_creates", "approved_replaces", "expected_values")
         )
+        if dedicated_approval and adoption_paths is not None:
+            raise HTTPException(status_code=422, detail="Approve adoption of live values separately from dedicated Terraform changes.")
+        patch_finding = finding
+        if not dedicated_approval:
+            if finding.status == "resolved":
+                raise HTTPException(status_code=409, detail="This finding is resolved. Sync a fresh drift scan.")
+            if self.settings.github_configured and (
+                not finding.commit_sha or not finding.state_lineage or finding.state_serial is None
+            ):
+                raise HTTPException(status_code=409, detail="Sync a scan with current Terraform state identity before opening a PR.")
+            approvals = _approved_adoptions(finding, adoption_paths)
+            meta["approved_adoptions"] = approvals
+            scoped_addresses = [finding.address]
+            allow_scoped_changes = False
+            meta.pop("scoped_custom_addresses", None)
+            patch_finding = finding.model_copy(update={"changes_json": "[]"})
+            scope_instructions = (
+                "These are the exact approved Terraform paths and values. Use each path segment as a literal key. "
+                "Use only these authorizations:\n"
+                + json.dumps(approvals, indent=2)
+            )
+            notes = "\n".join(note.strip() for note in (rationale, extra_instructions) if note.strip())
+            if notes:
+                scope_instructions += "\nEngineer notes for these paths only:\n" + notes
+            extra_instructions = scope_instructions
+        approval_meta = meta
+
+        rem = Remediation(
+            finding_id=finding.id,
+            direction="update_terraform",
+            status="running",
+            decided_by=decided_by,
+            rationale=rationale,
+            bound_fingerprint=finding.fingerprint,
+            bound_drift_hash=finding.drift_hash,
+            decision_version=(approval_meta or {}).get("decision_version"),
+        )
+        branch_name = f"msp/drift-fix-{finding.id}-{rem.id}"
+        rem.branch_name = branch_name
+        rem = self.store.save_remediation(rem)
         self.store.record_audit(
             finding.id,
             "update_terraform_started",
-            f"Update Terraform approved by {decided_by}; launching Claude Agent SDK patcher.",
+            f"Update Terraform approved by {decided_by}; launching OpenAI Agents SDK patcher.",
             actor=decided_by,
-            details={"remediation_id": rem.id, "branch": branch_name, "rationale": rationale},
+            details={
+                "remediation_id": rem.id,
+                "branch": branch_name,
+                "rationale": rationale,
+                "scoped_addresses": scoped_addresses or [],
+            },
         )
 
         # Work strictly inside an isolated temp copy of the Terraform repo
@@ -1012,37 +1338,34 @@ class Orchestrator:
             work_dir = Path(tmp) / "repo"
             try:
                 self._prepare_repo_workspace(work_dir, branch_name, finding)
-                _, resolved_rel = _resolve_tf_dir(work_dir, finding.root_dir)
+                _, resolved_rel = _resolve_tf_dir(work_dir, finding.root_dir, strict=True)
                 finding.root_dir = resolved_rel
-                patcher_settings = self.settings
-                patch_model_id = self.settings.claude_model
-                patch_region = self.settings.aws_region
-                if self.settings.claude_use_bedrock:
-                    patch_model_id, patch_region = self.settings.resolve_bedrock_model(
-                        self.settings.claude_model, self.store.get_model_preferences().patcher
-                    )
-                    patcher_settings = self.settings.model_copy(
-                        update={"claude_model": patch_model_id, "bedrock_region": patch_region}
-                    )
-                patch_prompt = build_patch_prompt(finding, extra_instructions)
+                patch_model_id, patch_region = self.settings.resolve_patcher_model(
+                    self.store.get_model_preferences().patcher
+                )
+                patcher_settings = self.settings.model_copy(
+                    update={"patcher_model_id": patch_model_id, "patcher_bedrock_region": patch_region}
+                )
+                patch_finding.root_dir = finding.root_dir
+                patch_prompt = build_patch_prompt(patch_finding, extra_instructions)
                 patch_trace = self.store.save_model_trace(
                     ModelTrace(
                         finding_id=finding.id,
                         finding_address=finding.address,
                         kind="patcher",
                         status="running",
-                        engine="claude-agent-sdk",
+                        engine=PATCHER_ENGINE,
                         model_id=patch_model_id,
                         bedrock_region=patch_region,
                         system_prompt=PATCHER_SYSTEM_PROMPT,
                         user_prompt=patch_prompt,
-                        events_json=json.dumps([{"stage": "start", "detail": f"Launching Claude Agent SDK on {finding.root_dir}/."}]),
+                        events_json=json.dumps([{"stage": "start", "detail": f"Launching OpenAI Agents SDK on {finding.root_dir}/."}]),
                     )
                 )
                 try:
                     patch = await patch_terraform_workspace(
                         repo_dir=work_dir,
-                        finding=finding,
+                        finding=patch_finding,
                         settings=patcher_settings,
                         extra_instructions=extra_instructions,
                     )
@@ -1060,7 +1383,7 @@ class Orchestrator:
                     + f"\n\n--- Unified Diff ---\n{patch.diff or '(empty diff)'}"
                 )
                 patch_trace.events_json = json.dumps(
-                    [{"stage": "start", "detail": f"Launched Claude Agent SDK on {finding.root_dir}/."}]
+                    [{"stage": "start", "detail": f"Launched OpenAI Agents SDK on {finding.root_dir}/."}]
                     + list(patch.trace_events)
                     + [{"stage": "completed", "detail": f"Modified {len(patch.modified_files)} file(s)."}],
                     default=str,
@@ -1071,21 +1394,38 @@ class Orchestrator:
                 rem.patch_diff = patch.diff
 
                 if not patch.diff.strip():
-                    rem.status = "failed"
-                    rem.error = "Patcher agent finished without modifying any Terraform files."
-                    self.store.save_remediation(rem)
-                    return finding
+                    raise RuntimeError("Patcher agent finished without modifying any Terraform files.")
+
+                verified_files, boundary_warnings = self._validate_and_scan_patch_files(
+                    work_dir, finding.root_dir, protect_adoption=not dedicated_approval
+                )
+                warning_note = ("\nWarnings: " + "; ".join(boundary_warnings)) if boundary_warnings else ""
 
                 if self.settings.github_configured:
-                    pr = await self._commit_push_and_open_pr(work_dir, branch_name, finding, rationale, patch.summary)
+                    pr, base_sha, head_sha, approval_rec = await self._commit_push_and_open_pr(
+                        work_dir,
+                        branch_name,
+                        finding,
+                        decided_by=decided_by,
+                        rationale=rationale,
+                        patch_summary=patch.summary + warning_note,
+                        verified_files=verified_files,
+                        scoped_addresses=scoped_addresses,
+                        allow_scoped_changes=allow_scoped_changes,
+                        allow_create=allow_create,
+                        approval_meta=approval_meta,
+                    )
                     rem.pr_number = pr.get("number")
                     rem.pr_url = pr.get("html_url")
+                    rem.base_sha = base_sha
+                    rem.head_sha = head_sha
+                    rem.approval_record_json = json.dumps(approval_rec, default=str)
                     rem.status = "pr_open"
                 else:
                     rem.status = "pr_open"
                     rem.patch_summary = (
-                        f"{patch.summary}\n\n"
-                        "(Local preview mode: patch generated and diffed cleanly in an isolated temp workspace. "
+                        f"{patch.summary}{warning_note}\n\n"
+                        "(Local preview mode: patch generated and verified cleanly in an isolated temp workspace. "
                         "Connect MSP_GITHUB_REPO & MSP_GITHUB_TOKEN to push the branch and open a real PR.)"
                     )
 
@@ -1099,11 +1439,19 @@ class Orchestrator:
                     actor=patch.engine,
                     details={
                         "remediation_id": rem.id,
-                        "modified_files": patch.modified_files,
+                        "modified_files": sorted(verified_files),
                         "pr_url": rem.pr_url,
+                        "head_sha": rem.head_sha,
+                        "base_sha": rem.base_sha,
+                        "scoped_addresses": scoped_addresses or [],
                     },
                 )
                 return finding
+            except HTTPException:
+                rem.status = "failed"
+                rem.error = "Failed during S3 approval or GitHub PR creation."
+                self.store.save_remediation(rem)
+                raise
             except Exception as exc:
                 rem.status = "failed"
                 rem.error = str(exc)
@@ -1112,7 +1460,7 @@ class Orchestrator:
                     finding.id,
                     "update_terraform_failed",
                     f"Terraform patch failed: {exc}",
-                    actor="claude-patcher",
+                    actor=PATCHER_ENGINE,
                 )
                 raise HTTPException(status_code=500, detail=f"Update Terraform failed: {exc}") from exc
 
@@ -1133,13 +1481,25 @@ class Orchestrator:
             head = subprocess.check_output(["git", "-C", str(work_dir), "rev-parse", "HEAD"], text=True).strip()
             if head != finding.commit_sha:
                 raise RuntimeError("The Terraform revision changed. Sync a fresh scan before preparing a patch.")
+            _resolve_tf_dir(work_dir, finding.root_dir, strict=True)
             subprocess.run(["git", "-C", str(work_dir), "checkout", "-b", branch_name], check=True, capture_output=True)
             return
 
         src = self.settings.resolved_local_infra_path
         if not src.exists():
             raise RuntimeError(f"Local infra repo path not found: {src}")
-        shutil.copytree(src, work_dir, ignore=shutil.ignore_patterns(".git", ".terraform", "*.tfstate*"))
+        ignore_generated = shutil.ignore_patterns(".git", ".terraform", "*.tfstate*")
+
+        def ignore_preview_entries(directory: str, names: list[str]) -> set[str]:
+            ignored = set(ignore_generated(directory, names))
+            for name in set(names) - ignored:
+                entry = (Path(directory) / name).lstat()
+                if stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    ignored.add(name)
+            return ignored
+
+        shutil.copytree(src, work_dir, symlinks=True, ignore=ignore_preview_entries)
+        _resolve_tf_dir(work_dir, finding.root_dir, strict=True)
         subprocess.run(["git", "init", "-q", str(work_dir)], check=True)
         subprocess.run(["git", "-C", str(work_dir), "config", "user.email", "msp-bot@local"], check=True)
         subprocess.run(["git", "-C", str(work_dir), "config", "user.name", "MSP Bot"], check=True)
@@ -1152,49 +1512,800 @@ class Orchestrator:
         work_dir: Path,
         branch_name: str,
         finding: Finding,
+        *,
+        decided_by: str,
         rationale: str,
         patch_summary: str,
-    ) -> dict[str, Any]:
-        head = subprocess.check_output(["git", "-C", str(work_dir), "rev-parse", "HEAD"], text=True).strip()
-        changed = subprocess.check_output(
-            ["git", "-C", str(work_dir), "diff", "--no-renames", "--name-only", "-z", "HEAD"], text=True
-        )
-        untracked = subprocess.check_output(
-            ["git", "-C", str(work_dir), "ls-files", "--others", "--exclude-standard", "-z"], text=True
-        )
-        files = set((changed + untracked).split("\0")) - {""}
-        root = Path(finding.root_dir)
-        if head != finding.commit_sha or not files or any(
-            Path(file).suffix != ".tf" or not Path(file).is_relative_to(root) or (work_dir / file).is_symlink()
-            for file in files
-        ):
-            raise RuntimeError("The patch must only change Terraform files inside the approved root.")
+        verified_files: set[str],
+        scoped_addresses: list[str] | None = None,
+        allow_scoped_changes: bool = False,
+        allow_create: bool = False,
+        approval_meta: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], str, str, dict[str, Any]]:
+        base_sha = subprocess.check_output(["git", "-C", str(work_dir), "rev-parse", "HEAD"], text=True).strip()
+        if base_sha != finding.commit_sha:
+            raise RuntimeError("Base revision moved before commit. Sync a fresh scan.")
+
+        meta = approval_meta or {}
+        discovered_addrs: set[str] = set()
+        if allow_create or meta.get("allowed_imports") or meta.get("approved_creates"):
+            discovered_addrs = self._extract_added_tf_addresses(work_dir, verified_files)
+
+        clean_scope = sorted(set(scoped_addresses or []) | discovered_addrs)
         subprocess.run(["git", "-C", str(work_dir), "config", "user.email", "msp-bot@users.noreply.github.com"], check=True)
         subprocess.run(["git", "-C", str(work_dir), "config", "user.name", "MSP Drift Bot"], check=True)
-        subprocess.run(["git", "-C", str(work_dir), "add", "-A"], check=True)
+        # Stage strictly the validated regular files (never git add -A)
+        subprocess.run(["git", "-C", str(work_dir), "add", "--", *sorted(verified_files)], check=True)
         msg = f"fix(drift): reconcile {finding.address} ({finding.id})"
         subprocess.run(["git", "-C", str(work_dir), "commit", "-m", msg], check=True, capture_output=True, text=True)
+        commit_head_sha = subprocess.check_output(["git", "-C", str(work_dir), "rev-parse", "HEAD"], text=True).strip()
+
+        approval_record = {
+            "version": "1.0",
+            "repo": finding.repo.strip().lower(),
+            "branch": branch_name,
+            "base_sha": base_sha,
+            "head_sha": commit_head_sha,
+            "root_dir": finding.root_dir,
+            "account_id": finding.account_id,
+            "region": finding.region,
+            "finding_id": finding.id,
+            "expected_fingerprint": finding.fingerprint,
+            "expected_drift_hash": finding.drift_hash,
+            "decision_version": meta.get("decision_version"),
+            "decided_by": decided_by,
+            "approved_addresses": clean_scope,
+            "scoped_custom_addresses": meta.get("scoped_custom_addresses") or [],
+            "allowed_imports": meta.get("allowed_imports") or [],
+            "approved_creates": meta.get("approved_creates") or [],
+            "approved_replaces": meta.get("approved_replaces") or [],
+            "expected_values": meta.get("expected_values") or [],
+            "allow_scoped_changes": bool(allow_scoped_changes),
+            "allow_create": bool(allow_create),
+            "created_at": _utcnow().isoformat(),
+        }
+        if "approved_adoptions" in meta:
+            approval_record.update(
+                approved_adoptions=meta["approved_adoptions"],
+                workspace="default",
+                state_lineage=finding.state_lineage,
+                state_serial=finding.state_serial,
+            )
+        await run_in_threadpool(
+            self._write_s3_approval_record,
+            finding.repo,
+            branch_name,
+            commit_head_sha,
+            base_sha,
+            approval_record,
+        )
+
         gh = self._gh(finding.repo)
         auth = base64.b64encode(f"x-access-token:{gh.token}".encode()).decode()
         auth_env = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
                     "GIT_CONFIG_VALUE_0": f"Authorization: Basic {auth}"}
         subprocess.run(["git", "-C", str(work_dir), "push", "-u", "origin", branch_name], check=True, capture_output=True, text=True, env=auth_env)
 
+        imp_ids = [str(i.get("import_id")) for i in approval_record["allowed_imports"] if i.get("import_id")]
+        scope_summary = ", ".join(clean_scope) if clean_scope else "workspace-wide"
         body = (
             f"## Drift Reconciliation PR\n\n"
             f"- **Finding:** `{finding.id}`\n"
             f"- **Resource:** `{finding.address}` (`{finding.resource_id or 'n/a'}`)\n"
             f"- **Approved Evidence Fingerprint:** `{finding.fingerprint}`\n"
-            f"- **Engineer Rationale:** {rationale or '_none provided_'}\n\n"
+            f"- **Decision Version:** `{approval_record.get('decision_version') or 'legacy'}`\n"
+            f"- **Base / Head Revision:** `{base_sha[:8]}` → `{commit_head_sha[:8]}`\n"
+            f"- **Approved Scope:** `{scope_summary}`\n"
+            + (f"- **Approved Import IDs:** `{', '.join(imp_ids)}`\n" if imp_ids else "")
+            + f"- **Engineer Rationale:** {rationale or '_none provided_'}\n\n"
             f"### Patch Summary\n{patch_summary}\n\n"
-            f"> `pr-plan.yml` will run `terraform plan` in `update` mode and require **0 planned changes** "
-            f"before this PR can be merged.\n"
+            f"> `pr-plan.yml` validates this PR against trusted `origin` policy and the immutable approval record.\n"
         )
-        return await gh.open_pull_request(
+        pr = await gh.open_pull_request(
             title=f"Reconcile drift on {finding.address} ({finding.id})",
             body=body,
             head=branch_name,
         )
+        return pr, base_sha, commit_head_sha, approval_record
+
+    async def get_remediation_pr_status(self, remediation_id: str) -> dict[str, Any]:
+        """Inspect live PR head/base SHAs and changed files so engineer can review before reapproval."""
+        rem = self.store.get_remediation(remediation_id)
+        if not rem or rem.direction != "update_terraform" or not rem.pr_number:
+            raise HTTPException(status_code=404, detail="Pull Request remediation not found.")
+        finding = self.store.get_finding(rem.finding_id)
+        if not finding:
+            raise HTTPException(status_code=404, detail="Finding not found.")
+
+        gh = self._gh(finding.repo)
+        pr = await gh.get_pull_request(rem.pr_number)
+        files = await gh.get_pull_request_files(rem.pr_number)
+        head_obj = pr.get("head") or {}
+        base_obj = pr.get("base") or {}
+        head_sha = str(head_obj.get("sha") or "")
+        base_sha = str(base_obj.get("sha") or "")
+        return {
+            "remediation_id": rem.id,
+            "pr_number": rem.pr_number,
+            "pr_url": rem.pr_url or pr.get("html_url"),
+            "state": pr.get("state") or "unknown",
+            "branch": str(head_obj.get("ref") or rem.branch_name or ""),
+            "head_sha": head_sha,
+            "base_sha": base_sha,
+            "approved_head_sha": rem.head_sha,
+            "approved_base_sha": rem.base_sha,
+            "needs_reapproval": bool(
+                head_sha and base_sha and (head_sha != (rem.head_sha or "") or base_sha != (rem.base_sha or ""))
+            ),
+            "changed_files": [
+                {
+                    "filename": str(f.get("filename") or ""),
+                    "status": str(f.get("status") or ""),
+                    "additions": int(f.get("additions") or 0),
+                    "deletions": int(f.get("deletions") or 0),
+                }
+                for f in files
+            ],
+        }
+
+    async def reapprove_pr_revision(
+        self,
+        remediation_id: str,
+        decided_by: str,
+        rationale: str,
+        *,
+        expected_head_sha: str | None = None,
+        expected_base_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Bind a new immutable S3 approval record to an engineer-reviewed open head/base SHA tuple and retrigger CI."""
+        rem = self.store.get_remediation(remediation_id)
+        if not rem or rem.direction != "update_terraform" or not rem.pr_number:
+            raise HTTPException(status_code=404, detail="Pull Request remediation not found.")
+        finding = self.store.get_finding(rem.finding_id)
+        if not finding:
+            raise HTTPException(status_code=404, detail="Finding not found.")
+
+        gh = self._gh(finding.repo)
+        pr = await gh.get_pull_request(rem.pr_number)
+        if pr.get("state") != "open":
+            raise HTTPException(status_code=409, detail=f"PR #{rem.pr_number} is {pr.get('state')}, not open.")
+        head_obj = pr.get("head") or {}
+        base_obj = pr.get("base") or {}
+        head_repo = ((head_obj.get("repo") or {}).get("full_name") or "").strip().lower()
+        if head_repo and head_repo != finding.repo.strip().lower():
+            raise HTTPException(status_code=409, detail="Cross-fork PRs cannot be approved for drift reconciliation.")
+
+        head_sha = str(head_obj.get("sha") or "").strip()
+        base_sha = str(base_obj.get("sha") or "").strip()
+        branch = str(head_obj.get("ref") or rem.branch_name or "").strip()
+        if not head_sha or not base_sha or not branch:
+            raise HTTPException(status_code=502, detail="GitHub PR response missing head/base commit metadata.")
+
+        if not expected_head_sha or not expected_base_sha:
+            raise HTTPException(
+                status_code=422,
+                detail="expected_head_sha and expected_base_sha are required after inspecting live PR changes.",
+            )
+        if expected_head_sha != head_sha or expected_base_sha != base_sha:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"PR revision changed before confirmation (reviewed {expected_head_sha[:8]}/{expected_base_sha[:8]}, "
+                    f"live {head_sha[:8]}/{base_sha[:8]}). Inspect the latest PR diff and try again."
+                ),
+            )
+
+        base_record: dict[str, Any] = {}
+        if rem.approval_record_json:
+            try:
+                base_record = json.loads(rem.approval_record_json)
+            except json.JSONDecodeError:
+                base_record = {}
+        if not any(base_record.get(key) for key in (
+            "approved_adoptions", "allowed_imports", "approved_creates", "approved_replaces",
+            "expected_values", "allow_create",
+        )):
+            raise HTTPException(
+                status_code=409,
+                detail="This PR has no attribute-level or dedicated approval. Review the finding and open a new PR.",
+            )
+
+        new_record = {
+            **base_record,
+            "version": "1.0",
+            "repo": finding.repo.strip().lower(),
+            "branch": branch,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "root_dir": base_record.get("root_dir") or finding.root_dir,
+            "account_id": base_record.get("account_id") or finding.account_id,
+            "region": base_record.get("region") or finding.region,
+            "finding_id": finding.id,
+            "expected_fingerprint": base_record.get("expected_fingerprint") or finding.fingerprint,
+            "expected_drift_hash": base_record.get("expected_drift_hash") or finding.drift_hash,
+            "decision_version": rem.decision_version or base_record.get("decision_version"),
+            "approved_addresses": base_record.get("approved_addresses") or [finding.address],
+            "scoped_custom_addresses": base_record.get("scoped_custom_addresses") or [],
+            "allowed_imports": base_record.get("allowed_imports") or [],
+            "approved_creates": base_record.get("approved_creates") or [],
+            "approved_replaces": base_record.get("approved_replaces") or [],
+            "expected_values": base_record.get("expected_values") or [],
+            "allow_scoped_changes": bool(base_record.get("allow_scoped_changes", False)),
+            "allow_create": bool(base_record.get("allow_create", False)),
+            "reapproved_by": decided_by,
+            "reapprove_rationale": rationale,
+            "reapproved_at": _utcnow().isoformat(),
+        }
+        await run_in_threadpool(
+            self._write_s3_approval_record,
+            finding.repo,
+            branch,
+            head_sha,
+            base_sha,
+            new_record,
+        )
+
+        rem.head_sha = head_sha
+        rem.base_sha = base_sha
+        rem.approval_record_json = json.dumps(new_record, default=str)
+        rem = self.store.save_remediation(rem)
+
+        try:
+            await gh.dispatch_workflow(
+                "pr-plan.yml",
+                inputs={
+                    "pr_number": str(rem.pr_number),
+                    "head_sha": head_sha,
+                    "base_sha": base_sha,
+                    "branch": branch,
+                },
+            )
+        except (GitHubError, httpx.RequestError) as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Approval saved, but retriggering pr-plan.yml failed: {exc}",
+            ) from exc
+
+        self.store.record_audit(
+            finding.id,
+            "pr_revision_reapproved",
+            f"Reapproved PR #{rem.pr_number} at head={head_sha[:8]} base={base_sha[:8]} and dispatched pr-plan.yml.",
+            actor=decided_by,
+            details={"remediation_id": rem.id, "head_sha": head_sha, "base_sha": base_sha, "rationale": rationale},
+        )
+        return {
+            "remediation": rem,
+            "finding": self.store.get_finding(finding.id) or finding,
+            "message": f"Reapproved PR #{rem.pr_number} ({head_sha[:8]}) and retriggered pr-plan.yml check.",
+        }
+
+    @staticmethod
+    def _validate_and_coerce_inputs(opt: dict[str, Any], raw_inputs: dict[str, Any], item_title: str) -> dict[str, Any]:
+        input_specs = opt.get("inputs") or []
+        by_name = {inp["name"]: inp for inp in input_specs}
+        extra = sorted(set(raw_inputs) - set(by_name))
+        if extra:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unexpected input parameter(s) {', '.join(extra)} for '{item_title}'.",
+            )
+        coerced: dict[str, Any] = {}
+        for name, inp in by_name.items():
+            itype = inp.get("input_type", "text")
+            required = bool(inp.get("required", False))
+            has_key = name in raw_inputs
+            val = raw_inputs.get(name)
+
+            if itype == "checkbox":
+                if has_key and not isinstance(val, bool):
+                    raise HTTPException(status_code=422, detail=f"'{inp['label']}' must be true or false.")
+                bval = bool(val) if has_key else False
+                if required and bval is not True:
+                    raise HTTPException(
+                        status_code=422, detail=f"Confirmation '{inp['label']}' is required for '{item_title}'."
+                    )
+                if has_key:
+                    coerced[name] = bval
+                continue
+
+            if not has_key or val is None or (isinstance(val, str) and val.strip() == ""):
+                if required:
+                    raise HTTPException(
+                        status_code=422, detail=f"Required input '{inp['label']}' missing for '{item_title}'."
+                    )
+                if has_key and val is None:
+                    coerced[name] = None
+                continue
+
+            if itype == "number":
+                if isinstance(val, bool):
+                    raise HTTPException(status_code=422, detail=f"'{inp['label']}' must be a valid number.")
+                if isinstance(val, (int, float)):
+                    coerced[name] = val
+                elif isinstance(val, str):
+                    try:
+                        coerced[name] = float(val) if "." in val else int(val)
+                    except ValueError as exc:
+                        raise HTTPException(
+                            status_code=422, detail=f"'{inp['label']}' must be a valid number."
+                        ) from exc
+                else:
+                    raise HTTPException(status_code=422, detail=f"'{inp['label']}' must be a valid number.")
+            elif itype == "select":
+                choices = [str(c) for c in (inp.get("choices") or [])]
+                sval = str(val)
+                if choices and sval not in choices:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"'{inp['label']}' must be one of: {', '.join(choices)}.",
+                    )
+                coerced[name] = sval
+            elif itype == "json":
+                if isinstance(val, str):
+                    try:
+                        coerced[name] = json.loads(val)
+                    except ValueError as exc:
+                        raise HTTPException(
+                            status_code=422, detail=f"'{inp['label']}' must be valid JSON: {exc}"
+                        ) from exc
+                else:
+                    coerced[name] = val
+            else:
+                coerced[name] = str(val)
+        return coerced
+
+    async def execute_decision_plan(self, finding_id: str, req: ExecuteDecisionSurfaceRequest) -> dict[str, Any]:
+        """Validate engineer choices against the compiled A2UI surface and dispatch bounded lanes."""
+        finding = self.store.get_finding(finding_id)
+        if not finding:
+            raise HTTPException(status_code=404, detail="Finding not found")
+        self._assert_fresh_fingerprint(finding, req.expected_fingerprint)
+
+        fresh_inv = self.latest_fresh_investigation(finding)
+        latest_report: dict[str, Any] | None = None
+        if fresh_inv and fresh_inv.report_json and fresh_inv.report_json != "{}":
+            try:
+                latest_report = json.loads(fresh_inv.report_json)
+            except json.JSONDecodeError:
+                latest_report = None
+
+        surface = compile_decision_surface(finding, latest_report)
+        if not req.decision_version:
+            raise HTTPException(
+                status_code=422,
+                detail="decision_version is required to bind reconciliation selections to reviewed options.",
+            )
+        if req.decision_version != surface["decisionVersion"]:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Decision options changed (submitted {req.decision_version}, current {surface['decisionVersion']}). "
+                    "Reload the finding to review updated options before submitting."
+                ),
+            )
+
+        items_by_id = {it["item_id"]: it for it in surface["compiledItems"]}
+        if len({sel.item_id for sel in req.selections}) != len(req.selections):
+            raise HTTPException(status_code=422, detail="Duplicate decision item selected.")
+
+        pr_items: list[tuple[dict[str, Any], dict[str, Any], SelectedItemDecision, dict[str, Any]]] = []
+        restore_items: list[tuple[dict[str, Any], dict[str, Any], SelectedItemDecision, dict[str, Any]]] = []
+        defer_items: list[tuple[dict[str, Any], dict[str, Any], SelectedItemDecision, dict[str, Any]]] = []
+        manual_items: list[tuple[dict[str, Any], dict[str, Any], SelectedItemDecision, dict[str, Any]]] = []
+        selected_kind_by_item: dict[str, str] = {}
+
+        for sel in req.selections:
+            item = items_by_id.get(sel.item_id)
+            if not item:
+                raise HTTPException(status_code=422, detail=f"Unknown decision item: {sel.item_id}")
+            opt = next((o for o in item["options"] if o["option_id"] == sel.option_id), None)
+            if not opt:
+                raise HTTPException(
+                    status_code=422, detail=f"Unknown option '{sel.option_id}' for item '{item['title']}'."
+                )
+            coerced_inputs = self._validate_and_coerce_inputs(opt, sel.inputs, item["title"])
+            lane = opt["execution_kind"]
+            selected_kind_by_item[item["item_id"]] = lane
+            entry = (item, opt, sel, coerced_inputs)
+            if lane == "no_action":
+                continue
+            elif lane == "terraform_pr":
+                pr_items.append(entry)
+            elif lane == "restore_aws":
+                restore_items.append(entry)
+            elif lane == "defer":
+                defer_items.append(entry)
+            else:
+                manual_items.append(entry)
+
+        if not (pr_items or restore_items or defer_items or manual_items):
+            raise HTTPException(status_code=422, detail="Select at least one non-skip action to execute.")
+
+        pr_addrs = {it["terraform_address"] for it, _, _, _ in pr_items if it.get("terraform_address")}
+        restore_addrs = {it["terraform_address"] for it, _, _, _ in restore_items if it.get("terraform_address")}
+        split_addrs = pr_addrs & restore_addrs
+
+        immediate_restore_items = [t for t in restore_items if t[0].get("terraform_address") not in split_addrs]
+        held_restore_items = [t for t in restore_items if t[0].get("terraform_address") in split_addrs]
+
+        # Guard ALL sibling attributes from BOTH compiled UI items and raw finding.changes
+        untouched_by_addr: dict[str, list[str]] = {}
+        for it in surface["compiledItems"]:
+            if it["scope_kind"] == "unmanaged_component":
+                continue
+            addr = it.get("terraform_address") or finding.address
+            lane_for_it = selected_kind_by_item.get(it["item_id"], "no_action")
+            if lane_for_it in ("no_action", "defer", "manual_handoff"):
+                untouched_by_addr.setdefault(addr, []).append(it["title"])
+
+        covered_whole_addrs = {
+            (it.get("terraform_address") or finding.address)
+            for it, _, _, _ in restore_items
+            if not it.get("attribute_path")
+        }
+        covered_attr_paths = {
+            (it.get("terraform_address") or finding.address, str(it["attribute_path"]))
+            for it, _, _, _ in restore_items
+            if it.get("attribute_path")
+        }
+        for ch in json.loads(finding.changes_json or "[]"):
+            ch_path = str(ch.get("path") or "").strip()
+            if (
+                ch_path
+                and finding.address in restore_addrs
+                and finding.address not in covered_whole_addrs
+                and (finding.address, ch_path) not in covered_attr_paths
+            ):
+                label = f"attribute:{ch_path}"
+                if label not in untouched_by_addr.get(finding.address, []):
+                    untouched_by_addr.setdefault(finding.address, []).append(label)
+
+        for addr in sorted(restore_addrs - split_addrs):
+            if untouched_by_addr.get(addr) and not req.confirm_full_resource_restore:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Restoring {addr} reverts the entire resource, including unselected/deferred/unmodeled item(s): "
+                        f"{', '.join(untouched_by_addr[addr])}. Adopt them in Terraform first or confirm full-resource revert."
+                    ),
+                )
+
+        executed_lanes: list[str] = []
+        next_steps: list[str] = []
+        summary_parts: list[str] = []
+
+        if pr_items:
+            inst_lines = [
+                "Scoped Engineer Reconciliation Plan (apply ONLY the approved terraform_pr items below):"
+            ]
+            if req.rationale.strip():
+                inst_lines.append(f"- **Engineer Rationale:** {req.rationale.strip()}")
+            inst_lines.extend(["", "### Approved Terraform Changes / Imports"])
+
+            allowed_imports: list[dict[str, Any]] = []
+            approved_creates: list[dict[str, Any]] = []
+            expected_values: list[dict[str, Any]] = []
+            custom_scoped_addrs: set[str] = set()
+            ordinary_adoptions = 0
+
+            for idx, (it, opt, sel, c_inputs) in enumerate(pr_items, 1):
+                inst_lines.append(f"{idx}. **{it['title']}** (`scope_kind={it['scope_kind']}`, choice=`{opt['label']}`)")
+                if it.get("terraform_address"):
+                    inst_lines.append(f"   - Terraform Address: `{it['terraform_address']}`")
+                if it.get("attribute_path"):
+                    inst_lines.append(f"   - Attribute Path: `{it['attribute_path']}`")
+                creates_for_opt = list(opt.get("creates") or [])
+                imp_id = str(c_inputs.get("import_id") or "").strip() or it.get("import_id")
+                if it["scope_kind"] == "unmanaged_component" and not creates_for_opt:
+                    exact_imp = str(imp_id or "").strip()
+                    if not exact_imp:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"Exact AWS import_id is required to adopt '{it['title']}' into Terraform.",
+                        )
+                    allowed_imports.append(
+                        {
+                            "import_id": exact_imp,
+                            "resource_type": it.get("aws_resource_type"),
+                            "address": it.get("terraform_address"),
+                        }
+                    )
+                    inst_lines.append(
+                        f"   - Exact Import ID: `{exact_imp}` ({it.get('aws_resource_type') or 'unknown'})"
+                    )
+                elif imp_id:
+                    exact_imp = str(imp_id).strip()
+                    allowed_imports.append(
+                        {
+                            "import_id": exact_imp,
+                            "resource_type": it.get("aws_resource_type"),
+                            "address": it.get("terraform_address"),
+                        }
+                    )
+                    inst_lines.append(
+                        f"   - Exact Import ID: `{exact_imp}` ({it.get('aws_resource_type') or 'unknown'})"
+                    )
+                elif it.get("aws_resource_id"):
+                    inst_lines.append(
+                        f"   - AWS Resource ID: `{it['aws_resource_id']}` ({it.get('aws_resource_type') or 'unknown'})"
+                    )
+                for cspec in creates_for_opt:
+                    approved_creates.append(cspec)
+                if it.get("after_preview"):
+                    inst_lines.append(f"   - Live AWS Value / Preview: `{it['after_preview']}`")
+                if opt.get("patch_guidance"):
+                    inst_lines.append(f"   - Patch Guidance: {opt['patch_guidance']}")
+                non_import_inputs = {k: v for k, v in c_inputs.items() if k != "import_id"}
+                previous_expected_count = len(expected_values)
+                if c_inputs:
+                    inst_lines.append(f"   - Engineer Parameters: `{json.dumps(c_inputs, default=str)}`")
+                    if "desired_value" in c_inputs and it.get("attribute_path"):
+                        expected_values.append(
+                            {
+                                "address": it.get("terraform_address"),
+                                "attribute_path": it["attribute_path"],
+                                "desired_value": c_inputs["desired_value"],
+                                "match_mode": "exact",
+                            }
+                        )
+                    elif "allowed_cidr" in c_inputs and it.get("attribute_path"):
+                        expected_values.append(
+                            {
+                                "address": it.get("terraform_address"),
+                                "attribute_path": it["attribute_path"],
+                                "desired_value": c_inputs["allowed_cidr"],
+                                "match_mode": "contains_cidr",
+                            }
+                        )
+                has_custom_value = len(expected_values) != previous_expected_count
+                if (
+                    opt["option_id"] in ("customize_value", "narrow_cidr")
+                    or (non_import_inputs and not (creates_for_opt or imp_id or it["scope_kind"] == "unmanaged_component"))
+                ) and not has_custom_value:
+                    raise HTTPException(status_code=422, detail="A custom Terraform change needs a specific attribute and value.")
+                if not (creates_for_opt or imp_id or it["scope_kind"] == "unmanaged_component" or has_custom_value):
+                    ordinary_adoptions += 1
+                item_addr = it.get("terraform_address") or finding.address
+                if non_import_inputs or opt["option_id"] in ("customize_value", "narrow_cidr"):
+                    custom_scoped_addrs.add(item_addr)
+                if sel.note.strip():
+                    inst_lines.append(f"   - Engineer Note: {sel.note.strip()}")
+
+            excluded = restore_items + defer_items + manual_items
+            omitted_no_action = [
+                it
+                for it in surface["compiledItems"]
+                if selected_kind_by_item.get(it["item_id"], "no_action") == "no_action"
+            ]
+            if excluded or omitted_no_action:
+                inst_lines.extend(["", "### Explicitly Excluded (DO NOT adopt into HCL)"])
+                for it, opt, sel, _ in excluded:
+                    note_txt = f" — note: {sel.note.strip()}" if sel.note.strip() else ""
+                    inst_lines.append(
+                        f"- `{it['title']}` -> chosen `{opt['label']}` ({opt['execution_kind']}){note_txt}"
+                    )
+                for it in omitted_no_action:
+                    inst_lines.append(f"- `{it['title']}` -> chosen `No Action (Skip)` (leave untouched in HCL)")
+
+            non_pr_addrs = {
+                it.get("terraform_address") or finding.address
+                for it, _, _, _ in excluded
+                if it.get("terraform_address") or it["scope_kind"] != "unmanaged_component"
+            } | {
+                it.get("terraform_address") or finding.address
+                for it in omitted_no_action
+                if it.get("terraform_address") or it["scope_kind"] != "unmanaged_component"
+            }
+            custom_scoped_addrs |= (pr_addrs & non_pr_addrs)
+            for it, _, _, _ in pr_items:
+                if it["scope_kind"] == "sub_attribute" and (excluded or omitted_no_action):
+                    custom_scoped_addrs.add(it.get("terraform_address") or finding.address)
+            allow_scoped_changes = bool(custom_scoped_addrs)
+            allow_create = bool(approved_creates)
+            scoped_addresses = sorted(
+                pr_addrs
+                | ({finding.address} if any(it["scope_kind"] != "unmanaged_component" for it, _, _, _ in pr_items) else set())
+            )
+            dedicated_approval = bool(allowed_imports or approved_creates or expected_values)
+            if dedicated_approval and ordinary_adoptions:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Approve adoption of live values separately from Terraform imports, creates, or custom values.",
+                )
+            adoption_paths = None
+            if not dedicated_approval:
+                if pr_addrs != {finding.address}:
+                    raise HTTPException(status_code=422, detail="Select drift on the finding's Terraform instance.")
+                paths = [it.get("attribute_path") for it, _, _, _ in pr_items]
+                atomic_paths = [
+                    change["path"] for change in json.loads(finding.changes_json or "[]")
+                    if any(
+                        isinstance(json_collection(change.get(key)), (dict, list))
+                        for key in ("before", "after")
+                    )
+                ]
+                if any(
+                    not path or path == field or path.startswith(field + ".") or path.startswith(field + "[")
+                    for field in atomic_paths for path in paths
+                ):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Use the field selector to explicitly approve the full structured value.",
+                    )
+                if all(paths):
+                    adoption_paths = sorted(set(paths))
+                elif excluded or omitted_no_action or len(paths) != 1:
+                    raise HTTPException(status_code=422, detail="Select explicit Terraform attributes when leaving drift outside the PR.")
+
+            await self.decide_update_terraform(
+                finding.id,
+                decided_by=req.decided_by,
+                rationale=req.rationale,
+                expected_fingerprint=req.expected_fingerprint,
+                extra_instructions="\n".join(inst_lines),
+                scoped_addresses=scoped_addresses,
+                allow_scoped_changes=allow_scoped_changes,
+                allow_create=allow_create,
+                adoption_paths=adoption_paths,
+                approval_meta={
+                    "decision_version": surface["decisionVersion"],
+                    "scoped_custom_addresses": sorted(custom_scoped_addrs),
+                    "allowed_imports": allowed_imports,
+                    "approved_creates": approved_creates,
+                    "expected_values": expected_values,
+                },
+            )
+            executed_lanes.append("terraform_pr")
+            summary_parts.append(f"{len(pr_items)} Terraform PR item(s)")
+
+        if held_restore_items:
+            held_labels = ", ".join(it["title"] for it, _, _, _ in held_restore_items)
+            msg = (
+                f"Step 2 restore held back for {', '.join(sorted(split_addrs))} ({held_labels}): "
+                "merge the Step 1 Terraform PR first, sync a fresh drift scan, and run Targeted Restore so "
+                "adopted rules/attributes are preserved."
+            )
+            next_steps.append(msg)
+            self.store.record_audit(
+                finding.id,
+                "split_restore_deferred",
+                msg,
+                actor=req.decided_by,
+                details={
+                    "split_addresses": sorted(split_addrs),
+                    "held_items": [it["item_id"] for it, _, _, _ in held_restore_items],
+                },
+            )
+
+        if immediate_restore_items:
+            immediate_addrs = sorted(
+                {it.get("terraform_address") or finding.address for it, _, _, _ in immediate_restore_items} - split_addrs
+            )
+            plan = json.loads(finding.redacted_plan_json or "{}")
+            plan_non_noop = {
+                rc.get("address")
+                for rc in plan.get("resource_changes", [])
+                if set((rc.get("change") or {}).get("actions") or ["no-op"]) - {"no-op", "read"} and rc.get("address")
+            }
+            targeted = bool(plan_non_noop - set(immediate_addrs))
+            notes = "; ".join(f"{it['title']}: {sel.note.strip()}" for it, _, sel, _ in immediate_restore_items if sel.note.strip())
+            restore_rationale = " | ".join(part for part in (req.rationale.strip(), notes) if part)
+
+            try:
+                if self.settings.github_configured:
+                    same_ws_targets = [
+                        f
+                        for f in self.store.list_findings()
+                        if f.status != "resolved"
+                        and f.address in immediate_addrs
+                        and (f.repo, f.root_dir, f.account_id, f.region, f.state_lineage, f.state_serial, f.commit_sha)
+                        == (finding.repo, finding.root_dir, finding.account_id, finding.region, finding.state_lineage, finding.state_serial, finding.commit_sha)
+                    ]
+                    missing = set(immediate_addrs) - {f.address for f in same_ws_targets}
+                    if missing:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"No open workspace finding with matching state metadata found for "
+                                f"{', '.join(sorted(missing))}. Sync a fresh drift scan first."
+                            ),
+                        )
+                    selections = [RestoreSelection(finding_id=f.id, fingerprint=f.fingerprint) for f in same_ws_targets]
+                    await self.restore_workspace(selections, restore_rationale, req.decided_by, targeted=targeted)
+                else:
+                    await self.decide_restore(
+                        finding.id,
+                        decided_by=req.decided_by,
+                        rationale=restore_rationale,
+                        expected_fingerprint=req.expected_fingerprint,
+                    )
+                executed_lanes.append("restore_aws")
+                summary_parts.append(
+                    f"{len(immediate_restore_items)} {'targeted ' if targeted else ''}AWS restore item(s)"
+                )
+            except Exception as restore_exc:
+                if not executed_lanes:
+                    raise
+                next_steps.append(f"Restore lane failed after prior lane(s) succeeded: {restore_exc}")
+
+        if defer_items:
+            defer_summary = "Deferred items: " + "; ".join(
+                f"{it['title']}" + (f" ({sel.note.strip()})" if sel.note.strip() else "")
+                for it, _, sel, _ in defer_items
+            )
+            self.store.save_remediation(
+                Remediation(
+                    finding_id=finding.id,
+                    direction="defer",
+                    status="deferred",
+                    decided_by=req.decided_by,
+                    rationale=req.rationale,
+                    bound_fingerprint=finding.fingerprint,
+                    bound_drift_hash=finding.drift_hash,
+                    decision_version=surface["decisionVersion"],
+                    patch_summary=defer_summary,
+                )
+            )
+            self.store.record_audit(
+                finding.id,
+                "drift_deferred",
+                defer_summary,
+                actor=req.decided_by,
+                details={"item_ids": [it["item_id"] for it, _, _, _ in defer_items], "rationale": req.rationale},
+            )
+            executed_lanes.append("defer")
+            summary_parts.append(f"{len(defer_items)} deferred")
+
+        if manual_items:
+            checklist_lines = ["Manual Handoff Items (not auto-executed by platform):"]
+            for it, opt, sel, c_inputs in manual_items:
+                checklist_lines.append(f"- **{it['title']}**: {opt['label']} — {opt['description']}")
+                for step in opt.get("manual_steps") or []:
+                    checklist_lines.append(f"  - [ ] {step}")
+                if c_inputs:
+                    checklist_lines.append(f"  - Inputs: {json.dumps(c_inputs, default=str)}")
+                if sel.note.strip():
+                    checklist_lines.append(f"  - Note: {sel.note.strip()}")
+            checklist_text = "\n".join(checklist_lines)
+            self.store.save_remediation(
+                Remediation(
+                    finding_id=finding.id,
+                    direction="manual_handoff",
+                    status="manual_required",
+                    decided_by=req.decided_by,
+                    rationale=req.rationale,
+                    bound_fingerprint=finding.fingerprint,
+                    bound_drift_hash=finding.drift_hash,
+                    decision_version=surface["decisionVersion"],
+                    patch_summary=checklist_text,
+                )
+            )
+            self.store.record_audit(
+                finding.id,
+                "manual_handoff_recorded",
+                f"Recorded manual handoff checklist for {len(manual_items)} item(s).",
+                actor=req.decided_by,
+                details={"item_ids": [it["item_id"] for it, _, _, _ in manual_items]},
+            )
+            executed_lanes.append("manual_handoff")
+            next_steps.append("Complete the recorded Manual Handoff checklist in AWS Console/CLI, then click Verify.")
+            summary_parts.append(f"{len(manual_items)} manual handoff")
+
+        refreshed = self.store.get_finding(finding.id) or finding
+        if not pr_items and "restore_aws" not in executed_lanes and not self.store.has_active_restore(finding.id):
+            if defer_items and not manual_items:
+                refreshed.status = "deferred"
+            elif manual_items:
+                refreshed.status = "remediating"
+            refreshed = self.store.save_finding(refreshed)
+
+        return {
+            "finding": refreshed,
+            "executed_lanes": executed_lanes,
+            "split_sequence": bool(held_restore_items),
+            "next_steps": next_steps,
+            "summary": "Executed reconciliation: " + ", ".join(summary_parts) + ".",
+        }
 
     # ------------------------------------------------------------------
     # 5. Independent Post-Remediation Verification

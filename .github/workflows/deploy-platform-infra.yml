@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       host_on_aws_fargate:
-        description: "Set true in the future to build & push the Docker image to ECR and host the app on AWS ECS Fargate (leave false while hosting locally in Docker)"
+        description: "Set true to build & push Docker image to ECR and host the app on AWS ECS Fargate (requires MSP_API_TOKEN secret and MSP_ALLOWED_UI_CIDRS var)"
         required: false
         default: false
         type: boolean
@@ -13,26 +13,51 @@ permissions:
   id-token: write
   contents: read
 
+concurrency:
+  group: terraform-platform-deploy
+  cancel-in-progress: false
+
 env:
   TF_WORKING_DIR: msp-platform/infra
   AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
   TF_VAR_terraform_repositories: ${{ vars.MSP_TERRAFORM_REPOSITORIES || '{}' }}
+  TF_VAR_patcher_model_id: ${{ vars.MSP_PATCHER_MODEL_ID || 'in.moonshotai.kimi-k3.1' }}
+  TF_VAR_patcher_bedrock_region: ${{ vars.MSP_PATCHER_BEDROCK_REGION || '' }}
+  TF_VAR_patcher_docker_host: ${{ vars.MSP_PATCHER_DOCKER_HOST || '' }}
+  TF_VAR_patcher_docker_tls_secret_arn: ${{ vars.MSP_PATCHER_DOCKER_TLS_SECRET_ARN || '' }}
+  TF_VAR_patcher_sandbox_image: ${{ vars.MSP_PATCHER_SANDBOX_IMAGE || 'msp-terraform-sandbox:1.10.5' }}
 
 jobs:
   deploy:
     name: Deploy Platform AWS Infrastructure
     runs-on: ubuntu-latest
+    environment: sandbox
     steps:
+      - name: Validate security prerequisites for public Fargate hosting
+        if: ${{ inputs.host_on_aws_fargate == true }}
+        env:
+          MSP_API_TOKEN: ${{ secrets.MSP_API_TOKEN }}
+          MSP_ALLOWED_UI_CIDRS: ${{ vars.MSP_ALLOWED_UI_CIDRS }}
+        run: |
+          if [ -z "${MSP_API_TOKEN:-}" ]; then
+            echo "secrets.MSP_API_TOKEN must be set before hosting MSP on Fargate." >&2
+            exit 1
+          fi
+          if [ -z "${MSP_ALLOWED_UI_CIDRS:-}" ] || [[ "$MSP_ALLOWED_UI_CIDRS" == *"0.0.0.0/0"* ]]; then
+            echo "vars.MSP_ALLOWED_UI_CIDRS must be set to explicit operator CIDR(s) and must not contain 0.0.0.0/0." >&2
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configure AWS credentials (Access Key / Session Token or OIDC)
+      - name: Configure AWS credentials (Apply Role or Fallback)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          role-to-assume: ${{ secrets.AWS_ACCESS_KEY_ID == '' && secrets.AWS_CI_ROLE_ARN || '' }}
+          aws-access-key-id: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_APPLY_ROLE_ARN != '' && secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Setup Terraform
@@ -52,7 +77,7 @@ jobs:
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
           if [ "${{ inputs.host_on_aws_fargate }}" = "true" ]; then
-            terraform apply -input=false -auto-approve \
+            terraform apply -input=false -lock-timeout=300s -auto-approve \
               -target=aws_ecr_repository.platform \
               -target=aws_cloudwatch_log_group.platform \
               -target=aws_iam_role.ecs_execution \
@@ -63,17 +88,22 @@ jobs:
               -target=aws_iam_role_policy_attachment.cloudtrail_readonly \
               -target=aws_iam_role_policy.investigator_guardrails \
               -target=aws_iam_role_policy.platform_task_permissions \
+              -target=aws_s3_bucket_policy.drift_reports \
               -var="aws_region=${{ env.AWS_REGION }}" \
               -var="state_bucket_arn=arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}"
           else
-            terraform apply -input=false -auto-approve \
+            terraform apply -input=false -lock-timeout=300s -auto-approve \
               -var="aws_region=${{ env.AWS_REGION }}" \
               -var="state_bucket_arn=arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}" \
               -var="deploy_ecs_service=false"
           fi
 
-      - name: Build & Push Docker image + Enable ECS Fargate (Future AWS Hosting)
+      - name: Build & Push Docker image + Enable ECS Fargate (AWS Hosting)
         if: ${{ inputs.host_on_aws_fargate == true }}
+        env:
+          TF_VAR_allowed_ui_cidrs: ${{ vars.MSP_ALLOWED_UI_CIDRS }}
+          TF_VAR_api_token: ${{ secrets.MSP_API_TOKEN }}
+          TF_VAR_github_token: ${{ secrets.MSP_GITHUB_PAT || '' }}
         run: |
           ECR_URL=$(terraform -chdir=${{ env.TF_WORKING_DIR }} output -raw ecr_repository_url)
           ECR_REG=$(echo "$ECR_URL" | cut -d'/' -f1)
@@ -81,12 +111,11 @@ jobs:
           docker build -t "$ECR_URL:${{ github.sha }}" -t "$ECR_URL:latest" ./msp-platform
           docker push "$ECR_URL:${{ github.sha }}"
           docker push "$ECR_URL:latest"
-          terraform -chdir=${{ env.TF_WORKING_DIR }} apply -input=false -auto-approve \
+          terraform -chdir=${{ env.TF_WORKING_DIR }} apply -input=false -lock-timeout=300s -auto-approve \
             -var="aws_region=${{ env.AWS_REGION }}" \
             -var="state_bucket_arn=arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}" \
             -var="container_image_tag=${{ github.sha }}" \
             -var="github_repo=${{ github.repository }}" \
-            -var="github_token=${{ secrets.MSP_GITHUB_PAT || '' }}" \
             -var="deploy_ecs_service=true"
 
       - name: Print Outputs to Job Summary
@@ -108,13 +137,6 @@ jobs:
             aws ecs wait services-stable --cluster "$CLUSTER" --services msp-platform-service
             TASK_ARN=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name msp-platform-service --desired-status RUNNING --query "taskArns[0]" --output text)
             if [ "$TASK_ARN" != "None" ] && [ -n "$TASK_ARN" ]; then
-              ENI_ID=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK_ARN" --query "tasks[0].attachments[0].details[?name=='networkInterfaceId'].value | [0]" --output text)
-              if [ "$ENI_ID" != "None" ] && [ -n "$ENI_ID" ]; then
-                PUB_IP=$(aws ec2 describe-network-interfaces --network-interface-ids "$ENI_ID" --query "NetworkInterfaces[0].Association.PublicIp" --output text)
-                if [ "$PUB_IP" != "None" ] && [ -n "$PUB_IP" ]; then
-                  echo "- **Live Application URL (ECS Fargate):** http://${PUB_IP}:8080" >> "$GITHUB_STEP_SUMMARY"
-                  echo "Live URL: http://${PUB_IP}:8080"
-                fi
-              fi
+              echo "- **ECS Task**: \`$TASK_ARN\` (check ECS console for public ENI IP or attach ALB)" >> "$GITHUB_STEP_SUMMARY"
             fi
           fi

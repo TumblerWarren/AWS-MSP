@@ -20,7 +20,9 @@ from msp_policy import (
     to_markdown,
 )
 from msp_policy.redact import contains_unredacted_secret
-from msp_policy.workspace import _compare
+from msp_policy.adoption import known
+from msp_policy.static_check import adoption_suppression_errors
+from msp_policy.workspace import _compare, _review, _target_args
 
 from app.demo_fixtures import (
     clean_plan,
@@ -29,6 +31,195 @@ from app.demo_fixtures import (
     rds_retention_drift_plan,
     sg_ssh_drift_plan,
 )
+
+
+@pytest.fixture
+def tag_adoption():
+    api = 'module.compute.aws_instance.app["api"]'
+    worker = 'module.compute.aws_instance.app["worker"]'
+    key = "team.owner/primary"
+
+    def change(address, before, after, *, masks=None):
+        return {
+            "address": address,
+            "type": "aws_instance",
+            "change": {
+                "actions": ["update"] if before != after else ["no-op"],
+                "before": copy.deepcopy(before),
+                "after": copy.deepcopy(after),
+                "after_unknown": masks or {},
+            },
+        }
+
+    def values(kind, tag, team):
+        return {"instance_type": kind, "tags": {key: tag, "Team": team}, "tags_all": {key: tag, "Team": team}}
+
+    intended = values("t3.small", "platform", "platform")
+    live = values("t3.large", "payments", "operations")
+    baseline = {
+        "complete": True,
+        "resource_drift": [change(api, intended, live), change(worker, intended, live)],
+        "resource_changes": [change(api, live, intended, masks={"tags": {}}), change(worker, live, intended)],
+    }
+    candidate = copy.deepcopy(baseline)
+    update = candidate["resource_changes"][0]["change"]
+    update["after_unknown"] = {}
+    for attr in ("tags", "tags_all"):
+        update["after"][attr][key] = "payments"
+    intent = [
+        {"address": api, "path": [attr, key], "intended": "platform", "live": "payments"}
+        for attr in ("tags", "tags_all")
+    ]
+    return baseline, candidate, intent, api, key
+
+
+def test_attribute_adoption_keeps_other_drift(tag_adoption):
+    baseline, candidate, intent, api, _ = tag_adoption
+    result = evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent)
+    assert result["decision"] == "allow"
+    assert result["summary"]["update"] == 2
+
+
+def test_adopt_instance_type_without_adopting_sibling_or_other_instance(tag_adoption):
+    baseline, _, _, api, _ = tag_adoption
+    candidate = copy.deepcopy(baseline)
+    candidate["resource_changes"][0]["change"]["after"]["instance_type"] = "t3.large"
+    intent = [{"address": api, "path": ["instance_type"], "intended": "t3.small", "live": "t3.large"}]
+    assert evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "allow"
+    candidate["resource_changes"][1]["change"]["after"]["instance_type"] = "t3.large"
+    assert evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "block"
+
+
+@pytest.mark.parametrize("field", ["container_definitions", "settings_json"])
+def test_adopt_structured_settings_can_clear_but_never_require_a_replacement(field):
+    address = 'module.services.aws_ecs_task_definition.app["api"]'
+    old = '[{"name":"api","memory":256}]'
+    live = '[{"name":"api","memory":512}]'
+    live_formatted = '[{"memory": 512, "name": "api"}]'
+    resource = {
+        "address": address, "type": "aws_ecs_task_definition",
+        "action_reason": "replace_because_cannot_update",
+        "change": {
+            "actions": ["delete", "create"], "replace_paths": [[field]],
+            "before": {field: live, "id": "task:1"},
+            "after": {field: old}, "after_unknown": {"id": True},
+        },
+    }
+    configuration = {
+        "root_module": {"module_calls": {"services": {"module": {
+            "resources": [{"address": "aws_ecs_task_definition.app", "expressions": {field: {}}}],
+        }}}},
+    }
+    drift = {"address": address, "change": {"before": {field: old}, "after": {field: live}}}
+    baseline = {"resource_changes": [resource], "resource_drift": [drift], "configuration": configuration}
+    candidate = copy.deepcopy(baseline)
+    head = candidate["resource_changes"][0]
+    del head["action_reason"]
+    head["change"] = {
+        "actions": ["no-op"], "before": {field: live, "id": "task:1"},
+        "after": {field: live_formatted, "id": "task:1"},
+    }
+    intent = [{"address": address, "path": [field], "intended": old, "live": live_formatted}]
+
+    def verdict():
+        return evaluate(candidate, "update", [address], baseline_plan=baseline, approved_adoptions=intent)["decision"]
+
+    assert verdict() == "allow"
+    head["change"]["after"]["id"] = "task:2"
+    assert verdict() == "block"
+    head["change"]["after"]["id"] = "task:1"
+    head["change"]["actions"] = ["delete", "create"]
+    assert verdict() == "block"
+    head["change"]["actions"] = ["no-op"]
+    resource["change"]["replace_paths"].append(["cpu"])
+    assert verdict() == "block"
+    assert not known('[{"environment":[{"name":"DB_PASSWORD","value":"(sensitive)"}]}]')
+
+
+def test_adopt_structured_value_checks_nested_types():
+    address = "terraform_data.settings"
+    field = "input"
+    intended = [{"enabled": False}]
+    live = [{"enabled": True}]
+    baseline = {
+        "resource_drift": [{"address": address, "change": {"before": {field: intended}, "after": {field: live}}}],
+        "resource_changes": [{
+            "address": address, "type": "terraform_data",
+            "change": {"actions": ["update"], "before": {field: live}, "after": {field: intended}},
+        }],
+    }
+    candidate = copy.deepcopy(baseline)
+    planned = candidate["resource_changes"][0]["change"]
+    planned["actions"] = ["no-op"]
+    planned["after"][field] = [{"enabled": 1}]
+    intent = [{"address": address, "path": [field], "intended": intended, "live": live}]
+    result = evaluate(candidate, "update", [address], baseline_plan=baseline, approved_adoptions=intent)
+    assert any(check["id"] == "ADOPTION_OUTCOME" for check in result["checks"])
+
+
+@pytest.mark.parametrize(("resource_index", "path", "value", "code"), [
+    (0, ("instance_type",), "t3.large", "ADOPTION_SCOPE"),
+    (0, ("tags", "Team"), "operations", "ADOPTION_SCOPE"),
+    (1, ("tags", "team.owner/primary"), "payments", "ADOPTION_SCOPE"),
+    (0, ("tags_all", "team.owner/primary"), "coupons", "ADOPTION_OUTCOME"),
+])
+def test_attribute_adoption_blocks_added_or_cleared_unapproved_drift(tag_adoption, resource_index, path, value, code):
+    baseline, candidate, intent, api, _ = tag_adoption
+    resource = candidate["resource_changes"][resource_index]
+    obj = resource["change"]["after"]
+    for part in path[:-1]:
+        obj = obj[part]
+    obj[path[-1]] = value
+    result = evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent)
+    assert result["decision"] == "block"
+    check = next(c for c in result["checks"] if c["id"] == code)
+    assert check["addresses"] == [resource["address"] + "".join(f'["{part}"]' for part in path)]
+    assert value not in check["message"]
+
+
+def test_attribute_adoption_allows_one_inherited_tag_override(tag_adoption):
+    baseline, candidate, intent, api, key = tag_adoption
+    baseline["resource_drift"][0]["change"]["before"]["tags"].pop(key)
+    baseline["resource_changes"][0]["change"]["after"]["tags"].pop(key)
+    result = evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent[1:])
+    assert result["decision"] == "allow"
+    candidate["resource_changes"][0]["change"]["after_unknown"] = {"tags_all": {key: True}}
+    result = evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent[1:])
+    assert result["decision"] == "block"
+
+
+def test_attribute_adoption_requires_current_baseline_and_companion_delta_check(tag_adoption):
+    baseline, candidate, intent, api, key = tag_adoption
+    assert evaluate(candidate, "update", [api], approved_adoptions=intent)["decision"] == "block"
+    baseline["resource_drift"][0]["change"]["after"]["tags_all"][key] = "other"
+    stale = evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent)
+    assert any(check["id"] == "ADOPTION_EVIDENCE" for check in stale["checks"])
+    assert evaluate(baseline, "update", baseline_plan=baseline, compare_unchanged=True)["decision"] == "allow"
+    assert evaluate(candidate, "update", baseline_plan=baseline, compare_unchanged=True)["decision"] == "block"
+
+
+@pytest.mark.parametrize("old_value", ["payments", ""])
+def test_last_tag_deletion_is_reported_at_the_literal_key(old_value):
+    raw = {"resource_drift": [{
+        "address": "aws_instance.app",
+        "type": "aws_instance",
+        "change": {
+            "actions": ["update"],
+            "before": {"tags": {"team.owner/primary": old_value}},
+            "after": {"tags": None},
+        },
+    }]}
+    change = drift_entries(raw)[0].changes[0]
+    assert (change.path, change.before, change.after) == ("tags.team.owner/primary", old_value, None)
+
+
+@pytest.mark.parametrize(("content", "filename"), [
+    ('lifecycle { ignore_changes = [tags["Owner"]] }', "instances.tf"),
+    (r'{"lifecycle":{"\u0069gnore_changes":["tags"]}}', "instances.tf.json"),
+    ("", "instance_override.tf"),
+])
+def test_adoption_static_check_rejects_suppression(content, filename):
+    assert adoption_suppression_errors(content, f"stacks/ec2/{filename}")
 
 
 def test_redaction_strips_prior_state_and_secrets():
@@ -275,3 +466,702 @@ def test_workspace_compare_blocks_real_plan_or_drift_changes(tmp_path: Path):
     with pytest.raises(SystemExit) as exc4:
         _compare(str(rev_file), str(fresh_file))
     assert "errored or incomplete" in str(exc4.value)
+
+
+
+def test_target_args_validates_and_rejects_unsafe_addresses(monkeypatch, capsys):
+    monkeypatch.setenv(
+        "ALLOWED_ADDRESSES",
+        json.dumps(["module.vpc.aws_subnet.priv[0]", "aws_security_group.app", "aws_security_group.app"]),
+    )
+    _target_args()
+    out_lines = capsys.readouterr().out.strip().splitlines()
+    assert out_lines == ["-target=aws_security_group.app", "-target=module.vpc.aws_subnet.priv[0]"]
+
+    for bad in (
+        '[]',
+        '["-var=foo"]',
+        '["aws_instance.app;rm -rf /"]',
+        '["aws_instance.app $(whoami)"]',
+        '["aws_instance.app\\n-target=bad"]',
+        'not-json',
+    ):
+        monkeypatch.setenv("ALLOWED_ADDRESSES", bad)
+        with pytest.raises(SystemExit):
+            _target_args()
+
+
+def test_targeted_restore_compare_and_review_handle_incomplete_plan(tmp_path: Path, monkeypatch):
+    reviewed = redact_plan(ec2_tag_drift_plan())
+    reviewed["complete"] = False
+    reviewed["applyable"] = True
+    fresh = copy.deepcopy(reviewed)
+
+    rev_file = tmp_path / "rev.json"
+    fresh_file = tmp_path / "fresh.json"
+    rev_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    fresh_file.write_text(json.dumps(fresh), encoding="utf-8")
+
+    monkeypatch.delenv("TARGETED_RESTORE", raising=False)
+    monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps(["aws_instance.app"]))
+    with pytest.raises(SystemExit):
+        _compare(str(rev_file), str(fresh_file))
+
+    monkeypatch.setenv("TARGETED_RESTORE", "true")
+    _compare(str(rev_file), str(fresh_file))
+    _review(str(rev_file))
+
+    # Out-of-scope resource change must still fail _review even in targeted mode
+    extra = copy.deepcopy(reviewed)
+    extra["resource_changes"].extend(sg_ssh_drift_plan()["resource_changes"])
+    extra_file = tmp_path / "extra.json"
+    extra_file.write_text(json.dumps(extra), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        _review(str(extra_file))
+
+    # Unapplyable plan must always fail
+    unapplyable = copy.deepcopy(reviewed)
+    unapplyable["applyable"] = False
+    unapp_file = tmp_path / "unapp.json"
+    unapp_file.write_text(json.dumps(unapplyable), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        _compare(str(rev_file), str(unapp_file))
+
+
+def test_baseline_aware_scoped_update_gate():
+    baseline = redact_plan(combined_demo_plan())
+
+    # 1. Scoped update reconciles EC2 to no-op while leaving SG and RDS baseline drift intact -> allow
+    pr_clean_scope = copy.deepcopy(baseline)
+    ec2_rc = next(rc for rc in pr_clean_scope["resource_changes"] if rc["address"] == "aws_instance.app")
+    ec2_rc["change"]["actions"] = ["no-op"]
+    res_ok = evaluate(
+        pr_clean_scope,
+        mode="update",
+        allowed=["aws_instance.app"],
+        baseline_plan=baseline,
+    )
+    assert res_ok["decision"] == "allow"
+    assert any(c["id"] == "SCOPED_RECONCILED" and c["status"] == "pass" for c in res_ok["checks"])
+    assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "pass" for c in res_ok["checks"])
+
+    # 2. Companion in-place update on an unselected non-protected resource -> allow with COMPANION_UPDATES warn
+    pr_companion = copy.deepcopy(pr_clean_scope)
+    sg_rc = next(rc for rc in pr_companion["resource_changes"] if rc["address"] == "aws_security_group.app")
+    sg_rc["change"]["before"]["description"] = "mutated-unselected"
+    res_comp = evaluate(
+        pr_companion,
+        mode="update",
+        allowed=["aws_instance.app"],
+        baseline_plan=baseline,
+    )
+    assert res_comp["decision"] == "allow"
+    comp_chk = next(c for c in res_comp["checks"] if c["id"] == "COMPANION_UPDATES")
+    assert comp_chk["status"] == "warn"
+    assert any("aws_security_group.app" in addr for addr in comp_chk["addresses"])
+
+    # 3. High-risk companion change (0.0.0.0/0 ingress) -> allow with HIGH_RISK_CHANGE warn
+    pr_high_risk = copy.deepcopy(pr_clean_scope)
+    sg_hr = next(rc for rc in pr_high_risk["resource_changes"] if rc["address"] == "aws_security_group.app")
+    sg_hr["change"]["after"]["ingress"].append(
+        {"from_port": 3389, "to_port": 3389, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}
+    )
+    res_hr = evaluate(
+        pr_high_risk,
+        mode="update",
+        allowed=["aws_instance.app"],
+        baseline_plan=baseline,
+    )
+    assert res_hr["decision"] == "allow"
+    hr_chk = next(c for c in res_hr["checks"] if c["id"] == "HIGH_RISK_CHANGE")
+    assert hr_chk["status"] == "warn"
+    assert "aws_security_group.app" in hr_chk["addresses"]
+
+    # 4. Partial / custom edit on SG with allow_scoped_changes=True -> SCOPED_CUSTOM_UPDATES warn
+    pr_custom = copy.deepcopy(baseline)
+    custom_sg = next(rc for rc in pr_custom["resource_changes"] if rc["address"] == "aws_security_group.app")
+    custom_sg["change"]["before"]["description"] = "custom-partial-update"
+    res_partial = evaluate(
+        pr_custom,
+        mode="update",
+        allowed=["aws_security_group.app"],
+        baseline_plan=baseline,
+        allow_scoped_changes=True,
+    )
+    assert res_partial["decision"] == "allow"
+    assert any(c["id"] == "SCOPED_CUSTOM_UPDATES" and c["status"] == "warn" for c in res_partial["checks"])
+
+    # 5. Stateful/protected resource replacement -> block (NO_STATEFUL_REPLACE / PROTECTED_RESOURCES)
+    pr_rds_replace = copy.deepcopy(pr_clean_scope)
+    rds_rc = next(rc for rc in pr_rds_replace["resource_changes"] if rc["address"] == "aws_db_instance.main")
+    rds_rc["change"]["actions"] = ["delete", "create"]
+    res_rds_blk = evaluate(
+        pr_rds_replace,
+        mode="update",
+        allowed=["aws_instance.app"],
+        baseline_plan=baseline,
+    )
+    assert res_rds_blk["decision"] == "block"
+    assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "fail" for c in res_rds_blk["checks"])
+
+    pr_ec2_replace = copy.deepcopy(baseline)
+    pr_ec2_replace["resource_changes"][1]["change"]["actions"] = ["delete", "create"]
+    res_ec2_blk = evaluate(
+        pr_ec2_replace,
+        mode="update",
+        allowed=["aws_instance.app"],
+        baseline_plan=baseline,
+        allow_scoped_changes=True,
+    )
+    assert res_ec2_blk["decision"] == "block"
+    assert any(c["id"] == "NO_STATEFUL_REPLACE" and c["status"] == "fail" for c in res_ec2_blk["checks"])
+
+    # 6. Self-tampering reconciliation control change -> block NO_SELF_TAMPER
+    pr_tamper = copy.deepcopy(pr_clean_scope)
+    pr_tamper["resource_changes"].append(
+        {
+            "address": "aws_iam_role.bot_role",
+            "mode": "managed",
+            "type": "aws_iam_role",
+            "name": "bot_role",
+            "change": {
+                "actions": ["update"],
+                "before": {"name": "msp-platform-task-role", "assume_role_policy": "old"},
+                "after": {"name": "msp-platform-task-role", "assume_role_policy": "new"},
+            },
+        }
+    )
+    res_tamper = evaluate(
+        pr_tamper,
+        mode="update",
+        allowed=["aws_instance.app"],
+        baseline_plan=baseline,
+    )
+    assert res_tamper["decision"] == "block"
+    assert any(c["id"] == "NO_SELF_TAMPER" and c["status"] == "fail" for c in res_tamper["checks"])
+
+
+def test_ecs_immutable_revision_replace_and_companion_update():
+    baseline = redact_plan(clean_plan())
+    baseline["resource_changes"] = [
+        {
+            "address": "aws_ecs_task_definition.web",
+            "mode": "managed",
+            "type": "aws_ecs_task_definition",
+            "name": "web",
+            "change": {"actions": ["no-op"], "before": {"family": "web", "cpu": "256"}, "after": {"family": "web", "cpu": "256"}},
+        },
+        {
+            "address": "aws_ecs_service.web",
+            "mode": "managed",
+            "type": "aws_ecs_service",
+            "name": "web",
+            "change": {"actions": ["no-op"], "before": {"task_definition": "web:1"}, "after": {"task_definition": "web:1"}},
+        },
+    ]
+    pr = copy.deepcopy(baseline)
+    pr["resource_changes"][0]["change"] = {
+        "actions": ["create", "delete"],
+        "before": {"family": "web", "cpu": "256"},
+        "after": {"family": "web", "cpu": "512"},
+        "replace_paths": [["cpu"]],
+    }
+    pr["resource_changes"][1]["change"] = {
+        "actions": ["update"],
+        "before": {"task_definition": "web:1"},
+        "after": {"task_definition": "web:2"},
+    }
+    res = evaluate(
+        pr,
+        mode="update",
+        allowed=["aws_ecs_task_definition.web"],
+        baseline_plan=baseline,
+    )
+    assert res["decision"] == "allow"
+    assert any(c["id"] == "IMMUTABLE_REVISION" and c["status"] == "warn" for c in res["checks"])
+    assert any(c["id"] == "COMPANION_UPDATES" and c["status"] == "warn" for c in res["checks"])
+
+
+def test_redaction_json_strings_ecs_env_and_ordered_lists():
+    from msp_policy.plan import canonical_ordered
+
+    raw = clean_plan()
+    raw["resource_changes"] = [
+        {
+            "address": "aws_ecs_task_definition.api",
+            "mode": "managed",
+            "type": "aws_ecs_task_definition",
+            "name": "api",
+            "change": {
+                "actions": ["no-op"],
+                "before": {
+                    "container_definitions": json.dumps(
+                        [
+                            {
+                                "name": "api",
+                                "command": ["uvicorn", "app:main"],
+                                "environment": [
+                                    {"name": "LOG_LEVEL", "value": "info"},
+                                    {"name": "DB_SECRET_KEY", "value": "VERY_SECRET_VALUE_42"},
+                                ],
+                                "api_token": "ANOTHER_SECRET_99",
+                            }
+                        ]
+                    ),
+                    "command": ["step2", "step1"],
+                    "security_groups": ["sg-2", "sg-1"],
+                },
+                "after": {},
+            },
+        }
+    ]
+    redacted = redact_plan(raw)
+    assert not contains_unredacted_secret(redacted, ["VERY_SECRET_VALUE_42", "ANOTHER_SECRET_99"])
+    before = redacted["resource_changes"][0]["change"]["before"]
+    parsed_cd = json.loads(before["container_definitions"])
+    assert parsed_cd[0]["environment"][0]["value"] == "info"
+    assert parsed_cd[0]["environment"][1]["value"] == REDACTED
+    assert parsed_cd[0]["api_token"] == REDACTED
+
+    # Ordered list 'command' stays ordered while unordered set attribute 'security_groups' sorts
+    assert canonical_ordered(["step2", "step1"], "command") == ["step2", "step1"]
+    assert canonical_ordered(["sg-2", "sg-1"], "security_groups") == ["sg-1", "sg-2"]
+
+
+def test_exact_import_id_verification_modes():
+    baseline = redact_plan(clean_plan())
+    import_specs = [{"import_id": "vol-0abc123", "resource_type": "aws_ebs_volume", "address": "aws_ebs_volume.extra"}]
+
+    # 1. Clean no-op import -> allow + IMPORT_VERIFIED pass
+    p_clean = copy.deepcopy(baseline)
+    p_clean["resource_changes"].append(
+        {
+            "address": "aws_ebs_volume.extra",
+            "mode": "managed",
+            "type": "aws_ebs_volume",
+            "name": "extra",
+            "change": {
+                "actions": ["no-op"],
+                "importing": {"id": "vol-0abc123", "unknown": False},
+                "before": {"id": "vol-0abc123", "size": 50},
+                "after": {"id": "vol-0abc123", "size": 50},
+            },
+        }
+    )
+    r_ok = evaluate(p_clean, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
+    assert r_ok["decision"] == "allow"
+    assert any(c["id"] == "IMPORT_VERIFIED" and c["status"] == "pass" for c in r_ok["checks"])
+
+    # 2. Import + in-place update -> allow + IMPORT_WITH_UPDATE warn
+    p_upd = copy.deepcopy(p_clean)
+    p_upd["resource_changes"][0]["change"]["actions"] = ["update"]
+    p_upd["resource_changes"][0]["change"]["after"] = {"id": "vol-0abc123", "size": 100}
+    r_upd = evaluate(p_upd, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
+    assert r_upd["decision"] == "allow"
+    assert any(c["id"] == "IMPORT_WITH_UPDATE" and c["status"] == "warn" for c in r_upd["checks"])
+
+    # 3. Import + replace -> block IMPORT_SAFETY
+    p_rep = copy.deepcopy(p_clean)
+    p_rep["resource_changes"][0]["change"]["actions"] = ["delete", "create"]
+    r_rep = evaluate(p_rep, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
+    assert r_rep["decision"] == "block"
+    assert any(c["id"] == "IMPORT_SAFETY" and c["status"] == "fail" for c in r_rep["checks"])
+
+    # 4. Unknown/deferred import -> block IMPORT_SAFETY
+    p_unk = copy.deepcopy(p_clean)
+    p_unk["resource_changes"][0]["change"]["importing"] = {"id": None, "unknown": True}
+    r_unk = evaluate(p_unk, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
+    assert r_unk["decision"] == "block"
+    assert any(c["id"] == "IMPORT_SAFETY" and c["status"] == "fail" for c in r_unk["checks"])
+
+    # 5. Mismatched ID -> block UNAPPROVED_IMPORT
+    p_wrong = copy.deepcopy(p_clean)
+    p_wrong["resource_changes"][0]["change"]["importing"] = {"id": "vol-999999", "unknown": False}
+    r_wrong = evaluate(p_wrong, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
+    assert r_wrong["decision"] == "block"
+    assert any(c["id"] == "UNAPPROVED_IMPORT" and c["status"] == "fail" for c in r_wrong["checks"])
+
+    # 6. Approved import completely missing from PR plan -> block UNAPPROVED_IMPORT
+    r_missing = evaluate(baseline, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
+    assert r_missing["decision"] == "block"
+    assert any(c["id"] == "UNAPPROVED_IMPORT" and c["status"] == "fail" for c in r_missing["checks"])
+
+
+def test_approved_creates_forget_moves_and_unrecognized_actions():
+    baseline = redact_plan(clean_plan())
+    creates = [{"resource_type": "aws_volume_attachment", "address": "aws_volume_attachment.extra"}]
+
+    # 1. 1-to-1 approved create -> allow + NEW_RESOURCES_CREATED warn
+    p_one = copy.deepcopy(baseline)
+    p_one["resource_changes"].append(
+        {
+            "address": "aws_volume_attachment.extra",
+            "mode": "managed",
+            "type": "aws_volume_attachment",
+            "name": "extra",
+            "change": {"actions": ["create"], "before": None, "after": {"device_name": "/dev/sdf"}},
+        }
+    )
+    r_one = evaluate(p_one, mode="update", approved_creates=creates, baseline_plan=baseline)
+    assert r_one["decision"] == "allow"
+    assert any(c["id"] == "NEW_RESOURCES_CREATED" and c["status"] == "warn" for c in r_one["checks"])
+
+    # 2. Extra second create beyond 1-to-1 budget -> block UNAPPROVED_CREATE
+    p_two = copy.deepcopy(p_one)
+    p_two["resource_changes"].append(
+        {
+            "address": "aws_volume_attachment.sneaky",
+            "mode": "managed",
+            "type": "aws_volume_attachment",
+            "name": "sneaky",
+            "change": {"actions": ["create"], "before": None, "after": {"device_name": "/dev/sdg"}},
+        }
+    )
+    r_two = evaluate(p_two, mode="update", approved_creates=creates, baseline_plan=baseline)
+    assert r_two["decision"] == "block"
+    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "fail" for c in r_two["checks"])
+
+    # 3. Forget block -> block NO_UNAPPROVED_FORGET
+    p_forget = copy.deepcopy(baseline)
+    p_forget["resource_changes"].append(
+        {
+            "address": "aws_s3_bucket.old",
+            "mode": "managed",
+            "type": "aws_s3_bucket",
+            "name": "old",
+            "change": {"actions": ["forget"], "before": {"id": "old"}, "after": None},
+        }
+    )
+    r_forget = evaluate(p_forget, mode="update", allowed=["aws_s3_bucket.old"], baseline_plan=baseline)
+    assert r_forget["decision"] == "block"
+    assert any(c["id"] == "NO_UNAPPROVED_FORGET" and c["status"] == "fail" for c in r_forget["checks"])
+
+    # 4. Moved resource (no-op with previous_address) -> allow + MOVED_RESOURCES warn
+    p_move = copy.deepcopy(baseline)
+    p_move["resource_changes"].append(
+        {
+            "address": "aws_security_group.renamed",
+            "previous_address": "aws_security_group.old",
+            "mode": "managed",
+            "type": "aws_security_group",
+            "name": "renamed",
+            "change": {"actions": ["no-op"], "before": {"id": "sg-1"}, "after": {"id": "sg-1"}},
+        }
+    )
+    r_move = evaluate(p_move, mode="update", allowed=["aws_security_group.renamed"], baseline_plan=baseline)
+    assert r_move["decision"] == "allow"
+    assert any(c["id"] == "MOVED_RESOURCES" and c["status"] == "warn" for c in r_move["checks"])
+
+    # 5. Unrecognized action tuple -> block RECOGNIZED_ACTIONS
+    p_unrec = copy.deepcopy(baseline)
+    p_unrec["resource_changes"].append(
+        {
+            "address": "aws_instance.weird",
+            "mode": "managed",
+            "type": "aws_instance",
+            "name": "weird",
+            "change": {"actions": ["create", "destroy"], "before": None, "after": {}},
+        }
+    )
+    r_unrec = evaluate(p_unrec, mode="update", baseline_plan=baseline)
+    assert r_unrec["decision"] == "block"
+    assert any(c["id"] == "RECOGNIZED_ACTIONS" and c["status"] == "fail" for c in r_unrec["checks"])
+
+
+def test_expected_values_outcome_check():
+    plan = redact_plan(rds_retention_drift_plan())
+    rc = plan["resource_changes"][0]
+    rc["change"]["actions"] = ["update"]
+    rc["change"]["before"]["backup_retention_period"] = 1
+    rc["change"]["after"]["backup_retention_period"] = 14
+    evs = [{"address": "aws_db_instance.main", "attribute_path": "backup_retention_period", "desired_value": 14}]
+
+    r_pass = evaluate(
+        plan,
+        mode="update",
+        allowed=["aws_db_instance.main"],
+        allow_scoped_changes=True,
+        expected_values=evs,
+    )
+    assert r_pass["decision"] == "allow"
+    assert any(c["id"] == "OUTCOME_CHECK" and c["status"] == "pass" for c in r_pass["checks"])
+
+    rc["change"]["after"]["backup_retention_period"] = 1
+    r_fail = evaluate(
+        plan,
+        mode="update",
+        allowed=["aws_db_instance.main"],
+        allow_scoped_changes=True,
+        expected_values=evs,
+    )
+    assert r_fail["decision"] == "block"
+    assert any(c["id"] == "OUTCOME_CHECK" and c["status"] == "fail" for c in r_fail["checks"])
+
+
+def test_static_check_pre_credential_guardrails(tmp_path: Path):
+    from msp_policy.static_check import run_git_static_check, scan_hcl_content, validate_changed_paths
+
+    repo = tmp_path / "repo"
+    tf_dir = repo / "msp-sandbox-infra" / "stacks" / "networking"
+    tf_dir.mkdir(parents=True)
+    (tf_dir / "main.tf").write_text('resource "aws_vpc" "main" {\n  cidr_block = "10.0.0.0/16"\n}\n', encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@local"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+    base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    # Valid TF edit + tfvars + json + tftpl -> 0 errors
+    (tf_dir / "extra.tf").write_text('resource "aws_subnet" "a" {\n  vpc_id = aws_vpc.main.id\n}\n', encoding="utf-8")
+    (tf_dir / "vars.tfvars").write_text('env = "sandbox"\n', encoding="utf-8")
+    (tf_dir / "policy.json").write_text('{"Version": "2012-10-17"}\n', encoding="utf-8")
+    (tf_dir / "tmpl.tftpl").write_text('hello\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "valid"], check=True)
+    head_ok = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    ok = run_git_static_check(base_sha, head_ok, allowed_roots=["msp-sandbox-infra/stacks/networking"], repo_dir=repo)
+    assert ok["errors"] == []
+
+    # Path violations: .github/, scripts/, outside root
+    bad_paths = validate_changed_paths(
+        [".github/workflows/pr-plan.yml", "scripts/msp_policy/gate.py", "msp-sandbox-infra/stacks/ec2/main.tf"],
+        allowed_roots=["msp-sandbox-infra/stacks/networking"],
+    )
+    assert len(bad_paths["errors"]) == 3
+
+    # Dangerous HCL constructs
+    for snippet in (
+        'provisioner "local-exec" { command = "id" }',
+        'provisioner "remote-exec" { inline = ["id"] }',
+        'data "external" "env" { program = ["env"] }',
+        'provider "aws" { region = "us-east-1" }',
+        'backend "s3" { bucket = "evil" }',
+        'source = "git::https://example.com/mod.git"',
+    ):
+        assert scan_hcl_content(snippet, "msp-sandbox-infra/stacks/networking/bad.tf")
+
+    # Executable / symlink / submodule git modes blocked on raw diff simulation
+    (tf_dir / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "--chmod=+x", str(tf_dir / "run.sh")], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "exec"], check=True)
+    head_bad = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    bad_git = run_git_static_check(base_sha, head_bad, allowed_roots=["msp-sandbox-infra/stacks/networking"], repo_dir=repo)
+    assert any("Unsupported file type" in e or "100755" in e for e in bad_git["errors"])
+
+
+def test_workspace_has_changes_review_compare_and_map_keys(tmp_path: Path, monkeypatch):
+    from msp_policy.workspace import _has_changes
+
+    # 1. _has_changes: 10 on no-op, 0 on import-only & output-only
+    clean_file = tmp_path / "clean.json"
+    clean_file.write_text(json.dumps(clean_plan()), encoding="utf-8")
+    with pytest.raises(SystemExit) as e10:
+        _has_changes(str(clean_file))
+    assert e10.value.code == 10
+
+    imp_plan = clean_plan()
+    imp_plan["resource_changes"] = [
+        {
+            "address": "aws_ebs_volume.x",
+            "mode": "managed",
+            "type": "aws_ebs_volume",
+            "name": "x",
+            "change": {"actions": ["no-op"], "importing": {"id": "vol-1", "unknown": False}, "before": {}, "after": {}},
+        }
+    ]
+    imp_file = tmp_path / "imp.json"
+    imp_file.write_text(json.dumps(imp_plan), encoding="utf-8")
+    _has_changes(str(imp_file))
+
+    out_plan = clean_plan()
+    out_plan["output_changes"] = {"vpc_id": {"actions": ["create"], "before": None, "after": "vpc-1"}}
+    out_file = tmp_path / "out.json"
+    out_file.write_text(json.dumps(out_plan), encoding="utf-8")
+    _has_changes(str(out_file))
+
+    # 2. _review rejects state-only operations
+    monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps(["aws_ebs_volume.x"]))
+    with pytest.raises(SystemExit):
+        _review(str(imp_file))
+
+    # 3. _compare allows clean applyable=False no-op and catches output_changes diffs
+    p_rev = clean_plan()
+    p_rev["applyable"] = False
+    rev_f = tmp_path / "r.json"
+    fresh_f = tmp_path / "f.json"
+    rev_f.write_text(json.dumps(p_rev), encoding="utf-8")
+    fresh_f.write_text(json.dumps(p_rev), encoding="utf-8")
+    _compare(str(rev_f), str(fresh_f))
+
+    p_applyable = copy.deepcopy(p_rev)
+    p_applyable["applyable"] = True
+    rev_f.write_text(json.dumps(p_applyable), encoding="utf-8")
+    p_out_diff = copy.deepcopy(p_applyable)
+    p_out_diff["output_changes"] = {"vpc_id": {"actions": ["update"], "before": "v1", "after": "v2"}}
+    fresh_f.write_text(json.dumps(p_out_diff), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_out:
+        _compare(str(rev_f), str(fresh_f))
+    assert "output_changes" in str(exc_out.value)
+
+    # 4. _target_args supports quoted map keys
+    monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps(['aws_s3_bucket.x["logs"]']))
+    _target_args()
+
+
+def test_round1_policy_hardening_regressions(tmp_path: Path):
+    from msp_policy.drift import drift_hash
+    from msp_policy.static_check import run_git_static_check, scan_pr_security_full
+
+    # 1. Identical baseline + head with pending allowed resource fails SCOPED_RECONCILED
+    baseline = redact_plan(combined_demo_plan())
+    res_still_dirty = evaluate(
+        copy.deepcopy(baseline),
+        mode="update",
+        allowed=["aws_instance.app"],
+        baseline_plan=baseline,
+    )
+    assert res_still_dirty["decision"] == "block"
+    assert any(c["id"] == "SCOPED_RECONCILED" and c["status"] == "fail" for c in res_still_dirty["checks"])
+
+    # 2. narrow_cidr contains_cidr + dotted map key + secret non-leakage on OUTCOME_CHECK fail
+    sg_plan = copy.deepcopy(sg_ssh_drift_plan())
+    rc = sg_plan["resource_changes"][0]
+    rc["change"]["actions"] = ["update"]
+    rc["change"]["after"] = {
+        "name": "app-sg",
+        "tags": {"k8s.io/role": "ingress-gw"},
+        "ingress": [
+            {"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["10.0.0.0/8"]},
+            {"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["203.0.113.10/32"]},
+        ],
+    }
+    res_cidr_ok = evaluate(
+        redact_plan(sg_plan),
+        mode="update",
+        allowed=["aws_security_group.app"],
+        scoped_custom_addresses=["aws_security_group.app"],
+        expected_values=[
+            {"address": "aws_security_group.app", "attribute_path": "ingress", "desired_value": "203.0.113.10/32", "match_mode": "contains_cidr"},
+            {"address": "aws_security_group.app", "attribute_path": "tags.k8s.io/role", "desired_value": "ingress-gw"},
+        ],
+    )
+    assert res_cidr_ok["decision"] == "allow"
+    assert any(c["id"] == "OUTCOME_CHECK" and c["status"] == "pass" for c in res_cidr_ok["checks"])
+
+    # Failure when 0.0.0.0/0 remains or secret desired_value mismatches -> must not leak raw secret value
+    sg_plan_bad = copy.deepcopy(sg_plan)
+    sg_plan_bad["resource_changes"][0]["change"]["after"]["ingress"].append(
+        {"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}
+    )
+    res_secret = evaluate(
+        redact_plan(sg_plan_bad),
+        mode="update",
+        allowed=["aws_security_group.app"],
+        scoped_custom_addresses=["aws_security_group.app"],
+        expected_values=[
+            {"address": "aws_security_group.app", "attribute_path": "ingress", "desired_value": "203.0.113.10/32", "match_mode": "contains_cidr"},
+            {"address": "aws_security_group.app", "attribute_path": "description", "desired_value": "MY_TOP_SECRET_STR_999"},
+        ],
+    )
+    assert res_secret["decision"] == "block"
+    assert "MY_TOP_SECRET_STR_999" not in json.dumps(res_secret)
+
+    # 3. Restore expected_drift_hash matches redacted hash even when gate evaluates RAW plan
+    raw_ec2 = ec2_tag_drift_plan()
+    red_ec2 = redact_plan(raw_ec2)
+    raw_ec2["resource_changes"][0]["change"]["before"]["user_data"] = "raw-secret-bootstrap"
+    raw_ec2["resource_drift"][0]["change"]["before"]["user_data"] = "raw-secret-bootstrap"
+    dh_red = drift_hash(red_ec2, ["aws_instance.app"])
+    res_rest = evaluate(raw_ec2, mode="restore", allowed=["aws_instance.app"], expected_drift_hash=dh_red)
+    assert res_rest["decision"] == "allow"
+    assert any(c["id"] == "STALE_EVIDENCE" and c["status"] == "pass" for c in res_rest["checks"])
+
+    # Restore output_changes warn
+    raw_out = copy.deepcopy(raw_ec2)
+    raw_out["output_changes"] = {"instance_ip": {"actions": ["update"], "before": "1.1.1.1", "after": "2.2.2.2"}}
+    res_out_w = evaluate(raw_out, mode="restore", allowed=["aws_instance.app"])
+    assert res_out_w["decision"] == "allow"
+    assert any(c["id"] == "RESTORE_OUTPUT_CHANGES" and c["status"] == "warn" for c in res_out_w["checks"])
+
+    # 4. _compare detects reordered ordered-list attributes (command) while ignoring set attributes
+    p_cmd1 = clean_plan()
+    p_cmd1["resource_changes"] = [
+        {
+            "address": "aws_ecs_task_definition.web",
+            "mode": "managed",
+            "type": "aws_ecs_task_definition",
+            "name": "web",
+            "change": {
+                "actions": ["update"],
+                "before": {"command": ["python", "app.py"], "security_groups": ["sg-1", "sg-2"]},
+                "after": {"command": ["gunicorn", "app:app"], "security_groups": ["sg-2", "sg-1"]},
+            },
+        }
+    ]
+    p_cmd2 = copy.deepcopy(p_cmd1)
+    p_cmd2["resource_changes"][0]["change"]["after"]["command"] = ["app:app", "gunicorn"]
+    f1, f2 = tmp_path / "cmd1.json", tmp_path / "cmd2.json"
+    f1.write_text(json.dumps(p_cmd1), encoding="utf-8")
+    f2.write_text(json.dumps(p_cmd2), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        _compare(str(f1), str(f2))
+
+    # 5. approved_replaces allows approved EC2 replace; apply blocks forget; immutable replace outside scope blocked
+    p_rep = redact_plan(ec2_tag_drift_plan())
+    p_rep["resource_changes"][0]["change"]["actions"] = ["delete", "create"]
+    r_rep_ok = evaluate(
+        p_rep,
+        mode="update",
+        allowed=["aws_instance.app"],
+        approved_replaces=["aws_instance.app"],
+        baseline_plan=redact_plan(clean_plan()),
+    )
+    assert r_rep_ok["decision"] == "allow"
+    assert any(c["id"] == "APPROVED_REPLACE" and c["status"] == "warn" for c in r_rep_ok["checks"])
+
+    p_apply_f = redact_plan(clean_plan())
+    p_apply_f["resource_changes"] = [
+        {"address": "aws_s3_bucket.x", "mode": "managed", "type": "aws_s3_bucket", "name": "x", "change": {"actions": ["forget"], "before": {}, "after": None}}
+    ]
+    r_app_f = evaluate(p_apply_f, mode="apply")
+    assert r_app_f["decision"] == "block"
+    assert any(c["id"] == "NO_UNAPPROVED_FORGET" and c["status"] == "fail" for c in r_app_f["checks"])
+
+    p_imm_unscoped = redact_plan(clean_plan())
+    p_imm_unscoped["resource_changes"] = [
+        {"address": "aws_ecs_task_definition.rogue", "mode": "managed", "type": "aws_ecs_task_definition", "name": "rogue", "change": {"actions": ["create", "delete"], "before": {}, "after": {}}}
+    ]
+    r_imm_blk = evaluate(p_imm_unscoped, mode="update", allowed=["aws_instance.app"], allow_scoped_changes=True, baseline_plan=redact_plan(clean_plan()))
+    assert r_imm_blk["decision"] == "block"
+    assert any(c["id"] == "NO_STATEFUL_REPLACE" and c["status"] == "fail" for c in r_imm_blk["checks"])
+
+    # 6. Full-file static check catches pre-existing provisioner in touched .tf file and lockfile edits
+    grepo = tmp_path / "grepo"
+    tfd = grepo / "msp-sandbox-infra" / "stacks" / "ec2"
+    tfd.mkdir(parents=True)
+    (tfd / "main.tf").write_text('resource "aws_instance" "x" {\n  provisioner "local-exec" {\n    command = "id"\n  }\n}\n', encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(grepo)], check=True)
+    subprocess.run(["git", "-C", str(grepo), "config", "user.email", "t@local"], check=True)
+    subprocess.run(["git", "-C", str(grepo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(grepo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(grepo), "commit", "-q", "-m", "base"], check=True)
+    bsha = subprocess.check_output(["git", "-C", str(grepo), "rev-parse", "HEAD"], text=True).strip()
+
+    (tfd / "main.tf").write_text(
+        'resource "aws_instance" "x" {\n  ami = "ami-1"\n  provisioner "local-exec" {\n    command = "id"\n  }\n}\n',
+        encoding="utf-8",
+    )
+    (tfd / ".terraform.lock.hcl").write_text("# lock\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(grepo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(grepo), "commit", "-q", "-m", "head"], check=True)
+    hsha = subprocess.check_output(["git", "-C", str(grepo), "rev-parse", "HEAD"], text=True).strip()
+
+    sc_bot = run_git_static_check(bsha, hsha, allowed_roots=["msp-sandbox-infra/stacks/ec2"], repo_dir=grepo)
+    assert any("local-exec" in e or "local_exec" in e for e in sc_bot["errors"])
+    assert any("lock.hcl" in e for e in sc_bot["errors"])
+
+    sc_human = scan_pr_security_full(bsha, hsha, repo_dir=grepo)
+    assert any("local-exec" in e or "local_exec" in e for e in sc_human["errors"])
+    assert any("lock.hcl" in e for e in sc_human["errors"])

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -12,11 +14,22 @@ import pytest
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 
-from app.agents.patcher import PatchResult
-from app.config import Settings
-from app.demo_fixtures import clean_plan, combined_demo_plan, rds_retention_drift_plan
+from app.agents import investigator
+from app.agents.patcher import PATCHER_ENGINE, PatchResult
+from app.config import DEFAULT_INVESTIGATION_MODEL_ID, Settings
+from app.demo_fixtures import clean_plan, combined_demo_plan, rds_retention_drift_plan, sg_ssh_drift_plan
 from app.main import create_app
-from app.models import EvidenceItem, ImpactedResource, InvestigationReport
+from app.models import (
+    DecisionItem,
+    DecisionOption,
+    DecisionOptionInput,
+    EvidenceItem,
+    Finding,
+    ImpactedResource,
+    InvestigationReport,
+)
+from app.services.orchestrator import Orchestrator
+from app.store import Store
 
 
 def _make_client(tmp_path: Path) -> TestClient:
@@ -193,15 +206,21 @@ def test_full_restore_and_verify_lifecycle(tmp_path: Path):
 
 
 def test_model_preferences_persist_and_apply_to_investigations(tmp_path: Path):
-    haiku = "in.anthropic.claude-haiku-4-5-20251001-v1:0"
-    preferences = {"investigation": haiku, "patcher": None}
+    nova_lite = "apac.amazon.nova-lite-v1:0"
+    minimax = "minimax.minimax-m2.5"
+    preferences = {"investigation": nova_lite, "patcher": minimax}
     with _make_client(tmp_path) as client:
         config = client.get("/api/config").json()
         assert config["model_preferences"] == {"investigation": None, "patcher": None}
+        assert {model["id"] for model in config["bedrock_models"]} == {"apac.amazon.nova-pro-v1:0", nova_lite}
+        patcher_models = {model["id"] for model in config["patcher_models"]}
+        assert minimax in patcher_models
+        assert "global.zai.glm-5.3" not in patcher_models
         saved = client.put("/api/config/models", json=preferences)
         assert saved.status_code == 200
-        assert saved.json()["strands_model_id"] == haiku
-        rejected = client.put("/api/config/models", json={**preferences, "patcher": "unsupported-model"})
+        assert saved.json()["strands_model_id"] == nova_lite
+        assert saved.json()["patcher_model_id"] == minimax
+        rejected = client.put("/api/config/models", json={**preferences, "patcher": "global.zai.glm-5.3"})
         assert rejected.status_code == 422
 
     with _make_client(tmp_path) as client:
@@ -214,14 +233,37 @@ def test_model_preferences_persist_and_apply_to_investigations(tmp_path: Path):
         ) as investigate:
             response = client.post(f"/api/findings/{finding['id']}/investigate")
         assert response.status_code == 200
-        assert response.json()["latest_investigation"]["model_id"] == haiku
+        assert response.json()["latest_investigation"]["model_id"] == nova_lite
         agent_settings = investigate.await_args.args[1]
-        assert agent_settings.strands_model_id == haiku
+        assert agent_settings.strands_model_id == nova_lite
         assert agent_settings.bedrock_region == "ap-south-1"
 
         reset = client.put("/api/config/models", json={"investigation": None, "patcher": None})
         assert reset.status_code == 200
         assert reset.json()["strands_model_id"] == config["strands_model_id"]
+
+
+def test_direct_investigation_uses_allowed_bedrock_model(monkeypatch):
+    finding = Finding(
+        address="aws_security_group.app",
+        resource_type="aws_security_group",
+        drift_hash="drift",
+        fingerprint="reviewed",
+    )
+    settings = Settings(
+        strands_model_id="au.anthropic.claude-sonnet-4-6",
+        bedrock_region="us-east-1",
+        aws_mcp_enabled=False,
+        _env_file=None,
+    )
+    bedrock = Mock()
+    agent = Mock(return_value=Mock(structured_output=_mock_sg_report()))
+    monkeypatch.setattr(investigator, "BedrockModel", bedrock)
+    monkeypatch.setattr(investigator, "Agent", Mock(return_value=agent))
+
+    investigator._run_strands_sync(finding, settings, "")
+
+    bedrock.assert_called_once_with(model_id=DEFAULT_INVESTIGATION_MODEL_ID, region_name="ap-south-1")
 
 
 def test_workspace_restores_group_five_findings_into_two_plans(tmp_path: Path):
@@ -252,6 +294,18 @@ def test_workspace_restores_group_five_findings_into_two_plans(tmp_path: Path):
         assert prepare(b).status_code == 200
         prepared = prepare(a)
         assert prepared.status_code == 200
+        for finding in a:
+            url = f"/api/findings/{finding['id']}"
+            surface = client.get(url).json()["decision_surface"]
+            item = surface["compiledItems"][0]
+            defer = next(option for option in item["options"] if option["execution_kind"] == "defer")
+            response = client.post(f"{url}/reconcile", json={
+                "expected_fingerprint": finding["fingerprint"],
+                "decision_version": surface["decisionVersion"],
+                "selections": [{"item_id": item["item_id"], "option_id": defer["option_id"]}],
+            })
+            assert response.status_code == 200
+            assert client.get(url).json()["latest_remediation"]["direction"] == "defer"
         assert prepare(a).status_code == 409
         assert [(call.args[0].repo, call.args[0].default_branch) for call in dispatch.await_args_list] == [(secondary, "main"), (primary, "master")]
         assert [len(json.loads(call.kwargs["inputs"]["allowed_addresses"])) for call in dispatch.await_args_list] == [3, 2]
@@ -270,29 +324,87 @@ def test_workspace_restores_group_five_findings_into_two_plans(tmp_path: Path):
         assert client.get(f"/api/findings/{b[0]['id']}").json()["status"] == "remediating"
 
 
+def test_patch_preview_excludes_linked_directories(tmp_path: Path):
+    source = tmp_path / "source"
+    root = source / "infra"
+    root.mkdir(parents=True)
+    (root / "main.tf").write_text("terraform {}\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "outside.tf").write_text('locals { source = "outside" }\n', encoding="utf-8")
+    link = root / "linked"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'preview.db'}",
+        local_infra_repo_path=str(source),
+        dry_run_github=True,
+    )
+    work = tmp_path / "work"
+    orchestrator = Orchestrator(Store(settings.database_url), settings)
+    orchestrator._prepare_repo_workspace(work, "preview", Finding(root_dir="infra"))
+    assert (work / "infra" / "main.tf").is_file()
+    assert not (work / "infra" / "linked").exists()
+
+
 def test_update_terraform_flow_opens_patch(tmp_path: Path):
-    with _make_client(tmp_path) as client:
+    origin = tmp_path / "origin_repo"
+    tf_dir = origin / "msp-sandbox-infra" / "infra"
+    tf_dir.mkdir(parents=True)
+    (tf_dir / "compute_and_rds.tf").write_text(
+        'resource "aws_instance" "app" {\n  tags = {\n    Owner = "platform-team"\n  }\n}\n',
+        encoding="utf-8",
+    )
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        github_repo="",
+        github_token="",
+        dry_run_github=True,
+        local_infra_repo_path=str(origin),
+    )
+    with TestClient(create_app(settings)) as client:
+        plan = combined_demo_plan()
+        ec2_drift = next(entry for entry in plan["resource_drift"] if entry["address"] == "aws_instance.app")
+        for side, team in (("before", "old-team"), ("after", "new-team")):
+            ec2_drift["change"][side]["tags"]["Cost.Center/Team"] = team
         r = client.post(
             "/api/scans/ingest",
-            json={"plan": combined_demo_plan(), "meta": {"account_id": "111122223333"}},
+            json={"plan": plan, "meta": {"account_id": "111122223333", "root_dir": "msp-sandbox-infra/infra"}},
         )
         ec2 = next(f for f in r.json()["findings"] if f["address"] == "aws_instance.app")
-        model = "au.anthropic.claude-sonnet-5-5"
+        model = "in.moonshotai.kimi-k3"
         assert client.put("/api/config/models", json={"investigation": None, "patcher": model}).status_code == 200
 
-        fake_patch = PatchResult(
-            summary="Updated Owner tag on aws_instance.app to payments-oncall.",
-            diff="--- a/infra/compute_and_rds.tf\n+++ b/infra/compute_and_rds.tf\n-    Owner = \"platform-team\"\n+    Owner = \"payments-oncall\"\n",
-            modified_files=["infra/compute_and_rds.tf"],
-            engine="claude-agent-sdk",
-        )
-        with patch("app.services.orchestrator.patch_terraform_workspace", new=AsyncMock(return_value=fake_patch)) as patcher:
+        async def fake_patch(*, repo_dir, finding, settings, extra_instructions=""):
+            tf_file = Path(repo_dir) / finding.root_dir / "compute_and_rds.tf"
+            tf_file.write_text(
+                'resource "aws_instance" "app" {\n  tags = {\n    Owner = "payments-oncall"\n  }\n}\n',
+                encoding="utf-8",
+            )
+            return PatchResult(
+                summary="Updated Owner tag on aws_instance.app to payments-oncall.",
+                diff='--- a/compute_and_rds.tf\n+++ b/compute_and_rds.tf\n-    Owner = "platform-team"\n+    Owner = "payments-oncall"\n',
+                modified_files=[f"{finding.root_dir}/compute_and_rds.tf"],
+                engine=PATCHER_ENGINE,
+            )
+
+        with patch("app.services.orchestrator.patch_terraform_workspace", new=AsyncMock(side_effect=fake_patch)) as patcher:
+            invalid = client.post(
+                f"/api/findings/{ec2['id']}/remediate/update-terraform",
+                json={"expected_fingerprint": ec2["fingerprint"], "adoption_paths": ["tags.Unseen"]},
+            )
+            assert invalid.status_code == 422
+            patcher.assert_not_awaited()
             upd_r = client.post(
                 f"/api/findings/{ec2['id']}/remediate/update-terraform",
                 json={
                     "decided_by": "bob",
                     "rationale": "Ownership moved to payments-oncall",
                     "expected_fingerprint": ec2["fingerprint"],
+                    "adoption_paths": ["tags.Owner"],
                 },
             )
             assert upd_r.status_code == 200
@@ -301,8 +413,11 @@ def test_update_terraform_flow_opens_patch(tmp_path: Path):
             assert rem["status"] == "pr_open"
             assert "payments-oncall" in rem["patch_diff"]
             agent_settings = patcher.await_args.kwargs["settings"]
-            assert agent_settings.claude_model == model
-            assert agent_settings.bedrock_region == "ap-southeast-2"
+            approval_prompt = patcher.await_args.kwargs["extra_instructions"]
+            assert '"Owner"' in approval_prompt
+            assert "Cost.Center/Team" not in approval_prompt
+            assert agent_settings.patcher_model_id == model
+            assert agent_settings.patcher_bedrock_region == "ap-south-1"
 
 
 def test_negative_safety_rds_replace_is_blocked(tmp_path: Path):
@@ -539,3 +654,793 @@ def test_auto_poll_scan_progress_and_model_traces(tmp_path: Path):
 
 
 
+
+
+def _mock_extensible_sg_report() -> InvestigationReport:
+    base = _mock_sg_report()
+    base.decision_items = [
+        DecisionItem(
+            item_id="sg_rule_ssh",
+            title="Ingress TCP/22 (0.0.0.0/0)",
+            scope_kind="sub_attribute",
+            category="Managed Drift",
+            terraform_address="aws_security_group.app",
+            attribute_path="ingress",
+            aws_resource_id="sg-0123456789abcdef0",
+            aws_resource_type="aws_security_group",
+            summary="Out-of-band SSH ingress rule open to the internet.",
+            after_preview="tcp/22 from 0.0.0.0/0",
+            risk="critical",
+            options=[
+                DecisionOption(
+                    option_id="revert_ssh",
+                    label="Revert SSH rule in AWS",
+                    description="Remove out-of-band SSH rule via targeted restore.",
+                    execution_kind="restore_aws",
+                    recommended=True,
+                ),
+                DecisionOption(
+                    option_id="narrow_ssh",
+                    label="Narrow CIDR in Terraform",
+                    description="Keep SSH access in Terraform restricted to an approved CIDR.",
+                    execution_kind="terraform_pr",
+                    inputs=[
+                        DecisionOptionInput(
+                            name="allowed_cidr",
+                            label="Allowed CIDR",
+                            input_type="text",
+                            required=True,
+                        )
+                    ],
+                ),
+            ],
+        ),
+        DecisionItem(
+            item_id="sg_rule_8443",
+            title="Ingress TCP/8443 (10.0.0.0/16)",
+            scope_kind="sub_attribute",
+            category="Managed Drift",
+            terraform_address="aws_security_group.app",
+            attribute_path="ingress",
+            aws_resource_id="sg-0123456789abcdef0",
+            aws_resource_type="aws_security_group",
+            summary="Internal webhook listener port added to SG.",
+            after_preview="tcp/8443 from 10.0.0.0/16",
+            risk="low",
+            options=[
+                DecisionOption(
+                    option_id="keep_8443",
+                    label="Keep in Terraform",
+                    description="Adopt port 8443 rule in Terraform HCL.",
+                    execution_kind="terraform_pr",
+                    recommended=True,
+                )
+            ],
+        ),
+        DecisionItem(
+            item_id="unmanaged_ebs",
+            title="Unmanaged EBS Volume vol-0abc123",
+            scope_kind="unmanaged_component",
+            category="New Unmanaged Components",
+            terraform_address="aws_ebs_volume.extra",
+            aws_resource_id="vol-0abc123",
+            aws_resource_type="aws_ebs_volume",
+            summary="Extra GP3 volume attached to EC2 outside Terraform state.",
+            risk="medium",
+            options=[
+                DecisionOption(
+                    option_id="import_ebs",
+                    label="Import into Terraform",
+                    description="Import vol-0abc123 via Terraform import block.",
+                    execution_kind="terraform_pr",
+                    inputs=[
+                        DecisionOptionInput(
+                            name="volume_tier",
+                            label="Throughput MB/s",
+                            input_type="slider_xyz",
+                            required=False,
+                        )
+                    ],
+                ),
+                DecisionOption(
+                    option_id="delete_aws_resource",
+                    label="Delete unmanaged EBS",
+                    description="Remove extra volume.",
+                    execution_kind="delete_aws_resource",
+                ),
+            ],
+        ),
+    ]
+    return base
+
+
+def test_a2ui_surface_compilation_fallback_and_safe_degradation(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        ing = client.post("/api/scans/ingest", json={"plan": combined_demo_plan(), "meta": {"account_id": "111122223333"}})
+        sg = next(f for f in ing.json()["findings"] if f["address"] == "aws_security_group.app")
+
+        # 1. Deterministic fallback A2UI 1.0 surface before investigation
+        detail_pre = client.get(f"/api/findings/{sg['id']}").json()
+        surface_pre = detail_pre["decision_surface"]
+        assert surface_pre["protocolVersion"] == "1.0"
+        assert surface_pre["source"] == "deterministic_fallback"
+        assert [next(k for k in m if k != "version") for m in surface_pre["messages"]] == [
+            "createSurface",
+            "updateComponents",
+            "updateDataModel",
+        ]
+        # SSH 0.0.0.0/0 triggers narrow_cidr extensible input
+        all_opts = {o["option_id"]: o for it in surface_pre["compiledItems"] for o in it["options"]}
+        assert "narrow_cidr" in all_opts
+        assert all_opts["narrow_cidr"]["inputs"][0]["name"] == "allowed_cidr"
+
+        # 2. Investigate with AI extensible items -> Tabs + safe degradation of unknown lane & widget
+        with patch(
+            "app.services.orchestrator.investigate_finding",
+            new=AsyncMock(return_value=(_mock_extensible_sg_report(), "strands-bedrock-mcp", ["aws-api"])),
+        ):
+            inv = client.post(f"/api/findings/{sg['id']}/investigate")
+            assert inv.status_code == 200
+
+        surface_ai = inv.json()["decision_surface"]
+        assert surface_ai["source"] == "ai_investigation"
+        comps = {c["id"]: c for c in surface_ai["messages"][1]["updateComponents"]["components"]}
+        assert any(c["component"] == "Tabs" for c in comps.values())
+
+        compiled = {it["item_id"]: it for it in surface_ai["compiledItems"]}
+        ebs_opts = {o["option_id"]: o for o in compiled["unmanaged_ebs"]["options"]}
+        # Unknown execution_kind downgraded safely to manual_handoff
+        assert ebs_opts["delete_aws_resource"]["execution_kind"] == "manual_handoff"
+        assert ebs_opts["delete_aws_resource"]["downgraded_from"] == "delete_aws_resource"
+        # Unknown input_type downgraded safely to text
+        assert ebs_opts["import_ebs"]["inputs"][0]["input_type"] == "text"
+        assert ebs_opts["import_ebs"]["inputs"][0]["degraded_from"] == "slider_xyz"
+        # Auto-appended defer option ensures safe fallback exists
+        assert any(o["execution_kind"] == "defer" for o in ebs_opts.values())
+
+
+def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
+    import subprocess as real_subproc
+
+    # Create a real local git repository containing msp-sandbox-infra/stacks/networking/sg.tf
+    repo_origin = tmp_path / "origin_repo"
+    tf_dir = repo_origin / "msp-sandbox-infra" / "stacks" / "networking"
+    tf_dir.mkdir(parents=True)
+    (tf_dir / "sg.tf").write_text('resource "aws_security_group" "app" {\n  name = "app-sg"\n}\n', encoding="utf-8")
+    real_subproc.run(["git", "init", "-q", str(repo_origin)], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "config", "user.email", "test@local"], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "config", "user.name", "Test"], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "add", "-A"], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "commit", "-q", "-m", "init"], check=True)
+    commit_sha = real_subproc.check_output(["git", "-C", str(repo_origin), "rev-parse", "HEAD"], text=True).strip()
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        github_repo="TumblerWarren/AWS-MSP",
+        github_token="example-token",
+        drift_report_bucket="msp-drift-reports-135443845882-ap-south-1",
+        dry_run_github=False,
+        local_infra_repo_path=str(repo_origin),
+    )
+    fake_s3 = Mock()
+    fake_s3.put_object.return_value = {}
+
+    dispatch = AsyncMock(return_value={"workflow_run_id": 901})
+    open_pr = AsyncMock(return_value={"number": 77, "html_url": "https://github.com/TumblerWarren/AWS-MSP/pull/77"})
+
+    async def fake_patch(*, repo_dir, finding, settings, extra_instructions=""):
+        target_tf = Path(repo_dir) / finding.root_dir / "sg.tf"
+        target_tf.write_text('resource "aws_security_group" "app" {\n  name = "app-sg"\n  # patched\n}\n', encoding="utf-8")
+        return PatchResult(
+            summary=f"Scoped patch for {finding.address}",
+            diff="--- a/sg.tf\n+++ b/sg.tf\n+# patched\n",
+            modified_files=[f"{finding.root_dir}/sg.tf"],
+            engine=PATCHER_ENGINE,
+        )
+
+    def copy_workspace(_self, work_dir, branch_name, _finding):
+        import shutil
+        shutil.copytree(repo_origin, work_dir)
+        real_subproc.run(["git", "-C", str(work_dir), "checkout", "-q", "-b", branch_name], check=True)
+
+    orig_run = real_subproc.run
+
+    def run_no_push(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "push":
+            return real_subproc.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return orig_run(cmd, *args, **kwargs)
+
+    meta = {
+        "account_id": "135443845882",
+        "region": "ap-south-1",
+        "root_dir": "msp-sandbox-infra/stacks/networking",
+        "commit_sha": commit_sha,
+        "state_serial": 4,
+        "state_lineage": "net-lin",
+    }
+
+    with (
+        TestClient(create_app(settings)) as client,
+        patch("app.services.orchestrator.boto3.client", return_value=fake_s3),
+        patch("app.services.github_client.GitHubClient.dispatch_workflow", autospec=True, side_effect=dispatch),
+        patch("app.services.github_client.GitHubClient.open_pull_request", autospec=True, side_effect=open_pr),
+        patch("app.services.orchestrator.Orchestrator._prepare_repo_workspace", new=copy_workspace),
+        patch("app.services.orchestrator.subprocess.run", side_effect=run_no_push),
+        patch("app.services.orchestrator.patch_terraform_workspace", new=AsyncMock(side_effect=fake_patch)) as patch_mock,
+    ):
+        findings = client.post("/api/scans/ingest", json={"plan": combined_demo_plan(), "meta": meta}).json()["findings"]
+        sg = next(f for f in findings if f["address"] == "aws_security_group.app")
+        ec2 = next(f for f in findings if f["address"] == "aws_instance.app")
+        rds = next(f for f in findings if f["address"] == "aws_db_instance.main")
+
+        # 1. Targeted workspace restore passes targeted="true" when sibling drift exists
+        tr = client.post(
+            "/api/remediations/restore-workspace",
+            json={"selections": [{"finding_id": ec2["id"], "fingerprint": ec2["fingerprint"]}], "targeted": True},
+        )
+        assert tr.status_code == 200
+        assert dispatch.await_args.kwargs["inputs"]["targeted"] == "true"
+
+        # 2. Pure defer sets finding status to deferred
+        rds_detail = client.get(f"/api/findings/{rds['id']}").json()
+        rds_item_id = rds_detail["decision_surface"]["compiledItems"][0]["item_id"]
+        df = client.post(
+            f"/api/findings/{rds['id']}/reconcile",
+            json={
+                "decided_by": "alice",
+                "rationale": "keep backup window for now",
+                "expected_fingerprint": rds["fingerprint"],
+                "decision_version": rds_detail["decision_surface"]["decisionVersion"],
+                "selections": [{"item_id": rds_item_id, "option_id": "defer", "inputs": {}, "note": "Friday review"}],
+            },
+        )
+        assert df.status_code == 200
+        assert df.json()["finding"]["status"] == "deferred"
+
+        # 3. Investigate SG with extensible options (SSH rule + 8443 rule + unmanaged EBS)
+        with patch(
+            "app.services.orchestrator.investigate_finding",
+            new=AsyncMock(return_value=(_mock_extensible_sg_report(), "strands-bedrock-mcp", ["aws-api"])),
+        ):
+            sg = client.post(f"/api/findings/{sg['id']}/investigate").json()
+
+        sg_ver = sg["decision_surface"]["decisionVersion"]
+
+        # 4. Missing required input returns 422; missing decision_version returns 422
+        assert client.post(
+            f"/api/findings/{sg['id']}/reconcile",
+            json={
+                "decided_by": "alice",
+                "expected_fingerprint": sg["fingerprint"],
+                "selections": [{"item_id": "sg_rule_ssh", "option_id": "defer", "inputs": {}, "note": ""}],
+            },
+        ).status_code == 422
+
+        missing = client.post(
+            f"/api/findings/{sg['id']}/reconcile",
+            json={
+                "decided_by": "alice",
+                "expected_fingerprint": sg["fingerprint"],
+                "decision_version": sg_ver,
+                "selections": [
+                    {"item_id": "sg_rule_ssh", "option_id": "narrow_cidr", "inputs": {}, "note": ""},
+                ],
+            },
+        )
+        assert missing.status_code == 422
+
+        # 5. Mixed ordinary adoption and import require separate decisions.
+        dispatch.reset_mock()
+        rec = client.post(
+            f"/api/findings/{sg['id']}/reconcile",
+            json={
+                "decided_by": "alice",
+                "rationale": "Split SG & import EBS",
+                "expected_fingerprint": sg["fingerprint"],
+                "decision_version": sg_ver,
+                "selections": [
+                    {"item_id": "sg_rule_ssh", "option_id": "revert_ssh", "inputs": {}, "note": ""},
+                    {"item_id": "sg_rule_8443", "option_id": "keep_8443", "inputs": {}, "note": "team webhook"},
+                    {"item_id": "unmanaged_ebs", "option_id": "import_ebs", "inputs": {"volume_tier": "250"}, "note": ""},
+                ],
+            },
+        )
+        assert rec.status_code == 422
+        assert "separately" in rec.json()["detail"]
+        dispatch.assert_not_awaited()
+        patch_mock.assert_not_awaited()
+
+        # Dedicated import still forwards its exact ID and engineer-provided options.
+        import_only = client.post(
+            f"/api/findings/{sg['id']}/reconcile",
+            json={
+                "decided_by": "alice",
+                "expected_fingerprint": sg["fingerprint"],
+                "decision_version": sg_ver,
+                "selections": [
+                    {"item_id": "unmanaged_ebs", "option_id": "import_ebs", "inputs": {"volume_tier": "250"}, "note": ""},
+                ],
+            },
+        )
+        assert import_only.status_code == 200
+        assert "terraform_pr" in import_only.json()["executed_lanes"]
+        dispatch.assert_not_awaited()
+        extra_instr = patch_mock.await_args.kwargs["extra_instructions"]
+        assert "vol-0abc123" in extra_instr
+        assert "250" in extra_instr
+        pr_body = open_pr.await_args.kwargs["body"]
+        assert "<!-- msp-scope:" not in pr_body
+        assert "Decision Version:" in pr_body
+        assert "Base / Head Revision:" in pr_body
+
+
+def test_ecs_github_tf_context_fallback_during_investigation(tmp_path: Path):
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        github_repo="TumblerWarren/AWS-MSP",
+        github_token="example-token",
+        dry_run_github=False,
+        local_infra_repo_path=str(tmp_path / "does-not-exist-in-ecs"),
+    )
+    fake_hcl = '### File: msp-sandbox-infra/stacks/networking/main.tf\n```hcl\nresource "aws_security_group" "app" {}\n```\n'
+    with (
+        TestClient(create_app(settings)) as client,
+        patch("app.services.github_client.GitHubClient.read_tf_files", new=AsyncMock(return_value=fake_hcl)) as gh_tf,
+        patch(
+            "app.services.orchestrator.investigate_finding",
+            new=AsyncMock(return_value=(_mock_sg_report(), "strands-bedrock-mcp", ["aws-api"])),
+        ) as inv_mock,
+    ):
+        findings = client.post(
+            "/api/scans/ingest",
+            json={"plan": sg_ssh_drift_plan(), "meta": {"root_dir": "msp-sandbox-infra/stacks/networking", "commit_sha": "d" * 40}},
+        ).json()["findings"]
+        r = client.post(f"/api/findings/{findings[0]['id']}/investigate")
+        assert r.status_code == 200
+        gh_tf.assert_awaited_once_with("msp-sandbox-infra/stacks/networking", ref="d" * 40)
+        assert "resource \"aws_security_group\" \"app\"" in inv_mock.await_args.args[2]
+
+
+def test_a2ui_opt_in_default_and_universal_custom_value_and_version_conflict(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        ing = client.post(
+            "/api/scans/ingest",
+            json={"plan": rds_retention_drift_plan(), "meta": {"account_id": "111122223333"}},
+        )
+        rds = ing.json()["findings"][0]
+        detail = client.get(f"/api/findings/{rds['id']}").json()
+        surface = detail["decision_surface"]
+
+        assert surface["decisionVersion"]
+        items_state = surface["messages"][2]["updateDataModel"]["value"]["items"]
+        first_item = surface["compiledItems"][0]
+        # Default selection must be opt-in no_action (not auto-restoring or mutating)
+        assert items_state[first_item["item_id"]]["selectedOptionId"] == "no_action"
+
+        # Universal customize_value option works with typed numeric input on RDS backup_retention_period
+        opts = {o["option_id"]: o for o in first_item["options"]}
+        assert "customize_value" in opts
+        assert opts["customize_value"]["inputs"][0]["name"] == "desired_value"
+        assert opts["customize_value"]["inputs"][0]["input_type"] == "number"
+
+        # Wrong decision_version returns 409 Conflict
+        stale_ver = client.post(
+            f"/api/findings/{rds['id']}/reconcile",
+            json={
+                "decided_by": "alice",
+                "expected_fingerprint": rds["fingerprint"],
+                "decision_version": "000000000000",
+                "selections": [
+                    {"item_id": first_item["item_id"], "option_id": "defer", "inputs": {}, "note": ""},
+                ],
+            },
+        )
+        assert stale_ver.status_code == 409
+
+        # Invalid non-numeric desired_value rejected with 422
+        bad_num = client.post(
+            f"/api/findings/{rds['id']}/reconcile",
+            json={
+                "decided_by": "alice",
+                "expected_fingerprint": rds["fingerprint"],
+                "decision_version": surface["decisionVersion"],
+                "selections": [
+                    {
+                        "item_id": first_item["item_id"],
+                        "option_id": "customize_value",
+                        "inputs": {"desired_value": "not-a-number"},
+                        "note": "",
+                    },
+                ],
+            },
+        )
+        assert bad_num.status_code == 422
+
+
+def test_reconcile_requires_explicit_approval_for_whole_collection(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        scan = client.post(
+            "/api/scans/ingest",
+            json={"plan": combined_demo_plan(), "meta": {"account_id": "111122223333"}},
+        )
+        finding = next(f for f in scan.json()["findings"] if f["address"] == "aws_security_group.app")
+        url = f"/api/findings/{finding['id']}"
+        surface = client.get(url).json()["decision_surface"]
+        ingress = next(item for item in surface["compiledItems"] if item["attribute_path"] == "ingress")
+        with patch("app.services.orchestrator.patch_terraform_workspace", new=AsyncMock()) as patcher:
+            response = client.post(f"{url}/reconcile", json={
+                "expected_fingerprint": finding["fingerprint"],
+                "decision_version": surface["decisionVersion"],
+                "selections": [{"item_id": ingress["item_id"], "option_id": "keep_in_terraform"}],
+            })
+        assert response.status_code == 422
+        assert "full structured value" in response.json()["detail"]
+        patcher.assert_not_awaited()
+
+
+def test_restore_sibling_attribute_guard_requires_confirmation(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        ing = client.post("/api/scans/ingest", json={"plan": combined_demo_plan(), "meta": {"account_id": "111122223333"}})
+        sg = next(f for f in ing.json()["findings"] if f["address"] == "aws_security_group.app")
+        with patch(
+            "app.services.orchestrator.investigate_finding",
+            new=AsyncMock(return_value=(_mock_extensible_sg_report(), "strands-bedrock-mcp", ["aws-api"])),
+        ):
+            sg = client.post(f"/api/findings/{sg['id']}/investigate").json()
+
+        ver = sg["decision_surface"]["decisionVersion"]
+        # Selecting restore on sg_rule_ssh while leaving sibling sg_rule_8443 unselected -> 409 without confirmation
+        blocked = client.post(
+            f"/api/findings/{sg['id']}/reconcile",
+            json={
+                "decided_by": "alice",
+                "expected_fingerprint": sg["fingerprint"],
+                "decision_version": ver,
+                "selections": [{"item_id": "sg_rule_ssh", "option_id": "revert_ssh", "inputs": {}, "note": ""}],
+            },
+        )
+        assert blocked.status_code == 409
+        assert "sibling" in blocked.json()["detail"].lower() or "unselected" in blocked.json()["detail"].lower()
+
+        # Explicit confirm_full_resource_restore=True proceeds
+        ok = client.post(
+            f"/api/findings/{sg['id']}/reconcile",
+            json={
+                "decided_by": "alice",
+                "expected_fingerprint": sg["fingerprint"],
+                "decision_version": ver,
+                "confirm_full_resource_restore": True,
+                "selections": [{"item_id": "sg_rule_ssh", "option_id": "revert_ssh", "inputs": {}, "note": ""}],
+            },
+        )
+        assert ok.status_code == 200
+        assert "restore_aws" in ok.json()["executed_lanes"]
+
+
+def test_stale_investigation_hidden_after_fingerprint_changes(tmp_path: Path):
+    import copy
+
+    with _make_client(tmp_path) as client:
+        p1 = rds_retention_drift_plan()
+        ing1 = client.post("/api/scans/ingest", json={"plan": p1, "meta": {"account_id": "111122223333"}})
+        rds = ing1.json()["findings"][0]
+
+        with patch(
+            "app.services.orchestrator.investigate_finding",
+            new=AsyncMock(return_value=(_mock_sg_report(), "strands-bedrock-mcp", ["aws-api"])),
+        ):
+            client.post(f"/api/findings/{rds['id']}/investigate")
+
+        assert client.get(f"/api/findings/{rds['id']}").json()["latest_investigation"] is not None
+
+        # New scan changes drifted attribute -> finding fingerprint changes -> old investigation excluded
+        p2 = copy.deepcopy(p1)
+        p2["resource_drift"][0]["change"]["before"]["backup_retention_period"] = 3
+        p2["resource_changes"][0]["change"]["before"]["backup_retention_period"] = 3
+        client.post("/api/scans/ingest", json={"plan": p2, "meta": {"account_id": "111122223333"}})
+
+        refreshed = client.get(f"/api/findings/{rds['id']}").json()
+        assert refreshed["fingerprint"] != rds["fingerprint"]
+        assert refreshed["latest_investigation"] is None
+
+
+def test_api_token_bearer_auth(tmp_path: Path):
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'auth.db'}",
+        github_repo="",
+        github_token="",
+        dry_run_github=True,
+        api_token="top-secret-token",
+    )
+    with TestClient(create_app(settings)) as client:
+        cfg = client.get("/api/config")
+        assert cfg.status_code == 200
+        assert cfg.json()["auth_required"] is True
+
+        assert client.post("/api/scans/ingest", json={"plan": rds_retention_drift_plan(), "meta": {}}).status_code == 401
+        assert client.post("/api/config/credentials", json={"aws_region": "ap-south-1"}).status_code == 401
+        assert client.post("/invocations", json={"action": "status"}).status_code == 401
+        assert client.get("/api/findings").status_code == 401
+        assert client.get("/api/traces").status_code == 401
+        assert client.get("/api/scans").status_code == 401
+        assert client.get("/api/scans/active").status_code == 401
+
+        auth_hdr = {"Authorization": "Bearer top-secret-token"}
+        ing_res = client.post("/api/scans/ingest", json={"plan": rds_retention_drift_plan(), "meta": {}}, headers=auth_hdr)
+        assert ing_res.status_code == 200
+        fid = ing_res.json()["findings"][0]["id"]
+        assert client.get(f"/api/findings/{fid}", headers=auth_hdr).status_code == 200
+        assert client.get(f"/api/findings/{fid}/audit", headers=auth_hdr).status_code == 200
+        assert client.get("/api/traces", headers=auth_hdr).status_code == 200
+        assert client.get("/api/scans", headers=auth_hdr).status_code == 200
+        assert client.post("/invocations", json={"action": "ingest_and_investigate", "plan": {}, "meta": {}}, headers=auth_hdr).status_code == 200
+
+def test_s3_approval_record_conditional_write_and_reapprove(tmp_path: Path):
+    import shutil
+    import subprocess as real_subproc
+
+    repo_origin = tmp_path / "origin_repo"
+    tf_dir = repo_origin / "msp-sandbox-infra" / "stacks" / "networking"
+    tf_dir.mkdir(parents=True)
+    (tf_dir / "sg.tf").write_text('resource "aws_security_group" "app" {\n  name = "app-sg"\n}\n', encoding="utf-8")
+    real_subproc.run(["git", "init", "-q", str(repo_origin)], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "config", "user.email", "t@local"], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "config", "user.name", "Test"], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "add", "-A"], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "commit", "-q", "-m", "base"], check=True)
+    base_sha = real_subproc.check_output(["git", "-C", str(repo_origin), "rev-parse", "HEAD"], text=True).strip()
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'reapprove.db'}",
+        github_repo="TumblerWarren/AWS-MSP",
+        github_token="example-token",
+        drift_report_bucket="msp-drift-reports-135443845882-ap-south-1",
+        dry_run_github=False,
+        local_infra_repo_path=str(repo_origin),
+    )
+
+    fake_s3 = Mock()
+    fake_s3.put_object.return_value = {}
+    call_order: list[str] = []
+
+    def rec_put_object(**kwargs):
+        call_order.append("s3_put")
+        assert kwargs["IfNoneMatch"] == "*"
+        assert kwargs["Key"].startswith("approvals/tumblerwarren/aws-msp/")
+        return {}
+
+    fake_s3.put_object.side_effect = rec_put_object
+
+    async def fake_open_pr(*_args, **_kwargs):
+        call_order.append("open_pr")
+        return {"number": 88, "html_url": "https://github.com/TumblerWarren/AWS-MSP/pull/88"}
+
+    async def fake_patch(*, repo_dir, finding, settings, extra_instructions=""):
+        p = Path(repo_dir) / finding.root_dir / "sg.tf"
+        p.write_text('resource "aws_security_group" "app" {\n  name = "app-sg"\n  description = "updated"\n}\n', encoding="utf-8")
+        return PatchResult(
+            summary="Patched sg.tf",
+            diff="--- a/sg.tf\n+++ b/sg.tf\n+  description = \"updated\"\n",
+            modified_files=[f"{finding.root_dir}/sg.tf"],
+            engine=PATCHER_ENGINE,
+        )
+
+    def copy_ws(_self, work_dir, branch_name, _finding):
+        shutil.copytree(repo_origin, work_dir)
+        real_subproc.run(["git", "-C", str(work_dir), "checkout", "-q", "-b", branch_name], check=True)
+
+    orig_run = real_subproc.run
+
+    def run_no_push(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "push":
+            return real_subproc.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return orig_run(cmd, *args, **kwargs)
+
+    new_head = "e" * 40
+    new_base = "f" * 40
+    live_pr = AsyncMock(
+        return_value={
+            "number": 88,
+            "state": "open",
+            "head": {"sha": new_head, "ref": "msp/drift-fix-branch", "repo": {"full_name": "TumblerWarren/AWS-MSP"}},
+            "base": {"sha": new_base},
+        }
+    )
+    live_pr_files = AsyncMock(
+        return_value=[{"filename": "msp-sandbox-infra/stacks/networking/sg.tf", "status": "modified", "additions": 2, "deletions": 0}]
+    )
+    dispatch_wf = AsyncMock(return_value={"workflow_run_id": 505})
+
+    with (
+        TestClient(create_app(settings)) as client,
+        patch("app.services.orchestrator.boto3.client", return_value=fake_s3),
+        patch("app.services.github_client.GitHubClient.open_pull_request", new=fake_open_pr),
+        patch("app.services.github_client.GitHubClient.get_pull_request", new=live_pr),
+        patch("app.services.github_client.GitHubClient.get_pull_request_files", new=live_pr_files),
+        patch("app.services.github_client.GitHubClient.dispatch_workflow", autospec=True, side_effect=dispatch_wf),
+        patch("app.services.orchestrator.Orchestrator._prepare_repo_workspace", new=copy_ws),
+        patch("app.services.orchestrator.subprocess.run", side_effect=run_no_push),
+        patch("app.services.orchestrator.patch_terraform_workspace", new=AsyncMock(side_effect=fake_patch)),
+    ):
+        findings = client.post(
+            "/api/scans/ingest",
+            json={
+                "plan": sg_ssh_drift_plan(),
+                "meta": {
+                    "root_dir": "msp-sandbox-infra/stacks/networking", "commit_sha": base_sha,
+                    "account_id": "135443845882", "state_lineage": "lineage-1", "state_serial": 7,
+                },
+            },
+        ).json()["findings"]
+        sg = findings[0]
+
+        upd = client.post(
+            f"/api/findings/{sg['id']}/remediate/update-terraform",
+            json={"decided_by": "alice", "rationale": "adopt rule", "expected_fingerprint": sg["fingerprint"]},
+        )
+        assert upd.status_code == 200
+        assert call_order == ["s3_put", "open_pr"]
+        rem = upd.json()["latest_remediation"]
+        assert rem["pr_number"] == 88
+        assert rem["base_sha"] == base_sha
+        assert rem["head_sha"]
+        initial_record = json.loads(fake_s3.put_object.call_args.kwargs["Body"])
+        assert initial_record["approved_adoptions"][0]["path"] == ["ingress"]
+        assert initial_record["workspace"] == "default"
+        assert initial_record["state_lineage"] == "lineage-1"
+        assert initial_record["state_serial"] == 7
+
+        # Inspect live PR status before reapproval
+        st = client.get(f"/api/remediations/{rem['id']}/pr-status")
+        assert st.status_code == 200
+        assert st.json()["head_sha"] == new_head
+        assert st.json()["base_sha"] == new_base
+        assert st.json()["needs_reapproval"] is True
+        assert st.json()["changed_files"][0]["filename"].endswith("sg.tf")
+
+        # Missing or stale expected SHAs rejected
+        assert client.post(
+            f"/api/remediations/{rem['id']}/reapprove",
+            json={"decided_by": "bob", "rationale": "no sha"},
+        ).status_code == 422
+        assert client.post(
+            f"/api/remediations/{rem['id']}/reapprove",
+            json={"decided_by": "bob", "expected_head_sha": "0" * 40, "expected_base_sha": new_base},
+        ).status_code == 409
+
+        # Reapprove with reviewed SHAs succeeds
+        reapp = client.post(
+            f"/api/remediations/{rem['id']}/reapprove",
+            json={
+                "decided_by": "bob",
+                "rationale": "base rebased",
+                "expected_head_sha": new_head,
+                "expected_base_sha": new_base,
+            },
+        )
+        assert reapp.status_code == 200
+        assert reapp.json()["remediation"]["head_sha"] == new_head
+        assert reapp.json()["remediation"]["base_sha"] == new_base
+        rebound_record = json.loads(fake_s3.put_object.call_args.kwargs["Body"])
+        assert rebound_record["approved_adoptions"] == initial_record["approved_adoptions"]
+        dispatch_wf.assert_awaited_once()
+        assert dispatch_wf.await_args.args[1] == "pr-plan.yml"
+        assert dispatch_wf.await_args.kwargs["inputs"]["head_sha"] == new_head
+        assert dispatch_wf.await_args.kwargs["inputs"]["base_sha"] == new_base
+
+        # Closed or cross-fork PRs reject reapprove with 409
+        live_pr.return_value["state"] = "closed"
+        assert client.post(
+            f"/api/remediations/{rem['id']}/reapprove",
+            json={"expected_head_sha": new_head, "expected_base_sha": new_base},
+        ).status_code == 409
+        live_pr.return_value["state"] = "open"
+        live_pr.return_value["head"]["repo"]["full_name"] = "evil-fork/AWS-MSP"
+        assert client.post(
+            f"/api/remediations/{rem['id']}/reapprove",
+            json={"expected_head_sha": new_head, "expected_base_sha": new_base},
+        ).status_code == 409
+
+
+def test_unmanaged_missing_import_id_and_fail_closed_s3_bucket(tmp_path: Path):
+    import subprocess as real_subproc
+
+    # 1. Missing import_id on unmanaged_component returns 422 and never sets allow_create
+    no_id_report = InvestigationReport(
+        headline="Unmanaged volume detected without auto-detected ID",
+        severity="medium",
+        summary="Extra volume found",
+        root_cause="Manual console EBS volume outside Terraform state.",
+        blast_radius_summary="Isolated unattached EBS volume.",
+        recommended_action="needs_review",
+        recommendation_rationale="Verify volume ID",
+        confidence=0.8,
+        decision_items=[
+            DecisionItem(
+                item_id="unmanaged_unknown",
+                title="Unknown Unmanaged Volume",
+                scope_kind="unmanaged_component",
+                category="New Unmanaged Components",
+                terraform_address="aws_ebs_volume.mystery",
+                aws_resource_type="aws_ebs_volume",
+                summary="Needs exact import ID before adopting.",
+                options=[
+                    DecisionOption(
+                        option_id="adopt",
+                        label="Adopt into Terraform",
+                        description="Import once verified.",
+                        execution_kind="terraform_pr",
+                    )
+                ],
+            )
+        ],
+    )
+    with _make_client(tmp_path) as client:
+        ing = client.post("/api/scans/ingest", json={"plan": rds_retention_drift_plan(), "meta": {}})
+        rds = ing.json()["findings"][0]
+        with patch(
+            "app.services.orchestrator.investigate_finding",
+            new=AsyncMock(return_value=(no_id_report, "strands-bedrock-mcp", ["aws-api"])),
+        ):
+            rds = client.post(f"/api/findings/{rds['id']}/investigate").json()
+        ver = rds["decision_surface"]["decisionVersion"]
+        bad = client.post(
+            f"/api/findings/{rds['id']}/reconcile",
+            json={
+                "decided_by": "alice",
+                "expected_fingerprint": rds["fingerprint"],
+                "decision_version": ver,
+                "selections": [{"item_id": "unmanaged_unknown", "option_id": "adopt", "inputs": {}, "note": ""}],
+            },
+        )
+        assert bad.status_code == 422
+
+    # 2. Missing drift_report_bucket with github_configured=True fails closed (500) BEFORE open_pull_request
+    repo_origin = tmp_path / "origin_failclosed"
+    tf_dir = repo_origin / "msp-sandbox-infra" / "stacks" / "networking"
+    tf_dir.mkdir(parents=True)
+    (tf_dir / "sg.tf").write_text('resource "aws_security_group" "app" {}\n', encoding="utf-8")
+    real_subproc.run(["git", "init", "-q", str(repo_origin)], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "config", "user.email", "t@local"], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "config", "user.name", "Test"], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "add", "-A"], check=True)
+    real_subproc.run(["git", "-C", str(repo_origin), "commit", "-q", "-m", "base"], check=True)
+    bsha = real_subproc.check_output(["git", "-C", str(repo_origin), "rev-parse", "HEAD"], text=True).strip()
+
+    s_nobucket = Settings(
+        database_url=f"sqlite:///{tmp_path / 'nobucket.db'}",
+        github_repo="TumblerWarren/AWS-MSP",
+        github_token="example-token",
+        drift_report_bucket="",
+        dry_run_github=False,
+        local_infra_repo_path=str(repo_origin),
+    )
+    open_pr = AsyncMock(return_value={"number": 99, "html_url": "https://example.invalid/99"})
+
+    async def patch_sg(*, repo_dir, finding, settings, extra_instructions=""):
+        (Path(repo_dir) / finding.root_dir / "sg.tf").write_text(
+            'resource "aws_security_group" "app" {\n  name = "x"\n}\n', encoding="utf-8"
+        )
+        return PatchResult("p", "d", [f"{finding.root_dir}/sg.tf"])
+
+    import shutil
+    orig_run = real_subproc.run
+    with (
+        TestClient(create_app(s_nobucket)) as client,
+        patch("app.services.github_client.GitHubClient.open_pull_request", new=open_pr),
+        patch("app.services.orchestrator.Orchestrator._prepare_repo_workspace", new=lambda _s, wd, br, _f: (shutil.copytree(repo_origin, wd), orig_run(["git", "-C", str(wd), "checkout", "-q", "-b", br], check=True))),
+        patch("app.services.orchestrator.patch_terraform_workspace", new=AsyncMock(side_effect=patch_sg)),
+    ):
+        fs = client.post(
+            "/api/scans/ingest",
+            json={"plan": sg_ssh_drift_plan(), "meta": {
+                "root_dir": "msp-sandbox-infra/stacks/networking", "commit_sha": bsha,
+                "state_lineage": "lineage-2", "state_serial": 1,
+            }},
+        ).json()["findings"]
+        res = client.post(
+            f"/api/findings/{fs[0]['id']}/remediate/update-terraform",
+            json={"decided_by": "alice", "expected_fingerprint": fs[0]["fingerprint"]},
+        )
+        assert res.status_code == 500
+        open_pr.assert_not_awaited()

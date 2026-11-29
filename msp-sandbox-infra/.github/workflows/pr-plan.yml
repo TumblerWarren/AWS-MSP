@@ -1,105 +1,512 @@
+# Note: Monorepo primary PR gate is .github/workflows/pr-plan.yml at repository root.
 name: PR Terraform Plan & Policy Gate
 
 on:
-  pull_request:
+  pull_request_target:
     paths:
       - "infra/**"
+      - "stacks/**"
+      - "scripts/**"
+      - "modules/**"
+      - ".github/workflows/**"
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to validate"
+        required: true
+        type: string
+      head_sha:
+        description: "Approved PR head commit SHA"
+        required: true
+        type: string
+      base_sha:
+        description: "Approved PR base commit SHA"
+        required: true
+        type: string
+      branch:
+        description: "PR branch name"
+        required: false
+        default: ""
+        type: string
 
 permissions:
-  id-token: write
   contents: read
-  pull-requests: write
 
 env:
-  TF_WORKING_DIR: infra
-  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
 
 jobs:
-  plan-and-gate:
+  detect:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      branch: ${{ steps.resolve.outputs.branch }}
+      roots: ${{ steps.changed.outputs.roots }}
+      merged_tree: ${{ steps.changed.outputs.merged_tree }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - id: resolve
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let prNumber, expectedHead, expectedBase, expectedBranch;
+            const thisRepo = `${context.repo.owner}/${context.repo.repo}`;
+            if (context.eventName === 'workflow_dispatch') {
+              const inputs = context.payload.inputs || {};
+              prNumber = Number(inputs.pr_number);
+              if (!prNumber) core.setFailed('Invalid pr_number input.');
+              expectedHead = String(inputs.head_sha || '').trim();
+              expectedBase = String(inputs.base_sha || '').trim();
+              expectedBranch = String(inputs.branch || '').trim();
+              const { data: pr } = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: prNumber,
+              });
+              if (pr.state !== 'open') core.setFailed(`PR #${prNumber} is ${pr.state}, not open.`);
+              const headRepo = pr.head && pr.head.repo ? pr.head.repo.full_name : '';
+              if (headRepo !== thisRepo) core.setFailed(`Cross-fork PRs are blocked (${headRepo}).`);
+              if (pr.head.sha !== expectedHead || pr.base.sha !== expectedBase) {
+                core.setFailed('PR revision moved.');
+              }
+              if (expectedBranch && pr.head.ref !== expectedBranch) {
+                core.setFailed(`PR branch mismatch (${expectedBranch} != ${pr.head.ref}).`);
+              }
+              expectedBranch = pr.head.ref;
+            } else {
+              const pr = context.payload.pull_request;
+              if (!pr || pr.state !== 'open') core.setFailed('Pull request must be open.');
+              const headRepo = pr.head && pr.head.repo ? pr.head.repo.full_name : '';
+              if (headRepo !== thisRepo) core.setFailed(`Cross-fork PRs are blocked (${headRepo}).`);
+              prNumber = pr.number;
+              expectedHead = pr.head.sha;
+              expectedBase = pr.base.sha;
+              expectedBranch = pr.head.ref;
+            }
+            core.setOutput('pr_number', String(prNumber));
+            core.setOutput('head_sha', expectedHead);
+            core.setOutput('base_sha', expectedBase);
+            core.setOutput('branch', expectedBranch);
 
-      - name: Configure AWS credentials (OIDC)
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.base_sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        if: startsWith(steps.resolve.outputs.branch, 'msp/drift-fix-')
+        with:
+          python-version: "3.12"
+
+      - name: Install Terraform configuration parser
+        if: startsWith(steps.resolve.outputs.branch, 'msp/drift-fix-')
+        run: |
+          python3 -m venv "$RUNNER_TEMP/msp-detect-python"
+          "$RUNNER_TEMP/msp-detect-python/bin/python" -I -m pip install \
+            --disable-pip-version-check --only-binary=:all: --require-hashes -r /dev/stdin <<'REQ'
+          python-hcl2==7.3.1 --hash=sha256:6bf6036d3dffac04e05e6aa58ff6e9a3710bba2171325584dfd7b3f8c99c6d4d
+          lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
+          regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
+          REQ
+
+      - name: Pre-credential trusted static diff verification
+        id: changed
+        env:
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          PR_BRANCH: ${{ steps.resolve.outputs.branch }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
+          TRUSTED_WT="/tmp/msp-trusted-detect-${GITHUB_RUN_ID}"
+          MERGE_WT="/tmp/msp-merge-detect-${GITHUB_RUN_ID}"
+          cleanup() {
+            git worktree remove --force "$TRUSTED_WT" >/dev/null 2>&1 || true
+            git worktree remove --force "$MERGE_WT" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          git worktree add --detach "$TRUSTED_WT" "$BASE_SHA"
+          git worktree add --detach "$MERGE_WT" "$BASE_SHA"
+          git -C "$MERGE_WT" -c user.name=ci -c user.email=ci@local merge --no-commit --no-ff "$HEAD_SHA"
+
+          MERGED_TREE=$(git -C "$MERGE_WT" write-tree)
+          DETECT_PYTHON=python3
+          if [[ "$PR_BRANCH" == msp/drift-fix-* ]]; then
+            DETECT_PYTHON="$RUNNER_TEMP/msp-detect-python/bin/python"
+          fi
+          ROOTS_OUT=$(cd /tmp && "$DETECT_PYTHON" -I - "$TRUSTED_WT/scripts" "$GITHUB_WORKSPACE" "$BASE_SHA" "$MERGED_TREE" "$PR_BRANCH" <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          scripts_dir, repo_dir, base_sha, merged_tree, branch = sys.argv[1:6]
+          sys.path.insert(0, scripts_dir)
+          from msp_policy.static_check import run_git_static_check, scan_pr_security_full
+
+          candidates = ('stacks/networking', 'stacks/ec2', 'stacks/database', 'infra')
+          diff = subprocess.check_output(
+              ["git", "-C", repo_dir, "diff", "--name-only", "--no-renames", "-z", base_sha, merged_tree],
+              text=True,
+              encoding="utf-8",
+          ).split("\0")
+          if branch.startswith("msp/drift-fix-"):
+              from msp_policy.coverage import adoption_coverage
+
+              try:
+                  hit, allowed = adoption_coverage(Path(repo_dir), base_sha, merged_tree, candidates, diff)
+              except ValueError as exc:
+                  raise SystemExit(str(exc)) from None
+              if not hit:
+                  raise SystemExit("Drift-fix PR has no affected registered Terraform root.")
+              res = run_git_static_check(base_sha, merged_tree, allowed_roots=allowed, repo_dir=Path(repo_dir))
+          else:
+              hit = [{"root_dir": root} for root in candidates if any(p.startswith(root + "/") for p in diff)]
+              res = scan_pr_security_full(base_sha, merged_tree, repo_dir=Path(repo_dir))
+          if res["errors"]:
+              raise SystemExit("Pre-credential security check failed:\n" + "\n".join(res["errors"]))
+          print(json.dumps(hit))
+          PY
+          )
+          echo "roots=$ROOTS_OUT" >> "$GITHUB_OUTPUT"
+          echo "merged_tree=$MERGED_TREE" >> "$GITHUB_OUTPUT"
+
+  plan-and-gate:
+    needs: detect
+    if: needs.detect.outputs.roots != '[]' && needs.detect.outputs.roots != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.detect.outputs.roots) }}
+    env:
+      TF_WORKING_DIR: ${{ matrix.root_dir }}
+      TF_WORKSPACE: default
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      STATE_KEY: ${{ matrix.state_key }}
+      WORKSPACE_PREFIX: ${{ matrix.workspace_prefix }}
+      STATE_METADATA_PY: |
+        import json, os, re, sys
+        raw = sys.stdin.read()
+        if not raw.strip() and os.environ.get("GATE_MODE") == "apply":
+            print("empty")
+            raise SystemExit(0)
+        state = json.loads(raw)
+        lineage, serial = state.get("lineage"), state.get("serial")
+        if not isinstance(lineage, str) or not re.fullmatch(r"[A-Za-z0-9-]+", lineage) or type(serial) is not int or serial < 0:
+            raise SystemExit("Terraform state metadata is missing or invalid.")
+        print("{}:{}".format(lineage, serial))
+      AFFECTED_ROOTS: ${{ needs.detect.outputs.roots }}
+      MERGED_TREE: ${{ needs.detect.outputs.merged_tree }}
+      BASE_SHA: ${{ needs.detect.outputs.base_sha }}
+      HEAD_SHA: ${{ needs.detect.outputs.head_sha }}
+      PR_BRANCH: ${{ needs.detect.outputs.branch }}
+      PR_NUMBER: ${{ needs.detect.outputs.pr_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect.outputs.base_sha }}
+          fetch-depth: 0
+
+      - name: Prepare trusted base worktree and prospective merge workspace
+        id: slug
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
+          TRUSTED_WT="/tmp/msp-trusted-base-${GITHUB_RUN_ID}"
+          git worktree add --detach "$TRUSTED_WT" "$BASE_SHA"
+          echo "TRUSTED_WT=$TRUSTED_WT" >> "$GITHUB_ENV"
+          git -c user.name=ci -c user.email=ci@local merge --no-commit --no-ff "$HEAD_SHA"
+          echo "slug=${TF_WORKING_DIR//\//-}" >> "$GITHUB_OUTPUT"
+          if [ "$(git write-tree)" != "$MERGED_TREE" ]; then
+            echo "Prospective merge differs from the tree checked before credentials." >&2
+            exit 1
+          fi
+
+      - name: Configure AWS credentials (OIDC Plan Role Preferred)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_CI_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN != '' && secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "1.10.5"
           terraform_wrapper: false
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Fetch immutable S3 approval record (for drift-fix bot PRs)
+        id: approval
+        env:
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if [[ "$PR_BRANCH" != msp/drift-fix-* ]]; then
+            echo "gate_mode=apply" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="${MSP_DRIFT_REPORT_BUCKET:-msp-drift-reports-${ACCOUNT_ID}-${AWS_REGION}}"
+          REPO_LOWER="${GITHUB_REPOSITORY,,}"
+          KEY="approvals/${REPO_LOWER}/${PR_BRANCH}/${HEAD_SHA}/${BASE_SHA}.json"
+          INTENT_FILE="$RUNNER_TEMP/msp-intent.json"
+          aws s3api get-object \
+            --bucket "$BUCKET" \
+            --expected-bucket-owner "$ACCOUNT_ID" \
+            --key "$KEY" \
+            --no-cli-pager "$INTENT_FILE" >/dev/null
+          MODE=$(cd /tmp && python3 -I - "$TRUSTED_WT/scripts" "$INTENT_FILE" "$REPO_LOWER" "$PR_BRANCH" "$HEAD_SHA" "$BASE_SHA" "$ACCOUNT_ID" <<'PY'
+          import json, os, re, sys
+          from pathlib import Path
+
+          scripts_dir, intent_path, repo, branch, head, base, account = sys.argv[1:]
+          with open(intent_path, encoding="utf-8") as stream:
+              intent = json.load(stream)
+          for key, value in {
+              "repo": repo, "branch": branch, "head_sha": head, "base_sha": base,
+              "account_id": account, "region": os.environ["AWS_REGION"],
+          }.items():
+              if not value or intent.get(key) != value:
+                  raise SystemExit(f"Approval record {key} does not match CI identity.")
+          roots = {entry["root_dir"]: entry for entry in json.loads(os.environ["AFFECTED_ROOTS"])}
+          if intent.get("root_dir") not in roots:
+              raise SystemExit("Reviewed root is missing from the affected root matrix.")
+          if "approved_adoptions" in intent:
+              if not roots[intent["root_dir"]]["private_edits"]:
+                  raise SystemExit("Use a caller-level change inside the reviewed root. Shared module coverage is unverified.")
+              lineage, serial = intent.get("state_lineage"), intent.get("state_serial")
+              if (
+                  intent.get("workspace") != os.environ["TF_WORKSPACE"]
+                  or not isinstance(lineage, str)
+                  or not re.fullmatch(r"[A-Za-z0-9-]+", lineage)
+                  or type(serial) is not int
+                  or serial < 0
+              ):
+                  raise SystemExit("Adoption approval is missing the reviewed default workspace state identity.")
+              sys.path.insert(0, scripts_dir)
+              from msp_policy.static_check import run_git_static_check
+
+              result = run_git_static_check(
+                  base,
+                  os.environ["MERGED_TREE"],
+                  allowed_roots=[intent["root_dir"]],
+                  repo_dir=Path(os.environ["GITHUB_WORKSPACE"]),
+                  protect_adoption=True,
+              )
+              if result["errors"]:
+                  raise SystemExit("Adoption safety check failed:\n" + "\n".join(result["errors"]))
+          print("update" if intent["root_dir"] == os.environ["TF_WORKING_DIR"] else "compare")
+          PY
+          )
+          echo "gate_mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "intent_file=$INTENT_FILE" >> "$GITHUB_OUTPUT"
+          echo "account_id=$ACCOUNT_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Verify affected backend has only the default workspace
+        if: steps.approval.outputs.gate_mode != 'apply'
+        env:
+          ACCOUNT_ID: ${{ steps.approval.outputs.account_id }}
+        run: |
+          set -euo pipefail
+          test -n "$TF_STATE_BUCKET"
+          test -n "$STATE_KEY"
+          test -n "$WORKSPACE_PREFIX"
+          aws s3api list-objects-v2 --bucket "$TF_STATE_BUCKET" \
+            --expected-bucket-owner "$ACCOUNT_ID" --prefix "$WORKSPACE_PREFIX/" \
+            --output json --no-cli-pager | python3 -I -c '
+          import json, os, sys
+          prefix = os.environ["WORKSPACE_PREFIX"] + "/"
+          suffix = "/" + os.environ["STATE_KEY"]
+          for item in json.load(sys.stdin).get("Contents", []):
+              key = item["Key"]
+              name = key[len(prefix):-len(suffix)]
+              if key.startswith(prefix) and key.endswith(suffix) and name and "/" not in name:
+                  raise SystemExit("Affected Terraform root has an unsupported named workspace.")
+          '
 
       - name: Terraform Format Check & Validate
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
           terraform fmt -check -recursive
-          terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+          terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="region=$AWS_REGION"
           terraform validate
 
-      - name: Terraform Plan
+      - name: Terraform Plan (Merged Revision with State Serial Check)
+        id: head_plan
+        env:
+          GATE_MODE: ${{ steps.approval.outputs.gate_mode }}
+          INTENT_FILE: ${{ steps.approval.outputs.intent_file }}
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
-          terraform plan -input=false -no-color -out=pr.tfplan
+          set -euo pipefail
+          test "$(terraform workspace show)" = "$TF_WORKSPACE"
+          META_BEFORE=$(terraform state pull | python3 -I -c "$STATE_METADATA_PY")
+          if [[ "$GATE_MODE" == update ]]; then
+            python3 -I - "$INTENT_FILE" "$META_BEFORE" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              intent = json.load(stream)
+          expected = "{}:{}".format(intent.get("state_lineage"), intent.get("state_serial"))
+          if "approved_adoptions" in intent and sys.argv[2] != expected:
+              raise SystemExit("Reviewed Terraform state changed. Sync a fresh scan and review again.")
+          PY
+          fi
+          terraform plan -input=false -lock-timeout=60s -no-color -var="aws_region=$AWS_REGION" -out=pr.tfplan
+          META_AFTER=$(terraform state pull | python3 -I -c "$STATE_METADATA_PY")
+          if [ "$META_BEFORE" != "$META_AFTER" ]; then
+            exit 1
+          fi
+          echo "state_meta=$META_AFTER" >> "$GITHUB_OUTPUT"
           terraform show -json pr.tfplan > plan.raw.json
 
-      - name: Determine gate mode (update for drift-fix PRs, apply otherwise)
-        id: mode
+      - name: Generate baseline plan from trusted base revision
+        if: steps.approval.outputs.gate_mode != 'apply'
+        env:
+          HEAD_STATE_META: ${{ steps.head_plan.outputs.state_meta }}
         run: |
-          BRANCH="${{ github.head_ref }}"
-          if [[ "$BRANCH" == msp/drift-fix-* ]]; then
-            echo "gate_mode=update" >> "$GITHUB_OUTPUT"
-          else
-            echo "gate_mode=apply" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          (
+            cd "$TRUSTED_WT/$TF_WORKING_DIR"
+            terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="region=$AWS_REGION"
+            test "$(terraform workspace show)" = "$TF_WORKSPACE"
+            META_BEFORE=$(terraform state pull | python3 -I -c "$STATE_METADATA_PY")
+            if [ "$META_BEFORE" != "$HEAD_STATE_META" ]; then
+              echo "Terraform state mismatch between PR plan and baseline plan." >&2
+              exit 1
+            fi
+            terraform plan -input=false -lock-timeout=60s -no-color -var="aws_region=$AWS_REGION" -out=base.tfplan
+            META_AFTER=$(terraform state pull | python3 -I -c "$STATE_METADATA_PY")
+            if [ "$META_BEFORE" != "$META_AFTER" ] || [ "$META_AFTER" != "$HEAD_STATE_META" ]; then
+              exit 1
+            fi
+            terraform show -json base.tfplan > base.raw.json
+          )
 
-      - name: Redact plan & run deterministic policy gate
+      - name: Redact plan & run trusted policy gate on raw plan
         id: gate
         continue-on-error: true
         env:
-          PYTHONPATH: ${{ github.workspace }}/scripts
+          GATE_MODE: ${{ steps.approval.outputs.gate_mode }}
+          INTENT_FILE: ${{ steps.approval.outputs.intent_file }}
         run: |
+          set -euo pipefail
           mkdir -p out
-          python3 -m msp_policy redact \
-            --in "${{ env.TF_WORKING_DIR }}/plan.raw.json" \
-            --out out/plan.redacted.json
-          python3 -m msp_policy gate \
-            --plan out/plan.redacted.json \
-            --mode "${{ steps.mode.outputs.gate_mode }}" \
-            --out out/policy.json \
-            --markdown out/summary.md
+          gate_status=0
+          echo "## Stack: \`${{ env.TF_WORKING_DIR }}\`" > out/summary.md
+          (cd /tmp && python3 -I - "$TRUSTED_WT/scripts" "$GITHUB_WORKSPACE" "$TF_WORKING_DIR" "$GATE_MODE" "$INTENT_FILE" "$TRUSTED_WT/$TF_WORKING_DIR/base.raw.json" <<'PY'
+          import sys
+          scripts_dir, ws, tf_dir, gate_mode, intent_file, base_raw = sys.argv[1:7]
+          sys.path.insert(0, scripts_dir)
+          from msp_policy.__main__ import main
+
+          plan_raw = f"{ws}/{tf_dir}/plan.raw.json"
+          redaction = main(["redact", "--in", plan_raw, "--out", f"{ws}/out/plan.redacted.json"])
+          if redaction:
+              raise SystemExit(redaction)
+          mode = "update" if gate_mode == "compare" else gate_mode
+          args = ["gate", "--plan", plan_raw, "--mode", mode, "--out", f"{ws}/out/policy.json", "--markdown", f"{ws}/out/summary.md"]
+          if gate_mode == "update":
+              args.extend(["--intent-file", intent_file, "--baseline-plan", base_raw])
+          elif gate_mode == "compare":
+              args.extend(["--compare-unchanged", "--baseline-plan", base_raw])
+          raise SystemExit(main(args))
+          PY
+          ) || gate_status=$?
           cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$gate_status"
 
       - name: Comment policy summary on PR
+        if: always() && steps.gate.outcome != 'skipped'
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
+            if (!fs.existsSync('out/summary.md')) return;
             const body = fs.readFileSync('out/summary.md', 'utf8');
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              issue_number: context.issue.number,
+              issue_number: Number(process.env.PR_NUMBER),
               body,
             });
 
       - name: Upload redacted PR plan & policy result
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-plan-${{ github.event.pull_request.number }}
+          name: pr-plan-${{ needs.detect.outputs.pr_number }}-${{ steps.slug.outputs.slug }}
           path: |
             out/plan.redacted.json
             out/policy.json
           retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Cleanup trusted base worktree
+        if: always()
+        run: git worktree remove --force "$TRUSTED_WT" >/dev/null 2>&1 || true
 
       - name: Fail job if policy gate blocked
         if: steps.gate.outcome != 'success'
         run: exit 1
+
+  gate-verdict:
+    name: MSP Policy Gate Verdict
+    needs: [detect, plan-and-gate]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Publish required commit status and enforce final verdict
+        uses: actions/github-script@v7
+        env:
+          DETECT_RES: ${{ needs.detect.result }}
+          PLAN_RES: ${{ needs.plan-and-gate.result }}
+          ROOTS: ${{ needs.detect.outputs.roots }}
+          BRANCH: ${{ needs.detect.outputs.branch }}
+          HEAD_SHA: ${{ needs.detect.outputs.head_sha }}
+        with:
+          script: |
+            const detectRes = process.env.DETECT_RES;
+            const planRes = process.env.PLAN_RES;
+            const roots = process.env.ROOTS || '[]';
+            const branch = process.env.BRANCH || '';
+            const headSha = (process.env.HEAD_SHA || '').trim();
+            const hasRoots = roots !== '[]' && roots !== '';
+            const isBot = branch.startsWith('msp/drift-fix-');
+            let ok = detectRes === 'success';
+            let desc = 'MSP Policy Gate passed.';
+            if (!ok) {
+              desc = 'Pre-credential static or PR revision check failed.';
+            } else if (isBot && !hasRoots) {
+              ok = false;
+              desc = 'Drift-fix bot PR modified zero Terraform stacks.';
+            } else if (hasRoots && planRes !== 'success') {
+              ok = false;
+              desc = `Terraform plan/policy gate ${planRes}.`;
+            }
+            if (headSha) {
+              await github.rest.repos.createCommitStatus({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                sha: headSha,
+                state: ok ? 'success' : 'failure',
+                context: 'MSP Policy Gate',
+                description: desc.slice(0, 140),
+                target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              });
+            }
+            if (!ok) core.setFailed(desc);

@@ -17,3 +17,9 @@ variable "ec2_instance_type" {
   type    = string
   default = "t3.micro"
 }
+
+variable "ec2_ami_id" {
+  type        = string
+  default     = ""
+  description = "Optional explicit AMI ID pin; when empty, resolves the latest Amazon Linux 2023 AMI."
+}

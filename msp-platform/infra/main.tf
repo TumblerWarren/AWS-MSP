@@ -50,7 +50,7 @@ resource "aws_cloudwatch_log_group" "platform" {
 }
 
 # ---------------------------------------------------------------------------
-# 2. ECS Task Role (Strands + Claude Agent SDK runtime) & Execution Role
+# 2. ECS Task Role (Strands + OpenAI Agents SDK runtime) & Execution Role
 # ---------------------------------------------------------------------------
 
 data "aws_iam_policy_document" "ecs_assume" {
@@ -168,10 +168,10 @@ resource "aws_iam_role_policy" "investigator_guardrails" {
   policy = data.aws_iam_policy_document.investigator_guardrails.json
 }
 
-# Task role can invoke Bedrock (Strands + Claude Agent SDK) and assume only the read-only investigator role
+# Task role can invoke Bedrock and assume only the read-only investigator role
 data "aws_iam_policy_document" "platform_task_permissions" {
   statement {
-    sid    = "AllowBedrockForStrandsAndClaudeSDK"
+    sid    = "AllowBedrockInference"
     effect = "Allow"
     actions = [
       "bedrock:InvokeModel",
@@ -198,6 +198,23 @@ data "aws_iam_policy_document" "platform_task_permissions" {
     actions   = ["s3:ListBucket"]
     resources = [aws_s3_bucket.drift_reports.arn]
   }
+
+  statement {
+    sid       = "ReadApprovalRecords"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.drift_reports.arn}/approvals/*"]
+  }
+
+  statement {
+    sid       = "WriteImmutableApprovalRecords"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.drift_reports.arn}/approvals/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "s3:if-none-match"
+      values   = ["*"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "platform_task_permissions" {
@@ -212,6 +229,50 @@ resource "aws_iam_role_policy" "platform_task_permissions" {
 
 resource "aws_ecs_cluster" "main" {
   name = "msp-platform-cluster"
+}
+
+resource "aws_secretsmanager_secret" "github_token" {
+  count = var.deploy_ecs_service ? 1 : 0
+  name  = "msp-platform/github-token"
+}
+
+resource "aws_secretsmanager_secret_version" "github_token" {
+  count         = var.deploy_ecs_service ? 1 : 0
+  secret_id     = aws_secretsmanager_secret.github_token[0].id
+  secret_string = var.github_token != "" ? var.github_token : "unset"
+}
+
+resource "aws_secretsmanager_secret" "api_token" {
+  count = var.deploy_ecs_service ? 1 : 0
+  name  = "msp-platform/api-token"
+}
+
+resource "aws_secretsmanager_secret_version" "api_token" {
+  count         = var.deploy_ecs_service ? 1 : 0
+  secret_id     = aws_secretsmanager_secret.api_token[0].id
+  secret_string = var.api_token != "" ? var.api_token : "unset"
+}
+
+data "aws_iam_policy_document" "ecs_execution_secrets" {
+  count = var.deploy_ecs_service ? 1 : 0
+  statement {
+    sid    = "ReadPlatformSecrets"
+    effect = "Allow"
+    actions = [
+      "secretsmanager:GetSecretValue",
+    ]
+    resources = concat([
+      aws_secretsmanager_secret.github_token[0].arn,
+      aws_secretsmanager_secret.api_token[0].arn,
+    ], var.patcher_docker_tls_secret_arn == "" ? [] : [var.patcher_docker_tls_secret_arn])
+  }
+}
+
+resource "aws_iam_role_policy" "ecs_execution_secrets" {
+  count  = var.deploy_ecs_service ? 1 : 0
+  name   = "msp-platform-ecs-secrets"
+  role   = aws_iam_role.ecs_execution.id
+  policy = data.aws_iam_policy_document.ecs_execution_secrets[0].json
 }
 
 resource "aws_ecs_task_definition" "platform" {
@@ -235,20 +296,29 @@ resource "aws_ecs_task_definition" "platform" {
           protocol      = "tcp"
         }
       ]
-      environment = [
+      environment = concat([
         { name = "MSP_AWS_REGION", value = var.aws_region },
         { name = "MSP_BEDROCK_REGION", value = var.bedrock_region },
         { name = "MSP_INVESTIGATOR_ROLE_ARN", value = aws_iam_role.investigator_readonly.arn },
         { name = "MSP_STRANDS_MODEL_ID", value = var.strands_model_id },
-        { name = "MSP_CLAUDE_MODEL", value = var.claude_model_id },
-        { name = "MSP_CLAUDE_USE_BEDROCK", value = "true" },
+        { name = "MSP_PATCHER_MODEL_ID", value = var.patcher_model_id },
+        { name = "MSP_PATCHER_BEDROCK_REGION", value = var.patcher_bedrock_region },
         { name = "MSP_AWS_MCP_ENABLED", value = "true" },
         { name = "MSP_DRIFT_REPORT_BUCKET", value = aws_s3_bucket.drift_reports.bucket },
         { name = "MSP_GITHUB_REPO", value = var.github_repo },
         { name = "MSP_TERRAFORM_REPOSITORIES", value = jsonencode(var.terraform_repositories) },
-        { name = "MSP_TERRAFORM_ROOTS", value = jsonencode(var.terraform_roots) },
-        { name = "MSP_GITHUB_TOKEN", value = var.github_token }
-      ]
+        { name = "MSP_TERRAFORM_ROOTS", value = jsonencode(var.terraform_roots) }
+        ], var.patcher_docker_host == "" ? [] : [
+        { name = "MSP_PATCHER_SANDBOX_BACKEND", value = "docker" },
+        { name = "MSP_PATCHER_SANDBOX_IMAGE", value = var.patcher_sandbox_image },
+        { name = "DOCKER_HOST", value = var.patcher_docker_host },
+      ])
+      secrets = var.deploy_ecs_service ? concat([
+        { name = "MSP_GITHUB_TOKEN", valueFrom = aws_secretsmanager_secret.github_token[0].arn },
+        { name = "MSP_API_TOKEN", valueFrom = aws_secretsmanager_secret.api_token[0].arn }
+        ], var.patcher_docker_tls_secret_arn == "" ? [] : [
+        { name = "MSP_PATCHER_DOCKER_TLS_JSON", valueFrom = var.patcher_docker_tls_secret_arn }
+      ]) : []
       logConfiguration = {
         logDriver = "awslogs"
         options = {
@@ -259,6 +329,13 @@ resource "aws_ecs_task_definition" "platform" {
       }
     }
   ])
+
+  lifecycle {
+    precondition {
+      condition     = (var.patcher_docker_host == "") == (var.patcher_docker_tls_secret_arn == "")
+      error_message = "Configure both the coding sandbox Docker endpoint and its TLS secret ARN."
+    }
+  }
 }
 
 data "aws_vpc" "default" {
@@ -285,7 +362,7 @@ resource "aws_security_group" "platform_service" {
     from_port   = 8080
     to_port     = 8080
     protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    cidr_blocks = var.allowed_ui_cidrs
   }
 
   egress {
@@ -308,5 +385,12 @@ resource "aws_ecs_service" "platform" {
     subnets          = data.aws_subnets.default[0].ids
     security_groups  = [aws_security_group.platform_service[0].id]
     assign_public_ip = true
+  }
+
+  lifecycle {
+    precondition {
+      condition     = length(var.allowed_ui_cidrs) > 0 && !contains(var.allowed_ui_cidrs, "0.0.0.0/0") && length(trimspace(var.api_token)) > 0
+      error_message = "Deploying public Fargate service requires explicit restricted allowed_ui_cidrs (no 0.0.0.0/0) and non-empty api_token."
+    }
   }
 }

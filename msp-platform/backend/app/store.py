@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy import func
+from sqlalchemy import func, text
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from .models import AuditEvent, Finding, Investigation, ModelPreferences, ModelTrace, Remediation
@@ -24,6 +25,31 @@ class Store:
 
     def init_db(self) -> None:
         SQLModel.metadata.create_all(self.engine)
+        if not self.engine.url.drivername.startswith("sqlite"):
+            return
+        expected_cols = {
+            "finding": {"aws_identity_key": "TEXT NOT NULL DEFAULT ''"},
+            "investigation": {"bound_fingerprint": "TEXT NOT NULL DEFAULT ''"},
+            "remediation": {
+                "head_sha": "TEXT",
+                "base_sha": "TEXT",
+                "decision_version": "TEXT",
+                "approval_record_json": "TEXT",
+            },
+        }
+        with self.engine.begin() as conn:
+            for table, cols in expected_cols.items():
+                existing = {row[1] for row in conn.execute(text(f"PRAGMA table_info({table})")).fetchall()}
+                for col, ddl in cols.items():
+                    if col not in existing:
+                        try:
+                            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
+                        except OperationalError as exc:
+                            if "duplicate column name" not in str(exc).lower():
+                                raise
+                            existing = {row[1] for row in conn.execute(text(f"PRAGMA table_info({table})")).fetchall()}
+                            if col not in existing:
+                                raise
 
     def get_model_preferences(self) -> ModelPreferences:
         with Session(self.engine) as session:
@@ -109,6 +135,15 @@ class Store:
     def get_remediation(self, remediation_id: str) -> Remediation | None:
         with Session(self.engine) as s:
             return s.get(Remediation, remediation_id)
+
+    def has_active_restore(self, finding_id: str) -> bool:
+        with Session(self.engine) as session:
+            statement = select(Remediation.id).where(
+                Remediation.finding_id == finding_id,
+                Remediation.direction == "restore",
+                Remediation.status.in_(("running", "awaiting_approval")),
+            ).limit(1)
+            return session.exec(statement).first() is not None
 
     def list_restore_batch(self, correlation_id: str) -> list[Remediation]:
         with Session(self.engine) as s:

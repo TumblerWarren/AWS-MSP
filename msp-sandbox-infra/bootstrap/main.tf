@@ -57,6 +57,11 @@ locals {
     "repo:${local.repo_parts[0]}@*/${local.repo_parts[1]}@*:*",
     var.platform_github_repo != "" ? "repo:${var.platform_github_repo}:*" : ""
   ], [for repo in var.additional_github_repositories : "repo:${repo}:*"]))
+  allowed_apply_subs = distinct(compact(concat([
+    "repo:${var.github_repo}:environment:sandbox",
+    "repo:${local.repo_parts[0]}@*/${local.repo_parts[1]}@*:environment:sandbox",
+    var.platform_github_repo != "" ? "repo:${var.platform_github_repo}:environment:sandbox" : ""
+  ], [for repo in var.additional_github_repositories : "repo:${repo}:environment:sandbox"])))
 }
 
 # --- Terraform State Bucket (native S3 lockfile locking in TF >= 1.10) ---
@@ -183,6 +188,8 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
       "s3:GetEncryptionConfiguration",
       "s3:GetLifecycleConfiguration",
       "s3:GetReplicationConfiguration",
+      "s3:PutBucketPolicy",
+      "s3:DeleteBucketPolicy",
       "s3:PutBucketTagging",
       "s3:PutBucketPublicAccessBlock",
       "s3:PutEncryptionConfiguration",
@@ -198,15 +205,138 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
   }
 
   statement {
-    sid       = "TransferRestorePlans"
-    actions   = ["s3:GetObject", "s3:PutObject"]
-    resources = ["${local.drift_report_bucket_arn}/restore-plans/*"]
+    sid     = "TransferPlansAndReadApprovals"
+    actions = ["s3:GetObject", "s3:PutObject"]
+    resources = [
+      "${local.drift_report_bucket_arn}/restore-plans/*",
+      "${local.drift_report_bucket_arn}/deploy-plans/*",
+    ]
+  }
+
+  statement {
+    sid       = "ReadApprovalRecords"
+    actions   = ["s3:GetObject"]
+    resources = ["${local.drift_report_bucket_arn}/approvals/*"]
   }
 }
 
 resource "aws_iam_role_policy" "ci_terraform" {
   name   = "msp-ci-terraform-policy"
   role   = aws_iam_role.ci_terraform.id
+  policy = data.aws_iam_policy_document.ci_terraform_permissions.json
+}
+
+# Staged split roles (cutover: set AWS_CI_PLAN_ROLE_ARN and AWS_CI_APPLY_ROLE_ARN secrets, then retire msp-ci-terraform)
+resource "aws_iam_role" "ci_plan_readonly" {
+  name               = "msp-ci-plan-readonly"
+  assume_role_policy = data.aws_iam_policy_document.github_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "ci_plan_readonly" {
+  role       = aws_iam_role.ci_plan_readonly.name
+  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+}
+
+data "aws_iam_policy_document" "ci_plan_s3_and_lock" {
+  statement {
+    sid    = "TerraformStateList"
+    effect = "Allow"
+    actions = [
+      "s3:ListBucket",
+    ]
+    resources = [
+      aws_s3_bucket.tfstate.arn,
+    ]
+  }
+
+  statement {
+    sid    = "TerraformStateReadOnly"
+    effect = "Allow"
+    actions = [
+      "s3:GetObject",
+    ]
+    resources = [
+      "${aws_s3_bucket.tfstate.arn}/*",
+    ]
+  }
+
+  statement {
+    sid    = "TerraformStateLockfileOnly"
+    effect = "Allow"
+    actions = [
+      "s3:PutObject",
+      "s3:DeleteObject",
+    ]
+    resources = [
+      "${aws_s3_bucket.tfstate.arn}/*.tflock",
+    ]
+  }
+
+  statement {
+    sid     = "PublishReportsAndCandidatePlans"
+    effect  = "Allow"
+    actions = ["s3:PutObject"]
+    resources = [
+      "${local.drift_report_bucket_arn}/drift-reports/*",
+      "${local.drift_report_bucket_arn}/restore-plans/*",
+      "${local.drift_report_bucket_arn}/deploy-plans/*",
+    ]
+  }
+
+  statement {
+    sid       = "ReadApprovalRecords"
+    effect    = "Allow"
+    actions   = ["s3:GetObject"]
+    resources = ["${local.drift_report_bucket_arn}/approvals/*"]
+  }
+
+  statement {
+    sid    = "DenySecretsDecryption"
+    effect = "Deny"
+    actions = [
+      "secretsmanager:GetSecretValue",
+      "ssm:GetParameter",
+      "ssm:GetParameters",
+      "ssm:GetParametersByPath",
+    ]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_role_policy" "ci_plan_s3_and_lock" {
+  name   = "msp-ci-plan-s3-and-lock"
+  role   = aws_iam_role.ci_plan_readonly.id
+  policy = data.aws_iam_policy_document.ci_plan_s3_and_lock.json
+}
+
+data "aws_iam_policy_document" "github_apply_assume" {
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.github.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = local.allowed_apply_subs
+    }
+  }
+}
+
+resource "aws_iam_role" "ci_apply" {
+  name               = "msp-ci-apply"
+  assume_role_policy = data.aws_iam_policy_document.github_apply_assume.json
+}
+
+resource "aws_iam_role_policy" "ci_apply" {
+  name   = "msp-ci-apply-policy"
+  role   = aws_iam_role.ci_apply.id
   policy = data.aws_iam_policy_document.ci_terraform_permissions.json
 }
 
@@ -220,6 +350,14 @@ output "state_bucket_arn" {
 
 output "ci_role_arn" {
   value = aws_iam_role.ci_terraform.arn
+}
+
+output "ci_plan_role_arn" {
+  value = aws_iam_role.ci_plan_readonly.arn
+}
+
+output "ci_apply_role_arn" {
+  value = aws_iam_role.ci_apply.arn
 }
 
 output "account_id" {

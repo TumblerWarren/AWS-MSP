@@ -18,6 +18,33 @@ VOLATILE_ATTRIBUTES: dict[str, frozenset[str]] = {
     "aws_instance": frozenset({"instance_state"}),
 }
 
+# Provider schema attributes known to be unordered sets rather than ordered lists.
+UNORDERED_SET_ATTRIBUTES: frozenset[str] = frozenset(
+    {
+        "security_groups",
+        "vpc_security_group_ids",
+        "cidr_blocks",
+        "ipv6_cidr_blocks",
+        "ingress",
+        "egress",
+        "subnet_ids",
+    }
+)
+
+RECOGNIZED_ACTION_TUPLES: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("no-op",),
+        ("read",),
+        ("create",),
+        ("update",),
+        ("delete",),
+        ("delete", "create"),
+        ("create", "delete"),
+        ("forget",),
+        ("create", "forget"),
+    }
+)
+
 _EMPTY = (None, "", [], {})
 
 
@@ -27,7 +54,7 @@ def load_plan(path: str | Path) -> dict[str, Any]:
 
 
 def canonical(value: Any) -> Any:
-    """Return an order-insensitive canonical form for comparison/hashing."""
+    """Return an order-insensitive canonical form for evidence hashing."""
     if isinstance(value, dict):
         return {k: canonical(v) for k, v in sorted(value.items())}
     if isinstance(value, list):
@@ -39,14 +66,29 @@ def canonical(value: Any) -> Any:
     return value
 
 
+def canonical_ordered(value: Any, attr_name: str = "") -> Any:
+    """Canonicalize dicts while preserving list order unless attr_name is a known set."""
+    if isinstance(value, dict):
+        return {k: canonical_ordered(v, str(k)) for k, v in sorted(value.items())}
+    if isinstance(value, list):
+        items = [canonical_ordered(v, attr_name) for v in value]
+        if attr_name in UNORDERED_SET_ATTRIBUTES:
+            try:
+                return sorted(items, key=lambda v: json.dumps(v, sort_keys=True, default=str))
+            except TypeError:  # pragma: no cover - defensive
+                return items
+        return items
+    return value
+
+
 def _is_empty(value: Any) -> bool:
     return any(value == e and type(value) is type(e) for e in _EMPTY if e is not None) or value is None
 
 
-def _equal(a: Any, b: Any) -> bool:
+def _equal(a: Any, b: Any, attr_name: str = "") -> bool:
     if _is_empty(a) and _is_empty(b):
         return True
-    return canonical(a) == canonical(b)
+    return canonical_ordered(a, attr_name) == canonical_ordered(b, attr_name)
 
 
 @dataclass(frozen=True)
@@ -67,31 +109,43 @@ class AttrChange:
         }
 
     def hash_dict(self) -> dict[str, Any]:
-        return {"path": self.path, "before": canonical(self.before), "after": canonical(self.after)}
+        leaf = self.path.split(".")[-1]
+        return {
+            "path": self.path,
+            "before": canonical_ordered(self.before, leaf),
+            "after": canonical_ordered(self.after, leaf),
+        }
 
 
-def _list_delta(before: list[Any] | None, after: list[Any] | None) -> tuple[list[Any], list[Any]]:
+def _list_delta(before: list[Any] | None, after: list[Any] | None, attr_name: str = "") -> tuple[list[Any], list[Any]]:
     b = before or []
     a = after or []
-    bk = [json.dumps(canonical(x), sort_keys=True, default=str) for x in b]
-    ak = [json.dumps(canonical(x), sort_keys=True, default=str) for x in a]
+    bk = [json.dumps(canonical_ordered(x, attr_name), sort_keys=True, default=str) for x in b]
+    ak = [json.dumps(canonical_ordered(x, attr_name), sort_keys=True, default=str) for x in a]
     added = [x for x, k in zip(a, ak) if k not in bk]
     removed = [x for x, k in zip(b, bk) if k not in ak]
     return added, removed
 
 
-def diff_values(before: Any, after: Any, path: str = "") -> list[AttrChange]:
+def diff_values(before: Any, after: Any, path: str = "", attr_name: str = "") -> list[AttrChange]:
     if isinstance(before, dict) and isinstance(after, dict):
         out: list[AttrChange] = []
         for key in sorted(set(before) | set(after)):
             sub = f"{path}.{key}" if path else str(key)
-            out.extend(diff_values(before.get(key), after.get(key), sub))
+            out.extend(diff_values(before.get(key), after.get(key), sub, str(key)))
         return out
-    if _equal(before, after):
+    leaf = attr_name or path.split(".")[-1]
+    # An explicitly empty AWS tag value differs from an absent tag.
+    is_tag_value = path.startswith(("tags.", "tags_all."))
+    unchanged = before == after if is_tag_value else _equal(before, after, leaf)
+    if unchanged:
         return []
     if isinstance(before, list) or isinstance(after, list):
-        added, removed = _list_delta(before if isinstance(before, list) else None,
-                                     after if isinstance(after, list) else None)
+        added, removed = _list_delta(
+            before if isinstance(before, list) else None,
+            after if isinstance(after, list) else None,
+            leaf,
+        )
         return [AttrChange(path, before, after, added, removed)]
     return [AttrChange(path, before, after)]
 
@@ -99,6 +153,12 @@ def diff_values(before: Any, after: Any, path: str = "") -> list[AttrChange]:
 def attribute_changes(resource_type: str, before: Any, after: Any) -> list[AttrChange]:
     """Diff two resource objects, dropping volatile attributes and tags_all duplicates."""
     ignored = VOLATILE_ATTRIBUTES["*"] | VOLATILE_ATTRIBUTES.get(resource_type, frozenset())
+    if isinstance(before, dict) and isinstance(after, dict):
+        # AWS represents an empty tag map as either null or an empty map.
+        # Preserve literal key-level changes when adding the first tag or removing the last one.
+        tags = ("tags", "tags_all")
+        before = {**before, **{key: {} for key in tags if before.get(key) is None}}
+        after = {**after, **{key: {} for key in tags if after.get(key) is None}}
     changes = [
         c for c in diff_values(before or {}, after or {})
         if c.path.split(".", 1)[0] not in ignored
@@ -109,7 +169,7 @@ def attribute_changes(resource_type: str, before: Any, after: Any) -> list[AttrC
         if c.path.startswith("tags_all."):
             key = c.path.split(".", 1)[1]
             twin = tag_changes.get(key)
-            if twin is not None and _equal(twin.before, c.before) and _equal(twin.after, c.after):
+            if twin is not None and (twin.before, twin.after) == (c.before, c.after):
                 continue
         result.append(c)
     return result
@@ -126,10 +186,45 @@ class ResourceChange:
     before: Any
     after: Any
     action_reason: str | None = None
+    importing_id: str | None = None
+    importing_unknown: bool = False
+    replace_paths: tuple[tuple[Any, ...], ...] = ()
+    previous_address: str | None = None
+    deposed: str | None = None
+    before_sensitive: Any = None
+    after_sensitive: Any = None
+
+    @property
+    def instance_key(self) -> tuple[str, str]:
+        return (self.address, self.deposed or "")
 
     @property
     def is_noop(self) -> bool:
         return set(self.actions) <= {"no-op", "read"}
+
+    @property
+    def is_import(self) -> bool:
+        return self.importing_id is not None or self.importing_unknown
+
+    @property
+    def is_move(self) -> bool:
+        return bool(self.previous_address and self.previous_address != self.address)
+
+    @property
+    def is_forget(self) -> bool:
+        return "forget" in self.actions
+
+    @property
+    def is_state_only(self) -> bool:
+        return self.is_import or self.is_move or self.is_forget
+
+    @property
+    def has_effective_operation(self) -> bool:
+        return (not self.is_noop) or self.is_state_only
+
+    @property
+    def is_recognized_action(self) -> bool:
+        return self.actions in RECOGNIZED_ACTION_TUPLES
 
     @property
     def is_replace(self) -> bool:
@@ -149,6 +244,12 @@ class ResourceChange:
 
     @property
     def kind(self) -> str:
+        if self.is_forget:
+            return "forget"
+        if self.is_import and self.is_noop:
+            return "import"
+        if self.is_move and self.is_noop:
+            return "move"
         if self.is_noop:
             return "no-op"
         if self.is_replace:
@@ -160,11 +261,22 @@ class ResourceChange:
         for obj in (self.before, self.after):
             if isinstance(obj, dict) and isinstance(obj.get("id"), str):
                 return obj["id"]
+        if self.importing_id:
+            return self.importing_id
         return None
 
 
 def _parse(entry: dict[str, Any]) -> ResourceChange:
     change = entry.get("change") or {}
+    imp = change.get("importing")
+    importing_id = None
+    importing_unknown = False
+    if isinstance(imp, dict):
+        if imp.get("id") is not None:
+            importing_id = str(imp.get("id"))
+        importing_unknown = bool(imp.get("unknown", False))
+    raw_rp = change.get("replace_paths") or []
+    replace_paths = tuple(tuple(p) for p in raw_rp if isinstance(p, (list, tuple)))
     return ResourceChange(
         address=entry["address"],
         type=entry.get("type", ""),
@@ -174,7 +286,14 @@ def _parse(entry: dict[str, Any]) -> ResourceChange:
         actions=tuple(change.get("actions") or ("no-op",)),
         before=change.get("before"),
         after=change.get("after"),
-        action_reason=entry.get("action_reason"),
+        action_reason=change.get("action_reason") or entry.get("action_reason"),
+        importing_id=importing_id,
+        importing_unknown=importing_unknown,
+        replace_paths=replace_paths,
+        previous_address=entry.get("previous_address") or None,
+        deposed=entry.get("deposed") or None,
+        before_sensitive=change.get("before_sensitive"),
+        after_sensitive=change.get("after_sensitive"),
     )
 
 

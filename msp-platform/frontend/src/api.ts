@@ -4,13 +4,37 @@ import type {
   ModelPreferences,
   ModelTrace,
   PlatformConfig,
+  ReconcileResponse,
   Remediation,
+  RemediationPrStatus,
   ScanProgress,
+  SelectedItemDecision,
 } from "./types";
 
+const TOKEN_KEY = "msp_api_token";
+
+export function getApiToken(): string {
+  try {
+    return window.localStorage.getItem(TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setApiToken(token: string): void {
+  try {
+    if (token.trim()) window.localStorage.setItem(TOKEN_KEY, token.trim());
+    else window.localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getApiToken();
+  const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    headers: { "Content-Type": "application/json", ...authHeaders, ...(init?.headers ?? {}) },
     ...init,
   });
   if (!res.ok) {
@@ -61,14 +85,47 @@ export const api = {
   }),
   investigate: (id: string) =>
     req<FindingDetail>(`/api/findings/${id}/investigate`, { method: "POST" }),
-  restoreWorkspace: (payload: { rationale: string; selections: { finding_id: string; fingerprint: string }[] }) =>
+  restoreWorkspace: (payload: { rationale: string; selections: { finding_id: string; fingerprint: string }[]; targeted?: boolean }) =>
     req<{ remediation: Remediation }>("/api/remediations/restore-workspace", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  reconcileFinding: (
+    id: string,
+    payload: {
+      decided_by: string;
+      rationale: string;
+      expected_fingerprint: string;
+      decision_version?: string;
+      confirm_full_resource_restore?: boolean;
+      selections: SelectedItemDecision[];
+    }
+  ) =>
+    req<ReconcileResponse>(`/api/findings/${id}/reconcile`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getRemediationPrStatus: (remId: string) =>
+    req<RemediationPrStatus>(`/api/remediations/${remId}/pr-status`),
+  reapproveRemediation: (
+    remId: string,
+    payload: {
+      decided_by?: string;
+      rationale?: string;
+      expected_head_sha?: string;
+      expected_base_sha?: string;
+    }
+  ) =>
+    req<{ remediation: Remediation; finding: FindingDetail | null; message: string }>(
+      `/api/remediations/${remId}/reapprove`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
   remediateUpdateTerraform: (
     id: string,
-    payload: { decided_by: string; rationale: string; expected_fingerprint: string; extra_instructions?: string }
+    payload: { decided_by: string; rationale: string; expected_fingerprint: string; extra_instructions?: string; adoption_paths?: string[] }
   ) =>
     req<FindingDetail>(`/api/findings/${id}/remediate/update-terraform`, {
       method: "POST",

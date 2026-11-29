@@ -37,6 +37,75 @@ class ImpactedResource(BaseModel):
     risk: Literal["low", "medium", "high", "critical"] = "medium"
 
 
+class ProposedCreateSpec(BaseModel):
+    resource_type: str = PydanticField(description="Terraform resource type proposed for creation (e.g. aws_volume_attachment).")
+    address: str | None = PydanticField(default=None, description="Optional target Terraform address if known.")
+    purpose: str = PydanticField(default="", description="Short reason why this companion creation is needed.")
+
+
+class DecisionOptionInput(BaseModel):
+    name: str = PydanticField(description="Short snake_case parameter key collected when this option is selected.")
+    label: str = PydanticField(description="Human-readable form label shown to the engineer.")
+    input_type: str = PydanticField(default="text", description="Widget kind: text, number, select, checkbox, or json.")
+    required: bool = PydanticField(default=False, description="Whether this parameter must be provided before executing.")
+    placeholder: str | None = PydanticField(default=None, description="Optional placeholder example.")
+    default_value: str | int | float | bool | None = PydanticField(default=None, description="Optional pre-filled default value.")
+    choices: list[str] = PydanticField(default_factory=list, description="Selectable options when input_type is select.")
+    help_text: str | None = PydanticField(default=None, description="Optional short helper guidance.")
+
+
+class DecisionOption(BaseModel):
+    option_id: str = PydanticField(description="Stable slug identifier unique within this item.")
+    label: str = PydanticField(description="Clear action label presented to the engineer.")
+    description: str = PydanticField(description="What choosing this option will do in AWS or Terraform.")
+    execution_kind: str = PydanticField(
+        description="Execution lane: no_action, restore_aws, terraform_pr, defer, or manual_handoff."
+    )
+    risk: Literal["low", "medium", "high", "critical"] = "low"
+    recommended: bool = PydanticField(default=False, description="Whether this is the recommended choice.")
+    patch_guidance: str | None = PydanticField(
+        default=None, description="Specific HCL/import instruction passed to Terraform patcher when terraform_pr."
+    )
+    manual_steps: list[str] = PydanticField(
+        default_factory=list, description="Checklist items shown when manual_handoff is selected."
+    )
+    creates: list[ProposedCreateSpec] = PydanticField(
+        default_factory=list, description="Explicitly proposed companion resources to create if selected."
+    )
+    inputs: list[DecisionOptionInput] = PydanticField(
+        default_factory=list, description="Optional scenario-specific inputs needed from the engineer."
+    )
+
+
+class DecisionItem(BaseModel):
+    item_id: str = PydanticField(description="Stable slug identifier unique within this investigation.")
+    title: str = PydanticField(description="Short decision box title (rule, attribute, resource, or new component).")
+    scope_kind: Literal["managed_resource", "sub_attribute", "unmanaged_component"] = "managed_resource"
+    category: str = PydanticField(
+        default="Managed Drift",
+        description="Grouping category such as 'Managed Drift' or 'New Unmanaged Components'.",
+    )
+    terraform_address: str | None = PydanticField(
+        default=None, description="Terraform resource address if managed, or optional target address if importing."
+    )
+    import_id: str | None = PydanticField(
+        default=None, description="Exact provider-native Terraform import ID when scope_kind is unmanaged_component."
+    )
+    attribute_path: str | None = PydanticField(
+        default=None, description="Specific attribute/rule path when scope_kind is sub_attribute."
+    )
+    aws_resource_id: str | None = PydanticField(default=None, description="Live AWS resource ID or ARN.")
+    aws_resource_type: str | None = PydanticField(default=None, description="AWS/Terraform resource type.")
+    summary: str = PydanticField(description="What drifted or was discovered out-of-band.")
+    before_preview: str | None = PydanticField(default=None, description="Expected Terraform value summary.")
+    after_preview: str | None = PydanticField(default=None, description="Observed live AWS value summary.")
+    risk: Literal["low", "medium", "high", "critical"] = "medium"
+    warning_banner: str | None = PydanticField(default=None, description="Optional security or blast-radius callout.")
+    options: list[DecisionOption] = PydanticField(
+        default_factory=list, description="Available resolution options presented for this item."
+    )
+
+
 class InvestigationReport(BaseModel):
     """Structured output returned by the Strands Investigation Agent."""
 
@@ -58,6 +127,10 @@ class InvestigationReport(BaseModel):
     confidence: float = PydanticField(ge=0.0, le=1.0, description="Confidence score from 0.0 to 1.0 based on available evidence.")
     evidence_timeline: list[EvidenceItem] = PydanticField(default_factory=list)
     open_questions: list[str] = PydanticField(default_factory=list, description="Gaps or questions the engineer should verify before acting.")
+    decision_items: list[DecisionItem] = PydanticField(
+        default_factory=list,
+        description="Dynamic granular keep/revert/import/defer choices presented to the engineer.",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -71,7 +144,8 @@ class Finding(SQLModel, table=True):
     resource_type: str = Field(index=True)
     resource_name: str = ""
     resource_id: str | None = Field(default=None, index=True)
-    drift_kind: str = "modified"  # modified | deleted
+    aws_identity_key: str = Field(default="", index=True)  # Phase-2-ready: account:region:resource_id
+    drift_kind: str = "modified"  # modified | deleted | unmanaged_created
     severity: str = "medium"  # low | medium | high | critical
     status: str = Field(default="open", index=True)
     # open | investigating | investigated | remediating | resolved | blocked
@@ -100,6 +174,7 @@ class Investigation(SQLModel, table=True):
     status: str = "completed"  # running | completed | failed
     engine: str = "strands-bedrock-mcp"
     model_id: str = ""
+    bound_fingerprint: str = Field(default="")
     mcp_servers_json: str = "[]"
     report_json: str = "{}"
     error: str | None = None
@@ -110,14 +185,18 @@ class Investigation(SQLModel, table=True):
 class Remediation(SQLModel, table=True):
     id: str = Field(default_factory=lambda: _uid("rem"), primary_key=True)
     finding_id: str = Field(index=True)
-    direction: str  # restore | update_terraform
+    direction: str  # restore | update_terraform | defer | manual_handoff
     status: str = "pending"
-    # pending | running | awaiting_approval | pr_open | blocked | succeeded | failed
+    # pending | running | awaiting_approval | pr_open | blocked | succeeded | failed | deferred | manual_required
     decided_by: str = "engineer"
     rationale: str = ""
     bound_fingerprint: str
     bound_drift_hash: str
     correlation_id: str = Field(default_factory=lambda: _uid("cor"))
+    head_sha: str | None = None
+    base_sha: str | None = None
+    decision_version: str | None = None
+    approval_record_json: str | None = None
 
     github_run_id: int | None = None
     github_run_url: str | None = None
@@ -196,6 +275,7 @@ class DecisionRequest(BaseModel):
     expected_fingerprint: str | None = None
     # Optional custom instruction for the Terraform patcher agent
     extra_instructions: str = ""
+    adoption_paths: list[str] | None = None
 
 
 class RestoreSelection(BaseModel):
@@ -206,6 +286,30 @@ class RestoreSelection(BaseModel):
 class RestoreBatchRequest(BaseModel):
     selections: list[RestoreSelection] = PydanticField(min_length=1, max_length=100)
     rationale: str = ""
+    targeted: bool = False
+
+
+class SelectedItemDecision(BaseModel):
+    item_id: str
+    option_id: str
+    inputs: dict[str, Any] = PydanticField(default_factory=dict)
+    note: str = ""
+
+
+class ExecuteDecisionSurfaceRequest(BaseModel):
+    decided_by: str = "engineer"
+    rationale: str = ""
+    expected_fingerprint: str
+    decision_version: str | None = None
+    confirm_full_resource_restore: bool = False
+    selections: list[SelectedItemDecision] = PydanticField(min_length=1, max_length=50)
+
+
+class ReapproveRequest(BaseModel):
+    decided_by: str = "engineer"
+    rationale: str = ""
+    expected_head_sha: str | None = None
+    expected_base_sha: str | None = None
 
 
 class VerifyRequest(BaseModel):

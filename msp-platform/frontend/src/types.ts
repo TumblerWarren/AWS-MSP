@@ -20,6 +20,98 @@ export interface ImpactedResource {
   risk: "low" | "medium" | "high" | "critical";
 }
 
+export interface DecisionOptionInput {
+  name: string;
+  label: string;
+  input_type: "text" | "number" | "select" | "checkbox" | "json" | string;
+  required: boolean;
+  placeholder: string | null;
+  default_value: string | number | boolean | null;
+  choices: string[];
+  help_text: string | null;
+  degraded_from?: string | null;
+}
+
+export interface ProposedCreateSpec {
+  resource_type: string;
+  address?: string | null;
+  purpose?: string;
+}
+
+export interface DecisionOption {
+  option_id: string;
+  label: string;
+  description: string;
+  execution_kind: "no_action" | "restore_aws" | "terraform_pr" | "defer" | "manual_handoff" | string;
+  lane_label: string;
+  risk: "low" | "medium" | "high" | "critical";
+  recommended: boolean;
+  patch_guidance: string | null;
+  manual_steps: string[];
+  creates?: ProposedCreateSpec[];
+  inputs: DecisionOptionInput[];
+  downgraded_from?: string | null;
+}
+
+export interface DecisionItem {
+  item_id: string;
+  title: string;
+  scope_kind: "managed_resource" | "sub_attribute" | "unmanaged_component";
+  category: string;
+  terraform_address: string | null;
+  import_id?: string | null;
+  attribute_path: string | null;
+  aws_resource_id: string | null;
+  aws_resource_type: string | null;
+  summary: string;
+  before_preview: string | null;
+  after_preview: string | null;
+  risk: "low" | "medium" | "high" | "critical";
+  warning_banner: string | null;
+  options: DecisionOption[];
+}
+
+export interface A2uiComponentNode {
+  id: string;
+  component: string;
+  [key: string]: unknown;
+}
+
+export interface A2uiMessage {
+  version: string;
+  createSurface?: { surfaceId: string; catalogId: string };
+  updateComponents?: { surfaceId: string; components: A2uiComponentNode[] };
+  updateDataModel?: { surfaceId: string; path: string; value: Record<string, unknown> };
+  deleteSurface?: { surfaceId: string };
+}
+
+export interface A2uiDecisionSurface {
+  protocolVersion: string;
+  catalogId: string;
+  surfaceId: string;
+  findingId: string;
+  boundFingerprint: string;
+  decisionVersion: string;
+  source: "ai_investigation" | "deterministic_fallback";
+  messages: A2uiMessage[];
+  compiledItems: DecisionItem[];
+}
+
+export interface SelectedItemDecision {
+  item_id: string;
+  option_id: string;
+  inputs: Record<string, unknown>;
+  note: string;
+}
+
+export interface ReconcileResponse {
+  finding: FindingDetail;
+  executed_lanes: string[];
+  split_sequence: boolean;
+  next_steps: string[];
+  summary: string;
+}
+
 export interface InvestigationReport {
   headline: string;
   severity: "low" | "medium" | "high" | "critical";
@@ -35,6 +127,7 @@ export interface InvestigationReport {
   confidence: number;
   evidence_timeline: EvidenceItem[];
   open_questions: string[];
+  decision_items?: DecisionItem[];
 }
 
 export interface Investigation {
@@ -69,13 +162,16 @@ export interface PolicyResult {
 export interface Remediation {
   id: string;
   finding_id: string;
-  direction: "restore" | "update_terraform";
+  direction: "restore" | "update_terraform" | "defer" | "manual_handoff";
   status: string;
   decided_by: string;
   rationale: string;
   bound_fingerprint: string;
   bound_drift_hash: string;
   correlation_id: string;
+  head_sha?: string | null;
+  base_sha?: string | null;
+  decision_version?: string | null;
   github_run_id: number | null;
   github_run_url: string | null;
   pr_number: number | null;
@@ -87,6 +183,20 @@ export interface Remediation {
   error: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface RemediationPrStatus {
+  remediation_id: string;
+  pr_number: number;
+  pr_url: string | null;
+  state: string;
+  branch: string;
+  head_sha: string;
+  base_sha: string;
+  approved_head_sha?: string | null;
+  approved_base_sha?: string | null;
+  needs_reapproval: boolean;
+  changed_files: { filename: string; status: string; additions: number; deletions: number }[];
 }
 
 export interface AuditEvent {
@@ -130,6 +240,7 @@ export interface FindingDetail extends FindingSummary {
   investigations: Investigation[];
   remediations: Remediation[];
   audit_events: AuditEvent[];
+  decision_surface?: A2uiDecisionSurface;
 }
 
 export interface ModelPreferences {
@@ -202,9 +313,10 @@ export interface PlatformConfig {
   investigator_role_configured: boolean;
   investigator_role_arn?: string;
   strands_model_id: string;
-  claude_model: string;
-  claude_use_bedrock: boolean;
+  patcher_model_id: string;
   model_preferences: ModelPreferences;
   bedrock_models: { id: string; label: string }[];
+  patcher_models: { id: string; label: string }[];
   aws_mcp_enabled: boolean;
+  auth_required?: boolean;
 }

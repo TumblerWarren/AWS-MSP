@@ -89,10 +89,8 @@ def build_readonly_mcp_env(region: str, role_arn: str) -> dict[str, str]:
         env.pop("AWS_PROFILE", None)
         logger.info("Assumed read-only investigator role %s for MCP subprocesses.", role_arn)
     except (NoCredentialsError, ClientError, BotoCoreError) as exc:
-        logger.warning(
-            "Could not assume investigator role %s (%s); continuing with READ_OPERATIONS_ONLY=true.",
-            role_arn,
-            exc,
-        )
+        raise RuntimeError(
+            f"Refusing to run MCP investigation without assuming configured read-only role {role_arn}: {exc}"
+        ) from exc
 
     return env

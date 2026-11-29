@@ -7,20 +7,23 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, Depends, FastAPI, HTTPException
+from fastapi import Body, Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
 
-from .config import BEDROCK_MODELS, Settings, get_settings
+from .config import BEDROCK_MODELS, PATCHER_MODELS, Settings, get_settings
 from .services.github_client import GitHubError
 from .models import (
     AuditEvent,
     DecisionRequest,
+    ExecuteDecisionSurfaceRequest,
     Finding,
     IngestPlanRequest,
     Investigation,
     ModelTrace,
+    ReapproveRequest,
     Remediation,
     RestoreBatchRequest,
     TriggerScanRequest,
@@ -28,6 +31,7 @@ from .models import (
     UpdateModelsRequest,
     VerifyRequest,
 )
+from .services.a2ui_compiler import compile_decision_surface
 from .services.aws_session import aws_credential_mode, has_aws_credentials
 from .services.orchestrator import Orchestrator
 from .store import Store
@@ -48,6 +52,7 @@ def _serialize_investigation(inv: Investigation | None) -> dict[str, Any] | None
         "status": inv.status,
         "engine": inv.engine,
         "model_id": inv.model_id,
+        "bound_fingerprint": inv.bound_fingerprint,
         "mcp_servers": json.loads(inv.mcp_servers_json or "[]"),
         "report": report,
         "error": inv.error,
@@ -69,6 +74,9 @@ def _serialize_remediation(rem: Remediation | None) -> dict[str, Any] | None:
         "bound_fingerprint": rem.bound_fingerprint,
         "bound_drift_hash": rem.bound_drift_hash,
         "correlation_id": rem.correlation_id,
+        "head_sha": rem.head_sha,
+        "base_sha": rem.base_sha,
+        "decision_version": rem.decision_version,
         "github_run_id": rem.github_run_id,
         "github_run_url": rem.github_run_url,
         "pr_number": rem.pr_number,
@@ -116,8 +124,15 @@ def _serialize_trace(tr: ModelTrace) -> dict[str, Any]:
     }
 
 
-def _serialize_finding(store: Store, f: Finding, *, full: bool = False) -> dict[str, Any]:
+def _serialize_finding(
+    store: Store,
+    f: Finding,
+    *,
+    full: bool = False,
+    orch: Orchestrator | None = None,
+) -> dict[str, Any]:
     invs = store.list_investigations(f.id)
+    fresh_inv = orch.latest_fresh_investigation(f) if orch else (invs[0] if invs else None)
     rems = store.list_remediations(f.id)
     base = {
         "id": f.id,
@@ -125,6 +140,7 @@ def _serialize_finding(store: Store, f: Finding, *, full: bool = False) -> dict[
         "resource_type": f.resource_type,
         "resource_name": f.resource_name,
         "resource_id": f.resource_id,
+        "aws_identity_key": f.aws_identity_key,
         "drift_kind": f.drift_kind,
         "severity": f.severity,
         "status": f.status,
@@ -141,14 +157,17 @@ def _serialize_finding(store: Store, f: Finding, *, full: bool = False) -> dict[
         "restore_actions": json.loads(f.restore_actions_json or "[]"),
         "created_at": f.created_at.isoformat(),
         "updated_at": f.updated_at.isoformat(),
-        "latest_investigation": _serialize_investigation(invs[0] if invs else None),
+        "latest_investigation": _serialize_investigation(fresh_inv),
         "latest_remediation": _serialize_remediation(rems[0] if rems else None),
     }
     if full:
+        latest_report = _serialize_investigation(fresh_inv)
+        report_payload = latest_report["report"] if latest_report else None
         base["redacted_plan"] = json.loads(f.redacted_plan_json or "{}")
         base["investigations"] = [_serialize_investigation(i) for i in invs]
         base["remediations"] = [_serialize_remediation(r) for r in rems]
         base["audit_events"] = [_serialize_audit(a) for a in store.list_audit(f.id)]
+        base["decision_surface"] = compile_decision_surface(f, report_payload)
     return base
 
 
@@ -177,6 +196,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_orch() -> Orchestrator:
         return orch
 
+    def require_api_token(
+        authorization: str | None = Header(default=None),
+        x_msp_token: str | None = Header(default=None),
+    ) -> None:
+        expected = cfg.api_token.strip()
+        if not expected:
+            return
+        supplied = ""
+        if authorization and authorization.lower().startswith("bearer "):
+            supplied = authorization[7:].strip()
+        elif x_msp_token:
+            supplied = x_msp_token.strip()
+        if supplied != expected:
+            raise HTTPException(status_code=401, detail="Valid MSP API token required.")
+
     @app.get("/api/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
@@ -186,7 +220,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def agentcore_ping() -> dict[str, str]:
         return {"status": "Healthy"}
 
-    @app.post("/invocations")
+    @app.post("/invocations", dependencies=[Depends(require_api_token)])
     async def agentcore_invocations(
         payload: dict[str, Any] = Body(...),
         o: Orchestrator = Depends(get_orch),
@@ -205,7 +239,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             results = []
             for f in findings:
                 f = await o.run_investigation(f.id)
-                results.append(_serialize_finding(s, f, full=True))
+                results.append(_serialize_finding(s, f, full=True, orch=o))
             return {"action": action, "count": len(results), "findings": results}
 
         finding_id = payload.get("finding_id")
@@ -213,25 +247,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="finding_id is required")
 
         if action == "update_terraform":
+            try:
+                decision = DecisionRequest.model_validate({"decided_by": "agentcore", **payload})
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail="Invalid Terraform adoption request.") from exc
             f = await o.decide_update_terraform(
                 finding_id,
-                decided_by=payload.get("decided_by", "agentcore"),
-                rationale=payload.get("rationale", ""),
-                expected_fingerprint=payload.get("expected_fingerprint"),
-                extra_instructions=payload.get("extra_instructions", ""),
+                decided_by=decision.decided_by,
+                rationale=decision.rationale,
+                expected_fingerprint=decision.expected_fingerprint,
+                extra_instructions=decision.extra_instructions,
+                adoption_paths=decision.adoption_paths,
             )
-            return _serialize_finding(s, f, full=True)
+            return _serialize_finding(s, f, full=True, orch=o)
 
         f = await o.run_investigation(finding_id)
-        return _serialize_finding(s, f, full=True)
+        return _serialize_finding(s, f, full=True, orch=o)
 
     @app.get("/api/config")
     def platform_config() -> dict[str, Any]:
         preferences = store.get_model_preferences()
         investigation = preferences.investigation if preferences.investigation in BEDROCK_MODELS else None
-        patcher = preferences.patcher if cfg.claude_use_bedrock and preferences.patcher in BEDROCK_MODELS else None
-        investigation_id, _ = cfg.resolve_bedrock_model(cfg.strands_model_id, investigation)
-        patcher_id, _ = cfg.resolve_bedrock_model(cfg.claude_model, patcher)
+        patcher = preferences.patcher if preferences.patcher in PATCHER_MODELS else None
+        investigation_id, _ = cfg.resolve_bedrock_model(investigation)
+        patcher_id, _ = cfg.resolve_patcher_model(patcher)
         return {
             "github_configured": cfg.github_configured,
             "github_repo": cfg.github_repo,
@@ -241,23 +280,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "investigator_role_configured": bool(cfg.investigator_role_arn),
             "investigator_role_arn": cfg.investigator_role_arn,
             "strands_model_id": investigation_id,
-            "claude_model": patcher_id,
-            "claude_use_bedrock": cfg.claude_use_bedrock,
+            "patcher_model_id": patcher_id,
             "aws_mcp_enabled": cfg.aws_mcp_enabled,
+            "auth_required": bool(cfg.api_token.strip()),
             "model_preferences": {"investigation": investigation, "patcher": patcher},
             "bedrock_models": [{"id": model_id, "label": label} for model_id, (label, _) in BEDROCK_MODELS.items()],
+            "patcher_models": [{"id": model_id, "label": label} for model_id, (label, _) in PATCHER_MODELS.items()],
         }
 
-    @app.put("/api/config/models")
+    @app.put("/api/config/models", dependencies=[Depends(require_api_token)])
     def update_models(body: UpdateModelsRequest) -> dict[str, Any]:
         if body.investigation is not None and body.investigation not in BEDROCK_MODELS:
             raise HTTPException(status_code=422, detail="Choose a supported investigation model.")
-        if body.patcher is not None and (not cfg.claude_use_bedrock or body.patcher not in BEDROCK_MODELS):
+        if body.patcher is not None and body.patcher not in PATCHER_MODELS:
             raise HTTPException(status_code=422, detail="Choose a supported Bedrock patching model or use the deployment default.")
         store.save_model_preferences(body.investigation, body.patcher)
         return platform_config()
 
-    @app.post("/api/config/credentials")
+    @app.post("/api/config/credentials", dependencies=[Depends(require_api_token)])
     def update_credentials(body: UpdateCredentialsRequest) -> dict[str, Any]:
         """Update AWS Access Key / Secret Key / optional Session Token & GitHub credentials at runtime."""
         if body.aws_region is not None and body.aws_region.strip():
@@ -277,38 +317,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cfg.sync_aws_env()
         return platform_config()
 
-    @app.get("/api/findings")
-    def list_findings(s: Store = Depends(get_store)) -> list[dict[str, Any]]:
-        return [_serialize_finding(s, f) for f in s.list_findings()]
+    @app.get("/api/findings", dependencies=[Depends(require_api_token)])
+    def list_findings(s: Store = Depends(get_store), o: Orchestrator = Depends(get_orch)) -> list[dict[str, Any]]:
+        return [_serialize_finding(s, f, orch=o) for f in s.list_findings()]
 
-    @app.get("/api/findings/{finding_id}")
-    def get_finding(finding_id: str, s: Store = Depends(get_store)) -> dict[str, Any]:
+    @app.get("/api/findings/{finding_id}", dependencies=[Depends(require_api_token)])
+    def get_finding(finding_id: str, s: Store = Depends(get_store), o: Orchestrator = Depends(get_orch)) -> dict[str, Any]:
         f = s.get_finding(finding_id)
         if not f:
             raise HTTPException(status_code=404, detail="Finding not found")
-        return _serialize_finding(s, f, full=True)
+        return _serialize_finding(s, f, full=True, orch=o)
 
-    @app.post("/api/scans/trigger")
+    @app.post("/api/scans/trigger", dependencies=[Depends(require_api_token)])
     async def trigger_scan(body: TriggerScanRequest, o: Orchestrator = Depends(get_orch)) -> dict[str, Any]:
         return await o.trigger_scan(ref=body.ref)
 
-    @app.get("/api/scans")
+    @app.get("/api/scans", dependencies=[Depends(require_api_token)])
     def list_scans(o: Orchestrator = Depends(get_orch)) -> list[dict[str, Any]]:
         return o.list_scans()
 
-    @app.get("/api/scans/active")
+    @app.get("/api/scans/active", dependencies=[Depends(require_api_token)])
     def get_active_scan(o: Orchestrator = Depends(get_orch)) -> dict[str, Any] | None:
         return o.get_latest_scan()
 
-    @app.get("/api/scans/{correlation_id}")
+    @app.get("/api/scans/{correlation_id}", dependencies=[Depends(require_api_token)])
     async def poll_scan(correlation_id: str, o: Orchestrator = Depends(get_orch)) -> dict[str, Any]:
         return await o.poll_scan_status(correlation_id)
 
-    @app.get("/api/traces")
+    @app.get("/api/traces", dependencies=[Depends(require_api_token)])
     def list_traces(finding_id: str | None = None, s: Store = Depends(get_store)) -> list[dict[str, Any]]:
         return [_serialize_trace(t) for t in s.list_model_traces(finding_id=finding_id)]
 
-    @app.post("/api/scans/sync")
+    @app.post("/api/scans/sync", dependencies=[Depends(require_api_token)])
     async def sync_latest_scan(o: Orchestrator = Depends(get_orch), s: Store = Depends(get_store)) -> dict[str, Any]:
         repos = cfg.registered_repositories
         if len(repos) <= 1:
@@ -335,28 +375,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "run_id": res["run_id"],
             "run_url": res.get("run_url"),
             "message": res["message"],
-            "findings": [_serialize_finding(s, f) for f in res.get("findings", [])],
+            "findings": [_serialize_finding(s, f, orch=o) for f in res.get("findings", [])],
         }
 
-    @app.post("/api/scans/ingest")
+    @app.post("/api/scans/ingest", dependencies=[Depends(require_api_token)])
     def ingest_plan(
         body: IngestPlanRequest,
         o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
         findings = o.ingest_plan(body.plan, body.meta)
-        return {"ingested": len(findings), "findings": [_serialize_finding(s, f) for f in findings]}
+        return {"ingested": len(findings), "findings": [_serialize_finding(s, f, orch=o) for f in findings]}
 
-    @app.post("/api/findings/{finding_id}/investigate")
+    @app.post("/api/findings/{finding_id}/investigate", dependencies=[Depends(require_api_token)])
     async def investigate(
         finding_id: str,
         o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
         f = await o.run_investigation(finding_id)
-        return _serialize_finding(s, f, full=True)
+        return _serialize_finding(s, f, full=True, orch=o)
 
-    @app.post("/api/findings/{finding_id}/remediate/restore")
+    @app.post("/api/findings/{finding_id}/remediate/restore", dependencies=[Depends(require_api_token)])
     async def remediate_restore(
         finding_id: str,
         body: DecisionRequest,
@@ -369,18 +409,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rationale=body.rationale,
             expected_fingerprint=body.expected_fingerprint,
         )
-        return _serialize_finding(s, f, full=True)
+        return _serialize_finding(s, f, full=True, orch=o)
 
-    @app.post("/api/remediations/restore-workspace")
+    @app.post("/api/remediations/restore-workspace", dependencies=[Depends(require_api_token)])
     async def restore_workspace(body: RestoreBatchRequest, o: Orchestrator = Depends(get_orch)) -> dict[str, Any]:
-        findings, remediation = await o.restore_workspace(body.selections, body.rationale)
+        findings, remediation = await o.restore_workspace(
+            body.selections, body.rationale, targeted=body.targeted
+        )
         return {"finding_ids": [finding.id for finding in findings], "remediation": _serialize_remediation(remediation)}
 
-    @app.get("/api/remediations/{remediation_id}/refresh")
+    @app.get("/api/remediations/{remediation_id}/refresh", dependencies=[Depends(require_api_token)])
     async def refresh_workspace_restore(remediation_id: str, o: Orchestrator = Depends(get_orch)) -> dict[str, Any] | None:
         return _serialize_remediation(await o.refresh_workspace_restore(remediation_id))
 
-    @app.post("/api/findings/{finding_id}/remediate/update-terraform")
+    @app.get("/api/remediations/{remediation_id}/pr-status", dependencies=[Depends(require_api_token)])
+    async def remediation_pr_status(remediation_id: str, o: Orchestrator = Depends(get_orch)) -> dict[str, Any]:
+        return await o.get_remediation_pr_status(remediation_id)
+
+    @app.post("/api/remediations/{remediation_id}/reapprove", dependencies=[Depends(require_api_token)])
+    async def reapprove_remediation(
+        remediation_id: str,
+        body: ReapproveRequest,
+        o: Orchestrator = Depends(get_orch),
+        s: Store = Depends(get_store),
+    ) -> dict[str, Any]:
+        result = await o.reapprove_pr_revision(
+            remediation_id,
+            decided_by=body.decided_by,
+            rationale=body.rationale,
+            expected_head_sha=body.expected_head_sha,
+            expected_base_sha=body.expected_base_sha,
+        )
+        finding = result.get("finding")
+        return {
+            "remediation": _serialize_remediation(result["remediation"]),
+            "finding": _serialize_finding(s, finding, full=True, orch=o) if finding else None,
+            "message": result["message"],
+        }
+
+    @app.post("/api/findings/{finding_id}/remediate/update-terraform", dependencies=[Depends(require_api_token)])
     async def remediate_update_terraform(
         finding_id: str,
         body: DecisionRequest,
@@ -393,10 +460,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rationale=body.rationale,
             expected_fingerprint=body.expected_fingerprint,
             extra_instructions=body.extra_instructions,
+            adoption_paths=body.adoption_paths,
         )
-        return _serialize_finding(s, f, full=True)
+        return _serialize_finding(s, f, full=True, orch=o)
 
-    @app.post("/api/findings/{finding_id}/verify")
+    @app.post("/api/findings/{finding_id}/reconcile", dependencies=[Depends(require_api_token)])
+    async def reconcile_finding(
+        finding_id: str,
+        body: ExecuteDecisionSurfaceRequest,
+        o: Orchestrator = Depends(get_orch),
+        s: Store = Depends(get_store),
+    ) -> dict[str, Any]:
+        result = await o.execute_decision_plan(finding_id, body)
+        return {**result, "finding": _serialize_finding(s, result["finding"], full=True, orch=o)}
+
+    @app.post("/api/findings/{finding_id}/verify", dependencies=[Depends(require_api_token)])
     async def verify_finding(
         finding_id: str,
         body: VerifyRequest,
@@ -404,9 +482,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
         f = await o.verify_finding(finding_id, plan=body.plan)
-        return _serialize_finding(s, f, full=True)
+        return _serialize_finding(s, f, full=True, orch=o)
 
-    @app.get("/api/findings/{finding_id}/audit")
+    @app.get("/api/findings/{finding_id}/audit", dependencies=[Depends(require_api_token)])
     def list_audit(finding_id: str, s: Store = Depends(get_store)) -> list[dict[str, Any]]:
         if not s.get_finding(finding_id):
             raise HTTPException(status_code=404, detail="Finding not found")

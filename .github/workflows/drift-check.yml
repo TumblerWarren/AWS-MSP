@@ -41,13 +41,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configure AWS credentials (Access Key / Session Token or OIDC)
+      - name: Configure AWS credentials (Read/Plan Role or Fallback)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          role-to-assume: ${{ secrets.AWS_ACCESS_KEY_ID == '' && secrets.AWS_CI_ROLE_ARN || '' }}
+          aws-access-key-id: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN != '' && secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Setup Terraform
@@ -85,13 +85,31 @@ jobs:
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
           set +e
-          terraform plan -detailed-exitcode -input=false -no-color -var="aws_region=${{ env.AWS_REGION }}" -out=drift.tfplan
+          terraform plan -detailed-exitcode -input=false -lock-timeout=60s -no-color -var="aws_region=${{ env.AWS_REGION }}" -out=drift.tfplan
           CODE=$?
+          set -e
           echo "exitcode=$CODE" >> "$GITHUB_OUTPUT"
           if [ "$CODE" -eq 1 ]; then
             exit 1
           fi
+          python3 - <<'PY'
+          import json, os, subprocess
+          raw = subprocess.check_output(["terraform", "state", "pull"], text=True).strip()
+          s = json.loads(raw) if raw else {}
+          after_serial = str(s.get("serial", ""))
+          after_lineage = str(s.get("lineage", ""))
+          before_serial = os.environ.get("BEFORE_SERIAL", "")
+          before_lineage = os.environ.get("BEFORE_LINEAGE", "")
+          if (after_serial, after_lineage) != (before_serial, before_lineage):
+              raise SystemExit(
+                  f"Terraform state changed during drift scan "
+                  f"(before={before_lineage}:{before_serial}, after={after_lineage}:{after_serial})."
+              )
+          PY
           terraform show -json drift.tfplan > plan.raw.json
+        env:
+          BEFORE_SERIAL: ${{ steps.state_meta.outputs.serial }}
+          BEFORE_LINEAGE: ${{ steps.state_meta.outputs.lineage }}
 
       - name: Redact plan and extract metadata
         id: report

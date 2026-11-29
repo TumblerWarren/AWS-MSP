@@ -31,12 +31,14 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 WORKDIR /app
 COPY packages/msp_policy /app/packages/msp_policy
 COPY backend /app/backend
+COPY docker_entrypoint.py /app/docker_entrypoint.py
 COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist
 
 WORKDIR /app/backend
-RUN uv pip install --system /app/packages/msp_policy . \
-    && uv tool install awslabs.aws-api-mcp-server \
-    && uv tool install awslabs.cloudtrail-mcp-server
+RUN uv sync --locked --no-dev \
+    && uv tool install awslabs.aws-api-mcp-server==1.6.1 \
+    && uv tool install awslabs.cloudtrail-mcp-server==0.1.2
 
 EXPOSE 8080
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+ENTRYPOINT ["python", "/app/docker_entrypoint.py"]
+CMD ["/app/backend/.venv/bin/uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]

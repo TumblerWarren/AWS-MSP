@@ -44,13 +44,18 @@ on:
         description: Reviewed Terraform state serial
         type: string
         required: true
+      targeted:
+        description: Run guarded targeted restore (-target=...) strictly for allowed_addresses
+        type: string
+        required: false
+        default: "false"
 
 permissions:
   id-token: write
   contents: read
 
 concurrency:
-  group: terraform-workspace-restore-${{ inputs.expected_root }}
+  group: terraform-sandbox-mutation
   cancel-in-progress: false
 
 env:
@@ -66,6 +71,7 @@ env:
   EXPECTED_ROOT: ${{ inputs.expected_root }}
   EXPECTED_LINEAGE: ${{ inputs.expected_lineage }}
   EXPECTED_SERIAL: ${{ inputs.expected_serial }}
+  TARGETED_RESTORE: ${{ inputs.targeted }}
 
 jobs:
   plan-and-gate:
@@ -85,13 +91,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configure AWS credentials (Access Key / Session Token or OIDC)
+      - name: Configure AWS credentials (Read/Plan Role or Fallback)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          role-to-assume: ${{ secrets.AWS_ACCESS_KEY_ID == '' && secrets.AWS_CI_ROLE_ARN || '' }}
+          aws-access-key-id: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN != '' && secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Setup Terraform
@@ -105,23 +111,30 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Validate workspace and generate full plan
+      - name: Validate workspace and generate restore plan
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
           terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="region=$AWS_REGION"
           python3 -m msp_policy.workspace check
-          terraform plan -input=false -no-color -out=restore.tfplan
+          TARGET_ARGS=()
+          if [ "${TARGETED_RESTORE:-false}" = "true" ]; then
+            RAW_TARGETS=$(python3 -m msp_policy.workspace target-args)
+            while IFS= read -r line; do
+              [ -n "$line" ] && TARGET_ARGS+=("$line")
+            done <<< "$RAW_TARGETS"
+          fi
+          terraform plan -input=false -lock-timeout=60s -no-color ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -out=restore.tfplan
           python3 -m msp_policy.workspace check
           terraform show -json restore.tfplan > plan.raw.json
         env:
           TF_VAR_aws_region: ${{ env.AWS_REGION }}
 
-      - name: Gate and review the full plan
+      - name: Gate raw plan and write redacted review summary
         id: gate
         run: |
           mkdir -p out
           python3 -m msp_policy redact --in "$TF_WORKING_DIR/plan.raw.json" --out out/plan.redacted.json
-          python3 -m msp_policy gate --plan out/plan.redacted.json --mode restore \
+          python3 -m msp_policy gate --plan "$TF_WORKING_DIR/plan.raw.json" --mode restore \
             --allowed "$ALLOWED_ADDRESSES" --expected-drift-hash "$EXPECTED_DRIFT_HASH" \
             --expected-commit "$EXPECTED_COMMIT" --actual-commit "$GITHUB_SHA" \
             --out out/policy.json --markdown "$GITHUB_STEP_SUMMARY"
@@ -131,12 +144,14 @@ jobs:
         id: save
         run: |
           file="$TF_WORKING_DIR/restore.tfplan"
-          bucket="msp-drift-reports-$EXPECTED_ACCOUNT-$AWS_REGION"
+          bucket="${MSP_DRIFT_REPORT_BUCKET:-msp-drift-reports-$EXPECTED_ACCOUNT-$AWS_REGION}"
           key="restore-plans/${GITHUB_REPOSITORY,,}/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT.tfplan"
           aws s3api put-object --bucket "$bucket" --expected-bucket-owner "$EXPECTED_ACCOUNT" \
             --key "$key" --body "$file" --no-cli-pager >/dev/null
           echo "sha=$(sha256sum "$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "key=$key" >> "$GITHUB_OUTPUT"
+        env:
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
 
   apply:
     name: Apply Approved Restore Plan
@@ -148,13 +163,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configure AWS credentials (Access Key / Session Token or OIDC)
+      - name: Configure AWS credentials (Apply Role or Fallback)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          role-to-assume: ${{ secrets.AWS_ACCESS_KEY_ID == '' && secrets.AWS_CI_ROLE_ARN || '' }}
+          aws-access-key-id: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_APPLY_ROLE_ARN != '' && secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Setup Terraform
@@ -173,20 +188,28 @@ jobs:
         env:
           REVIEWED_KEY: ${{ needs.plan-and-gate.outputs.key }}
           REVIEWED_SHA: ${{ needs.plan-and-gate.outputs.sha }}
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
           TF_VAR_aws_region: ${{ env.AWS_REGION }}
         run: |
           terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="region=$AWS_REGION"
           python3 -m msp_policy.workspace check
-          bucket="msp-drift-reports-$EXPECTED_ACCOUNT-$AWS_REGION"
+          bucket="${MSP_DRIFT_REPORT_BUCKET:-msp-drift-reports-$EXPECTED_ACCOUNT-$AWS_REGION}"
           aws s3api get-object --bucket "$bucket" --expected-bucket-owner "$EXPECTED_ACCOUNT" \
             --key "$REVIEWED_KEY" --no-cli-pager restore.tfplan >/dev/null
           echo "$REVIEWED_SHA  restore.tfplan" | sha256sum -c
-          terraform plan -input=false -no-color -out=fresh.tfplan
+          TARGET_ARGS=()
+          if [ "${TARGETED_RESTORE:-false}" = "true" ]; then
+            RAW_TARGETS=$(python3 -m msp_policy.workspace target-args)
+            while IFS= read -r line; do
+              [ -n "$line" ] && TARGET_ARGS+=("$line")
+            done <<< "$RAW_TARGETS"
+          fi
+          terraform plan -input=false -lock-timeout=60s -no-color ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -out=fresh.tfplan
           terraform show -json restore.tfplan > reviewed.json
           terraform show -json fresh.tfplan > fresh.json
           python3 -m msp_policy.workspace compare reviewed.json fresh.json
           python3 -m msp_policy.workspace check
-          terraform apply -input=false -no-color restore.tfplan
+          terraform apply -input=false -lock-timeout=300s -no-color restore.tfplan
 
   verify:
     name: Verify Restored Resources
@@ -196,13 +219,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configure AWS credentials (Access Key / Session Token or OIDC)
+      - name: Configure AWS credentials (Read/Plan Role or Fallback)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          role-to-assume: ${{ secrets.AWS_ACCESS_KEY_ID == '' && secrets.AWS_CI_ROLE_ARN || '' }}
+          aws-access-key-id: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN != '' && secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Setup Terraform
@@ -222,6 +245,6 @@ jobs:
           TF_VAR_aws_region: ${{ env.AWS_REGION }}
         run: |
           terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="region=$AWS_REGION"
-          terraform plan -input=false -no-color -out=verification.tfplan
+          terraform plan -input=false -lock-timeout=60s -no-color -out=verification.tfplan
           terraform show -json verification.tfplan > verification.json
           python3 -m msp_policy.workspace verify verification.json >> "$GITHUB_STEP_SUMMARY"

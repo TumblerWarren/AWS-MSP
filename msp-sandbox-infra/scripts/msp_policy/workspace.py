@@ -4,14 +4,38 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 
 from typing import Any
 
 from .drift import drift_entries
-from .plan import attribute_changes, canonical, load_plan, resource_changes
+from .plan import VOLATILE_ATTRIBUTES, attribute_changes, canonical_ordered, load_plan, resource_changes
 from .redact import redact_plan
+
+_TF_ADDR_RE = re.compile(
+    r'^(?:module\.[A-Za-z_][A-Za-z0-9_-]*(?:\[(?:\d+|"[A-Za-z0-9_.:/@*+=,-]+")\])?\.)*'
+    r'[A-Za-z_][A-Za-z0-9_-]*\.[A-Za-z_][A-Za-z0-9_-]*(?:\[(?:\d+|"[A-Za-z0-9_.:/@*+=,-]+")\])?\Z'
+)
+
+
+def _target_args() -> None:
+    """Validate ALLOWED_ADDRESSES and emit safe -target=<addr> flags one per line."""
+    raw = os.environ.get("ALLOWED_ADDRESSES", "")
+    try:
+        addresses = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid ALLOWED_ADDRESSES JSON: {exc}") from exc
+    if not isinstance(addresses, list) or not addresses or not all(isinstance(a, str) for a in addresses):
+        raise SystemExit("Targeted restore requires a non-empty list of resource address strings.")
+    cleaned: list[str] = []
+    for addr in sorted(set(addresses)):
+        if not _TF_ADDR_RE.fullmatch(addr):
+            raise SystemExit(f"Unsafe or invalid Terraform resource address: {addr!r}")
+        cleaned.append(f"-target={addr}")
+    for arg in cleaned:
+        print(arg)
 
 
 def _check_workspace(verify: bool = False) -> None:
@@ -37,35 +61,71 @@ def _check_workspace(verify: bool = False) -> None:
             )
 
 
-def _plan_signature(plan: dict[str, Any]) -> dict[str, Any]:
-    """Return a canonical, order-insensitive signature of managed plan changes and drift."""
-    if plan.get("errored") or plan.get("complete") is False:
+def _has_output_changes(plan: dict[str, Any]) -> bool:
+    for ch in (plan.get("output_changes") or {}).values():
+        actions = tuple((ch or {}).get("actions") or ("no-op",))
+        if set(actions) - {"no-op", "read"}:
+            return True
+    return False
+
+
+def _strip_volatile_resource(resource_type: str, obj: Any) -> Any:
+    if not isinstance(obj, dict):
+        return obj
+    ignored = VOLATILE_ATTRIBUTES["*"] | VOLATILE_ATTRIBUTES.get(resource_type, frozenset())
+    return {k: v for k, v in obj.items() if k not in ignored}
+
+
+def _plan_signature(plan: dict[str, Any], *, targeted: bool = False) -> dict[str, Any]:
+    """Return a lossless canonical signature of managed plan operations, outputs, and drift."""
+    all_rc = resource_changes(plan)
+    has_eff = any(c.has_effective_operation for c in all_rc) or _has_output_changes(plan)
+    if plan.get("applyable") is False and has_eff:
+        raise SystemExit("Terraform plan is unapplyable.")
+    if plan.get("errored") or (not targeted and plan.get("complete") is False):
         raise SystemExit("Terraform plan is errored or incomplete.")
 
-    after_unknown_by_addr = {
-        entry["address"]: canonical((entry.get("change") or {}).get("after_unknown"))
-        for entry in plan.get("resource_changes") or []
-        if entry.get("mode", "managed") == "managed" and "address" in entry
-    }
+    after_unknown_by_key: dict[tuple[str, str], Any] = {}
+    for entry in plan.get("resource_changes") or []:
+        if entry.get("mode", "managed") == "managed" and "address" in entry:
+            key = (str(entry["address"]), str(entry.get("deposed") or ""))
+            after_unknown_by_key[key] = canonical_ordered((entry.get("change") or {}).get("after_unknown"))
 
-    changes = sorted(
-        (
+    changes = []
+    for change in all_rc:
+        if not change.has_effective_operation:
+            continue
+        diffs = []
+        for diff in attribute_changes(change.type, change.before, change.after):
+            leaf = diff.path.split(".")[-1]
+            diffs.append(
+                {
+                    "path": diff.path,
+                    "before": canonical_ordered(diff.before, leaf),
+                    "after": canonical_ordered(diff.after, leaf),
+                }
+            )
+        diffs.sort(key=lambda d: d["path"])
+        changes.append(
             {
                 "address": change.address,
+                "deposed": change.deposed or "",
                 "type": change.type,
                 "actions": list(change.actions),
                 "action_reason": change.action_reason,
-                "changes": sorted(
-                    (diff.hash_dict() for diff in attribute_changes(change.type, change.before, change.after)),
-                    key=lambda d: d["path"],
-                ),
-                "after_unknown": after_unknown_by_addr.get(change.address),
+                "importing_id": change.importing_id,
+                "importing_unknown": change.importing_unknown,
+                "previous_address": change.previous_address,
+                "replace_paths": [list(p) for p in change.replace_paths],
+                "before": canonical_ordered(_strip_volatile_resource(change.type, change.before)),
+                "after": canonical_ordered(_strip_volatile_resource(change.type, change.after)),
+                "before_sensitive": canonical_ordered(change.before_sensitive),
+                "after_sensitive": canonical_ordered(change.after_sensitive),
+                "changes": diffs,
+                "after_unknown": after_unknown_by_key.get(change.instance_key),
             }
-            for change in resource_changes(plan)
-            if not change.is_noop
-        ),
-        key=lambda item: item["address"],
-    )
+        )
+    changes.sort(key=lambda item: (item["address"], item["deposed"]))
 
     drift = sorted(
         (
@@ -85,9 +145,9 @@ def _plan_signature(plan: dict[str, Any]) -> dict[str, Any]:
     outputs = {
         name: {
             "actions": list((ch or {}).get("actions") or []),
-            "before": canonical((ch or {}).get("before")),
-            "after": canonical((ch or {}).get("after")),
-            "after_unknown": canonical((ch or {}).get("after_unknown")),
+            "before": canonical_ordered((ch or {}).get("before")),
+            "after": canonical_ordered((ch or {}).get("after")),
+            "after_unknown": canonical_ordered((ch or {}).get("after_unknown")),
         }
         for name, ch in sorted(raw_outputs.items())
     }
@@ -100,15 +160,18 @@ def _plan_signature(plan: dict[str, Any]) -> dict[str, Any]:
 
 
 def _diff_addresses(rev_items: list[dict[str, Any]], fresh_items: list[dict[str, Any]]) -> list[str]:
-    rev_map = {item["address"]: item for item in rev_items}
-    fresh_map = {item["address"]: item for item in fresh_items}
-    return sorted(addr for addr in set(rev_map) | set(fresh_map) if rev_map.get(addr) != fresh_map.get(addr))
+    rev_map = {(item["address"], item.get("deposed", "")): item for item in rev_items}
+    fresh_map = {(item["address"], item.get("deposed", "")): item for item in fresh_items}
+    return sorted(
+        {key[0] for key in set(rev_map) | set(fresh_map) if rev_map.get(key) != fresh_map.get(key)}
+    )
 
 
 def _compare(reviewed_path: str, fresh_path: str) -> None:
     reviewed, fresh = load_plan(reviewed_path), load_plan(fresh_path)
-    rev_sig = _plan_signature(reviewed)
-    fresh_sig = _plan_signature(fresh)
+    targeted = os.environ.get("TARGETED_RESTORE", "").lower() == "true"
+    rev_sig = _plan_signature(reviewed, targeted=targeted)
+    fresh_sig = _plan_signature(fresh, targeted=targeted)
     if rev_sig != fresh_sig:
         parts: list[str] = []
         for section in ("resource_changes", "resource_drift"):
@@ -125,9 +188,18 @@ def _compare(reviewed_path: str, fresh_path: str) -> None:
 
 def _review(path: str) -> None:
     plan = load_plan(path)
-    changes = [change for change in resource_changes(plan) if not change.is_noop]
+    targeted = os.environ.get("TARGETED_RESTORE", "").lower() == "true"
+    all_rc = resource_changes(plan)
+    if any(c.is_state_only for c in all_rc):
+        raise SystemExit("Restore plan cannot perform import, move, or forget operations.")
+    changes = [change for change in all_rc if not change.is_noop]
     selected = set(json.loads(os.environ["ALLOWED_ADDRESSES"]))
-    if plan.get("complete") is False or {change.address for change in changes} != selected:
+    if (
+        plan.get("errored")
+        or (plan.get("applyable") is False and bool(changes))
+        or (not targeted and plan.get("complete") is False)
+        or {change.address for change in changes} != selected
+    ):
         raise SystemExit("The full plan must contain every reviewed resource and no additional changes.")
     print("\n### Proposed changes\n")
     for change in changes:
@@ -135,6 +207,18 @@ def _review(path: str) -> None:
         for difference in attribute_changes(change.type, change.before, change.after):
             evidence = json.dumps(difference.hash_dict(), ensure_ascii=True).replace("`", "\\u0060").replace("<", "\\u003c")
             print(f"  - `{evidence}`")
+
+
+def _has_changes(path: str) -> None:
+    plan = load_plan(path)
+    if plan.get("errored") or plan.get("complete") is False:
+        raise SystemExit("Terraform plan is errored or incomplete.")
+    has_eff = any(c.has_effective_operation for c in resource_changes(plan)) or _has_output_changes(plan)
+    if has_eff:
+        print("true")
+    else:
+        print("false")
+        raise SystemExit(10)
 
 
 def _verify(path: str) -> None:
@@ -152,4 +236,11 @@ def _verify(path: str) -> None:
 
 if __name__ == "__main__":
     command, *args = sys.argv[1:]
-    {"check": _check_workspace, "compare": _compare, "review": _review, "verify": _verify}[command](*args)
+    {
+        "check": _check_workspace,
+        "compare": _compare,
+        "review": _review,
+        "verify": _verify,
+        "target-args": _target_args,
+        "has-changes": _has_changes,
+    }[command](*args)

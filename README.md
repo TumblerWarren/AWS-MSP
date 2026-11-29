@@ -5,7 +5,7 @@ Two repositories live in this workspace, ready to be pushed to GitHub when you a
 | Directory | Role |
 |---|---|
 | [`msp-sandbox-infra/`](./msp-sandbox-infra) | **Infrastructure deployment repo** — Sandbox Terraform (VPC, Subnets, Security Groups, EC2, RDS), AWS bootstrap (state bucket + GitHub OIDC role), vendored `msp_policy`, and GitHub Actions workflows (`drift-check.yml`, `restore.yml`, `pr-plan.yml`). |
-| [`msp-platform/`](./msp-platform) | **Application + application-infra repo** — Shared `msp_policy` safety core, platform IAM Terraform (`msp-investigator-readonly` role), FastAPI backend, **AWS Strands** Investigation Agent (with official AWS Labs MCP servers), **Claude Agent SDK** Terraform Patcher, and Greptile-style React UI. |
+| [`msp-platform/`](./msp-platform) | **Application + application-infra repo** — Shared `msp_policy` safety core, platform IAM Terraform (`msp-investigator-readonly` role), FastAPI backend, **AWS Strands** Investigation Agent (with official AWS Labs MCP servers), **OpenAI Agents SDK** Terraform Patcher on Amazon Bedrock, and Greptile-style React UI. |
 
 ## Quick Start (Local — Zero AWS/GitHub Needed First)
 

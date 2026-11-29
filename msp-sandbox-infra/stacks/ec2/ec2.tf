@@ -1,4 +1,5 @@
 data "aws_ami" "al2023" {
+  count       = var.ec2_ami_id == "" ? 1 : 0
   most_recent = true
   owners      = ["amazon"]
 
@@ -14,7 +15,7 @@ data "aws_ami" "al2023" {
 }
 
 resource "aws_instance" "app" {
-  ami                         = data.aws_ami.al2023.id
+  ami                         = var.ec2_ami_id != "" ? var.ec2_ami_id : data.aws_ami.al2023[0].id
   instance_type               = var.ec2_instance_type
   subnet_id                   = data.aws_subnet.private_a.id
   vpc_security_group_ids      = [data.aws_security_group.app.id]

@@ -48,6 +48,21 @@ How to investigate:
 - Compare what you find in live AWS against the Terraform source code provided in context.
 - Be factual and cite concrete resource IDs, principals, timestamps, and API calls you observed.
   Never invent CloudTrail events or resource IDs you did not observe.
+
+How to populate `decision_items` (interactive engineer selection boxes):
+- Cover ANY drifted AWS service or parameter (EC2 `instance_type`/volumes/tags, ECS `cpu`/`memory`/
+  `desired_count`/container definitions/env vars, RDS `instance_class`/retention/params, SG rules,
+  IAM, S3, CloudWatch), splitting independent attributes or rules into separate `DecisionItem`s with
+  `scope_kind="sub_attribute"` when choices can differ on the same resource.
+- Include any newly created unmanaged AWS components you observe attached to or inside the investigated
+  resource/VPC as `scope_kind="unmanaged_component"` in category `"New Unmanaged Components"`, providing
+  the exact full provider-native `import_id` (e.g. `vol-0abc123`, `cluster/service`, or composite ID)
+  without requiring a pre-guessed `terraform_address`.
+- For each item, provide clear `options` using `execution_kind` in `restore_aws` | `terraform_pr` |
+  `defer` | `manual_handoff`, and attach typed `inputs` (`text`, `number`, `select`, `checkbox`, or `json`)
+  when a scenario-specific choice needs parameters (e.g. selecting target `instance_type`, setting ECS
+  `desired_count`/`memory`, narrowing a CIDR, or confirming restart/revision impact). If an option needs
+  companion resource creation (such as `aws_volume_attachment`), declare it explicitly in `creates`.
 """
 
 
@@ -83,15 +98,15 @@ def build_investigation_prompt(finding: Finding, tf_context: str) -> str:
 _build_investigation_prompt = build_investigation_prompt
 
 
-def _create_aws_mcp_clients(env: dict[str, str]) -> list[tuple[str, MCPClient]]:
-    """Build official AWS Labs MCP clients over stdio via uvx."""
+def _create_aws_mcp_clients(env: dict[str, str], settings: Settings) -> list[tuple[str, MCPClient]]:
+    """Build pinned official AWS Labs MCP clients over stdio via uvx."""
     specs = [
         (
             "awslabs.aws-api-mcp-server",
             "aws_api",
             StdioServerParameters(
                 command="uvx",
-                args=["awslabs.aws-api-mcp-server@latest"],
+                args=[f"awslabs.aws-api-mcp-server=={settings.aws_api_mcp_version}"],
                 env=env,
             ),
         ),
@@ -100,7 +115,7 @@ def _create_aws_mcp_clients(env: dict[str, str]) -> list[tuple[str, MCPClient]]:
             "cloudtrail",
             StdioServerParameters(
                 command="uvx",
-                args=["awslabs.cloudtrail-mcp-server@latest"],
+                args=[f"awslabs.cloudtrail-mcp-server=={settings.cloudtrail_mcp_version}"],
                 env=env,
             ),
         ),
@@ -153,9 +168,9 @@ def _run_strands_sync(
     trace_events: list[dict[str, str]] | None = None,
 ) -> tuple[InvestigationReport, str, list[str]]:
     """Run the Strands Investigation Agent synchronously inside a worker thread."""
-    bedrock_region = settings.bedrock_region_for_model(settings.strands_model_id)
+    model_id, bedrock_region = settings.resolve_bedrock_model()
     model = BedrockModel(
-        model_id=settings.strands_model_id,
+        model_id=model_id,
         region_name=bedrock_region,
     )
     prompt = build_investigation_prompt(finding, tf_context)
@@ -163,12 +178,13 @@ def _run_strands_sync(
     mcp_names: list[str] = []
     tools: list[Any] = []
     if trace_events is not None:
-        trace_events.append({"stage": "init", "detail": f"Initialized BedrockModel {settings.strands_model_id} in {bedrock_region}."})
+        trace_events.append({"stage": "init", "detail": f"Initialized BedrockModel {model_id} in {bedrock_region}."})
 
     with ExitStack() as stack:
         if settings.aws_mcp_enabled:
-            mcp_env = build_readonly_mcp_env(settings.aws_region, settings.investigator_role_arn)
-            for name, client in _create_aws_mcp_clients(mcp_env):
+            target_region = finding.region or settings.aws_region
+            mcp_env = build_readonly_mcp_env(target_region, settings.investigator_role_arn)
+            for name, client in _create_aws_mcp_clients(mcp_env, settings):
                 try:
                     stack.enter_context(client)
                     mcp_tools = client.list_tools_sync()

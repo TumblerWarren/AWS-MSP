@@ -4,20 +4,30 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ClipboardCheck,
   Clock,
   ExternalLink,
   GitPullRequest,
   History,
   Loader2,
+  PauseCircle,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   User,
-  Wrench,
   XCircle,
 } from "lucide-react";
-import type { FindingDetail, PolicyResult, Remediation } from "../types";
+import type {
+  FindingDetail,
+  PolicyResult,
+  Remediation,
+  RemediationPrStatus,
+  SelectedItemDecision,
+} from "../types";
+import { api } from "../api";
+import { A2uiDecisionSurfaceView } from "./A2uiDecisionSurface";
 import { DiffView } from "./DiffView";
 
 interface Props {
@@ -25,7 +35,14 @@ interface Props {
   busyAction: string | null;
   onInvestigate: () => void;
   onRestore: (rationale: string) => void;
-  onUpdateTerraform: (rationale: string) => void;
+  onUpdateTerraform: (rationale: string, adoptionPaths?: string[]) => void;
+  onReconcile: (payload: {
+    rationale: string;
+    decision_version: string;
+    confirm_full_resource_restore: boolean;
+    selections: SelectedItemDecision[];
+  }) => void;
+  onReapproveRemediation: (remId: string, expectedHeadSha: string, expectedBaseSha: string, rationale?: string) => void;
   onVerify: (simulateClean: boolean) => void;
   onInspectTrace?: () => void;
   githubConfigured: boolean;
@@ -76,19 +93,54 @@ function PolicyGateBox({ policy }: { policy: PolicyResult }) {
   );
 }
 
-function RemediationCard({ rem }: { rem: Remediation }) {
+function RemediationCard({
+  rem,
+  onConfirmReapprove,
+  busy,
+}: {
+  rem: Remediation;
+  onConfirmReapprove?: (headSha: string, baseSha: string, rationale?: string) => void;
+  busy?: boolean;
+}) {
+  const [prStatus, setPrStatus] = useState<RemediationPrStatus | null>(null);
+  const [loadingPr, setLoadingPr] = useState(false);
+  const [prError, setPrError] = useState<string | null>(null);
+  const [reapproveRationale, setReapproveRationale] = useState("");
+
+  async function inspectLivePr() {
+    setLoadingPr(true);
+    setPrError(null);
+    try {
+      const st = await api.getRemediationPrStatus(rem.id);
+      setPrStatus(st);
+    } catch (err) {
+      setPrError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingPr(false);
+    }
+  }
+  const dirLabel =
+    rem.direction === "restore"
+      ? "Restore AWS from Terraform"
+      : rem.direction === "update_terraform"
+      ? "Update Terraform (PR)"
+      : rem.direction === "defer"
+      ? "Deferred Drift"
+      : "Manual Handoff Checklist";
   return (
     <div className="rounded-lg border border-zinc-800 bg-[#111114] p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           {rem.direction === "restore" ? (
             <RotateCcw className="w-4 h-4 text-amber-400" />
-          ) : (
+          ) : rem.direction === "update_terraform" ? (
             <GitPullRequest className="w-4 h-4 text-sky-400" />
+          ) : rem.direction === "defer" ? (
+            <PauseCircle className="w-4 h-4 text-zinc-400" />
+          ) : (
+            <ClipboardCheck className="w-4 h-4 text-violet-400" />
           )}
-          <span className="text-sm font-medium text-zinc-100">
-            {rem.direction === "restore" ? "Restore AWS from Terraform" : "Update Terraform (PR)"}
-          </span>
+          <span className="text-sm font-medium text-zinc-100">{dirLabel}</span>
           <span className="rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
             {rem.status}
           </span>
@@ -117,11 +169,17 @@ function RemediationCard({ rem }: { rem: Remediation }) {
           {rem.branch_name && (
             <span className="font-mono text-[11px] text-zinc-400">{rem.branch_name}</span>
           )}
+          {rem.head_sha && (
+            <span className="font-mono text-[11px] text-zinc-500">
+              head:{rem.head_sha.slice(0, 7)}
+              {rem.base_sha ? ` base:${rem.base_sha.slice(0, 7)}` : ""}
+            </span>
+          )}
         </div>
       </div>
 
       {rem.rationale && <p className="text-xs text-zinc-400">Rationale: {rem.rationale}</p>}
-      {rem.patch_summary && <p className="text-xs text-zinc-300">{rem.patch_summary}</p>}
+      {rem.patch_summary && <p className="text-xs text-zinc-300 whitespace-pre-line">{rem.patch_summary}</p>}
       {rem.error && (
         <div className="rounded border border-red-500/30 bg-red-950/25 px-3 py-2 text-xs text-red-300 font-mono">
           {rem.error}
@@ -131,11 +189,76 @@ function RemediationCard({ rem }: { rem: Remediation }) {
       {rem.patch_diff && (
         <div className="rounded-lg border border-zinc-800 bg-[#09090b] overflow-hidden">
           <div className="border-b border-zinc-800 bg-zinc-900/50 px-3 py-1.5 font-mono text-[11px] text-zinc-400">
-            Terraform HCL Patch (Claude Agent SDK)
+            Terraform HCL Patch
           </div>
           <pre className="p-3 text-xs font-mono overflow-x-auto text-zinc-300 leading-relaxed">
             {rem.patch_diff}
           </pre>
+        </div>
+      )}
+      {rem.direction === "update_terraform" && rem.pr_number && rem.status === "pr_open" && onConfirmReapprove && (
+        <div className="space-y-2 pt-2 border-t border-zinc-800/70">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-zinc-400">
+              Inspect live PR diff and bind immutable S3 approval if head or base branch moved.
+            </span>
+            <button
+              type="button"
+              disabled={busy || loadingPr}
+              onClick={() => void inspectLivePr()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 cursor-pointer transition"
+            >
+              <RefreshCw className={`w-3 h-3 ${loadingPr ? "animate-spin" : ""}`} />
+              {loadingPr ? "Loading PR Diff..." : prStatus ? "Refresh Live PR Diff" : "Inspect Live PR & Reapprove"}
+            </button>
+          </div>
+          {prError && (
+            <div className="rounded border border-red-500/30 bg-red-950/25 px-2.5 py-1.5 text-[11px] text-red-300 font-mono">
+              {prError}
+            </div>
+          )}
+          {prStatus && (
+            <div className="rounded-md border border-sky-500/30 bg-sky-950/20 p-3 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                <span className="text-zinc-200">
+                  Live PR #{prStatus.pr_number} ({prStatus.state}) · head: {prStatus.head_sha.slice(0, 8)} · base:{" "}
+                  {prStatus.base_sha.slice(0, 8)}
+                </span>
+                <span className={prStatus.needs_reapproval ? "text-amber-300" : "text-emerald-300"}>
+                  {prStatus.needs_reapproval ? "Revision moved — reapproval needed" : "Matches approved SHAs"}
+                </span>
+              </div>
+              {prStatus.changed_files.length > 0 && (
+                <ul className="space-y-0.5 font-mono text-[11px] text-zinc-300 max-h-28 overflow-y-auto">
+                  {prStatus.changed_files.map((f) => (
+                    <li key={f.filename}>
+                      [{f.status}] {f.filename} (+{f.additions}/-{f.deletions})
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <input
+                  type="text"
+                  value={reapproveRationale}
+                  onChange={(e) => setReapproveRationale(e.target.value)}
+                  placeholder="Optional reapproval note..."
+                  className="flex-1 min-w-[180px] rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200"
+                />
+                <button
+                  type="button"
+                  disabled={busy || prStatus.state !== "open"}
+                  onClick={() => {
+                    onConfirmReapprove(prStatus.head_sha, prStatus.base_sha, reapproveRationale);
+                    setPrStatus(null);
+                  }}
+                  className="rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-50 cursor-pointer transition"
+                >
+                  Confirm Approval ({prStatus.head_sha.slice(0, 7)}/{prStatus.base_sha.slice(0, 7)})
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -148,11 +271,16 @@ export function FindingDetailView({
   onInvestigate,
   onRestore,
   onUpdateTerraform,
+  onReconcile,
+  onReapproveRemediation,
   onVerify,
   onInspectTrace,
   githubConfigured,
 }: Props) {
   const [rationale, setRationale] = useState("");
+  const [fieldApproval, setFieldApproval] = useState({ fingerprint: "", paths: [] as string[] });
+  const adoptionFields = finding.drift_kind === "modified" ? [...new Set(finding.changes.map(({ path }) => path))] : [];
+  const selectedFields = fieldApproval.fingerprint === finding.fingerprint ? fieldApproval.paths : [];
   const [showRaw, setShowRaw] = useState(false);
   const [showAudit, setShowAudit] = useState(true);
 
@@ -333,59 +461,105 @@ export function FindingDetailView({
         <DiffView changes={finding.changes} />
       </section>
 
-      {/* Engineer Reconciliation Decision (the 2 core choices) */}
+      {/* Dynamic A2UI 1.0 Reconciliation Decision Surface */}
       {finding.status !== "resolved" && (
         <section className="rounded-xl border border-zinc-800 bg-[#111114] p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-semibold text-zinc-100">Reconciliation Decision</h3>
               <p className="text-xs text-zinc-400 mt-0.5">
                 Decision binds to evidence fingerprint <code className="text-zinc-300">{finding.fingerprint.slice(0, 12)}</code>. Deterministic CI gate validates every plan.
               </p>
             </div>
-          </div>
-
-          <input
-            type="text"
-            value={rationale}
-            onChange={(e) => setRationale(e.target.value)}
-            placeholder="Optional rationale for audit log (e.g. 'Unauthorized SSH rule; revert immediately' or 'Intentional owner handoff')"
-            className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none"
-          />
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <button
+              type="button"
               onClick={() => onRestore(rationale)}
               disabled={busyAction !== null}
-              className="group flex items-start gap-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5 text-left hover:bg-amber-500/10 hover:border-amber-500/50 disabled:opacity-50 cursor-pointer transition"
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 cursor-pointer transition"
             >
-              <div className="rounded-md bg-amber-500/15 p-2 text-amber-400">
-                {busyAction === "restore" ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />}
-              </div>
-              <div>
-                <div className="text-sm font-semibold text-zinc-100">Review workspace restore</div>
-                <p className="text-xs text-zinc-400 mt-0.5">
-                  Review and select the resources to restore together in one Terraform plan.
-                </p>
-              </div>
-            </button>
-
-            <button
-              onClick={() => onUpdateTerraform(rationale)}
-              disabled={busyAction !== null}
-              className="group flex items-start gap-3 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3.5 text-left hover:bg-sky-500/10 hover:border-sky-500/50 disabled:opacity-50 cursor-pointer transition"
-            >
-              <div className="rounded-md bg-sky-500/15 p-2 text-sky-400">
-                {busyAction === "update" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wrench className="w-4 h-4" />}
-              </div>
-              <div>
-                <div className="text-sm font-semibold text-zinc-100">Update Terraform</div>
-                <p className="text-xs text-zinc-400 mt-0.5">
-                  AWS change is intentional. Claude Agent SDK patches HCL and opens a PR whose plan must show 0 changes.
-                </p>
-              </div>
+              <RotateCcw className="w-3.5 h-3.5" />
+              Batch Workspace Restore…
             </button>
           </div>
+
+          {adoptionFields.length > 0 && (
+            <div className="space-y-3 rounded-lg border border-zinc-800 p-3">
+              <fieldset className="space-y-1.5" disabled={busyAction !== null}>
+                <legend className="mb-1 text-xs font-medium text-zinc-200">
+                  Adopt live values for this resource
+                </legend>
+                {adoptionFields.map((path) => (
+                  <label key={path} className="flex items-start gap-2 rounded px-1 py-1 text-xs text-zinc-200">
+                    <input
+                      type="checkbox"
+                      checked={selectedFields.includes(path)}
+                      onChange={(event) => setFieldApproval({
+                        fingerprint: finding.fingerprint,
+                        paths: event.target.checked ? [...selectedFields, path] : selectedFields.filter((item) => item !== path),
+                      })}
+                      className="mt-0.5 accent-sky-400 focus-visible:outline focus-visible:outline-sky-300"
+                    />
+                    <code className="min-w-0 break-all">{path}</code>
+                  </label>
+                ))}
+              </fieldset>
+              <label className="block text-xs text-zinc-300">
+                Engineer notes (optional)
+                <input
+                  value={rationale}
+                  onChange={(event) => setRationale(event.target.value)}
+                  className="mt-1 block w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-2"
+                />
+              </label>
+              <button
+                type="button"
+                disabled={busyAction !== null || selectedFields.length === 0}
+                onClick={() => onUpdateTerraform(rationale, selectedFields)}
+                className="rounded-md border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+              >
+                Update Terraform with selected fields
+              </button>
+            </div>
+          )}
+
+          {finding.decision_surface ? (
+            <A2uiDecisionSurfaceView
+              surface={finding.decision_surface}
+              resourceAddress={finding.address}
+              changes={finding.changes}
+              busyAction={busyAction}
+              onSubmit={onReconcile}
+            />
+          ) : (
+            <>
+              {adoptionFields.length === 0 && <input
+                type="text"
+                value={rationale}
+                onChange={(e) => setRationale(e.target.value)}
+                placeholder="Optional rationale for audit log (e.g. 'Unauthorized SSH rule; revert immediately' or 'Intentional owner handoff')"
+                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none"
+              />}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  onClick={() => onRestore(rationale)}
+                  disabled={busyAction !== null}
+                  className="group flex items-start gap-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5 text-left hover:bg-amber-500/10 hover:border-amber-500/50 disabled:opacity-50 cursor-pointer transition"
+                >
+                  <div className="rounded-md bg-amber-500/15 p-2 text-amber-400">
+                    {busyAction === "restore" ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />}
+                  </div>
+                  <div>
+                    <div className="text-sm font-semibold text-zinc-100">Review workspace restore</div>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Review and select the resources to restore together in one Terraform plan.
+                    </p>
+                  </div>
+                </button>
+
+              </div>
+            </>
+          )}
         </section>
       )}
 
@@ -395,7 +569,14 @@ export function FindingDetailView({
           <h3 className="text-xs font-medium uppercase tracking-wider text-zinc-400">Remediation Activity</h3>
           <div className="space-y-3">
             {finding.remediations.map((rem) => (
-              <RemediationCard key={rem.id} rem={rem} />
+              <RemediationCard
+                key={rem.id}
+                rem={rem}
+                onConfirmReapprove={(headSha, baseSha, note) =>
+                  onReapproveRemediation(rem.id, headSha, baseSha, note)
+                }
+                busy={busyAction !== null}
+              />
             ))}
           </div>
         </section>

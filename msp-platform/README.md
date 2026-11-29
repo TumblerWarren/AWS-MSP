@@ -7,7 +7,7 @@ Application repository for the AWS AI Infrastructure Drift Investigation & Recon
 - `infra/` — Application infrastructure Terraform: creates the `msp-investigator-readonly` IAM role (`ReadOnlyAccess` + `AWSCloudTrail_ReadOnlyAccess` + Bedrock inference + explicit **Deny** on Secrets Manager, SSM Parameter Store, KMS Decrypt, and the Terraform state S3 bucket).
 - `backend/` — FastAPI + SQLModel (SQLite) backend:
   - `app/agents/investigator.py` — **AWS Strands Agents SDK** (`BedrockModel`) mounting official AWS Labs MCP servers (`awslabs.aws-api-mcp-server` in `READ_OPERATIONS_ONLY=true` mode + `awslabs.cloudtrail-mcp-server`) under the read-only STS role. Zero custom agent loop or brittle tool glue.
-  - `app/agents/patcher.py` — **Claude Agent SDK** (`claude-agent-sdk`) operating natively on an isolated temporary clone of the Terraform repo using its built-in file tools (`Read`, `Edit`, `Write`, `Glob`, `Grep`) to produce minimal HCL patches for `Update Terraform` PRs.
+  - `app/agents/patcher.py` — **OpenAI Agents SDK SandboxAgent** with built-in coding tools on an isolated checkout for **Update Terraform** PRs.
   - `app/services/orchestrator.py` — End-to-end orchestration: drift ingestion, investigation, fingerprint-bound decisions (`restore` vs `update_terraform`), deterministic policy checks, verification, and audit logging.
 - `frontend/` — React + TypeScript + Vite + Tailwind dark developer UI.
 - `scripts/` — `simulate_drift.py`, `sync_policy_vendor.ps1`, `destroy.ps1`.
@@ -22,13 +22,37 @@ Back up or remove any retained reports before destroying the platform stack. Ter
 
 ## Bedrock model routing
 
-The default `au.anthropic.claude-sonnet-4-6` profile uses Sydney as its Bedrock endpoint and can process requests in Sydney or Melbourne. AWS and CloudTrail tools continue using the platform AWS region. For a custom model, the app uses the platform AWS region unless you set `MSP_BEDROCK_REGION` locally or the platform Terraform `bedrock_region` variable for ECS.
+Strands investigations default to Amazon Nova Pro (`apac.amazon.nova-pro-v1:0`). Select Amazon Nova Lite (`apac.amazon.nova-lite-v1:0`) for lighter investigations. Both profiles default to the Mumbai Bedrock endpoint and can route inference across APAC. `MSP_BEDROCK_REGION` or the ECS `bedrock_region` variable sets the endpoint for a supported deployment default. AWS and CloudTrail tools use the platform AWS region. [Amazon Nova Pro](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-pro.html) · [Amazon Nova Lite](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-lite.html)
+
+Terraform patching defaults to Kimi K3.1 Pro (`in.moonshotai.kimi-k3.1`) through Bedrock Chat Completions, with India geographic inference from Mumbai. Select **MiniMax M2.5** for Mumbai in-region inference. The backend signs requests using the AWS credential chain or ECS task role. Cross-Region models need `bedrock:InvokeModel` access to the profile and destination models. `MSP_PATCHER_MODEL_ID` and `MSP_PATCHER_BEDROCK_REGION` set deployment overrides. [Kimi K3.1 Pro](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3-1-highspeed.html) · [MiniMax M2.5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-minimax-minimax-m2-5.html)
+
+Each agent only accepts models listed for it in AI model settings, including deployment overrides. Unsupported saved preferences fall back to the deployment default. An unsupported deployment default uses the built-in default model and Mumbai endpoint.
+
+## Coding sandbox
+
+SandboxAgent can search the staged repository, edit files, and run shell commands and local checks. The Docker sandbox has no network access, so commands that need external providers or dependencies require a worker image with those dependencies already installed. Trusted CI runs the authoritative Terraform plan. The backend retrieves the sandbox changes and checks them against the approved root before creating the PR.
+
+For local use, start Docker and build the worker image on the daemon that will execute jobs:
+
+```sh
+docker build -t msp-terraform-sandbox:1.10.5 msp-platform/sandbox
+```
+
+Set `MSP_PATCHER_SANDBOX_BACKEND=docker` in the backend environment. Set `MSP_PATCHER_SANDBOX_IMAGE` if you built the image under a different tag. When running the backend directly it can use a local Docker daemon. A containerized backend can connect to the same private TLS worker used by ECS.
+
+For **ECS Fargate**, provision a dedicated Docker worker separately and install the worker image on that daemon. Restrict its TLS port to the ECS service network. Set the repository variables below for the platform deployment workflow, or pass the corresponding Terraform variables directly.
+
+- `MSP_PATCHER_DOCKER_HOST` with a private endpoint such as `tcp://sandbox.internal:2376`.
+- `MSP_PATCHER_DOCKER_TLS_SECRET_ARN` with the ARN of a Secrets Manager secret encrypted by the default `aws/secretsmanager` key. Its JSON object uses `ca.pem`, `cert.pem`, and `key.pem` for the client certificate material.
+- `MSP_PATCHER_SANDBOX_IMAGE` if using a custom image tag.
+
+The task execution role reads the TLS secret and the app container uses it to authenticate to the Docker worker. The worker sandbox does not receive the TLS material or the app's AWS and GitHub credentials. Without a configured worker, Fargate can run the platform's scan and investigation flows while coding is unavailable. [OpenAI sandbox clients](https://openai.github.io/openai-agents-python/sandbox/clients/) · [Fargate container isolation](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-security-considerations.html)
 
 ## Repository and workspace restores
 
 **Run Drift Scan** and **Sync GitHub** operate on the registered Terraform repositories. In the Drift Inbox, open a finding and choose **Review workspace restore** to select all the resources you want in one workspace plan. An unselected proposed change blocks the request. GitHub Actions generates the full plan, validates the reviewed account, root, revision, state lineage, state serial, and drift, then displays the proposed actions before deployment approval. **Refresh restore status** reads the apply and independent verification jobs before closing findings.
 
-The first release handles batch **Restore AWS**. **Update Terraform** opens a PR in the finding's repository and continues to require a clean candidate plan. Each registered repository uses one preconfigured Terraform root and state per deployment branch. Workspaces sharing a repository need their own workflow routing before they can be restored independently.
+**Restore AWS** supports batching selected findings by workspace. **Update Terraform** opens a PR in the finding's repository. For live-value adoption, CI compares the baseline and candidate plans and requires that only the approved drift fields are reconciled. The currently registered sandbox folders have separate state keys.
 
 ## Split sandbox folders inside `AWS-MSP`
 

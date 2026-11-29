@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 from typing import Any
 
@@ -39,11 +40,34 @@ def _apply_mask(value: Any, mask: Any) -> Any:
     return value
 
 
+def _scrub_json_string(raw: str) -> str:
+    stripped = raw.strip()
+    if not (stripped.startswith("{") or stripped.startswith("[")):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return raw
+    if not isinstance(parsed, (dict, list)):
+        return raw
+    scrubbed = _scrub_keys(parsed)
+    return json.dumps(scrubbed, separators=(",", ":"))
+
+
 def _scrub_keys(value: Any) -> Any:
     if isinstance(value, dict):
         out = {}
+        is_sensitive_env_pair = (
+            "name" in value
+            and "value" in value
+            and SENSITIVE_KEY_RE.search(str(value.get("name") or ""))
+            and value.get("value") not in (None, "", [], {})
+            and not isinstance(value.get("value"), bool)
+        )
         for k, v in value.items():
-            if (
+            if is_sensitive_env_pair and k == "value":
+                out[k] = REDACTED
+            elif (
                 SENSITIVE_KEY_RE.search(str(k))
                 and not isinstance(v, bool)
                 and v not in (None, "", [], {})
@@ -56,6 +80,8 @@ def _scrub_keys(value: Any) -> Any:
         return out
     if isinstance(value, list):
         return [_scrub_keys(v) for v in value]
+    if isinstance(value, str):
+        return _scrub_json_string(value)
     return value
 
 

@@ -5,20 +5,26 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# Load .env into os.environ so boto3, Strands BedrockModel, AWS MCP servers,
-# and Claude Agent SDK subprocesses immediately see AWS_* variables.
+# Load .env into os.environ so boto3, Strands BedrockModel and AWS MCP servers
+# immediately see AWS_* variables.
 load_dotenv(override=False)
 
-DEFAULT_BEDROCK_MODEL_ID = "au.anthropic.claude-sonnet-4-6"
+DEFAULT_INVESTIGATION_MODEL_ID = "apac.amazon.nova-pro-v1:0"
+DEFAULT_PATCHER_MODEL_ID = "in.moonshotai.kimi-k3.1"
 BEDROCK_MODELS = {
-    DEFAULT_BEDROCK_MODEL_ID: ("Claude Sonnet 4.6 · Australia", "ap-southeast-2"),
-    "au.anthropic.claude-sonnet-5-5": ("Claude Sonnet 5.5 · Australia", "ap-southeast-2"),
-    "in.anthropic.claude-haiku-4-5-20251001-v1:0": ("Claude Haiku 4.5 · India", "ap-south-1"),
+    DEFAULT_INVESTIGATION_MODEL_ID: ("Amazon Nova Pro · APAC", "ap-south-1"),
+    "apac.amazon.nova-lite-v1:0": ("Amazon Nova Lite · APAC", "ap-south-1"),
+}
+PATCHER_MODELS = {
+    DEFAULT_PATCHER_MODEL_ID: ("Kimi K3.1 · India", "ap-south-1"),
+    "minimax.minimax-m2.5": ("MiniMax M2.5 · Mumbai", "ap-south-1"),
+    "in.moonshotai.kimi-k3": ("Kimi K3 · India", "ap-south-1"),
 }
 
 
@@ -42,6 +48,7 @@ class Settings(BaseSettings):
     local_infra_repo_path: str = "../../msp-sandbox-infra"
     dry_run_github: bool = False
     drift_report_bucket: str = ""
+    api_token: str = ""  # Optional single-user bearer token (MSP_API_TOKEN)
 
     # AWS credentials (supports static IAM key+secret OR temporary key+secret+session_token)
     aws_region: str = Field(
@@ -62,26 +69,35 @@ class Settings(BaseSettings):
     )
     investigator_role_arn: str = ""
 
-    # Strands Investigation Agent (AWS Bedrock + AWS Labs MCP servers)
+    # Strands Investigation Agent (AWS Bedrock + pinned AWS Labs MCP servers)
     bedrock_region: str = ""
-    strands_model_id: str = DEFAULT_BEDROCK_MODEL_ID
+    strands_model_id: str = DEFAULT_INVESTIGATION_MODEL_ID
     aws_mcp_enabled: bool = True
+    aws_api_mcp_version: str = "1.6.1"
+    cloudtrail_mcp_version: str = "0.1.2"
 
-    # Claude Agent SDK Patcher (Bedrock or Anthropic API)
-    claude_use_bedrock: bool = True
-    claude_model: str = DEFAULT_BEDROCK_MODEL_ID
+    # OpenAI Agents SDK Patcher (Bedrock Chat Completions)
+    patcher_model_id: str = DEFAULT_PATCHER_MODEL_ID
+    patcher_bedrock_region: str = ""
+    patcher_sandbox_backend: Literal["disabled", "docker"] = "disabled"
+    patcher_sandbox_image: str = "msp-terraform-sandbox:1.10.5"
 
-    def bedrock_region_for_model(self, model_id: str) -> str:
-        if self.bedrock_region:
-            return self.bedrock_region
-        if model_id == DEFAULT_BEDROCK_MODEL_ID:
-            return BEDROCK_MODELS[DEFAULT_BEDROCK_MODEL_ID][1]
-        return self.aws_region
-
-    def resolve_bedrock_model(self, default_id: str, selected_id: str | None) -> tuple[str, str]:
+    def resolve_bedrock_model(self, selected_id: str | None = None) -> tuple[str, str]:
         if selected_id and selected_id in BEDROCK_MODELS:
             return selected_id, BEDROCK_MODELS[selected_id][1]
-        return default_id, self.bedrock_region_for_model(default_id)
+        default_id = self.strands_model_id
+        if default_id in BEDROCK_MODELS:
+            return default_id, self.bedrock_region or BEDROCK_MODELS[default_id][1]
+        return DEFAULT_INVESTIGATION_MODEL_ID, BEDROCK_MODELS[DEFAULT_INVESTIGATION_MODEL_ID][1]
+
+    def resolve_patcher_model(self, selected_id: str | None = None) -> tuple[str, str]:
+        default_id = self.patcher_model_id
+        region_override = self.patcher_bedrock_region
+        if default_id not in PATCHER_MODELS:
+            default_id = DEFAULT_PATCHER_MODEL_ID
+            region_override = ""
+        model_id = selected_id if selected_id in PATCHER_MODELS else default_id
+        return model_id, region_override or PATCHER_MODELS[model_id][1]
 
     @property
     def github_configured(self) -> bool:
