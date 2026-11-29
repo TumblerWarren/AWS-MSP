@@ -1175,6 +1175,35 @@ def test_api_token_bearer_auth(tmp_path: Path):
         assert client.get("/api/scans", headers=auth_hdr).status_code == 200
         assert client.post("/invocations", json={"action": "ingest_and_investigate", "plan": {}, "meta": {}}, headers=auth_hdr).status_code == 200
 
+def test_browser_sign_in_allows_drift_scan_and_sign_out(tmp_path: Path):
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'browser.db'}",
+        api_token="operator-password",
+        login_username="operator",
+        _env_file=None,
+    )
+    base_url = "https://msp.example"
+    browser = {"Origin": base_url}
+    scan = AsyncMock(return_value={"correlation_id": "scan-example"})
+    with patch.object(Orchestrator, "trigger_scan", scan), TestClient(create_app(settings), base_url=base_url) as client:
+        assert client.get("/api/auth/session").json() == {"required": True, "authenticated": False}
+        assert client.post("/api/scans/trigger", json={}, headers=browser).status_code == 401
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "operator-password"}).status_code == 401
+        assert client.post("/api/auth/login", json={"username": "operator", "password": "wrong"}).status_code == 401
+
+        response = client.post("/api/auth/login", json={"username": "operator", "password": "operator-password"}, headers=browser)
+        assert response.status_code == 200
+        cookie = response.headers["Set-Cookie"]
+        assert "HttpOnly" in cookie and "SameSite=strict" in cookie and "Secure" in cookie
+        assert "operator-password" not in cookie and "operator-password" not in response.text
+        assert client.get("/api/auth/session").json() == {"required": True, "authenticated": True}
+        assert client.post("/api/scans/trigger", json={}, headers={"Origin": "https://other.example"}).status_code == 403
+        assert client.post("/api/scans/trigger", json={}, headers=browser).json() == {"correlation_id": "scan-example"}
+        scan.assert_awaited_once()
+        assert client.post("/api/auth/logout", headers=browser).status_code == 200
+        assert client.post("/api/scans/trigger", json={}, headers=browser).status_code == 401
+
+
 def test_s3_approval_record_conditional_write_and_reapprove(tmp_path: Path):
     import shutil
     import subprocess as real_subproc

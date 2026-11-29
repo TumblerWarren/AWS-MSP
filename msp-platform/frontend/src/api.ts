@@ -11,33 +11,20 @@ import type {
   SelectedItemDecision,
 } from "./types";
 
-const TOKEN_KEY = "msp_api_token";
-
-export function getApiToken(): string {
-  try {
-    return window.localStorage.getItem(TOKEN_KEY) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-export function setApiToken(token: string): void {
-  try {
-    if (token.trim()) window.localStorage.setItem(TOKEN_KEY, token.trim());
-    else window.localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // ignore storage errors
-  }
+export interface SessionStatus {
+  required: boolean;
+  authenticated: boolean;
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getApiToken();
-  const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...authHeaders, ...(init?.headers ?? {}) },
     ...init,
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
   });
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/api/auth/")) {
+      window.dispatchEvent(new Event("msp-session-expired"));
+    }
     let detail = `${res.status} ${res.statusText}`;
     try {
       const body = await res.json();
@@ -51,6 +38,12 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  session: () => req<SessionStatus>("/api/auth/session"),
+  login: (username: string, password: string) => req<SessionStatus>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ username, password }),
+  }),
+  logout: () => req<SessionStatus>("/api/auth/logout", { method: "POST" }),
   config: () => req<PlatformConfig>("/api/config"),
   updateModels: (preferences: ModelPreferences) => req<PlatformConfig>("/api/config/models", {
     method: "PUT",

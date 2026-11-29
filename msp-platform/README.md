@@ -18,6 +18,8 @@ The Drift Check workflow writes its redacted plan, metadata, and drift summary a
 
 When deploying with the bootstrap OIDC role, apply the updated sandbox bootstrap stack to grant the CI role access to the report bucket. If CI uses AWS access keys, grant their IAM principal the report bucket permissions defined in the bootstrap policy. Run **Deploy Platform AWS Infrastructure** with `host_on_aws_fargate=true` for ECS, using the same AWS account and region as Drift Check. The deploy summary shows the bucket name. Local backend or Docker Compose users can set `MSP_DRIFT_REPORT_BUCKET` in `backend/.env` and use AWS credentials with report read access.
 
+For the hosted UI, sign in as `admin` using the value of the `MSP_API_TOKEN` deployment secret as your password. The browser session lasts 12 hours and survives a page refresh. Local operators can set `MSP_LOGIN_USERNAME` and `MSP_API_TOKEN` in the backend environment. API automation can continue to use the bearer header.
+
 Back up or remove any retained reports before destroying the platform stack. Terraform protects the report bucket from deletion while it contains objects.
 
 ## Bedrock model routing

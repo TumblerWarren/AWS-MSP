@@ -12,7 +12,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { api, getApiToken, setApiToken } from "./api";
+import { api, type SessionStatus } from "./api";
 import { ActivityPage } from "./components/ActivityPage";
 import { FindingDetailView } from "./components/FindingDetail";
 import { ScanProgressBar } from "./components/ScanProgressBar";
@@ -42,6 +42,102 @@ function workspaceKey(finding: FindingSummary) {
 }
 
 export function App() {
+  const [session, setSession] = useState<SessionStatus | null>(null);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const sessionCheck = useRef(0);
+
+  async function checkSession() {
+    const check = ++sessionCheck.current;
+    setError("");
+    try {
+      const currentSession = await api.session();
+      if (check === sessionCheck.current) setSession(currentSession);
+    } catch {
+      if (check === sessionCheck.current) setError("Could not reach MSP. Try again.");
+    }
+  }
+
+  useEffect(() => {
+    function expireSession() {
+      setSession({ required: true, authenticated: false });
+    }
+    try {
+      window.localStorage.removeItem("msp_api_token");
+    } catch {
+      // Browser storage may be unavailable.
+    }
+    window.addEventListener("msp-session-expired", expireSession);
+    void checkSession();
+    return () => {
+      sessionCheck.current++;
+      window.removeEventListener("msp-session-expired", expireSession);
+    };
+  }, []);
+
+  if (session?.authenticated) {
+    return <Dashboard onLogout={session.required ? async () => {
+      setSession(await api.logout());
+    } : undefined} />;
+  }
+
+  return (
+    <main className="grid min-h-screen place-items-center bg-zinc-950 px-6 py-12 text-zinc-100">
+      <section className="w-full max-w-sm">
+        <h1 className="mb-6 text-2xl font-semibold tracking-tight">Sign in to MSP</h1>
+        {session ? (
+          <form className="space-y-4" onSubmit={async (event) => {
+            event.preventDefault();
+            if (busy) return;
+            setBusy(true);
+            setError("");
+            try {
+              await api.login(username, password);
+              const signedIn = await api.session();
+              if (!signedIn.authenticated) {
+                setError("Allow cookies for this site and sign in again.");
+                return;
+              }
+              setSession(signedIn);
+              setPassword("");
+            } catch (err) {
+              setError(err instanceof Error ? err.message : "Sign-in failed. Try again.");
+            } finally {
+              setBusy(false);
+            }
+          }}>
+            <label className="block text-sm font-medium">
+              Username
+              <input name="username" autoComplete="username" required value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                className="mt-2 w-full rounded-md border border-zinc-600 bg-zinc-900 px-3 py-2 focus-visible:outline-2 focus-visible:outline-emerald-400" />
+            </label>
+            <label className="block text-sm font-medium">
+              Password
+              <input name="password" type="password" autoComplete="current-password" required value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                className="mt-2 w-full rounded-md border border-zinc-600 bg-zinc-900 px-3 py-2 focus-visible:outline-2 focus-visible:outline-emerald-400" />
+            </label>
+            {error && <p role="alert" className="text-sm text-rose-300">{error}</p>}
+            <button type="submit" disabled={busy}
+              className="w-full rounded-md bg-emerald-500 px-4 py-2 font-semibold text-zinc-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 disabled:opacity-60">
+              {busy ? "Signing in…" : "Sign in"}
+            </button>
+          </form>
+        ) : error ? (
+          <>
+            <p role="alert" className="mb-3 text-sm text-rose-300">{error}</p>
+            <button className="text-sm font-medium text-emerald-300 underline" onClick={() => void checkSession()}>Try again</button>
+          </>
+        ) : <p role="status" className="text-sm text-zinc-300">Checking session…</p>}
+      </section>
+    </main>
+  );
+}
+
+function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
   const [config, setConfig] = useState<PlatformConfig | null>(null);
   const [findings, setFindings] = useState<FindingSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -72,7 +168,6 @@ export function App() {
     aws_region: "ap-south-1",
     investigator_role_arn: "",
     github_token: "",
-    api_token: getApiToken(),
   });
 
   async function refreshList(preserveSelection = true) {
@@ -199,9 +294,6 @@ export function App() {
       await fn();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("API token")) {
-        setShowCreds(true);
-      }
       setBanner({ kind: "error", text: msg });
     } finally {
       setBusyAction(null);
@@ -300,7 +392,6 @@ export function App() {
                   ...prev,
                   aws_region: config.aws_region || "ap-south-1",
                   investigator_role_arn: config.investigator_role_arn || prev.investigator_role_arn,
-                  api_token: getApiToken(),
                 }));
               }
               setShowCreds(true);
@@ -310,6 +401,12 @@ export function App() {
             <KeyRound className="w-3.5 h-3.5 text-amber-400" />
             AWS Credentials
           </button>
+          {onLogout && (
+            <button type="button" disabled={busyAction === "logout"} onClick={() => void runAction("logout", onLogout)}
+              className="rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800">
+              Sign out
+            </button>
+          )}
 
           <button
             type="button"
@@ -334,7 +431,10 @@ export function App() {
                   setAllScans((prev) => [res.scan!, ...prev.filter((s) => s.correlation_id !== res.scan!.correlation_id)]);
                 }
                 await refreshList();
-                setBanner({ kind: "info", text: "Drift scan dispatched — auto-polling GitHub Actions & auto-syncing reports..." });
+                setBanner({
+                  kind: res.scan?.targets.some((target) => target.status === "failed") ? "error" : "info",
+                  text: res.message,
+                });
               })
             }
             disabled={busyAction !== null || activeScan?.status === "running"}
@@ -825,21 +925,6 @@ export function App() {
                 />
               </div>
 
-              <div>
-                <label className="block text-zinc-400 mb-1 font-mono">
-                  MSP_API_TOKEN{" "}
-                  <span className="text-zinc-500">
-                    ({config?.auth_required ? "required by server" : "optional bearer token"})
-                  </span>
-                </label>
-                <input
-                  type="password"
-                  value={credForm.api_token}
-                  onChange={(e) => setCredForm({ ...credForm, api_token: e.target.value })}
-                  placeholder="Bearer token stored in browser localStorage"
-                  className="w-full rounded border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-zinc-200"
-                />
-              </div>
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2">
@@ -852,7 +937,6 @@ export function App() {
               <button
                 onClick={() =>
                   runAction("creds", async () => {
-                    setApiToken(credForm.api_token);
                     const hasCloudFields = Boolean(
                       credForm.aws_access_key_id.trim() ||
                         credForm.aws_secret_access_key.trim() ||
@@ -876,7 +960,7 @@ export function App() {
                       kind: "info",
                       text: hasCloudFields
                         ? `Updated AWS credentials (mode=${updated.aws_credential_mode ?? "configured"}, region=${updated.aws_region}).`
-                        : "Updated MSP API bearer token in browser storage.",
+                        : "AWS credentials refreshed.",
                     });
                   })
                 }

@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from .config import BEDROCK_MODELS, PATCHER_MODELS, Settings, get_settings
+
 from .services.github_client import GitHubError
 from .models import (
     AuditEvent,
@@ -171,6 +175,11 @@ def _serialize_finding(
     return base
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     store = Store(cfg.database_url)
@@ -196,7 +205,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_orch() -> Orchestrator:
         return orch
 
+    session_cookie = "msp_session"
+    session_lifetime = 12 * 60 * 60
+
+    def sign_session(payload: str) -> str:
+        message = f"msp-ui-session:{cfg.login_username}:{payload}".encode()
+        return hmac.digest(cfg.api_token.strip().encode(), message, "sha256").hex()
+
+    def has_session(request: Request) -> bool:
+        if not cfg.api_token.strip():
+            return True
+        cookie = request.cookies.get(session_cookie, "")
+        payload, _, signature = cookie.rpartition(".")
+        expiry, _, nonce = payload.partition(".")
+        return (
+            len(expiry) == 10
+            and expiry.isascii()
+            and expiry.isdecimal()
+            and int(expiry) > time.time()
+            and bool(nonce)
+            and hmac.compare_digest(signature.encode(), sign_session(payload).encode())
+        )
+
+    def check_browser_origin(request: Request) -> None:
+        origin = request.headers.get("origin")
+        if origin and origin != f"{request.url.scheme}://{request.url.netloc}":
+            raise HTTPException(status_code=403, detail="Open MSP directly to sign in or change settings.")
+
     def require_api_token(
+        request: Request,
         authorization: str | None = Header(default=None),
         x_msp_token: str | None = Header(default=None),
     ) -> None:
@@ -208,8 +245,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             supplied = authorization[7:].strip()
         elif x_msp_token:
             supplied = x_msp_token.strip()
-        if supplied != expected:
-            raise HTTPException(status_code=401, detail="Valid MSP API token required.")
+        if hmac.compare_digest(supplied.encode(), expected.encode()):
+            return
+        if has_session(request):
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                check_browser_origin(request)
+            return
+        raise HTTPException(status_code=401, detail="Sign in to MSP to continue.")
+
+    @app.get("/api/auth/session")
+    def session_status(request: Request, response: Response) -> dict[str, bool]:
+        response.headers["Cache-Control"] = "no-store"
+        return {"required": bool(cfg.api_token.strip()), "authenticated": has_session(request)}
+
+    @app.post("/api/auth/login")
+    def login(body: LoginRequest, request: Request, response: Response) -> dict[str, bool]:
+        check_browser_origin(request)
+        expected = cfg.api_token.strip()
+        valid_user = hmac.compare_digest(body.username.encode(), cfg.login_username.encode())
+        valid_password = hmac.compare_digest(body.password.encode(), expected.encode())
+        if not expected or not (valid_user and valid_password):
+            raise HTTPException(status_code=401, detail="Incorrect username or password.")
+        payload = f"{int(time.time()) + session_lifetime}.{secrets.token_urlsafe(24)}"
+        response.set_cookie(
+            session_cookie, f"{payload}.{sign_session(payload)}",
+            max_age=session_lifetime, httponly=True, samesite="strict",
+            secure=request.url.scheme == "https",
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return {"required": True, "authenticated": True}
+
+    @app.post("/api/auth/logout")
+    def logout(request: Request, response: Response) -> dict[str, bool]:
+        check_browser_origin(request)
+        response.delete_cookie(session_cookie, httponly=True, samesite="strict", secure=request.url.scheme == "https")
+        response.headers["Cache-Control"] = "no-store"
+        return {"required": bool(cfg.api_token.strip()), "authenticated": not cfg.api_token.strip()}
 
     @app.get("/api/health")
     def health() -> dict[str, str]:

@@ -48,7 +48,8 @@ class Settings(BaseSettings):
     local_infra_repo_path: str = "../../msp-sandbox-infra"
     dry_run_github: bool = False
     drift_report_bucket: str = ""
-    api_token: str = ""  # Optional single-user bearer token (MSP_API_TOKEN)
+    api_token: str = ""  # Operator password and automation bearer secret (MSP_API_TOKEN)
+    login_username: str = "admin"
 
     # AWS credentials (supports static IAM key+secret OR temporary key+secret+session_token)
     aws_region: str = Field(
