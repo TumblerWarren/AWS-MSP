@@ -98,7 +98,7 @@ resource "aws_network_interface" "worker" {
 
 resource "aws_secretsmanager_secret" "worker" {
   for_each                = local.managed_worker ? toset(["client", "server"]) : toset([])
-  name                    = "msp-platform/coding-worker/${each.key}"
+  name_prefix             = "msp-platform/coding-worker/${each.key}-"
   recovery_window_in_days = 0
 }
 

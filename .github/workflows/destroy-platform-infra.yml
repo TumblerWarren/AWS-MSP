@@ -138,17 +138,6 @@ jobs:
               printf '%s\n' "$metadata" >&2
               exit 1
             fi
-            for attempt in {1..24}; do
-              if ! status=$(aws secretsmanager describe-secret --secret-id "$secret" 2>&1); then
-                if [[ "$status" == *"(ResourceNotFoundException)"* ]]; then break; fi
-                printf '%s\n' "$status" >&2
-                exit 1
-              fi
-              if [[ "$attempt" == 24 ]]; then
-                echo "Secrets Manager has not released the name $secret yet." >&2
-                exit 1
-              fi
-              sleep 5
-            done
+            echo "$secret is pending AWS background deletion. Redeployments use unique secret names."
           done
           echo "### Platform AWS infrastructure removed" >> "$GITHUB_STEP_SUMMARY"
