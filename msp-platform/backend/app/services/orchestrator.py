@@ -2243,7 +2243,7 @@ class Orchestrator:
                 ):
                     raise HTTPException(
                         status_code=422,
-                        detail="Use the field selector to explicitly approve the full structured value.",
+                        detail="Open the Approve full live field values section, review the full structured value, select its field, and choose Update Terraform with selected fields.",
                     )
                 if all(paths):
                     adoption_paths = sorted(set(paths))
