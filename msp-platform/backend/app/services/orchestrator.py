@@ -657,17 +657,15 @@ class Orchestrator:
                             or drift_change.get("actions") != ["update"] or drift_change.get("after") != before):
                         continue
                 clean[address] = (entry.get("type"), before["id"])
-        verified_addresses = set()
         for finding in self.store.list_findings() if clean else ():
             if (clean.get(finding.address) != (finding.resource_type, finding.resource_id)
                     or (finding.repo.lower(), finding.root_dir, finding.account_id, finding.region, finding.state_lineage)
                     != (repo.lower(), meta.get("root_dir"), meta.get("account_id"), meta.get("region"), meta["state_lineage"])
                     or finding.state_serial is None or finding.state_serial > meta["state_serial"]):
                 continue
-            verified_addresses.add(finding.address)
             if finding.status != "resolved" and finding.updated_at.replace(tzinfo=timezone.utc) < observed:
                 self.store.resolve_from_report(finding, meta)
-        return self.ingest_plan(plan, report_meta, clean_addresses=verified_addresses)
+        return self.ingest_plan(plan, report_meta, clean_addresses=clean.keys())
 
     async def sync_latest_drift_run(self, repo: str | None = None) -> dict[str, Any]:
         """Ingest the latest successful drift report(s) per Terraform folder in the repository."""
