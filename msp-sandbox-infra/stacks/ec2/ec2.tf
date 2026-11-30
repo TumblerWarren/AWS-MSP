@@ -20,7 +20,7 @@ resource "aws_instance" "app" {
   subnet_id                   = data.aws_subnet.private_a.id
   vpc_security_group_ids      = [data.aws_security_group.app.id]
   associate_public_ip_address = false
-  disable_api_termination     = false
+  disable_api_termination     = true
 
   metadata_options {
     http_endpoint = "enabled"
