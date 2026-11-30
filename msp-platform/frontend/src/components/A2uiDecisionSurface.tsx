@@ -33,6 +33,7 @@ interface Props {
   onWorkspaceRestore: () => void;
   onSubmit: (payload: {
     rationale: string;
+    engineer_prompt?: string;
     decision_version: string;
     confirm_full_resource_restore: boolean;
     selections: SelectedItemDecision[];
@@ -109,6 +110,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
   const [dataModel, setDataModel] = useState<Record<string, unknown>>(parsed.initialData);
   const [activeTab, setActiveTab] = useState(0);
   const [showProtocol, setShowProtocol] = useState(false);
+  const [engineerPrompt, setEngineerPrompt] = useState("");
   const [confirmFullRestore, setConfirmFullRestore] = useState(false);
 
   // Reset form state ONLY when surface identity / decisionVersion actually changes (prevents refresh wipes).
@@ -117,6 +119,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
   useEffect(() => {
     if (lastVersionRef.current !== versionKey) {
       lastVersionRef.current = versionKey;
+      setEngineerPrompt("");
       setDataModel(parsed.initialData);
       setActiveTab(0);
       setConfirmFullRestore(false);
@@ -288,6 +291,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
 
     onSubmit({
       rationale: typeof dataModel.rationale === "string" ? dataModel.rationale : "",
+      engineer_prompt: previewStats.byKind.terraform_pr ? engineerPrompt.trim() : undefined,
       decision_version: surface.decisionVersion,
       confirm_full_resource_restore: confirmFullRestore,
       selections,
@@ -695,6 +699,13 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
 
         return (
           <div key={node.id} className="space-y-2.5 pt-1">
+            {byKind.terraform_pr > 0 && <label className="block text-xs text-zinc-300">
+              Instructions for the coding agent (optional)
+              <textarea value={engineerPrompt} rows={3} maxLength={8000} disabled={busyAction !== null}
+                placeholder="Describe how to implement the approved change."
+                onChange={event => setEngineerPrompt(event.target.value)}
+                className="mt-1 block w-full rounded border border-zinc-700 bg-zinc-950 p-2 text-sm" />
+            </label>}
             <div className="rounded-lg border border-zinc-800 bg-zinc-950/80 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-zinc-400 font-medium">Execution Plan:</span>

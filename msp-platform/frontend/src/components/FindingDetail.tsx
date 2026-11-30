@@ -35,13 +35,15 @@ interface Props {
   busyAction: string | null;
   onInvestigate: () => void;
   onRestore: (rationale: string) => void;
-  onUpdateTerraform: (rationale: string, adoptionPaths?: string[]) => void;
+  onUpdateTerraform: (rationale: string, adoptionPaths: string[], engineerPrompt: string) => void;
   onReconcile: (payload: {
     rationale: string;
+    engineer_prompt?: string;
     decision_version: string;
     confirm_full_resource_restore: boolean;
     selections: SelectedItemDecision[];
   }) => void;
+  onRevisionSaved: () => Promise<void>;
   onReapproveRemediation: (remId: string, expectedHeadSha: string, expectedBaseSha: string, rationale?: string) => void;
   onVerify: (simulateClean: boolean) => void;
   onInspectTrace?: () => void;
@@ -171,7 +173,7 @@ function RemediationCard({
           )}
           {rem.head_sha && (
             <span className="font-mono text-[11px] text-zinc-500">
-              head:{rem.head_sha.slice(0, 7)}
+              approved head:{rem.head_sha.slice(0, 7)}
               {rem.base_sha ? ` base:${rem.base_sha.slice(0, 7)}` : ""}
             </span>
           )}
@@ -189,7 +191,7 @@ function RemediationCard({
       {rem.patch_diff && (
         <div className="rounded-lg border border-zinc-800 bg-[#09090b] overflow-hidden">
           <div className="border-b border-zinc-800 bg-zinc-900/50 px-3 py-1.5 font-mono text-[11px] text-zinc-400">
-            Terraform HCL Patch
+            Initial Terraform patch
           </div>
           <pre className="p-3 text-xs font-mono overflow-x-auto text-zinc-300 leading-relaxed">
             {rem.patch_diff}
@@ -265,6 +267,73 @@ function RemediationCard({
   );
 }
 
+function RevisionReview({ rem, fingerprint, disabled, onSaved }: {
+  rem: Remediation;
+  fingerprint: string;
+  disabled: boolean;
+  onSaved: () => Promise<void>;
+}) {
+  const [review, setReview] = useState<RemediationPrStatus | null>(null);
+  const [feedback, setFeedback] = useState("");
+  const [working, setWorking] = useState(false);
+  const [message, setMessage] = useState("");
+  async function inspect() {
+    setWorking(true);
+    setMessage("");
+    try {
+      const current = await api.getRemediationPrStatus(rem.id);
+      setReview(current.state === "open" ? current : null);
+      if (current.state !== "open") setMessage("This pull request has closed.");
+    } catch (error) {
+      setReview(null);
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setWorking(false);
+    }
+  }
+  async function revise() {
+    if (!review || !feedback.trim()) return;
+    setWorking(true);
+    try {
+      const result = await api.reviseRemediation(rem.id, {
+        expected_fingerprint: fingerprint, expected_head_sha: review.head_sha,
+        expected_base_sha: review.base_sha, feedback: feedback.trim(), decided_by: "engineer",
+      });
+      setReview(null);
+      setFeedback("");
+      setMessage(result.message);
+      await onSaved();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setWorking(false);
+    }
+  }
+  return <div className="space-y-3 text-sm">
+    <button type="button" disabled={disabled || working} onClick={() => void inspect()}
+      className="text-sky-300 underline disabled:opacity-50">
+      {working ? "Working…" : review ? "Refresh reviewed revision" : "Request AI changes"}
+    </button>
+    {review && <div className="space-y-2">
+      <a href={rem.pr_url?.replace(/\/pull\/\d+\/?$/, `/compare/${review.base_sha}...${review.head_sha}`)}
+        target="_blank" rel="noreferrer" className="text-sky-300 underline">
+        Review diff at {review.head_sha.slice(0, 8)}
+      </a>
+      <label className="block text-xs text-zinc-300">
+        What should the agent change in this PR?
+        <textarea rows={3} maxLength={8000} value={feedback} disabled={working}
+          onChange={event => setFeedback(event.target.value)}
+          className="mt-1 block w-full rounded border border-zinc-700 bg-zinc-950 p-2 text-sm" />
+      </label>
+      <button type="button" disabled={disabled || working || !feedback.trim()} onClick={() => void revise()}
+        className="rounded bg-sky-300 px-3 py-2 font-medium text-zinc-950 disabled:opacity-50">
+        Revise this PR
+      </button>
+    </div>}
+    {message && <p role="status" className="text-xs text-zinc-300">{message}</p>}
+  </div>;
+}
+
 export function FindingDetailView({
   finding,
   busyAction,
@@ -272,12 +341,14 @@ export function FindingDetailView({
   onRestore,
   onUpdateTerraform,
   onReconcile,
+  onRevisionSaved,
   onReapproveRemediation,
   onVerify,
   onInspectTrace,
   githubConfigured,
 }: Props) {
   const [rationale, setRationale] = useState("");
+  const [fieldPrompt, setFieldPrompt] = useState("");
   const [fieldApproval, setFieldApproval] = useState({ fingerprint: "", paths: [] as string[] });
   const adoptionFields = finding.drift_kind === "modified" ? [...new Set(finding.changes.map(({ path }) => path))] : [];
   const selectableFields = finding.decision_surface ? adoptionFields.filter(path => {
@@ -318,17 +389,24 @@ export function FindingDetailView({
                 ))}
               </fieldset>
               <label className="block text-xs text-zinc-300">
-                Engineer notes (optional)
-                <input
-                  value={rationale}
-                  onChange={(event) => setRationale(event.target.value)}
+                Instructions for the coding agent (optional)
+                <textarea rows={3} maxLength={8000} placeholder="Describe how to implement the approved change."
+                  value={fieldPrompt}
+                  onChange={(event) => setFieldPrompt(event.target.value)}
                   className="mt-1 block w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-2"
                 />
               </label>
+              <details className="text-xs text-zinc-400">
+                <summary className="cursor-pointer">Add an audit note</summary>
+                <label className="mt-2 block">Reason for adopting these fields
+                  <input value={rationale} onChange={e => setRationale(e.target.value)}
+                    className="mt-1 block w-full rounded border border-zinc-700 bg-zinc-950 p-2" />
+                </label>
+              </details>
               <button
                 type="button"
                 disabled={busyAction !== null || !paths.some(path => selectedFields.includes(path))}
-                onClick={() => onUpdateTerraform(rationale, paths.filter(path => selectedFields.includes(path)))}
+                onClick={() => onUpdateTerraform(rationale, paths.filter(path => selectedFields.includes(path)), fieldPrompt.trim())}
                 className="rounded-md border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
               >
                 Update Terraform with selected fields
@@ -431,6 +509,8 @@ export function FindingDetailView({
               {editingDecision === decisionKey ? "Hide decision options" : "Change decision"}
             </button>
           </div>
+          {activePr.status === "pr_open" && <RevisionReview key={activePr.id} rem={activePr}
+            fingerprint={finding.fingerprint} disabled={busyAction !== null} onSaved={onRevisionSaved} />}
         </section>
       )}
       {/* AI Investigation Report */}

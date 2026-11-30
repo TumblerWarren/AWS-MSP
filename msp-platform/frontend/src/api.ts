@@ -101,6 +101,7 @@ export const api = {
       decided_by: string;
       rationale: string;
       expected_fingerprint: string;
+      engineer_prompt?: string;
       decision_version?: string;
       confirm_full_resource_restore?: boolean;
       selections: SelectedItemDecision[];
@@ -112,6 +113,11 @@ export const api = {
     }),
   getRemediationPrStatus: (remId: string) =>
     req<RemediationPrStatus>(`/api/remediations/${remId}/pr-status`),
+  reviseRemediation: (id: string, payload: {
+    feedback: string; expected_head_sha: string; expected_base_sha: string; expected_fingerprint: string; decided_by: string;
+  }) => req<{ message: string; head_sha: string }>(`/api/remediations/${id}/revise`, {
+    method: "POST", body: JSON.stringify(payload),
+  }),
   reapproveRemediation: (
     remId: string,
     payload: {
@@ -130,7 +136,7 @@ export const api = {
     ),
   remediateUpdateTerraform: (
     id: string,
-    payload: { decided_by: string; rationale: string; expected_fingerprint: string; extra_instructions?: string; adoption_paths?: string[] }
+    payload: { decided_by: string; rationale: string; expected_fingerprint: string; engineer_prompt?: string; extra_instructions?: string; adoption_paths?: string[] }
   ) =>
     req<FindingDetail>(`/api/findings/${id}/remediate/update-terraform`, {
       method: "POST",
