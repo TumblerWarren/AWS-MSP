@@ -264,7 +264,7 @@ data "aws_iam_policy_document" "ecs_execution_secrets" {
     resources = concat([
       aws_secretsmanager_secret.github_token[0].arn,
       aws_secretsmanager_secret.api_token[0].arn,
-    ], var.patcher_docker_tls_secret_arn == "" ? [] : [var.patcher_docker_tls_secret_arn])
+    ], local.worker_client == "" ? [] : [local.worker_client])
   }
 }
 
@@ -287,7 +287,7 @@ resource "aws_ecs_task_definition" "platform" {
   container_definitions = jsonencode([
     {
       name      = "msp-platform"
-      image     = "${aws_ecr_repository.platform.repository_url}:${var.container_image_tag}"
+      image     = "${aws_ecr_repository.platform.repository_url}${startswith(var.container_image_tag, "sha256:") ? "@" : ":"}${var.container_image_tag}"
       essential = true
       portMappings = [
         {
@@ -308,16 +308,17 @@ resource "aws_ecs_task_definition" "platform" {
         { name = "MSP_GITHUB_REPO", value = var.github_repo },
         { name = "MSP_TERRAFORM_REPOSITORIES", value = jsonencode(var.terraform_repositories) },
         { name = "MSP_TERRAFORM_ROOTS", value = jsonencode(var.terraform_roots) }
-        ], var.patcher_docker_host == "" ? [] : [
+        ], local.worker_host == "" ? [] : [
         { name = "MSP_PATCHER_SANDBOX_BACKEND", value = "docker" },
-        { name = "MSP_PATCHER_SANDBOX_IMAGE", value = var.patcher_sandbox_image },
-        { name = "DOCKER_HOST", value = var.patcher_docker_host },
+        { name = "MSP_PATCHER_SANDBOX_IMAGE", value = local.worker_image },
+        { name = "MSP_PATCHER_SINGLE_WORKER_SLOT", value = tostring(local.managed_worker) },
+        { name = "DOCKER_HOST", value = local.worker_host },
       ])
       secrets = var.deploy_ecs_service ? concat([
         { name = "MSP_GITHUB_TOKEN", valueFrom = aws_secretsmanager_secret.github_token[0].arn },
         { name = "MSP_API_TOKEN", valueFrom = aws_secretsmanager_secret.api_token[0].arn }
-        ], var.patcher_docker_tls_secret_arn == "" ? [] : [
-        { name = "MSP_PATCHER_DOCKER_TLS_JSON", valueFrom = var.patcher_docker_tls_secret_arn }
+        ], local.worker_client == "" ? [] : [
+        { name = "MSP_PATCHER_DOCKER_TLS_JSON", valueFrom = local.managed_worker ? "${local.worker_client}:::${var.worker_tls_version}" : local.worker_client }
       ]) : []
       logConfiguration = {
         logDriver = "awslogs"
@@ -382,10 +383,12 @@ resource "aws_ecs_service" "platform" {
   launch_type     = "FARGATE"
 
   network_configuration {
-    subnets          = data.aws_subnets.default[0].ids
+    subnets          = setsubtract(toset(data.aws_subnets.default[0].ids), toset(aws_subnet.worker[*].id))
     security_groups  = [aws_security_group.platform_service[0].id]
     assign_public_ip = true
   }
+
+  depends_on = [aws_iam_role_policy.ecs_execution_secrets, aws_instance.worker]
 
   lifecycle {
     precondition {

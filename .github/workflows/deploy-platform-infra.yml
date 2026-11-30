@@ -26,6 +26,7 @@ env:
   TF_VAR_patcher_docker_host: ${{ vars.MSP_PATCHER_DOCKER_HOST || '' }}
   TF_VAR_patcher_docker_tls_secret_arn: ${{ vars.MSP_PATCHER_DOCKER_TLS_SECRET_ARN || '' }}
   TF_VAR_patcher_sandbox_image: ${{ vars.MSP_PATCHER_SANDBOX_IMAGE || 'msp-terraform-sandbox:1.10.5' }}
+  TF_VAR_worker_subnet_cidr: ${{ vars.MSP_WORKER_SUBNET_CIDR || '' }}
 
 jobs:
   deploy:
@@ -43,8 +44,23 @@ jobs:
             echo "secrets.MSP_API_TOKEN must be set before hosting MSP on Fargate." >&2
             exit 1
           fi
-          if [ -z "${MSP_ALLOWED_UI_CIDRS:-}" ] || [[ "$MSP_ALLOWED_UI_CIDRS" == *"0.0.0.0/0"* ]]; then
-            echo "vars.MSP_ALLOWED_UI_CIDRS must be set to explicit operator CIDR(s) and must not contain 0.0.0.0/0." >&2
+          python3 - <<'PY'
+          import ipaddress
+          import json
+          import os
+          try:
+              cidrs = json.loads(os.environ["MSP_ALLOWED_UI_CIDRS"])
+              if not isinstance(cidrs, list) or not cidrs:
+                  raise ValueError
+              for cidr in cidrs:
+                  if not isinstance(cidr, str) or "/" not in cidr or ipaddress.IPv4Network(cidr).prefixlen == 0:
+                      raise ValueError
+          except ValueError:
+              raise SystemExit('Set MSP_ALLOWED_UI_CIDRS to a JSON list of restricted IPv4 CIDRs, such as ["203.0.113.42/32"].')
+          PY
+          if [[ -n "$TF_VAR_patcher_docker_host" && -z "$TF_VAR_patcher_docker_tls_secret_arn" ]] ||
+             [[ -z "$TF_VAR_patcher_docker_host" && -n "$TF_VAR_patcher_docker_tls_secret_arn" ]]; then
+            echo "Set both external worker variables or leave both empty for the managed worker." >&2
             exit 1
           fi
 
@@ -75,9 +91,16 @@ jobs:
 
       - name: Apply IAM roles & ECR
         working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          TF_VAR_allowed_ui_cidrs: ${{ inputs.host_on_aws_fargate && vars.MSP_ALLOWED_UI_CIDRS || '[]' }}
         run: |
           if [ "${{ inputs.host_on_aws_fargate }}" = "true" ]; then
+            worker_targets=()
+            if [[ -z "$TF_VAR_patcher_docker_host" ]]; then
+              worker_targets=(-target=aws_ecr_repository.sandbox -target=aws_network_interface.worker -target=aws_secretsmanager_secret.worker)
+            fi
             terraform apply -input=false -lock-timeout=300s -auto-approve \
+              "${worker_targets[@]}" \
               -target=aws_ecr_repository.platform \
               -target=aws_cloudwatch_log_group.platform \
               -target=aws_iam_role.ecs_execution \
@@ -89,6 +112,7 @@ jobs:
               -target=aws_iam_role_policy.investigator_guardrails \
               -target=aws_iam_role_policy.platform_task_permissions \
               -target=aws_s3_bucket_policy.drift_reports \
+              -var="deploy_ecs_service=true" \
               -var="aws_region=${{ env.AWS_REGION }}" \
               -var="state_bucket_arn=arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}"
           else
@@ -104,6 +128,7 @@ jobs:
           TF_VAR_allowed_ui_cidrs: ${{ vars.MSP_ALLOWED_UI_CIDRS }}
           TF_VAR_api_token: ${{ secrets.MSP_API_TOKEN }}
           TF_VAR_github_token: ${{ secrets.MSP_GITHUB_PAT || '' }}
+          SANDBOX_BUILD_TAG: ${{ hashFiles('msp-platform/sandbox/**') }}
         run: |
           ECR_URL=$(terraform -chdir=${{ env.TF_WORKING_DIR }} output -raw ecr_repository_url)
           ECR_REG=$(echo "$ECR_URL" | cut -d'/' -f1)
@@ -111,12 +136,56 @@ jobs:
           docker build -t "$ECR_URL:${{ github.sha }}" -t "$ECR_URL:latest" ./msp-platform
           docker push "$ECR_URL:${{ github.sha }}"
           docker push "$ECR_URL:latest"
+          APP_DIGEST=$(aws ecr describe-images --repository-name "${ECR_URL#*/}" \
+            --image-ids imageTag="${{ github.sha }}" --query 'imageDetails[0].imageDigest' --output text)
+          if [[ "$APP_DIGEST" != sha256:* ]]; then exit 1; fi
+
+          if [[ -z "$TF_VAR_patcher_docker_host" ]]; then
+            SANDBOX_URL=$(terraform -chdir="$TF_WORKING_DIR" output -raw sandbox_ecr_repository_url)
+            SANDBOX_REPO="${SANDBOX_URL#*/}"
+            if ! aws ecr describe-images --repository-name "$SANDBOX_REPO" \
+              --image-ids imageTag="$SANDBOX_BUILD_TAG" >/dev/null 2>&1; then
+              docker build -t "$SANDBOX_URL:$SANDBOX_BUILD_TAG" ./msp-platform/sandbox
+              docker push "$SANDBOX_URL:$SANDBOX_BUILD_TAG"
+            fi
+            TF_VAR_sandbox_image_digest=$(aws ecr describe-images --repository-name "$SANDBOX_REPO" \
+              --image-ids imageTag="$SANDBOX_BUILD_TAG" --query 'imageDetails[0].imageDigest' --output text)
+            worker=$(terraform -chdir="$TF_WORKING_DIR" output -json managed_worker)
+            TF_VAR_worker_tls_version=$(bash msp-platform/infra/provision-worker-tls.sh \
+              "$(jq -er .private_ip <<<"$worker")" "$(jq -er .server_secret <<<"$worker")" "$(jq -er .client_secret <<<"$worker")")
+            export TF_VAR_sandbox_image_digest TF_VAR_worker_tls_version
+          fi
+
           terraform -chdir=${{ env.TF_WORKING_DIR }} apply -input=false -lock-timeout=300s -auto-approve \
             -var="aws_region=${{ env.AWS_REGION }}" \
             -var="state_bucket_arn=arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}" \
-            -var="container_image_tag=${{ github.sha }}" \
+            -var="container_image_tag=$APP_DIGEST" \
             -var="github_repo=${{ github.repository }}" \
             -var="deploy_ecs_service=true"
+
+      - name: Verify coding sandbox from ECS
+        if: ${{ inputs.host_on_aws_fargate == true }}
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          cluster=$(terraform output -raw ecs_cluster_name)
+          service=$(aws ecs describe-services --cluster "$cluster" --services msp-platform-service --query 'services[0]' --output json)
+          network=$(jq -ce .networkConfiguration <<<"$service")
+          definition=$(jq -er .taskDefinition <<<"$service")
+          launch=$(aws ecs run-task --cluster "$cluster" --task-definition "$definition" \
+            --launch-type FARGATE --network-configuration "$network" \
+            --overrides '{"containerOverrides":[{"name":"msp-platform","command":["/app/backend/.venv/bin/python","-m","app.agents.worker_probe"]}]}')
+          task=$(jq -er '.tasks[0].taskArn // error("ECS could not launch coding probe: " + (.failures | tostring))' <<<"$launch")
+          if ! aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"; then
+            aws ecs stop-task --cluster "$cluster" --task "$task" --reason "Coding readiness check timed out" >/dev/null
+            exit 1
+          fi
+          result=$(aws ecs describe-tasks --cluster "$cluster" --tasks "$task" --query 'tasks[0]')
+          if ! jq -e '.containers[] | select(.name == "msp-platform") | .exitCode == 0' <<<"$result" >/dev/null; then
+            jq '{stoppedReason, containers: [.containers[] | {name, exitCode, reason}]}' <<<"$result"
+            echo "Coding worker verification failed. See /ecs/msp-platform in CloudWatch for task ${task##*/}." >&2
+            exit 1
+          fi
+          echo "Coding worker passed TLS, sandbox execution, and cleanup checks." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Print Outputs to Job Summary
         working-directory: ${{ env.TF_WORKING_DIR }}

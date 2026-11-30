@@ -163,6 +163,12 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
       "iam:ListRolePolicies",
       "iam:ListAttachedRolePolicies",
       "iam:PassRole",
+      "iam:CreateInstanceProfile",
+      "iam:GetInstanceProfile",
+      "iam:DeleteInstanceProfile",
+      "iam:AddRoleToInstanceProfile",
+      "iam:RemoveRoleFromInstanceProfile",
+      "iam:TagInstanceProfile",
       "iam:TagRole",
       "iam:CreateServiceLinkedRole",
       "secretsmanager:CreateSecret",
@@ -175,6 +181,12 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
       "kms:DescribeKey"
     ]
     resources = ["*"]
+  }
+
+  statement {
+    sid       = "ResolveAmazonLinuxWorkerImage"
+    actions   = ["ssm:GetParameter"]
+    resources = ["arn:aws:ssm:${var.aws_region}::parameter/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"]
   }
 
   statement {

@@ -25,6 +25,28 @@ variable "container_image_tag" {
   default = "latest"
 }
 
+variable "sandbox_image_digest" {
+  type    = string
+  default = ""
+}
+
+variable "worker_tls_version" {
+  type        = string
+  default     = ""
+  description = "Matching Secrets Manager version ID for the managed worker TLS bundles."
+}
+
+variable "worker_subnet_cidr" {
+  type        = string
+  default     = ""
+  description = "Optional unused CIDR inside the platform VPC for the private worker subnet."
+}
+
+variable "worker_instance_type" {
+  type    = string
+  default = "t3.medium"
+}
+
 variable "bedrock_region" {
   type        = string
   default     = ""

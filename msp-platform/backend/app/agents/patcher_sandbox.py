@@ -18,6 +18,7 @@ from ..config import Settings
 SANDBOX_USER = "patcher"
 SANDBOX_REPO = "/workspace/repo"
 IMAGE_LABEL = "com.msp.terraform-sandbox"
+_worker_slot = asyncio.Semaphore(1)
 
 
 class _SandboxContainers(ContainerCollection):
@@ -26,6 +27,9 @@ class _SandboxContainers(ContainerCollection):
         # missing from DockerSandboxClientOptions on this dedicated connection.
         if kwargs.get("network_mode") != "none" or kwargs.get("mounts") or kwargs.get("ports"):
             raise RuntimeError("Terraform sandbox requires an isolated Docker container.")
+        if os.environ.get("MSP_PATCHER_SINGLE_WORKER_SLOT") == "true":
+            # Docker reserves the name atomically across ECS tasks during rollout.
+            kwargs["name"] = "msp-terraform-sandbox-active"
         return super().create(
             **kwargs,
             use_config_proxy=False,
@@ -71,30 +75,38 @@ async def patcher_sandbox(settings: Settings):
     if settings.patcher_sandbox_backend != "docker":
         raise RuntimeError("Terraform patching requires MSP_PATCHER_SANDBOX_BACKEND=docker and a configured worker.")
 
-    try:
-        connection = await asyncio.to_thread(_connect)
-    except docker.errors.DockerException:
-        raise RuntimeError("Could not connect to the Terraform Docker worker.") from None
-    try:
+    if _worker_slot.locked():
+        raise RuntimeError("A Terraform coding sandbox is already running. Try again after it completes.")
+    async with _worker_slot:
         try:
-            image = await asyncio.to_thread(connection.images.get, settings.patcher_sandbox_image)
-        except docker.errors.ImageNotFound:
-            raise RuntimeError("Build the Terraform sandbox image on the configured Docker worker first.") from None
-        config = image.attrs.get("Config") or {}
-        if (config.get("Labels") or {}).get(IMAGE_LABEL) != "1" or config.get("Volumes"):
-            raise RuntimeError("The Terraform Docker worker must use the MSP sandbox image without image volumes.")
+            connection = await asyncio.to_thread(_connect)
+        except docker.errors.DockerException:
+            raise RuntimeError("Could not connect to the Terraform Docker worker.") from None
+        try:
+            try:
+                image = await asyncio.to_thread(connection.images.get, settings.patcher_sandbox_image)
+            except docker.errors.ImageNotFound:
+                raise RuntimeError("The configured Terraform sandbox image is missing from the Docker worker.") from None
+            config = image.attrs.get("Config") or {}
+            if (config.get("Labels") or {}).get(IMAGE_LABEL) != "1" or config.get("Volumes"):
+                raise RuntimeError("The Terraform Docker worker must use the MSP sandbox image without image volumes.")
 
-        client = DockerSandboxClient(connection)
-        session = await client.create(
-            manifest=Manifest(environment=Environment(value={"GIT_PAGER": "cat", "PAGER": "cat"})),
-            options=DockerSandboxClientOptions(
-                image=image.id, network_mode="none", labels={IMAGE_LABEL: "1"}
-            ),
-        )
-        try:
-            async with session:
-                yield session
+            client = DockerSandboxClient(connection)
+            try:
+                session = await client.create(
+                    manifest=Manifest(environment=Environment(value={"GIT_PAGER": "cat", "PAGER": "cat"})),
+                    options=DockerSandboxClientOptions(
+                        image=image.id, network_mode="none", labels={IMAGE_LABEL: "1"}
+                    ),
+                )
+            except docker.errors.APIError as exc:
+                if exc.status_code == 409 and os.environ.get("MSP_PATCHER_SINGLE_WORKER_SLOT") == "true":
+                    raise RuntimeError("A Terraform coding sandbox is already running. Try again after it completes.") from None
+                raise
+            try:
+                async with session:
+                    yield session
+            finally:
+                await client.delete(session)
         finally:
-            await client.delete(session)
-    finally:
-        await asyncio.to_thread(connection.close)
+            await asyncio.to_thread(connection.close)

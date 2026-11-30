@@ -42,13 +42,19 @@ docker build -t msp-terraform-sandbox:1.10.5 msp-platform/sandbox
 
 Set `MSP_PATCHER_SANDBOX_BACKEND=docker` in the backend environment. Set `MSP_PATCHER_SANDBOX_IMAGE` if you built the image under a different tag. When running the backend directly it can use a local Docker daemon. A containerized backend can connect to the same private TLS worker used by ECS.
 
-For **ECS Fargate**, provision a dedicated Docker worker separately and install the worker image on that daemon. Restrict its TLS port to the ECS service network. Set the repository variables below for the platform deployment workflow, or pass the corresponding Terraform variables directly.
+For **ECS Fargate**, leave the two external-worker variables empty to provision a managed worker automatically. The deploy workflow publishes the sandbox image to ECR, creates the TLS bundles in Secrets Manager, and starts a dedicated private EC2 worker. Terraform attaches the worker endpoint and client secret to the ECS task. The workflow then starts a one-off Fargate task that connects over TLS, runs `terraform version` in an isolated sandbox, and cleans it up.
+
+The managed worker is one always-on `t3.medium` with an encrypted disk and private service endpoints. The app runs one coding session at a time. If the default worker subnet overlaps an existing subnet, set `MSP_WORKER_SUBNET_CIDR` to a free range inside the platform VPC. Apply the updated bootstrap IAM policy before deploying with the repository's OIDC role.
+
+The deploy workflow issues new TLS bundles when the current bundles are at least 60 days old. Run the workflow before the certificates expire at 90 days. TLS rotation, sandbox image changes, and AMI updates can replace the single worker, so schedule those redeployments when no patch is running.
+
+For an **external Docker worker**, install the sandbox image on the daemon and restrict its TLS port to the ECS service network. Set both repository variables below for the platform deploy workflow, or pass the corresponding Terraform variables directly.
 
 - `MSP_PATCHER_DOCKER_HOST` with a private endpoint such as `tcp://sandbox.internal:2376`.
 - `MSP_PATCHER_DOCKER_TLS_SECRET_ARN` with the ARN of a Secrets Manager secret encrypted by the default `aws/secretsmanager` key. Its JSON object uses `ca.pem`, `cert.pem`, and `key.pem` for the client certificate material.
 - `MSP_PATCHER_SANDBOX_IMAGE` if using a custom image tag.
 
-The task execution role reads the TLS secret and the app container uses it to authenticate to the Docker worker. The worker sandbox does not receive the TLS material or the app's AWS and GitHub credentials. Without a configured worker, Fargate can run the platform's scan and investigation flows while coding is unavailable. [OpenAI sandbox clients](https://openai.github.io/openai-agents-python/sandbox/clients/) · [Fargate container isolation](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-security-considerations.html)
+The task execution role reads the client TLS secret and the app container uses it to authenticate to the Docker worker. The worker sandbox receives the working files. The app retains the TLS material and its AWS and GitHub credentials. Scans and investigations can run when the worker is unavailable. [OpenAI sandbox clients](https://openai.github.io/openai-agents-python/sandbox/clients/) · [Fargate container isolation](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-security-considerations.html)
 
 ## Repository and workspace restores
 

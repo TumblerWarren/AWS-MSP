@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+dnf install -y docker
+install -d -m 0700 /etc/msp-docker-tls
+install -d /etc/systemd/system/docker.service.d
+cat >/etc/systemd/system/docker.service.d/msp-tls.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/bin/dockerd -H unix:///run/msp-docker.sock -H tcp://0.0.0.0:2376 --tlsverify --tlscacert=/etc/msp-docker-tls/ca.pem --tlscert=/etc/msp-docker-tls/cert.pem --tlskey=/etc/msp-docker-tls/key.pem
+EOF
+
+retry() {
+  for attempt in {1..12}; do
+    if "$@"; then return 0; fi
+    sleep 10
+  done
+  return 1
+}
+
+retry aws --region '${region}' --endpoint-url 'https://${secrets_endpoint}' secretsmanager get-secret-value \
+  --secret-id '${server_secret}' --version-id '${tls_version}' --query SecretString --output text |
+  python3 -c '
+import json, sys
+from pathlib import Path
+bundle = json.load(sys.stdin)
+for name in ("ca.pem", "cert.pem", "key.pem"):
+    Path("/etc/msp-docker-tls", name).write_text(bundle[name])
+'
+
+# Resolve the private registry endpoint only on this host. The registry
+# remains the TLS hostname and the image name used by the ECS application.
+printf '%s %s\n' '${registry_ip}' '${registry}' >> /etc/hosts
+
+systemctl daemon-reload
+systemctl enable --now docker
+export DOCKER_HOST=unix:///run/msp-docker.sock
+retry aws --region '${region}' --endpoint-url 'https://${ecr_api_endpoint}' ecr get-login-password |
+  docker login --username AWS --password-stdin '${registry}'
+retry docker pull '${image}'
+docker logout '${registry}'
+
+cat >/etc/systemd/system/msp-sandbox-cleanup.service <<'EOF'
+[Unit]
+Description=Remove expired MSP coding sandboxes
+Requires=docker.service
+After=docker.service
+[Service]
+Type=oneshot
+Environment=DOCKER_HOST=unix:///run/msp-docker.sock
+ExecStart=/usr/local/sbin/msp-sandbox-cleanup
+EOF
+cat >/usr/local/sbin/msp-sandbox-cleanup <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cutoff=$(date -d '45 minutes ago' +%s)
+for id in $(docker ps -aq --filter label=com.msp.terraform-sandbox=1); do
+  created=$(docker inspect --format '{{.Created}}' "$id") || continue
+  if (( $(date -d "$created" +%s) < cutoff )); then
+    docker rm -f "$id" >/dev/null || true
+  fi
+done
+EOF
+chmod 0755 /usr/local/sbin/msp-sandbox-cleanup
+cat >/etc/systemd/system/msp-sandbox-cleanup.timer <<'EOF'
+[Unit]
+Description=Periodically remove expired MSP coding sandboxes
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now msp-sandbox-cleanup.timer
