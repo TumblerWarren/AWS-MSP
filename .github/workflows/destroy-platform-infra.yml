@@ -115,4 +115,40 @@ jobs:
             -var="aws_region=${{ env.AWS_REGION }}" \
             -var="state_bucket_arn=arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}" \
             -var="deploy_ecs_service=true"
-          echo "### All Platform AWS Infrastructure (ECS Fargate, ECR, Logs, IAM Roles) Removed" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Finish deleting legacy platform secrets
+        shell: bash
+        run: |
+          for secret in msp-platform/github-token msp-platform/api-token; do
+            if metadata=$(aws secretsmanager describe-secret --secret-id "$secret" --output json 2>&1); then
+              if ! deleted_at=$(jq -er .DeletedDate <<<"$metadata"); then
+                echo "$secret is still active after Terraform destroy. Refusing to delete it." >&2
+                exit 1
+              fi
+              # A future recovery date from an older deployment must be
+              # cancelled before reissuing deletion without recovery.
+              if (( $(date -d "$deleted_at" +%s) > $(date +%s) + 60 )); then
+                arn=$(jq -er .ARN <<<"$metadata")
+                aws secretsmanager restore-secret --secret-id "$arn" >/dev/null
+                aws secretsmanager delete-secret --secret-id "$arn" --force-delete-without-recovery >/dev/null
+              fi
+            elif [[ "$metadata" == *"(ResourceNotFoundException)"* ]]; then
+              continue
+            else
+              printf '%s\n' "$metadata" >&2
+              exit 1
+            fi
+            for attempt in {1..24}; do
+              if ! status=$(aws secretsmanager describe-secret --secret-id "$secret" 2>&1); then
+                if [[ "$status" == *"(ResourceNotFoundException)"* ]]; then break; fi
+                printf '%s\n' "$status" >&2
+                exit 1
+              fi
+              if [[ "$attempt" == 24 ]]; then
+                echo "Secrets Manager has not released the name $secret yet." >&2
+                exit 1
+              fi
+              sleep 5
+            done
+          done
+          echo "### Platform AWS infrastructure removed" >> "$GITHUB_STEP_SUMMARY"

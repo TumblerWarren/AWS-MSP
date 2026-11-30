@@ -190,6 +190,15 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
   }
 
   statement {
+    sid     = "RestorePendingPlatformSecretsForDestroy"
+    actions = ["secretsmanager:RestoreSecret"]
+    resources = [
+      "arn:aws:secretsmanager:${var.aws_region}:${data.aws_caller_identity.current.account_id}:secret:msp-platform/github-token-??????",
+      "arn:aws:secretsmanager:${var.aws_region}:${data.aws_caller_identity.current.account_id}:secret:msp-platform/api-token-??????",
+    ]
+  }
+
+  statement {
     sid = "ManageDriftReportBucket"
     actions = [
       "s3:CreateBucket",

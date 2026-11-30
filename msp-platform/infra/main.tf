@@ -232,8 +232,9 @@ resource "aws_ecs_cluster" "main" {
 }
 
 resource "aws_secretsmanager_secret" "github_token" {
-  count = var.deploy_ecs_service ? 1 : 0
-  name  = "msp-platform/github-token"
+  count                   = var.deploy_ecs_service ? 1 : 0
+  name                    = "msp-platform/github-token"
+  recovery_window_in_days = 0
 }
 
 resource "aws_secretsmanager_secret_version" "github_token" {
@@ -243,8 +244,9 @@ resource "aws_secretsmanager_secret_version" "github_token" {
 }
 
 resource "aws_secretsmanager_secret" "api_token" {
-  count = var.deploy_ecs_service ? 1 : 0
-  name  = "msp-platform/api-token"
+  count                   = var.deploy_ecs_service ? 1 : 0
+  name                    = "msp-platform/api-token"
+  recovery_window_in_days = 0
 }
 
 resource "aws_secretsmanager_secret_version" "api_token" {
