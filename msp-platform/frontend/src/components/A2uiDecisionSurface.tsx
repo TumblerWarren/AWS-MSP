@@ -36,14 +36,6 @@ interface Props {
   }) => void;
 }
 
-const LANE_STYLE: Record<string, string> = {
-  no_action: "border-zinc-800 bg-zinc-900/50 text-zinc-400",
-  restore_aws: "border-amber-500/40 bg-amber-500/10 text-amber-300",
-  terraform_pr: "border-sky-500/40 bg-sky-500/10 text-sky-300",
-  defer: "border-zinc-700 bg-zinc-800/70 text-zinc-300",
-  manual_handoff: "border-violet-500/40 bg-violet-500/10 text-violet-300",
-};
-
 const SEV_STYLE: Record<string, string> = {
   critical: "border-red-500/40 bg-red-500/10 text-red-300",
   high: "border-orange-500/40 bg-orange-500/10 text-orange-300",
@@ -363,7 +355,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
             <div key={node.id} className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
               <span className="inline-flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-                {txt}
+                Select the outcome for each change
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -373,11 +365,9 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
                   className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 cursor-pointer"
                 >
                   <Wand2 className="w-3 h-3" />
-                  Select AI Recommendations
+                  Select recommended options
                 </button>
-                <span className="font-mono text-[11px] text-zinc-500">
-                  A2UI {surface.protocolVersion} · v{surface.decisionVersion?.slice(0, 8)}
-                </span>
+
               </div>
             </div>
           );
@@ -482,58 +472,32 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
             creates?: { resource_type: string; address?: string | null }[];
           }[]) ?? [];
 
+        const selected = options.find(option => option.value === currentVal);
         return (
-          <div key={node.id} className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {options.map((opt) => {
-              const selected = currentVal === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  disabled={busyAction !== null}
-                  onClick={() => {
-                    if (pointer && !selected) {
-                      setConfirmFullRestore(false);
-                      setDataModel((prev) => setByPath(prev, pointer, opt.value));
-                    }
-                  }}
-                  className={`rounded-lg border p-3 text-left transition cursor-pointer disabled:opacity-50 ${
-                    selected
-                      ? "border-emerald-500/60 bg-emerald-500/10 ring-1 ring-emerald-500/30"
-                      : "border-zinc-800 bg-zinc-900/40 hover:border-zinc-700 hover:bg-zinc-900/70"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2 mb-1">
-                    <span className="text-xs font-semibold text-zinc-100">{opt.label}</span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {opt.recommended && (
-                        <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
-                          Recommended
-                        </span>
-                      )}
-                      <span
-                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                          LANE_STYLE[opt.executionKind] ?? LANE_STYLE.manual_handoff
-                        }`}
-                      >
-                        {opt.laneLabel}
-                      </span>
-                    </div>
-                  </div>
-                  <p className="text-[11px] text-zinc-400 leading-relaxed">{opt.description}</p>
-                  {opt.creates && opt.creates.length > 0 && (
-                    <p className="mt-1 font-mono text-[10px] text-amber-300">
-                      Also creates: {opt.creates.map((c) => c.address || c.resource_type).join(", ")}
-                    </p>
-                  )}
-                  {opt.downgradedFrom && (
-                    <p className="mt-1 font-mono text-[10px] text-violet-300">
-                      Downgraded from "{opt.downgradedFrom}" → manual handoff
-                    </p>
-                  )}
-                </button>
-              );
-            })}
+          <div key={node.id} className="space-y-2">
+            <label className="block text-xs font-medium text-zinc-200">
+              What should happen to this change?
+              <select
+                value={currentVal}
+                disabled={busyAction !== null}
+                onChange={event => {
+                  const value = event.target.value;
+                  setConfirmFullRestore(false);
+                  if (pointer) setDataModel(prev => setByPath(prev, pointer, value));
+                }}
+                className="mt-2 block w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm"
+              >
+                {options.map(option => (
+                  <option key={option.value} value={option.value}>
+                    {option.executionKind === "no_action" ? "Choose an outcome (skip if unchanged)" : option.label}
+                    {option.recommended && option.executionKind !== "no_action" ? " (recommended)" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {selected && selected.executionKind !== "no_action" && (
+              <p className="text-xs text-zinc-300">{selected.description}</p>
+            )}
           </div>
         );
       }
@@ -671,6 +635,9 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
         const pointer = resolvePointer(node.value);
         const val = String(getByPath(dataModel, node.value) ?? "");
         const label = String(node.label ?? "");
+        const itemNote = pointer && /^\/items\/([^/]+)\/note$/.exec(pointer);
+        if (!previewStats.activeCount || (itemNote && (!itemsState[itemNote[1]]?.selectedOptionId ||
+            itemsState[itemNote[1]]?.selectedOptionId === "no_action"))) return null;
         const placeholder = String(node.placeholder ?? "");
         return (
           <div key={node.id} className="space-y-1">
@@ -701,6 +668,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
           importPreview,
           createPreview,
         } = previewStats;
+        if (!activeCount) return null;
         const blocked =
           busyAction !== null ||
           activeCount === 0 ||
@@ -715,7 +683,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
                 <span className="text-zinc-400 font-medium">Execution Plan:</span>
                 {activeCount === 0 && (
                   <span className="font-mono text-[11px] text-zinc-500">
-                    Select one or more options above (or click Select AI Recommendations)
+                    Select one or more options above (or click Select recommended options)
                   </span>
                 )}
                 {byKind.terraform_pr > 0 && (
@@ -822,7 +790,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
         >
           <span className="inline-flex items-center gap-1.5">
             <Code2 className="w-3.5 h-3.5" />
-            A2UI 1.0 Surface Payload ({surface.source})
+            Decision details
           </span>
           {showProtocol ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
         </button>

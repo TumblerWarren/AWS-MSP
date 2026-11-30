@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from collections.abc import Collection
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -181,7 +182,9 @@ class Orchestrator:
     # 1. Drift Ingestion & Scanning
     # ------------------------------------------------------------------
 
-    def ingest_plan(self, raw_plan: dict[str, Any], meta: dict[str, Any] | None = None) -> list[Finding]:
+    def ingest_plan(
+        self, raw_plan: dict[str, Any], meta: dict[str, Any] | None = None, *, clean_addresses: Collection[str] = ()
+    ) -> list[Finding]:
         """Redact a Terraform plan JSON, extract drift entries, and upsert Findings."""
         meta = meta or {}
         plan = raw_plan if raw_plan.get("msp_redacted") else redact_plan(raw_plan)
@@ -196,6 +199,8 @@ class Orchestrator:
 
         saved: list[Finding] = []
         for entry in entries:
+            if entry.address in clean_addresses:
+                continue
             changes_list = [c.to_dict() for c in entry.changes]
             d_hash = drift_hash(plan, [entry.address])
             fp = fingerprint(
@@ -360,6 +365,12 @@ class Orchestrator:
                 targets_spec.extend((repo, root) for root in self.settings.terraform_roots)
             else:
                 targets_spec.append((repo, None))
+        return await self._start_scan(targets_spec, ref, correlation_id, started_at)
+
+    async def _start_scan(
+        self, targets_spec: list[tuple[str, str | None]], ref: str | None,
+        correlation_id: str, started_at: str,
+    ) -> dict[str, Any]:
         results = []
         scan_targets: list[dict[str, Any]] = []
         for repo, root in targets_spec:
@@ -475,7 +486,7 @@ class Orchestrator:
                             if not target["root_dir"] or target["root_dir"] in title:
                                 run = candidate
                                 break
-                if run is None:
+                if run is None and not correlation_id.startswith("verify-"):
                     # Fallback for older workflow runs without correlation_id in run-name:
                     # match runs created shortly before/after scan start for this root_dir
                     for candidate in runs:
@@ -545,7 +556,7 @@ class Orchestrator:
                             target["error"] = "Invalid drift report payload."
                             self._log_scan_step(scan, f"{target['label']}: invalid drift report payload.")
                             continue
-                        ingested = self.ingest_plan(plan, {**meta, "repo": repo})
+                        ingested = self._ingest_workflow_report(plan, meta, repo, run)
                         target["findings_count"] = len(ingested)
                         target["status"] = "synced"
                         self._log_scan_step(
@@ -599,6 +610,65 @@ class Orchestrator:
             files = await gh.download_artifact_files(drift_art["id"])
         return files
 
+    def _ingest_workflow_report(self, plan: dict, meta: dict, repo: str, run: dict) -> list[Finding]:
+        report_meta = {**meta, "repo": repo}
+        branch = self.settings.registered_repositories.get(repo.lower())
+        if not (
+            branch and run.get("head_branch") == branch and meta.get("ref") == f"refs/heads/{branch}"
+            and run.get("status") == "completed" and run.get("conclusion") == "success"
+            and meta.get("workflow") == "drift-check" and run.get("id")
+            and str(meta.get("run_id")) == str(run["id"]) and run.get("head_sha")
+            and meta.get("commit_sha") == run["head_sha"] and plan.get("msp_redacted") is True
+            and plan.get("complete") is True and plan.get("errored") is False
+            and isinstance(plan.get("resource_drift", []), list) and meta.get("state_lineage")
+            and type(meta.get("state_serial")) is int
+        ):
+            return self.ingest_plan(plan, report_meta)
+        try:
+            observed = datetime.fromisoformat(plan["timestamp"].replace("Z", "+00:00"))
+        except (KeyError, AttributeError, ValueError):
+            return self.ingest_plan(plan, report_meta)
+        if observed.tzinfo is None or observed > _utcnow():
+            return self.ingest_plan(plan, report_meta)
+        # resource_drift compares saved state to live AWS. After adoption it can
+        # lag until an apply, even though refreshed AWS and configuration agree.
+        drift_by_address: dict[str, list[dict]] = {}
+        for row in plan.get("resource_drift", []):
+            drift_by_address.setdefault(row.get("address"), []).append(row)
+        clean = {}
+        seen = set()
+        for entry in plan.get("resource_changes") or []:
+            address = entry.get("address")
+            if address in seen:
+                clean.pop(address, None)
+                continue
+            seen.add(address)
+            change = entry.get("change") or {}
+            before = change.get("before")
+            if (entry.get("mode") == "managed" and not entry.get("deposed")
+                    and change.get("actions") == ["no-op"] and isinstance(before, dict)
+                    and before.get("id") and before == change.get("after")):
+                observed_drift = drift_by_address.get(address, [])
+                if observed_drift:
+                    row = observed_drift[0]
+                    drift_change = row.get("change") or {}
+                    if (len(observed_drift) != 1 or row.get("type") != entry.get("type")
+                            or row.get("mode") != "managed" or row.get("deposed")
+                            or drift_change.get("actions") != ["update"] or drift_change.get("after") != before):
+                        continue
+                clean[address] = (entry.get("type"), before["id"])
+        verified_addresses = set()
+        for finding in self.store.list_findings() if clean else ():
+            if (clean.get(finding.address) != (finding.resource_type, finding.resource_id)
+                    or (finding.repo.lower(), finding.root_dir, finding.account_id, finding.region, finding.state_lineage)
+                    != (repo.lower(), meta.get("root_dir"), meta.get("account_id"), meta.get("region"), meta["state_lineage"])
+                    or finding.state_serial is None or finding.state_serial > meta["state_serial"]):
+                continue
+            verified_addresses.add(finding.address)
+            if finding.status != "resolved" and finding.updated_at.replace(tzinfo=timezone.utc) < observed:
+                self.store.resolve_from_report(finding, meta)
+        return self.ingest_plan(plan, report_meta, clean_addresses=verified_addresses)
+
     async def sync_latest_drift_run(self, repo: str | None = None) -> dict[str, Any]:
         """Ingest the latest successful drift report(s) per Terraform folder in the repository."""
         if not self.settings.github_configured:
@@ -627,7 +697,7 @@ class Orchestrator:
             meta = files.get("meta.json") or {}
             if not isinstance(plan, dict) or not plan or not isinstance(meta, dict):
                 raise HTTPException(status_code=502, detail="The drift report contains an invalid plan or metadata.")
-            findings = self.ingest_plan(plan, {**meta, "repo": repo})
+            findings = self._ingest_workflow_report(plan, meta, repo, completed)
             return {
                 "synced": True,
                 "run_id": completed["id"],
@@ -651,7 +721,7 @@ class Orchestrator:
             if root in seen_roots:
                 continue
             seen_roots.add(root)
-            ingested = self.ingest_plan(plan, {**meta, "repo": repo})
+            ingested = self._ingest_workflow_report(plan, meta, repo, completed)
             all_findings.extend(ingested)
             summaries.append(f"{root.split('/')[-1]} (#{completed['run_number']}: {len(ingested)})")
             if expected_roots <= seen_roots:
@@ -2354,7 +2424,9 @@ class Orchestrator:
                     detail="Provide a verification plan payload in local mode, or configure GitHub to dispatch drift-check.yml.",
                 )
             correlation_id = f"verify-{finding.id}-{uuid4().hex[:6]}"
-            await self._dispatch_scan(finding.repo, None, correlation_id)
+            if not finding.root_dir.strip():
+                raise HTTPException(status_code=409, detail="Sync the finding to establish its Terraform root.")
+            await self._start_scan([(finding.repo, finding.root_dir)], None, correlation_id, _utcnow().isoformat())
             self.store.record_audit(
                 finding.id,
                 "verification_dispatched",

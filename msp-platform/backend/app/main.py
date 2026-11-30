@@ -430,6 +430,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/scans/sync", dependencies=[Depends(require_api_token)])
     async def sync_latest_scan(o: Orchestrator = Depends(get_orch), s: Store = Depends(get_store)) -> dict[str, Any]:
+        from .services.pr_sync import sync_pr_statuses
+
+        pr_notices = await sync_pr_statuses(cfg, s, o.verify_finding)
         repos = cfg.registered_repositories
         if len(repos) <= 1:
             res = await o.sync_latest_drift_run(next(iter(repos), None))
@@ -454,7 +457,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "synced": res["synced"],
             "run_id": res["run_id"],
             "run_url": res.get("run_url"),
-            "message": res["message"],
+            "message": " ".join([res["message"], *pr_notices]),
             "findings": [_serialize_finding(s, f, orch=o) for f in res.get("findings", [])],
         }
 

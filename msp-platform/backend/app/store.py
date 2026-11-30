@@ -93,6 +93,21 @@ class Store:
             session.add_all(remediations)
             session.commit()
 
+    def resolve_from_report(self, finding: Finding, meta: dict) -> None:
+        """Commit the transition and audit together unless another writer won."""
+        with Session(self.engine) as session:
+            result = session.execute(update(Finding).where(
+                Finding.id == finding.id, Finding.status == finding.status,
+                Finding.updated_at == finding.updated_at, Finding.fingerprint == finding.fingerprint,
+            ).values(status="resolved", updated_at=_utcnow()))
+            if result.rowcount:
+                session.add(AuditEvent(
+                    finding_id=finding.id, event_type="verified_clean",
+                    summary=f"Drift check {meta['run_id']} verified {finding.address} has no remaining changes.",
+                    details_json=json.dumps({k: meta[k] for k in ("run_id", "commit_sha", "state_serial", "state_lineage")}),
+                ))
+            session.commit()
+
     def save_finding(self, finding: Finding) -> Finding:
         finding.updated_at = _utcnow()
         with Session(self.engine) as s:

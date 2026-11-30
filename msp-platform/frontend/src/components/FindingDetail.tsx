@@ -282,7 +282,12 @@ export function FindingDetailView({
   const adoptionFields = finding.drift_kind === "modified" ? [...new Set(finding.changes.map(({ path }) => path))] : [];
   const selectedFields = fieldApproval.fingerprint === finding.fingerprint ? fieldApproval.paths : [];
   const [showRaw, setShowRaw] = useState(false);
-  const [showAudit, setShowAudit] = useState(true);
+  const [showAudit, setShowAudit] = useState(false);
+  const [editingDecision, setEditingDecision] = useState("");
+  const activePr = finding.status !== "resolved" && finding.remediations.find(
+    rem => rem.pr_url && ["pr_open", "pr_merged"].includes(rem.status)
+  );
+  const decisionKey = activePr ? finding.id + activePr.id : "";
 
   const inv = finding.latest_investigation;
   const report = inv?.report ?? null;
@@ -333,7 +338,7 @@ export function FindingDetailView({
             )}
             {inv ? "Re-run Investigation" : "Investigate with AI"}
           </button>
-          {finding.status !== "resolved" && (
+          {finding.status !== "resolved" && (!activePr || activePr.status !== "pr_merged") && (
             <button
               onClick={() => onVerify(!githubConfigured)}
               disabled={busyAction !== null}
@@ -351,6 +356,29 @@ export function FindingDetailView({
         </div>
       </div>
 
+      {/* Diff */}
+      <section className="space-y-2">
+        <h3 className="text-xs font-medium uppercase tracking-wider text-zinc-400">Configuration Drift</h3>
+        <DiffView changes={finding.changes} />
+      </section>
+
+      {activePr && (
+        <section className="rounded-xl border border-sky-500/35 bg-sky-500/5 p-5 space-y-3">
+          <h2 className="text-sm font-semibold text-zinc-100">{activePr.status === "pr_merged" ? "Pull request merged. Awaiting drift verification" : "Terraform pull request awaiting review"}</h2>
+          <div className="flex flex-wrap items-center gap-4 text-sm">
+            {activePr.status === "pr_merged" && <button
+              onClick={() => onVerify(!githubConfigured)}
+              disabled={busyAction !== null}
+              className="rounded bg-sky-300 px-3 py-2 font-medium text-zinc-950 disabled:opacity-50">
+              Verify drift resolution
+            </button>}
+            <a href={activePr.pr_url!} target="_blank" rel="noreferrer" className={activePr.status === "pr_open" ? "rounded bg-sky-300 px-3 py-2 font-medium text-zinc-950" : "text-sky-300 underline"}>{activePr.status === "pr_open" ? "Review" : "View"} PR #{activePr.pr_number}</a>
+            <button onClick={() => setEditingDecision(editingDecision === decisionKey ? "" : decisionKey)} className="text-zinc-300 underline">
+              {editingDecision === decisionKey ? "Hide decision options" : "Change decision"}
+            </button>
+          </div>
+        </section>
+      )}
       {/* AI Investigation Report */}
       {report ? (
         <section className="rounded-xl border border-zinc-800 bg-[#111114] p-5 space-y-4">
@@ -436,53 +464,20 @@ export function FindingDetailView({
             </div>
           )}
         </section>
-      ) : (
-        <section className="rounded-xl border border-dashed border-zinc-800 bg-[#111114]/50 p-5 flex items-center justify-between">
-          <div>
-            <div className="text-sm font-medium text-zinc-200">Not investigated yet</div>
-            <p className="text-xs text-zinc-400 mt-0.5">
-              Run the Strands AI Investigator (AWS MCP + CloudTrail) to identify who changed this resource and what else is impacted.
-            </p>
-          </div>
-          <button
-            onClick={onInvestigate}
-            disabled={busyAction !== null}
-            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer transition"
-          >
-            {busyAction === "investigate" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-            Investigate Now
-          </button>
-        </section>
-      )}
+      ) : null}
 
-      {/* Diff */}
-      <section className="space-y-2">
-        <h3 className="text-xs font-medium uppercase tracking-wider text-zinc-400">Configuration Drift</h3>
-        <DiffView changes={finding.changes} />
-      </section>
-
-      {/* Dynamic A2UI 1.0 Reconciliation Decision Surface */}
-      {finding.status !== "resolved" && (
+      {/* Dynamic A2UI 1.0 Choose how to resolve this drift Surface */}
+      {finding.status !== "resolved" && (!activePr || editingDecision === decisionKey) && (
         <section className="rounded-xl border border-zinc-800 bg-[#111114] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold text-zinc-100">Reconciliation Decision</h3>
-              <p className="text-xs text-zinc-400 mt-0.5">
-                Decision binds to evidence fingerprint <code className="text-zinc-300">{finding.fingerprint.slice(0, 12)}</code>. Deterministic CI gate validates every plan.
-              </p>
+              <h3 className="text-sm font-semibold text-zinc-100">Choose how to resolve this drift</h3>
+
             </div>
-            <button
-              type="button"
-              onClick={() => onRestore(rationale)}
-              disabled={busyAction !== null}
-              className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 cursor-pointer transition"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Batch Workspace Restore…
-            </button>
+
           </div>
 
-          {adoptionFields.length > 0 && (
+          {!finding.decision_surface && adoptionFields.length > 0 && (
             <div className="space-y-3 rounded-lg border border-zinc-800 p-3">
               <fieldset className="space-y-1.5" disabled={busyAction !== null}>
                 <legend className="mb-1 text-xs font-medium text-zinc-200">
@@ -560,13 +555,25 @@ export function FindingDetailView({
               </div>
             </>
           )}
+          <details className="text-xs text-zinc-400">
+            <summary className="cursor-pointer">Workspace actions</summary>
+            <button
+              type="button"
+              onClick={() => onRestore(rationale)}
+              disabled={busyAction !== null}
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 cursor-pointer transition"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Batch Workspace Restore…
+            </button>
+          </details>
         </section>
       )}
 
       {/* Remediation Runs */}
       {finding.remediations.length > 0 && (
-        <section className="space-y-2.5">
-          <h3 className="text-xs font-medium uppercase tracking-wider text-zinc-400">Remediation Activity</h3>
+        <details className="space-y-2.5">
+          <summary className="cursor-pointer text-sm text-zinc-300">Remediation history ({finding.remediations.length})</summary>
           <div className="space-y-3">
             {finding.remediations.map((rem) => (
               <RemediationCard
@@ -579,7 +586,7 @@ export function FindingDetailView({
               />
             ))}
           </div>
-        </section>
+        </details>
       )}
 
       {/* Progressive Disclosure: Audit Timeline & Raw Redacted Plan */}

@@ -240,11 +240,17 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
 
   useEffect(() => {
     if (selectedId) {
-      loadDetail(selectedId).catch((err) => setBanner({ kind: "error", text: String(err) }));
+      let current = true;
+      api.getFinding(selectedId).then(result => {
+        if (current) setDetail(result);
+      }).catch(err => {
+        if (current) setBanner({ kind: "error", text: String(err) });
+      });
+      return () => { current = false; };
     } else {
       setDetail(null);
     }
-  }, [selectedId]);
+  }, [selectedId, findings]);
 
   // Auto-poll active workspace restore status every 6 seconds
   const activeRestoreId = detail?.remediations.find((remediation) =>
@@ -455,7 +461,8 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
             onClick={() =>
               runAction("sync", async () => {
                 const res = await api.syncGitHub();
-                await refreshList(false);
+                await refreshList();
+                await refreshActivity();
                 setBanner({ kind: "info", text: res.message });
               })
             }
@@ -821,6 +828,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                 runAction("verify", async () => {
                   const updated = await api.verify(detail.id, simulateClean);
                   setDetail(updated);
+                  if (!simulateClean) await refreshActivity();
                   await refreshList();
                 })
               }

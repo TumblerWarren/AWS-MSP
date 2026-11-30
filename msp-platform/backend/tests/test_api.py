@@ -1498,3 +1498,16 @@ def test_unmanaged_missing_import_id_and_fail_closed_s3_bucket(tmp_path: Path):
         )
         assert res.status_code == 500
         open_pr.assert_not_awaited()
+
+def test_live_verification_tracks_exact_finding_root(tmp_path):
+    import asyncio
+
+    store = Store(f"sqlite:///{tmp_path / 'verify.db'}")
+    store.init_db()
+    orch = Orchestrator(store, Settings(github_repo="example/infra", github_token="test", dry_run_github=False))
+    finding = orch.ingest_plan(combined_demo_plan(), {"repo": "example/infra", "root_dir": "stacks/ec2"})[0]
+    with patch.object(orch, "_dispatch_scan", new_callable=AsyncMock, return_value=None) as dispatch:
+        asyncio.run(orch.verify_finding(finding.id))
+    scan = orch.get_latest_scan()
+    assert scan["targets"][0]["root_dir"] == "stacks/ec2"
+    dispatch.assert_awaited_once_with("example/infra", None, scan["correlation_id"], root_dir="stacks/ec2")
