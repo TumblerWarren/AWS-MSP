@@ -28,6 +28,9 @@ interface Props {
   resourceAddress: string;
   changes: AttrChange[];
   busyAction: string | null;
+  structuredPaths: string[];
+  renderFieldApproval: (paths: string[]) => ReactNode;
+  onWorkspaceRestore: () => void;
   onSubmit: (payload: {
     rationale: string;
     decision_version: string;
@@ -101,7 +104,7 @@ function parseSurfaceMessages(surface: A2uiDecisionSurface): {
   return { components, initialData };
 }
 
-export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, busyAction, onSubmit }: Props) {
+export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, busyAction, onSubmit, structuredPaths, renderFieldApproval, onWorkspaceRestore }: Props) {
   const parsed = useMemo(() => parseSurfaceMessages(surface), [surface]);
   const [dataModel, setDataModel] = useState<Record<string, unknown>>(parsed.initialData);
   const [activeTab, setActiveTab] = useState(0);
@@ -489,7 +492,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
               >
                 {options.map(option => (
                   <option key={option.value} value={option.value}>
-                    {option.executionKind === "no_action" ? "Choose an outcome (skip if unchanged)" : option.label}
+                    {option.executionKind === "no_action" ? "Choose an outcome" : option.label}
                     {option.recommended && option.executionKind !== "no_action" ? " (recommended)" : ""}
                   </option>
                 ))}
@@ -669,6 +672,20 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
           createPreview,
         } = previewStats;
         if (!activeCount) return null;
+        const fullFields = new Set<string>();
+        let adoptionCount = 0;
+        for (const item of surface.compiledItems) {
+          const opt = item.options.find(o => o.option_id === itemsState[item.item_id]?.selectedOptionId);
+          if (opt?.execution_kind !== "terraform_pr" || opt.inputs.length || opt.creates?.length ||
+              item.scope_kind === "unmanaged_component" || item.terraform_address !== resourceAddress) continue;
+          const path = item.attribute_path;
+          const field = structuredPaths.find(field => path === field || path?.startsWith(field + ".") || path?.startsWith(field + "["));
+          if (field) { fullFields.add(field); adoptionCount++; }
+        }
+        if (fullFields.size) {
+          if (adoptionCount !== activeCount) return <p key={node.id} className="text-xs text-amber-300">Submit full-field adoption separately. Clear the other selections to review these fields.</p>;
+          return <div key={node.id}>{renderFieldApproval([...fullFields])}</div>;
+        }
         const blocked =
           busyAction !== null ||
           activeCount === 0 ||
@@ -733,6 +750,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
               </button>
             </div>
 
+            {byKind.restore_aws > 0 && <button type="button" disabled={busyAction !== null} onClick={onWorkspaceRestore} className="text-xs text-amber-300 underline">Review workspace restore</button>}
             {splitAddrs.length > 0 && (
               <div className="rounded-md border border-amber-500/35 bg-amber-950/20 px-3 py-2 text-xs text-amber-300">
                 <strong>Split Sequence Active ({splitAddrs.join(", ")}):</strong> Step 1 opens the Scoped Terraform PR

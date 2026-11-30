@@ -290,6 +290,51 @@ export function FindingDetailView({
     });
   }) : adoptionFields;
   const selectedFields = fieldApproval.fingerprint === finding.fingerprint ? fieldApproval.paths : [];
+  const [legacyChoice, setLegacyChoice] = useState("");
+  const renderFieldApproval = (paths: string[]) => (
+    <section key={finding.fingerprint} className="space-y-3 rounded-lg border border-zinc-800 p-3">
+              <h4 className="text-sm font-medium">Approve full live field values</h4>
+              <fieldset className="space-y-1.5" disabled={busyAction !== null}>
+                <legend className="mb-1 text-xs font-medium text-zinc-200">
+                  Adopt live values for this resource
+                </legend>
+                {paths.map((path) => (
+                  <label key={path} className="flex items-start gap-2 rounded px-1 py-1 text-xs text-zinc-200">
+                    <input
+                      type="checkbox"
+                      checked={selectedFields.includes(path)}
+                      onChange={(event) => setFieldApproval({
+                        fingerprint: finding.fingerprint,
+                        paths: event.target.checked ? [...selectedFields, path] : selectedFields.filter((item) => item !== path),
+                      })}
+                      className="mt-0.5 accent-sky-400 focus-visible:outline focus-visible:outline-sky-300"
+                    />
+                    <span className="min-w-0">
+                      <code>{path}</code>
+                      <span className="block text-zinc-400">Full live AWS value to adopt</span>
+                      <code className="block whitespace-pre-wrap break-all">{JSON.stringify(finding.changes.find(change => change.path === path)?.after, null, 2)}</code>
+                    </span>
+                  </label>
+                ))}
+              </fieldset>
+              <label className="block text-xs text-zinc-300">
+                Engineer notes (optional)
+                <input
+                  value={rationale}
+                  onChange={(event) => setRationale(event.target.value)}
+                  className="mt-1 block w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-2"
+                />
+              </label>
+              <button
+                type="button"
+                disabled={busyAction !== null || !paths.some(path => selectedFields.includes(path))}
+                onClick={() => onUpdateTerraform(rationale, paths.filter(path => selectedFields.includes(path)))}
+                className="rounded-md border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+              >
+                Update Terraform with selected fields
+              </button>
+            </section>
+  );
   const [showRaw, setShowRaw] = useState(false);
   const [showAudit, setShowAudit] = useState(false);
   const [editingDecision, setEditingDecision] = useState("");
@@ -492,84 +537,26 @@ export function FindingDetailView({
               resourceAddress={finding.address}
               changes={finding.changes}
               busyAction={busyAction}
+              onWorkspaceRestore={() => onRestore(rationale)}
+              structuredPaths={selectableFields}
+              renderFieldApproval={renderFieldApproval}
               onSubmit={onReconcile}
             />
           ) : (
             <>
-              {adoptionFields.length === 0 && <input
-                type="text"
-                value={rationale}
-                onChange={(e) => setRationale(e.target.value)}
-                placeholder="Optional rationale for audit log (e.g. 'Unauthorized SSH rule; revert immediately' or 'Intentional owner handoff')"
-                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none"
-              />}
+              <select aria-label="Choose an outcome" value={legacyChoice} onChange={e => {
+                setLegacyChoice(e.target.value);
+                setFieldApproval({fingerprint: "", paths: []});
+              }} className="rounded border border-zinc-700 bg-zinc-950 p-2">
+                <option value="">Choose an outcome</option>
+                <option value="restore">Restore AWS</option>
+                {adoptionFields.length > 0 && <option value="adopt">Keep live AWS values</option>}
+              </select>
+              {legacyChoice === "adopt" && renderFieldApproval(adoptionFields)}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <button
-                  onClick={() => onRestore(rationale)}
-                  disabled={busyAction !== null}
-                  className="group flex items-start gap-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5 text-left hover:bg-amber-500/10 hover:border-amber-500/50 disabled:opacity-50 cursor-pointer transition"
-                >
-                  <div className="rounded-md bg-amber-500/15 p-2 text-amber-400">
-                    {busyAction === "restore" ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />}
-                  </div>
-                  <div>
-                    <div className="text-sm font-semibold text-zinc-100">Review workspace restore</div>
-                    <p className="text-xs text-zinc-400 mt-0.5">
-                      Review and select the resources to restore together in one Terraform plan.
-                    </p>
-                  </div>
-                </button>
-
-              </div>
             </>
           )}
-          {selectableFields.length > 0 && (
-            <details key={finding.fingerprint} className="space-y-3 rounded-lg border border-zinc-800 p-3">
-              <summary className="cursor-pointer text-sm font-medium">Approve full live field values</summary>
-              <fieldset className="space-y-1.5" disabled={busyAction !== null}>
-                <legend className="mb-1 text-xs font-medium text-zinc-200">
-                  Adopt live values for this resource
-                </legend>
-                {selectableFields.map((path) => (
-                  <label key={path} className="flex items-start gap-2 rounded px-1 py-1 text-xs text-zinc-200">
-                    <input
-                      type="checkbox"
-                      checked={selectedFields.includes(path)}
-                      onChange={(event) => setFieldApproval({
-                        fingerprint: finding.fingerprint,
-                        paths: event.target.checked ? [...selectedFields, path] : selectedFields.filter((item) => item !== path),
-                      })}
-                      className="mt-0.5 accent-sky-400 focus-visible:outline focus-visible:outline-sky-300"
-                    />
-                    <span className="min-w-0">
-                      <code>{path}</code>
-                      <span className="block text-zinc-400">Full live AWS value to adopt</span>
-                      <code className="block whitespace-pre-wrap break-all">{JSON.stringify(finding.changes.find(change => change.path === path)?.after, null, 2)}</code>
-                    </span>
-                  </label>
-                ))}
-              </fieldset>
-              <label className="block text-xs text-zinc-300">
-                Engineer notes (optional)
-                <input
-                  value={rationale}
-                  onChange={(event) => setRationale(event.target.value)}
-                  className="mt-1 block w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-2"
-                />
-              </label>
-              <button
-                type="button"
-                disabled={busyAction !== null || selectedFields.length === 0}
-                onClick={() => onUpdateTerraform(rationale, selectedFields)}
-                className="rounded-md border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
-              >
-                Update Terraform with selected fields
-              </button>
-            </details>
-          )}
-
-          <details className="text-xs text-zinc-400">
+          {!finding.decision_surface && legacyChoice === "restore" && <details open className="text-xs text-zinc-400">
             <summary className="cursor-pointer">Workspace actions</summary>
             <button
               type="button"
@@ -580,7 +567,7 @@ export function FindingDetailView({
               <RotateCcw className="w-3.5 h-3.5" />
               Batch Workspace Restore…
             </button>
-          </details>
+          </details>}
         </section>
       )}
 
