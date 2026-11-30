@@ -1331,6 +1331,7 @@ class Orchestrator:
         rationale: str,
         expected_fingerprint: str | None = None,
         extra_instructions: str = "",
+        engineer_prompt: str = "",
         scoped_addresses: list[str] | None = None,
         allow_scoped_changes: bool = False,
         allow_create: bool = False,
@@ -1373,6 +1374,8 @@ class Orchestrator:
             if notes:
                 scope_instructions += "\nEngineer notes for these paths only:\n" + notes
             extra_instructions = scope_instructions
+        if engineer_prompt.strip():
+            extra_instructions += "\nEngineer implementation request within the approved scope:\n" + engineer_prompt.strip()
         approval_meta = meta
 
         rem = Remediation(
@@ -1397,6 +1400,7 @@ class Orchestrator:
                 "remediation_id": rem.id,
                 "branch": branch_name,
                 "rationale": rationale,
+                "engineer_prompt": engineer_prompt.strip(),
                 "scoped_addresses": scoped_addresses or [],
             },
         )
@@ -1744,6 +1748,119 @@ class Orchestrator:
             ],
         }
 
+    async def revise_pr(
+        self, remediation_id: str, feedback: str, expected_head_sha: str, expected_base_sha: str,
+        expected_fingerprint: str, decided_by: str,
+    ) -> dict[str, Any]:
+        """Prepare another commit on the reviewed branch. Approval remains bound to the old SHA."""
+        rem = self.store.get_remediation(remediation_id)
+        if not rem or rem.direction != "update_terraform" or not rem.pr_number:
+            raise HTTPException(404, "Patch PR not found.")
+        finding = self.store.get_finding(rem.finding_id)
+        if not finding or finding.status == "resolved" or rem.status != "pr_open":
+            raise HTTPException(409, "Select an open remediation on an unresolved finding.")
+        self._assert_fresh_fingerprint(finding, expected_fingerprint)
+        branch = f"msp/drift-fix-{finding.id}-{rem.id}"
+        repo = finding.repo.strip().lower()
+        record = json.loads(rem.approval_record_json or "{}")
+        if (not self.settings.github_configured or branch != rem.branch_name or
+                any(record.get(key) != value for key, value in {
+                    "repo": repo, "branch": branch, "finding_id": finding.id,
+                    "expected_fingerprint": finding.fingerprint, "expected_drift_hash": finding.drift_hash,
+                    "root_dir": finding.root_dir, "head_sha": rem.head_sha, "base_sha": expected_base_sha,
+                }.items()) or rem.bound_fingerprint != finding.fingerprint or
+                not any(record.get(k) for k in ("approved_adoptions", "allowed_imports", "expected_values", "approved_creates", "approved_replaces"))):
+            raise HTTPException(409, "The original approval no longer matches this target. Review the finding again.")
+        if not feedback.strip():
+            raise HTTPException(422, "Enter feedback for the coding agent.")
+        gh = self._gh(repo)
+
+        async def check_revision():
+            pr = await gh.get_pull_request(rem.pr_number)
+            head, base = pr.get("head") or {}, pr.get("base") or {}
+            if (pr.get("state") != "open" or head.get("ref") != branch or base.get("ref") != gh.default_branch
+                    or any((side.get("repo") or {}).get("full_name", "").lower() != repo for side in (head, base))
+                    or head.get("sha") != expected_head_sha or base.get("sha") != expected_base_sha):
+                raise HTTPException(409, "The PR changed or closed. Review its current revision before retrying.")
+
+        await check_revision()
+        previous_feedback: list[str] = []
+        original_prompt = ""
+        for event in self.store.list_audit(finding.id):
+            details = json.loads(event.details_json or "{}")
+            if details.get("remediation_id") != rem.id:
+                continue
+            if event.event_type == "update_terraform_started":
+                original_prompt = str(details.get("engineer_prompt") or "")[:8000]
+            if event.event_type == "patch_revision_requested" and len(previous_feedback) < 5:
+                previous_feedback.append(event.summary[:2000])
+        instructions = ("Revise the current PR implementation within the original approval below. "
+                        "Keep its approved paths, values, resource scope and restrictions. "
+                        "If feedback requires a new outcome, explain it without editing.\n"
+                        + json.dumps(record) + "\nOriginal engineer prompt:\n" + original_prompt
+                        + "\nRecent engineer feedback in order:\n" + json.dumps(previous_feedback[::-1])
+                        + "\nEngineer feedback:\n" + feedback.strip())
+        model, region = self.settings.resolve_patcher_model(self.store.get_model_preferences().patcher)
+        settings = self.settings.model_copy(update={"patcher_model_id": model, "patcher_bedrock_region": region})
+        self.store.record_audit(finding.id, "patch_revision_requested", feedback.strip(), actor=decided_by,
+                                details={"remediation_id": rem.id, "reviewed_head": expected_head_sha})
+        with tempfile.TemporaryDirectory(prefix="msp-revise-") as tmp:
+            work = Path(tmp) / "repo"
+            git = ["git", "-C", str(work)]
+            try:
+                await run_in_threadpool(self._run_authenticated_git,
+                    ["git", "clone", "--depth", "1", "--branch", branch, f"https://github.com/{repo}.git", str(work)],
+                    "clone", gh.token)
+                if subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip() != expected_head_sha:
+                    raise HTTPException(409, "PR branch moved before checkout. Reload the diff.")
+                _resolve_tf_dir(work, finding.root_dir, strict=True)
+                patch_finding = finding.model_copy(update={"changes_json": "[]"})
+                trace = self.store.save_model_trace(ModelTrace(
+                    finding_id=finding.id, finding_address=finding.address, kind="patcher", status="running",
+                    engine=PATCHER_ENGINE, model_id=model, bedrock_region=region, system_prompt=PATCHER_SYSTEM_PROMPT,
+                    user_prompt=build_patch_prompt(patch_finding, instructions),
+                ))
+                try:
+                    patch = await patch_terraform_workspace(repo_dir=work, finding=patch_finding,
+                                                           settings=settings, extra_instructions=instructions)
+                    trace.reply_text = patch.summary + "\n\n" + patch.diff
+                    trace.events_json = json.dumps(patch.trace_events, default=str)
+                    trace.status = "completed" if patch.modified_files and patch.diff.strip() else "failed"
+                    if trace.status == "failed":
+                        trace.error = "The agent produced no revision."
+                except Exception as exc:
+                    trace.status = "failed"
+                    trace.error = str(exc)
+                    raise
+                finally:
+                    trace.completed_at = _utcnow()
+                    self.store.save_model_trace(trace)
+                if not patch.modified_files or not patch.diff.strip():
+                    raise HTTPException(422, patch.summary or "The agent produced no revision.")
+                files, _ = self._validate_and_scan_patch_files(work, finding.root_dir,
+                                                               protect_adoption=bool(record.get("approved_adoptions")))
+                subprocess.run([*git, "add", "--", *sorted(files)], check=True, capture_output=True)
+                subprocess.run([*git, "-c", "user.name=MSP Drift Bot", "-c", "user.email=msp-bot@users.noreply.github.com",
+                                "commit", "-m", f"Revise drift patch for {finding.address}"], check=True, capture_output=True)
+                new_head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+                await check_revision()
+                latest = self.store.get_finding(finding.id)
+                if not latest or latest.status == "resolved" or latest.fingerprint != expected_fingerprint:
+                    raise HTTPException(409, "Finding changed while preparing this revision.")
+                await run_in_threadpool(self._run_authenticated_git,
+                    [*git, "push", f"--force-with-lease=refs/heads/{branch}:{expected_head_sha}", "origin",
+                     f"HEAD:refs/heads/{branch}"], "push", gh.token)
+            except HTTPException:
+                raise
+            except (RuntimeError, subprocess.CalledProcessError) as exc:
+                raise HTTPException(502, f"Could not publish PR revision: {exc}") from exc
+
+        self.store.record_audit(finding.id, "patch_revision_published", patch.summary, actor=decided_by,
+                                details={"remediation_id": rem.id, "previous_head": expected_head_sha,
+                                         "head_sha": new_head, "files": sorted(files)})
+        return {"finding": latest, "head_sha": new_head,
+                "message": "New commit pushed to the same PR. Review the updated diff and reapprove this revision."}
+
     async def reapprove_pr_revision(
         self,
         remediation_id: str,
@@ -1760,6 +1877,10 @@ class Orchestrator:
         finding = self.store.get_finding(rem.finding_id)
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found.")
+
+        self._assert_fresh_fingerprint(finding, rem.bound_fingerprint)
+        if finding.status == "resolved" or rem.status != "pr_open":
+            raise HTTPException(409, "Reapproval requires an open remediation and unresolved finding.")
 
         gh = self._gh(finding.repo)
         pr = await gh.get_pull_request(rem.pr_number)
@@ -2256,6 +2377,7 @@ class Orchestrator:
                 rationale=req.rationale,
                 expected_fingerprint=req.expected_fingerprint,
                 extra_instructions="\n".join(inst_lines),
+                engineer_prompt=req.engineer_prompt,
                 scoped_addresses=scoped_addresses,
                 allow_scoped_changes=allow_scoped_changes,
                 allow_create=allow_create,

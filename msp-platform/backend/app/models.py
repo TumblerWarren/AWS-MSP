@@ -270,6 +270,7 @@ class TriggerScanRequest(BaseModel):
 
 
 class DecisionRequest(BaseModel):
+    engineer_prompt: str = PydanticField(default="", max_length=8000)
     decided_by: str = "engineer"
     rationale: str = ""
     expected_fingerprint: str | None = None
@@ -297,12 +298,21 @@ class SelectedItemDecision(BaseModel):
 
 
 class ExecuteDecisionSurfaceRequest(BaseModel):
+    engineer_prompt: str = PydanticField(default="", max_length=8000)
     decided_by: str = "engineer"
     rationale: str = ""
     expected_fingerprint: str
     decision_version: str | None = None
     confirm_full_resource_restore: bool = False
     selections: list[SelectedItemDecision] = PydanticField(min_length=1, max_length=50)
+
+
+class RevisionRequest(BaseModel):
+    feedback: str = PydanticField(min_length=1, max_length=8000)
+    expected_head_sha: str = PydanticField(pattern=r"^[0-9a-f]{40}$")
+    expected_base_sha: str = PydanticField(pattern=r"^[0-9a-f]{40}$")
+    expected_fingerprint: str = PydanticField(min_length=1)
+    decided_by: str = "engineer"
 
 
 class ReapproveRequest(BaseModel):

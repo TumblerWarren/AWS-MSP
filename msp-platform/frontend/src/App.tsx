@@ -764,7 +764,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                     await refreshList();
                   })}>Refresh restore status</button>
             )}
-            <FindingDetailView
+            <FindingDetailView key={detail.id + detail.fingerprint}
               finding={detail}
               busyAction={busyAction}
               githubConfigured={config?.github_configured ?? false}
@@ -779,13 +779,14 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                 setRestoreReview({ anchor: detail.id, rationale, fingerprints: { [detail.id]: detail.fingerprint }, targeted: false });
                 requestAnimationFrame(() => document.getElementById("restore-review-title")?.focus());
               }}
-              onUpdateTerraform={(rationale, adoptionPaths) =>
+              onUpdateTerraform={(rationale, adoptionPaths, engineerPrompt) =>
                 runAction("update", async () => {
                   const updated = await api.remediateUpdateTerraform(detail.id, {
                     decided_by: "engineer",
                     rationale,
                     expected_fingerprint: detail.fingerprint,
                     adoption_paths: adoptionPaths,
+                    engineer_prompt: engineerPrompt,
                   });
                   setDetail(updated);
                   await refreshList();
@@ -798,6 +799,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                     rationale: payload.rationale,
                     expected_fingerprint: detail.fingerprint,
                     decision_version: payload.decision_version,
+                    engineer_prompt: payload.engineer_prompt,
                     confirm_full_resource_restore: payload.confirm_full_resource_restore,
                     selections: payload.selections,
                   });
@@ -807,6 +809,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                   setBanner({ kind: "info", text: `${res.summary}${extra}` });
                 })
               }
+              onRevisionSaved={async () => { await refreshList(); }}
               onReapproveRemediation={(remId, headSha, baseSha, note) =>
                 runAction("reapprove", async () => {
                   const res = await api.reapproveRemediation(remId, {

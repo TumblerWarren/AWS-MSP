@@ -28,6 +28,7 @@ from .models import (
     Investigation,
     ModelTrace,
     ReapproveRequest,
+    RevisionRequest,
     Remediation,
     RestoreBatchRequest,
     TriggerScanRequest,
@@ -336,6 +337,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 decided_by=decision.decided_by,
                 rationale=decision.rationale,
                 expected_fingerprint=decision.expected_fingerprint,
+                engineer_prompt=decision.engineer_prompt,
                 extra_instructions=decision.extra_instructions,
                 adoption_paths=decision.adoption_paths,
             )
@@ -509,6 +511,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def remediation_pr_status(remediation_id: str, o: Orchestrator = Depends(get_orch)) -> dict[str, Any]:
         return await o.get_remediation_pr_status(remediation_id)
 
+    @app.post("/api/remediations/{remediation_id}/revise", dependencies=[Depends(require_api_token)])
+    async def revise_remediation(
+        remediation_id: str, body: RevisionRequest, o: Orchestrator = Depends(get_orch),
+        s: Store = Depends(get_store),
+    ) -> dict[str, Any]:
+        result = await o.revise_pr(remediation_id, **body.model_dump())
+        return {**result, "finding": _serialize_finding(s, result["finding"], full=True, orch=o)}
+
     @app.post("/api/remediations/{remediation_id}/reapprove", dependencies=[Depends(require_api_token)])
     async def reapprove_remediation(
         remediation_id: str,
@@ -542,6 +552,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             decided_by=body.decided_by,
             rationale=body.rationale,
             expected_fingerprint=body.expected_fingerprint,
+            engineer_prompt=body.engineer_prompt,
             extra_instructions=body.extra_instructions,
             adoption_paths=body.adoption_paths,
         )

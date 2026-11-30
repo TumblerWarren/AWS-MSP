@@ -981,6 +981,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
                 "decided_by": "alice",
                 "expected_fingerprint": sg["fingerprint"],
                 "decision_version": sg_ver,
+                "engineer_prompt": "Use the naming convention from the adjacent volume.",
                 "selections": [
                     {"item_id": "unmanaged_ebs", "option_id": "import_ebs", "inputs": {"volume_tier": "250"}, "note": ""},
                 ],
@@ -990,6 +991,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
         assert "terraform_pr" in import_only.json()["executed_lanes"]
         dispatch.assert_not_awaited()
         extra_instr = patch_mock.await_args.kwargs["extra_instructions"]
+        assert "Use the naming convention from the adjacent volume." in extra_instr
         assert "vol-0abc123" in extra_instr
         assert "250" in extra_instr
         pr_body = open_pr.await_args.kwargs["body"]
