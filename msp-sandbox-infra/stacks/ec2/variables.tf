@@ -15,7 +15,7 @@ variable "environment" {
 
 variable "ec2_instance_type" {
   type    = string
-  default = "t3.micro"
+  default = "t3.small"
 }
 
 variable "ec2_ami_id" {
