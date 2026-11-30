@@ -1175,6 +1175,17 @@ def test_api_token_bearer_auth(tmp_path: Path):
         assert client.get("/api/scans", headers=auth_hdr).status_code == 200
         assert client.post("/invocations", json={"action": "ingest_and_investigate", "plan": {}, "meta": {}}, headers=auth_hdr).status_code == 200
 
+def test_github_push_reports_denied_access_without_leaking_git_output():
+    command = ["git", "push", "origin", "msp/drift-fix"]
+    result = subprocess.CompletedProcess(command, 128, stderr="remote: Write access not granted. private-debug-data")
+    with patch("app.services.orchestrator.subprocess.run", return_value=result) as git:
+        with pytest.raises(RuntimeError, match="Contents: Read and write") as error:
+            Orchestrator._run_authenticated_git(command, "push", "token-value")
+    assert "private-debug-data" not in str(error.value)
+    assert "token-value" not in str(error.value)
+    assert git.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+
+
 def test_browser_sign_in_allows_drift_scan_and_sign_out(tmp_path: Path):
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'browser.db'}",

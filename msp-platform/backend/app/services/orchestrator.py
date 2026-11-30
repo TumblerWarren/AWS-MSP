@@ -1464,19 +1464,44 @@ class Orchestrator:
                 )
                 raise HTTPException(status_code=500, detail=f"Update Terraform failed: {exc}") from exc
 
+    @staticmethod
+    def _run_authenticated_git(args: list[str], operation: str, token: str) -> None:
+        auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        auth_env = {
+            **os.environ,
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {auth}",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        result = subprocess.run(args, capture_output=True, text=True, errors="replace", env=auth_env)
+        if result.returncode == 0:
+            return
+
+        # Classify Git's output without returning remote text, credential
+        # material, or local checkout paths to the UI or audit trail.
+        detail = result.stderr.lower()
+        if any(marker in detail for marker in ("gh013", "gh006", "repository rule", "protected branch")):
+            reason = "GitHub repository rules rejected the branch or commit."
+        elif any(marker in detail for marker in ("authentication failed", "invalid username or token", "could not read username", "error: 401")):
+            reason = "GitHub rejected authentication. Check the deployed MSP_GITHUB_PAT secret."
+        elif any(marker in detail for marker in ("write access", "error: 403", "permission denied", "repository not found", "authorized")):
+            reason = "GitHub denied repository access. Check that MSP_GITHUB_PAT has access to this repository"
+            reason += " and Contents: Read and write." if operation == "push" else "."
+        elif any(marker in detail for marker in ("could not resolve host", "failed to connect", "connection timed out", "ssl certificate")):
+            reason = "The platform could not establish a connection to GitHub."
+        else:
+            reason = f"Git exited with code {result.returncode}."
+        raise RuntimeError(f"GitHub {operation} failed. {reason}")
+
     def _prepare_repo_workspace(self, work_dir: Path, branch_name: str, finding: Finding) -> None:
         if self.settings.github_configured:
             gh = self._gh(finding.repo)
             clone_url = f"https://github.com/{gh.repo}.git"
-            auth = base64.b64encode(f"x-access-token:{gh.token}".encode()).decode()
-            auth_env = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
-                        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {auth}"}
-            subprocess.run(
+            self._run_authenticated_git(
                 ["git", "clone", "--depth", "1", "--branch", gh.default_branch, clone_url, str(work_dir)],
-                check=True,
-                capture_output=True,
-                text=True,
-                env=auth_env,
+                "clone",
+                gh.token,
             )
             head = subprocess.check_output(["git", "-C", str(work_dir), "rev-parse", "HEAD"], text=True).strip()
             if head != finding.commit_sha:
@@ -1581,10 +1606,9 @@ class Orchestrator:
         )
 
         gh = self._gh(finding.repo)
-        auth = base64.b64encode(f"x-access-token:{gh.token}".encode()).decode()
-        auth_env = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
-                    "GIT_CONFIG_VALUE_0": f"Authorization: Basic {auth}"}
-        subprocess.run(["git", "-C", str(work_dir), "push", "-u", "origin", branch_name], check=True, capture_output=True, text=True, env=auth_env)
+        self._run_authenticated_git(
+            ["git", "-C", str(work_dir), "push", "-u", "origin", branch_name], "push", gh.token,
+        )
 
         imp_ids = [str(i.get("import_id")) for i in approval_record["allowed_imports"] if i.get("import_id")]
         scope_summary = ", ".join(clean_scope) if clean_scope else "workspace-wide"
