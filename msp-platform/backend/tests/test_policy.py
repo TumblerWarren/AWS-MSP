@@ -1165,3 +1165,18 @@ def test_round1_policy_hardening_regressions(tmp_path: Path):
     sc_human = scan_pr_security_full(bsha, hsha, repo_dir=grepo)
     assert any("local-exec" in e or "local_exec" in e for e in sc_human["errors"])
     assert any("lock.hcl" in e for e in sc_human["errors"])
+
+
+@pytest.mark.parametrize("field", ["configuration", "variables", "terraform_version"])
+def test_restore_revision_revalidation(tmp_path, field):
+    from msp_policy.workspace import _compare_revisions
+
+    approved = {**ec2_tag_drift_plan(), "configuration": {"root_module": {}},
+                "variables": {"region": {"value": "ap-south-1"}}, "terraform_version": "1.10.5"}
+    old, new = tmp_path / "approved.json", tmp_path / "current.json"
+    old.write_text(json.dumps(approved))
+    new.write_text(json.dumps(approved))
+    _compare_revisions(str(old), str(new))
+    new.write_text(json.dumps({**approved, field: "changed"}))
+    with pytest.raises(SystemExit, match=field):
+        _compare_revisions(str(old), str(new))

@@ -1105,6 +1105,7 @@ class Orchestrator:
         except (GitHubError, httpx.RequestError) as exc:
             raise HTTPException(status_code=502, detail="GitHub could not start the workspace restore plan.") from exc
 
+        policy["restore_ci"] = {"phase": "queued", "approved_commit": first.commit_sha}
         remediations = []
         for finding in findings:
             finding.status = "remediating"
@@ -1162,10 +1163,30 @@ class Orchestrator:
         elif apply.get("status") in {"waiting", "pending"}:
             status = "awaiting_approval"
 
+        steps = [step for job in jobs.values() for step in job.get("steps", [])]
+        failed_step = next((step.get("name") for step in steps if step.get("conclusion") == "failure"), None)
+        active_step = next((step.get("name") for step in steps if step.get("status") == "in_progress"), None)
+        check = next((step for step in steps if step.get("name") == "Revalidate approved restore on newer commit"), None)
+        if failed_step and status in {"failed", "blocked"}:
+            error = f"GitHub Actions failed at {failed_step}. See the run for details."
+            if check and check.get("conclusion") == "failure":
+                error = "MSP could not verify the approved restore at the newer commit. Review the run and sync a fresh scan."
+        queued = run.get("status") in {"queued", "requested", "pending"}
         records = self.store.list_restore_batch(rem.correlation_id)
         findings = []
         for record in records:
             record.github_run_id, record.github_run_url = run["id"], run.get("html_url")
+            if record.status not in {"running", "awaiting_approval"}:
+                continue
+            policy = json.loads(record.policy_result_json or "{}")
+            ci = policy.setdefault("restore_ci", {})
+            ci.update(phase="queued" if queued else status, step=failed_step or active_step)
+            if check and check.get("conclusion") != "skipped":
+                ci["revision_check"] = {
+                    "status": check.get("conclusion") or check.get("status"),
+                    "approved_commit": ci.get("approved_commit"), "run_commit": run.get("head_sha"),
+                }
+            record.policy_result_json = json.dumps(policy)
             record.status, record.error = status, error
             record.updated_at = _utcnow()
             finding = self.store.get_finding(record.finding_id)
@@ -2206,6 +2227,7 @@ class Orchestrator:
 
         executed_lanes: list[str] = []
         next_steps: list[str] = []
+        submission_error = None
         summary_parts: list[str] = []
 
         if pr_items:
@@ -2461,7 +2483,7 @@ class Orchestrator:
             except Exception as restore_exc:
                 if not executed_lanes:
                     raise
-                next_steps.append(f"Restore lane failed after prior lane(s) succeeded: {restore_exc}")
+                submission_error = f"Restore request failed: {restore_exc}"
 
         if defer_items:
             defer_summary = "Deferred items: " + "; ".join(
@@ -2539,7 +2561,8 @@ class Orchestrator:
             "executed_lanes": executed_lanes,
             "split_sequence": bool(held_restore_items),
             "next_steps": next_steps,
-            "summary": "Executed reconciliation: " + ", ".join(summary_parts) + ".",
+            "submission_error": submission_error,
+            "summary": "Reconciliation request: " + ", ".join(summary_parts) + ".",
         }
 
     # ------------------------------------------------------------------

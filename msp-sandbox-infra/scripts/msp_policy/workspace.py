@@ -42,8 +42,9 @@ def _check_workspace(verify: bool = False) -> None:
     env = os.environ
     account = subprocess.check_output(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"], text=True).strip()
     state = json.loads(subprocess.check_output(["terraform", "state", "pull"], stderr=subprocess.DEVNULL))
+    checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     keys = ("ACCOUNT", "REGION", "ROOT", "COMMIT", "LINEAGE", "SERIAL")
-    actual = (account, env["AWS_REGION"], env["TF_WORKING_DIR"], env["GITHUB_SHA"], state.get("lineage") or "", str(state.get("serial", "")))
+    actual = (account, env["AWS_REGION"], env["TF_WORKING_DIR"], checkout, state.get("lineage") or "", str(state.get("serial", "")))
     expected = tuple(env[f"EXPECTED_{key}"] for key in keys)
     pairs = list(zip(keys, expected, actual))
     checked = pairs[:-1] if verify else pairs
@@ -54,9 +55,9 @@ def _check_workspace(verify: bool = False) -> None:
         )
     if not verify:
         head = subprocess.check_output(["git", "ls-remote", "--refs", "origin", env["GITHUB_REF"]], text=True).split()
-        if not head or head[0] != env["EXPECTED_COMMIT"]:
+        if not head or head[0] != env["GITHUB_SHA"]:
             raise SystemExit(
-                f"The reviewed Git branch moved (expected={env['EXPECTED_COMMIT']!r}, head={(head[0] if head else None)!r}). "
+                f"The reviewed Git branch moved (expected={env['GITHUB_SHA']!r}, head={(head[0] if head else None)!r}). "
                 "Sync a fresh scan and review again."
             )
 
@@ -186,6 +187,14 @@ def _compare(reviewed_path: str, fresh_path: str) -> None:
         raise SystemExit(f"Terraform plan changed after review ({detail}). Prepare a new restore plan.")
 
 
+def _compare_revisions(reviewed_path: str, fresh_path: str) -> None:
+    approved, current = load_plan(reviewed_path), load_plan(fresh_path)
+    for field in ("configuration", "terraform_version", "variables"):
+        if field not in approved or approved[field] != current.get(field):
+            raise SystemExit(f"Terraform {field} changed or could not be verified. Sync a fresh scan and review again.")
+    _compare(reviewed_path, fresh_path)
+
+
 def _review(path: str) -> None:
     plan = load_plan(path)
     targeted = os.environ.get("TARGETED_RESTORE", "").lower() == "true"
@@ -238,6 +247,7 @@ if __name__ == "__main__":
     command, *args = sys.argv[1:]
     {
         "check": _check_workspace,
+        "compare-revisions": _compare_revisions,
         "compare": _compare,
         "review": _review,
         "verify": _verify,

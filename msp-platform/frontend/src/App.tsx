@@ -262,21 +262,31 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     if (!activeRestoreId || !detail?.id) return;
     const fid = detail.id;
     let cancelled = false;
-    const timer = window.setInterval(async () => {
+    let timer: number;
+    const poll = async () => {
       try {
         const updatedRem = await api.refreshRemediation(activeRestoreId);
         if (cancelled) return;
-        if (updatedRem && !["running", "awaiting_approval"].includes(updatedRem.status)) {
+        setDetail(current => current?.id === fid ? {
+          ...current, remediations: current.remediations.map(r => r.id === updatedRem.id ? updatedRem : r),
+        } : current);
+        if (!["running", "awaiting_approval"].includes(updatedRem.status)) {
+          const failed = ["blocked", "failed"].includes(updatedRem.status);
+          setBanner({ kind: failed ? "error" : "info", text: updatedRem.error ||
+            (updatedRem.status === "succeeded" ? "Restore applied and verified." : "Restore plan ready.") });
           await loadDetail(fid);
           await refreshList();
+          return;
         }
       } catch {
-        // transient poll error; retry next tick
+        if (!cancelled) setBanner({ kind: "error", text: "Restore status unavailable. Retrying GitHub Actions." });
       }
-    }, 6000);
+      if (!cancelled) timer = window.setTimeout(poll, 6000);
+    };
+    void poll();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
   }, [activeRestoreId, detail?.id]);
 
@@ -756,6 +766,22 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                 </div>
               </section>
             )}
+            {detail.remediations.filter(r => r.direction === "restore").slice(0, 1).map(rem => {
+              const ci = rem.policy_result?.restore_ci;
+              const phase = ci?.phase || rem.status;
+              const labels: Record<string, string> = {
+                queued: "Restore queued", running: "Restore in progress", awaiting_approval: "Restore awaiting approval",
+                succeeded: "Restore applied and verified", failed: "Restore failed", blocked: "Restore blocked",
+                plan_ready: "Restore plan ready",
+              };
+              return <section key={rem.id} aria-live="polite" className="mx-4 mt-4 rounded-md border border-zinc-700 p-3 text-sm">
+                <strong>{labels[phase] || phase}</strong>
+                {rem.error && <p className="text-red-300">{rem.error}</p>}
+                {ci?.step && !rem.error && <p>{ci.step}</p>}
+                {ci?.revision_check && <p>Approved revision check: {ci.revision_check.status}</p>}
+                {rem.github_run_url && <a className="underline" href={rem.github_run_url} target="_blank" rel="noreferrer">View GitHub Actions run</a>}
+              </section>;
+            })}
             {activeRestoreId && (
                 <button type="button" disabled={busyAction !== null} className="mx-4 mt-4 rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200"
                   onClick={() => void runAction("restore-status", async () => {
@@ -806,7 +832,10 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                   setDetail(res.finding);
                   await refreshList();
                   const extra = res.next_steps.length ? ` Next: ${res.next_steps.join(" ")}` : "";
-                  setBanner({ kind: "info", text: `${res.summary}${extra}` });
+                  const queued = res.executed_lanes.includes("restore_aws") &&
+                    res.finding.remediations.some(r => r.policy_result?.restore_ci?.phase === "queued");
+                  const message = [res.summary, res.submission_error, queued && "Waiting for GitHub Actions.", extra.trim()].filter(Boolean).join(" ");
+                  setBanner({ kind: res.submission_error ? "error" : "info", text: message });
                 })
               }
               onRevisionSaved={async () => { await refreshList(); }}
