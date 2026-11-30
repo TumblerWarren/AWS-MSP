@@ -15,13 +15,14 @@ on:
           - database
           - legacy
       scenario:
-        description: "Choose tag drift or a resource configuration change (database supports tag only)"
+        description: "Choose drift to inject. instance-resize stops and restarts the sandbox EC2 instance."
         required: true
         default: "tag"
         type: choice
         options:
           - tag
           - configuration
+          - instance-resize
 
 permissions:
   id-token: write
@@ -46,7 +47,7 @@ jobs:
         run: |
           case "$STACK:$DRIFT_SCENARIO" in
             networking:tag|networking:configuration) echo "dir=msp-sandbox-infra/stacks/networking" >> "$GITHUB_OUTPUT" ;;
-            ec2:tag|ec2:configuration)               echo "dir=msp-sandbox-infra/stacks/ec2" >> "$GITHUB_OUTPUT" ;;
+            ec2:tag|ec2:configuration|ec2:instance-resize)               echo "dir=msp-sandbox-infra/stacks/ec2" >> "$GITHUB_OUTPUT" ;;
             database:tag)                            echo "dir=msp-sandbox-infra/stacks/database" >> "$GITHUB_OUTPUT" ;;
             legacy:tag|legacy:configuration)         echo "dir=msp-sandbox-infra/infra" >> "$GITHUB_OUTPUT" ;;
             database:configuration)
@@ -97,6 +98,42 @@ jobs:
               aws ec2 update-security-group-rule-descriptions-ingress --group-id "$id" \
                 --security-group-rule-descriptions "SecurityGroupRuleId=$rule_id,Description=$value" --no-cli-pager
               change="Changed the HTTPS ingress rule description on \`$id\` to \`$value\` (preserving port 443 and CIDR)."
+              ;;
+            ec2:instance-resize)
+              id=$(terraform output -raw ec2_instance_id)
+              [[ "$id" =~ ^i-[0-9a-f]+$ ]]
+              instance=$(aws ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0]' --output json)
+              original=$(jq -er '.InstanceType' <<<"$instance")
+              recorded=$(terraform show -json | jq -er --arg id "$id" '.values.root_module.resources[] | select(.address == "aws_instance.app" and .values.id == $id) | .values.instance_type')
+              if [[ "$original" != t3.micro || "$recorded" != t3.micro ]] ||
+                 ! jq -e '.State.Name == "running" and .RootDeviceType == "ebs" and .InstanceLifecycle == null' <<<"$instance" >/dev/null; then
+                echo "Resize requires the running on-demand sandbox instance at its t3.micro baseline." >&2
+                exit 1
+              fi
+              restart_on_failure() {
+                result=$?
+                if (( result != 0 )); then
+                  echo "Resize interrupted for $id. Attempting to return it to running." >&2
+                  state=$(aws ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].State.Name' --output text)
+                  if [[ "$state" == stopping || "$state" == stopped ]]; then
+                    aws ec2 wait instance-stopped --instance-ids "$id" &&
+                      aws ec2 modify-instance-attribute --instance-id "$id" --instance-type "Value=$original" &&
+                      aws ec2 start-instances --instance-ids "$id" &&
+                      aws ec2 wait instance-status-ok --instance-ids "$id"
+                  fi
+                fi
+                exit "$result"
+              }
+              trap restart_on_failure EXIT
+              aws ec2 stop-instances --instance-ids "$id"
+              aws ec2 wait instance-stopped --instance-ids "$id"
+              aws ec2 modify-instance-attribute --instance-id "$id" --instance-type Value=t3.small
+              aws ec2 start-instances --instance-ids "$id"
+              aws ec2 wait instance-status-ok --instance-ids "$id"
+              actual=$(aws ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].InstanceType' --output text)
+              [[ "$actual" == t3.small ]]
+              trap - EXIT
+              change="Resized $id from t3.micro to t3.small with a stop/start. EC2 instance status checks passed."
               ;;
             ec2:configuration)
               id=$(terraform output -raw ec2_instance_id)
