@@ -4,7 +4,7 @@ resource "aws_security_group" "app" {
   vpc_id      = aws_vpc.main.id
 
   ingress {
-    description = "Internal HTTPS traffic"
+    description = "msp-drift-test-46390594513-1"
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"
