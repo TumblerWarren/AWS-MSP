@@ -3,6 +3,7 @@ import {
   Activity,
   CheckCircle2,
   Cpu,
+  FolderGit2,
   KeyRound,
   MessageSquareCode,
   Play,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import { api, type SessionStatus } from "./api";
 import { ActivityPage } from "./components/ActivityPage";
+import { RepositoryPage } from "./components/RepositoryPage";
 import { FindingDetailView } from "./components/FindingDetail";
 import { ScanProgressBar } from "./components/ScanProgressBar";
 import type {
@@ -154,7 +156,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     fingerprints: Record<string, string>;
     targeted: boolean;
   } | null>(null);
-  const [activePage, setActivePage] = useState<"inbox" | "activity">("inbox");
+  const [activePage, setActivePage] = useState<"inbox" | "activity" | "repositories">("inbox");
   const [activeScan, setActiveScan] = useState<ScanProgress | null>(null);
   const [scanDismissed, setScanDismissed] = useState(false);
   const [allScans, setAllScans] = useState<ScanProgress[]>([]);
@@ -366,6 +368,11 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
               )}
             </button>
+            <button type="button" onClick={() => setActivePage("repositories")}
+              className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium cursor-pointer ${activePage === "repositories" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400 hover:text-zinc-200"}`}>
+              <FolderGit2 className="w-3.5 h-3.5" />
+              Repositories
+            </button>
           </nav>
 
           {config && (
@@ -551,7 +558,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
         />
       )}
 
-      {activePage === "activity" ? (
+      {activePage === "repositories" ? <RepositoryPage config={config} /> : activePage === "activity" ? (
         <ActivityPage
           scans={allScans}
           traces={modelTraces}

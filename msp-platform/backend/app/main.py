@@ -253,6 +253,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return
         raise HTTPException(status_code=401, detail="Sign in to MSP to continue.")
 
+    from .services import onboarding, onboarding_verification
+
+    def require_onboarding_auth(request: Request, _: None = Depends(require_api_token)) -> None:
+        if not cfg.api_token.strip():
+            raise HTTPException(403, "Configure MSP authentication before onboarding repositories.")
+
+    for registry_router in (onboarding.router, onboarding_verification.router):
+        app.include_router(registry_router(cfg, store), dependencies=[Depends(require_onboarding_auth)])
+
     @app.get("/api/auth/session")
     def session_status(request: Request, response: Response) -> dict[str, bool]:
         response.headers["Cache-Control"] = "no-store"
@@ -576,3 +585,4 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 app = create_app()
+

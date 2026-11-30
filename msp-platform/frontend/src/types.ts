@@ -320,3 +320,27 @@ export interface PlatformConfig {
   aws_mcp_enabled: boolean;
   auth_required?: boolean;
 }
+
+export interface OnboardingBinding {
+  environment: string;
+  workspace: string;
+  account_id: string;
+  region: string;
+  state_locator: string;
+  plan_role_arn: string;
+  variable_files: string[];
+  runner: "existing" | "central";
+}
+
+export interface OnboardingTarget extends Partial<OnboardingBinding> {
+  id: string;
+  repo: string;
+  branch: string;
+  root_dir: string;
+  revision: string;
+  status: string;
+  evidence: string[];
+  ai_note?: string;
+  verification_url?: string;
+  verification_message?: string;
+}

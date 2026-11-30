@@ -327,3 +327,7 @@ class UpdateCredentialsRequest(BaseModel):
     github_repo: str | None = None
     github_token: str | None = None
 
+
+class OnboardingRecord(SQLModel, table=True):
+    id: str = Field(primary_key=True)
+    payload: str

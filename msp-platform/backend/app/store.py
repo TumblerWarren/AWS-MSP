@@ -7,11 +7,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy import func, text
+from sqlalchemy import func, text, update
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from .models import AuditEvent, Finding, Investigation, ModelPreferences, ModelTrace, Remediation
+from .models import OnboardingRecord, AuditEvent, Finding, Investigation, ModelPreferences, ModelTrace, Remediation
 
 
 def _utcnow() -> datetime:
@@ -206,3 +206,38 @@ class Store:
                 stmt = stmt.where(ModelTrace.finding_id == finding_id)
             stmt = stmt.order_by(ModelTrace.created_at.desc()).limit(limit)  # type: ignore[union-attr]
             return list(s.exec(stmt).all())
+    def list_targets(self) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            rows = session.exec(select(OnboardingRecord).order_by(OnboardingRecord.id)).all()
+            return [json.loads(row.payload) for row in rows]
+
+    def get_target(self, target_id: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.get(OnboardingRecord, target_id)
+            return json.loads(row.payload) if row else None
+
+    def insert_targets(self, targets: list[dict[str, Any]]) -> None:
+        with Session(self.engine) as session:
+            for target in targets:
+                statement = insert(OnboardingRecord).values(id=target["id"], payload=json.dumps(target))
+                session.execute(statement.on_conflict_do_nothing(index_elements=["id"]))
+            session.commit()
+
+    def transition_target(self, target_id: str, expected: dict, changes: dict) -> dict | None:
+        """Compare the complete stored snapshot before recording an approval or runner result."""
+        with Session(self.engine) as session:
+            row = session.get(OnboardingRecord, target_id)
+            if row is None:
+                return None
+            record = json.loads(row.payload)
+            if any(record.get(key) != value for key, value in expected.items()):
+                return None
+            record.update(changes)
+            result = session.execute(
+                update(OnboardingRecord).where(
+                    OnboardingRecord.id == target_id, OnboardingRecord.payload == row.payload
+                ).values(payload=json.dumps(record))
+            )
+            session.commit()
+            return record if result.rowcount == 1 else None
+

@@ -9,6 +9,8 @@ import type {
   RemediationPrStatus,
   ScanProgress,
   SelectedItemDecision,
+  OnboardingBinding,
+  OnboardingTarget,
 } from "./types";
 
 export interface SessionStatus {
@@ -38,6 +40,16 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  onboardingTargets: () => req<OnboardingTarget[]>("/api/onboarding/targets"),
+  verifyTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/verify`, { method: "POST" }),
+  refreshTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/refresh`, { method: "POST" }),
+  discoverRepository: (repo: string, branch: string) => req<OnboardingTarget[]>("/api/onboarding/discover", {
+    method: "POST", body: JSON.stringify({ repo, branch }),
+  }),
+  approveTarget: (id: string, binding: OnboardingBinding, revision: string) =>
+    req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/approve`, {
+      method: "POST", body: JSON.stringify({ ...binding, revision }),
+    }),
   session: () => req<SessionStatus>("/api/auth/session"),
   login: (username: string, password: string) => req<SessionStatus>("/api/auth/login", {
     method: "POST",
