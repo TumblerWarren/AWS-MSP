@@ -26,8 +26,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Verify confirmation
+        env:
+          CONFIRM: ${{ inputs.confirm }}
         run: |
-          if [ "${{ inputs.confirm }}" != "destroy" ]; then
+          if [ "$CONFIRM" != "destroy" ]; then
             echo "Confirmation input must be 'destroy'. Aborting."
             exit 1
           fi
@@ -50,12 +52,65 @@ jobs:
           terraform_version: "1.10.5"
           terraform_wrapper: false
 
-      - name: Terraform Init & Destroy
+      - name: Terraform Init
         working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
         run: |
           terraform init -input=false \
-            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
-            -backend-config="region=${{ env.AWS_REGION }}"
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="region=$AWS_REGION"
+
+      - name: Empty the Terraform-managed drift report bucket
+        shell: bash
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          bucket=$(terraform output -json | jq -r '.drift_report_bucket.value // empty')
+          if [[ -z "$bucket" ]]; then
+            echo "No drift report bucket recorded in platform state."
+            exit 0
+          fi
+          account=$(aws sts get-caller-identity --query Account --output text)
+          if [[ "$bucket" != "msp-drift-reports-$account-$AWS_REGION" || "$bucket" == "$TF_STATE_BUCKET" ]]; then
+            echo "Refusing to empty an unexpected bucket." >&2
+            exit 1
+          fi
+          args=(--bucket "$bucket" --expected-bucket-owner "$account" --no-cli-pager)
+          if ! config=$(aws s3api get-bucket-versioning "${args[@]}" --output json 2>&1); then
+            if [[ "$config" == *"(NoSuchBucket)"* ]]; then
+              echo "Drift report bucket is already absent."
+              exit 0
+            fi
+            printf '%s\n' "$config" >&2
+            exit 1
+          fi
+          if [[ "$(jq -r '.Status // empty' <<<"$config")" == "" ]]; then
+            list=(list-objects-v2)
+            objects='.Contents // [] | map({Key})'
+          else
+            list=(list-object-versions)
+            objects='((.Versions // []) + (.DeleteMarkers // [])) | map({Key, VersionId})'
+          fi
+          echo "Emptying s3://$bucket"
+          batch_file=$(mktemp)
+          trap 'rm -f -- "$batch_file"' EXIT
+          while true; do
+            page=$(aws s3api "${list[@]}" "${args[@]}" --no-paginate --output json)
+            jq -c "{Objects: ($objects), Quiet: true}" <<<"$page" >"$batch_file"
+            if [[ "$(jq '.Objects | length' "$batch_file")" == 0 ]]; then break; fi
+            result=$(aws s3api delete-objects "${args[@]}" --delete "file://$batch_file" --output json)
+            if ! jq -e '(.Errors // []) | length == 0' <<<"$result" >/dev/null; then
+              echo "S3 could not delete some report objects." >&2
+              jq -r '.Errors[] | .Code' <<<"$result" >&2
+              exit 1
+            fi
+          done
+
+      - name: Terraform Destroy
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
           terraform destroy -input=false -auto-approve \
             -var="aws_region=${{ env.AWS_REGION }}" \
             -var="state_bucket_arn=arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}" \

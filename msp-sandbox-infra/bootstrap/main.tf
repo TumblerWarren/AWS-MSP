@@ -196,6 +196,7 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
       "s3:DeleteBucket",
       "s3:ListBucket",
       "s3:GetBucket*",
+      "s3:ListBucketVersions",
       "s3:GetAccelerateConfiguration",
       "s3:GetEncryptionConfiguration",
       "s3:GetLifecycleConfiguration",
@@ -208,6 +209,12 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
       "s3:PutLifecycleConfiguration"
     ]
     resources = [local.drift_report_bucket_arn]
+  }
+
+  statement {
+    sid       = "EmptyDriftReportBucketOnDestroy"
+    actions   = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+    resources = ["${local.drift_report_bucket_arn}/*"]
   }
 
   statement {
