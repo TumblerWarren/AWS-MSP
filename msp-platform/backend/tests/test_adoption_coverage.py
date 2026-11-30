@@ -123,6 +123,25 @@ def test_opaque_file_lookup_cannot_hide_an_affected_consumer(repo):
         adoption_coverage(root, base, merged, ("roots/ec2", "roots/network"), ["roots/ec2/main.tf"])
 
 
+def test_tracked_platform_template_does_not_block_sandbox_adoption(repo):
+    root, commit = repo
+    path = "roots/ec2/main.tf"
+    base = commit({
+        "roots/ec2/backend.tf": backend("ec2"),
+        path: 'output "label" { value = "old" }',
+        "platform/main.tf": 'output "boot" { value = templatefile("${path.module}/worker-init.sh.tftpl", { region = "test" }) }',
+        "platform/worker-init.sh.tftpl": 'echo "${region}"',
+    })
+    merged = commit({path: 'output "label" { value = "new" }'})
+    matrix, allowed = adoption_coverage(root, base, merged, ("roots/ec2",), [path])
+    assert [row["root_dir"] for row in matrix] == ["roots/ec2"]
+    assert allowed == {"roots/ec2"}
+
+    template_path = "platform/worker-init.sh.tftpl"
+    with pytest.raises(ValueError, match="unregistered root: platform"):
+        adoption_coverage(root, base, merged, ("roots/ec2",), [template_path])
+
+
 def test_backend_change_cannot_redirect_the_plan(repo):
     root, commit = repo
     path = "roots/ec2/backend.tf"

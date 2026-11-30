@@ -54,6 +54,9 @@ Guidelines:
 - Run terraform fmt on modified HCL. Run terraform init -backend=false and terraform validate where
   available. Use the offline provider mirror and report any checks blocked by missing dependencies.
 - Inspect git status and git diff, including any new files, before reporting the outcome.
+- A proposed snippet in your final reply is not a patch. Save the approved edit with a tool,
+  then confirm the file changed. If you cannot safely save a change, report the exact blocker
+  and the Terraform address or file involved. Report validation limits separately from saved edits.
 - Trace each approved field from the exact Terraform instance address through indexed resources, module
   arguments, locals, variables, and provider defaults. Identify shared sources and their consumers.
 - Keep shared defaults intact when they also supply other instances. Use an override at the narrowest
@@ -211,5 +214,5 @@ async def patch_terraform_workspace(
         after = await read_workspace(sandbox)
 
     diff, modified_files = await asyncio.to_thread(apply_workspace_changes, repo_dir, root, before, after)
-    trace_events = [{"stage": "sandbox", "detail": "Verified workspace output from the isolated Docker sandbox."}]
+    trace_events = [{"stage": "sandbox", "detail": f"Verified {len(modified_files)} changed Terraform file(s) from the sandbox."}]
     return PatchResult(result.final_output.strip(), diff, modified_files, trace_events=trace_events)

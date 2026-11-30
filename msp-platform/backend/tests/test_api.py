@@ -398,6 +398,20 @@ def test_update_terraform_flow_opens_patch(tmp_path: Path):
             )
             assert invalid.status_code == 422
             patcher.assert_not_awaited()
+            with patch(
+                "app.services.orchestrator.patch_terraform_workspace",
+                new=AsyncMock(return_value=PatchResult("Could not locate the tag input.", "", [])),
+            ), patch.object(Orchestrator, "_commit_push_and_open_pr", new=AsyncMock()) as publish:
+                empty = client.post(
+                    f"/api/findings/{ec2['id']}/remediate/update-terraform",
+                    json={"expected_fingerprint": ec2["fingerprint"], "adoption_paths": ["tags.Owner"]},
+                )
+                assert empty.status_code == 500
+                assert "Model Traces" in empty.json()["detail"]
+                publish.assert_not_awaited()
+            traces = client.get(f"/api/traces?finding_id={ec2['id']}").json()
+            assert traces[0]["status"] == "failed"
+            assert "Could not locate the tag input." in traces[0]["reply_text"]
             upd_r = client.post(
                 f"/api/findings/{ec2['id']}/remediate/update-terraform",
                 json={

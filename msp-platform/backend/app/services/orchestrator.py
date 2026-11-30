@@ -1375,7 +1375,11 @@ class Orchestrator:
                     patch_trace.completed_at = _utcnow()
                     self.store.save_model_trace(patch_trace)
                     raise
-                patch_trace.status = "completed"
+                has_patch = bool(patch.diff.strip() and patch.modified_files)
+                no_patch_error = "The coding agent saved no Terraform changes. Open Activity → Model Traces for its final report."
+                patch_trace.status = "completed" if has_patch else "failed"
+                if not has_patch:
+                    patch_trace.error = no_patch_error
                 patch_trace.engine = patch.engine
                 patch_trace.reply_text = (
                     f"{patch.summary}\n\n--- Modified Files ---\n"
@@ -1385,7 +1389,7 @@ class Orchestrator:
                 patch_trace.events_json = json.dumps(
                     [{"stage": "start", "detail": f"Launched OpenAI Agents SDK on {finding.root_dir}/."}]
                     + list(patch.trace_events)
-                    + [{"stage": "completed", "detail": f"Modified {len(patch.modified_files)} file(s)."}],
+                    + [{"stage": patch_trace.status, "detail": f"Modified {len(patch.modified_files)} file(s)."}],
                     default=str,
                 )
                 patch_trace.completed_at = _utcnow()
@@ -1393,8 +1397,8 @@ class Orchestrator:
                 rem.patch_summary = patch.summary
                 rem.patch_diff = patch.diff
 
-                if not patch.diff.strip():
-                    raise RuntimeError("Patcher agent finished without modifying any Terraform files.")
+                if not has_patch:
+                    raise RuntimeError(no_patch_error)
 
                 verified_files, boundary_warnings = self._validate_and_scan_patch_files(
                     work_dir, finding.root_dir, protect_adoption=not dedicated_approval

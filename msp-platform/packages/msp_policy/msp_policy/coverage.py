@@ -18,6 +18,7 @@ _FILE_READ = re.compile(
     re.DOTALL,
 )
 _FILE_DATA_SOURCES = {"archive_file", "local_file", "local_sensitive_file"}
+_LOCAL_TEMPLATE = re.compile(r'\btemplatefile\(\s*"\$\{path\.module\}/([A-Za-z0-9][A-Za-z0-9_.-]*\.tftpl)"\s*,')
 
 
 @dataclass
@@ -36,6 +37,7 @@ def _configurations(repo: Path, revision: str) -> dict[str, Configuration]:
         text=True,
         encoding="utf-8",
     ).split("\0")
+    entries = dict(record.split("\t", 1)[::-1] for record in filter(None, records))
     configs: dict[str, Configuration] = defaultdict(Configuration)
     for record in filter(None, records):
         metadata, name = record.split("\t", 1)
@@ -73,7 +75,20 @@ def _configurations(repo: Path, revision: str) -> dict[str, Configuration]:
                         raise ValueError(f"Local module source escapes the repository in {name}")
                     config.modules.add(target)
             data_sources = data.get("data", [])
-            config.opaque |= bool(_FILE_READ.search(raw) or _FILE_READ.search(json.dumps(data)))
+            # Literal templates in the same directory are covered by the
+            # root/module path test below. Dynamic paths remain opaque.
+            def resolve_template(match: re.Match[str]) -> str:
+                template_path = str(path.parent / match[1])
+                if entries.get(template_path, "").split(" ", 1)[0] not in {"100644", "100755"}:
+                    return match[0]
+                template = subprocess.check_output(
+                    ["git", "-C", str(repo), "show", f"{revision}:{template_path}"],
+                    encoding="utf-8",
+                )
+                return match[0] if _FILE_READ.search(template) else ""
+
+            parsed = json.dumps(data).replace(r'\"', '"')
+            config.opaque |= any(_FILE_READ.search(_LOCAL_TEMPLATE.sub(resolve_template, source)) for source in (raw, parsed))
             config.opaque |= any(
                 _FILE_DATA_SOURCES.intersection(block)
                 for block in (data_sources if isinstance(data_sources, list) else [data_sources])
