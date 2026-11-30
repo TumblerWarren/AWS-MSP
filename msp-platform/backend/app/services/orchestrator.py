@@ -2019,6 +2019,23 @@ class Orchestrator:
         if not (pr_items or restore_items or defer_items or manual_items):
             raise HTTPException(status_code=422, detail="Select at least one non-skip action to execute.")
 
+        selected_scopes: dict[str, list[str]] = {}
+        for item, _, _, _ in pr_items + restore_items + defer_items + manual_items:
+            if item["scope_kind"] == "unmanaged_component":
+                continue
+            address = item.get("terraform_address") or finding.address
+            path = str(item.get("attribute_path") or "").strip()
+            previous = selected_scopes.setdefault(address, [])
+            for other in previous:
+                if (not path or not other or path == other
+                        or path.startswith((other + ".", other + "["))
+                        or other.startswith((path + ".", path + "["))):
+                    raise HTTPException(status_code=422, detail=(
+                        f"Overlapping decisions for {address} ({path or 'whole resource'}, "
+                        f"{other or 'whole resource'}). Choose one outcome for the overlapping scope."
+                    ))
+            previous.append(path)
+
         pr_addrs = {it["terraform_address"] for it, _, _, _ in pr_items if it.get("terraform_address")}
         restore_addrs = {it["terraform_address"] for it, _, _, _ in restore_items if it.get("terraform_address")}
         split_addrs = pr_addrs & restore_addrs

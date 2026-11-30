@@ -312,8 +312,8 @@ def _default_managed_options(
     opts: list[dict[str, Any]] = [
         {
             "option_id": "restore_aws",
-            "label": "Revert in AWS",
-            "description": f"Restore {target_label} back to {finding.root_dir}/ Terraform state via guarded CI approval.",
+            "label": "Restore AWS to the Terraform value",
+            "description": f"Restore {target_label} back to {finding.root_dir}/ Terraform configuration after plan approval.",
             "execution_kind": "restore_aws",
             "risk": "low",
             "recommended": restore_default,
@@ -324,7 +324,7 @@ def _default_managed_options(
         },
         {
             "option_id": "keep_in_terraform",
-            "label": "Keep Live AWS Value in Terraform (PR)",
+            "label": "Keep live AWS value and update Terraform",
             "description": f"Open a Terraform PR to adopt {target_label} in {finding.root_dir}/.",
             "execution_kind": "terraform_pr",
             "risk": "high" if is_open_cidr else "low",
@@ -400,6 +400,17 @@ def _default_managed_options(
     return opts
 
 
+def _rule_access_key(rule: Any) -> str | None:
+    """Identify an inline security-group rule by all fields governing access."""
+    if not isinstance(rule, dict) or not {"protocol", "from_port", "to_port"} <= rule.keys():
+        return None
+    fields = {key: value for key, value in rule.items() if key != "description"}
+    for key in ("cidr_blocks", "ipv6_cidr_blocks", "prefix_list_ids", "security_groups"):
+        if isinstance(fields.get(key), list) and all(isinstance(v, str) for v in fields[key]):
+            fields[key] = sorted(fields[key])
+    return json.dumps(fields, sort_keys=True)
+
+
 def synthesize_fallback_items(finding: Finding, report: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Deterministically generate granular DecisionItems from the Terraform diff when AI items are absent."""
     rec_action = (report or {}).get("recommended_action")
@@ -438,6 +449,15 @@ def synthesize_fallback_items(finding: Finding, report: dict[str, Any] | None = 
         added = c.get("added") or []
         removed = c.get("removed") or []
         if added or removed:
+            paired = {}
+            if finding.resource_type == "aws_security_group" and path in {"ingress", "egress"}:
+                old_keys = [_rule_access_key(rule) for rule in removed]
+                new_keys = [_rule_access_key(rule) for rule in added]
+                for idx, key in enumerate(new_keys):
+                    if key and old_keys.count(key) == new_keys.count(key) == 1:
+                        old_idx = old_keys.index(key)
+                        if removed[old_idx].get("description") != added[idx].get("description"):
+                            paired[idx] = old_idx
             for idx, entry in enumerate(added):
                 blob = json.dumps(entry, default=str)
                 is_open = "0.0.0.0/0" in blob or "::/0" in blob
@@ -468,7 +488,18 @@ def synthesize_fallback_items(finding: Finding, report: dict[str, Any] | None = 
                         ),
                     }
                 )
+                if idx in paired:
+                    previous = removed[paired[idx]]
+                    items[-1].update(
+                        item_id=_slug(f"{path}_description_{idx + 1}", "description"),
+                        title=f"{path} description changed: {rule_desc}",
+                        summary=f"Only the description changed for {rule_desc}.",
+                        before_preview=json.dumps(previous.get("description")),
+                        after_preview=json.dumps(entry.get("description")),
+                    )
             for idx, entry in enumerate(removed):
+                if idx in paired.values():
+                    continue
                 rule_desc = _rule_summary(entry)
                 items.append(
                     {
@@ -546,6 +577,39 @@ def compile_decision_surface(finding: Finding, report: dict[str, Any] | None = N
     if not raw_items:
         source = "deterministic_fallback"
         raw_items = synthesize_fallback_items(finding, None)
+
+    # An attribute is the smallest independently approvable scope unless the
+    # evidence provides a more specific path. AI captions and set positions
+    # cannot establish independent ownership of pieces of that attribute.
+    evidence = {c["path"]: c for c in json.loads(finding.changes_json or "[]") if c.get("path")}
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in raw_items:
+        path = item.get("attribute_path")
+        if (item.get("scope_kind") != "unmanaged_component"
+                and (item.get("terraform_address") or finding.address) == finding.address
+                and isinstance(path, str) and path in evidence):
+            groups.setdefault(path, []).append(item)
+    for path, group in groups.items():
+        if len(group) < 2:
+            continue
+        change = evidence[path]
+        canonical = synthesize_fallback_items(
+            finding.model_copy(update={"changes_json": json.dumps([change])}), report
+        )
+        if len(canonical) == 1:
+            replacement = canonical[0]
+        else:
+            # Show the actual collection when available. Otherwise label the
+            # evidence as a delta, never as a complete replacement collection.
+            before = change.get("before", {"removed": change.get("removed", [])})
+            after = change.get("after", {"added": change.get("added", [])})
+            replacement = synthesize_fallback_items(finding.model_copy(update={
+                "changes_json": json.dumps([{"path": path, "before": before, "after": after}])
+            }), report)[0]
+            replacement.update(title=path, summary=f"Choose one outcome for the changes to {path} on {finding.address}.")
+        first_index = raw_items.index(group[0])
+        raw_items = [item for item in raw_items if item not in group]
+        raw_items.insert(first_index, replacement)
 
     used_item_ids: set[str] = set()
     compiled_items: list[dict[str, Any]] = []

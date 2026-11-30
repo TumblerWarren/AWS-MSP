@@ -918,6 +918,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
         ):
             sg = client.post(f"/api/findings/{sg['id']}/investigate").json()
 
+        ingress = next(i for i in sg["decision_surface"]["compiledItems"] if i["attribute_path"] == "ingress")
         sg_ver = sg["decision_surface"]["decisionVersion"]
 
         # 4. Missing required input returns 422; missing decision_version returns 422
@@ -926,7 +927,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
             json={
                 "decided_by": "alice",
                 "expected_fingerprint": sg["fingerprint"],
-                "selections": [{"item_id": "sg_rule_ssh", "option_id": "defer", "inputs": {}, "note": ""}],
+                "selections": [{"item_id": ingress["item_id"], "option_id": "defer", "inputs": {}, "note": ""}],
             },
         ).status_code == 422
 
@@ -937,11 +938,21 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
                 "expected_fingerprint": sg["fingerprint"],
                 "decision_version": sg_ver,
                 "selections": [
-                    {"item_id": "sg_rule_ssh", "option_id": "narrow_cidr", "inputs": {}, "note": ""},
+                    {"item_id": ingress["item_id"], "option_id": "narrow_cidr", "inputs": {}, "note": ""},
                 ],
             },
         )
         assert missing.status_code == 422
+
+        conflicting = client.post(
+            f"/api/findings/{sg['id']}/reconcile",
+            json={"expected_fingerprint": sg["fingerprint"], "decision_version": sg_ver, "decided_by": "alice",
+                  "selections": [{"item_id": ingress["item_id"], "option_id": option}
+                                 for option in ("restore_aws", "keep_in_terraform")]},
+        )
+        assert conflicting.status_code == 422
+        assert "Duplicate decision" in conflicting.json()["detail"]
+        patch_mock.assert_not_awaited()
 
         # 5. Mixed ordinary adoption and import require separate decisions.
         dispatch.reset_mock()
@@ -953,8 +964,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
                 "expected_fingerprint": sg["fingerprint"],
                 "decision_version": sg_ver,
                 "selections": [
-                    {"item_id": "sg_rule_ssh", "option_id": "revert_ssh", "inputs": {}, "note": ""},
-                    {"item_id": "sg_rule_8443", "option_id": "keep_8443", "inputs": {}, "note": "team webhook"},
+                    {"item_id": ingress["item_id"], "option_id": "keep_in_terraform", "inputs": {}, "note": "team webhook"},
                     {"item_id": "unmanaged_ebs", "option_id": "import_ebs", "inputs": {"volume_tier": "250"}, "note": ""},
                 ],
             },
@@ -1096,9 +1106,11 @@ def test_restore_sibling_attribute_guard_requires_confirmation(tmp_path: Path):
     with _make_client(tmp_path) as client:
         ing = client.post("/api/scans/ingest", json={"plan": combined_demo_plan(), "meta": {"account_id": "111122223333"}})
         sg = next(f for f in ing.json()["findings"] if f["address"] == "aws_security_group.app")
+        report = _mock_extensible_sg_report()
+        report.decision_items[1].attribute_path = "egress"
         with patch(
             "app.services.orchestrator.investigate_finding",
-            new=AsyncMock(return_value=(_mock_extensible_sg_report(), "strands-bedrock-mcp", ["aws-api"])),
+            new=AsyncMock(return_value=(report, "strands-bedrock-mcp", ["aws-api"])),
         ):
             sg = client.post(f"/api/findings/{sg['id']}/investigate").json()
 
@@ -1511,3 +1523,33 @@ def test_live_verification_tracks_exact_finding_root(tmp_path):
     scan = orch.get_latest_scan()
     assert scan["targets"][0]["root_dir"] == "stacks/ec2"
     dispatch.assert_awaited_once_with("example/infra", None, scan["correlation_id"], root_dir="stacks/ec2")
+
+@pytest.mark.parametrize("different_source,expected_count", [(False, 1), (True, 2)])
+def test_rule_description_pairing(different_source, expected_count):
+    from app.services.a2ui_compiler import synthesize_fallback_items
+
+    old = dict(protocol="tcp", from_port=443, to_port=443, cidr_blocks=["10.42.0.0/16"], description="Internal HTTPS traffic")
+    live = {**old, "description": "drift test"}
+    if different_source:
+        live["cidr_blocks"] = ["10.43.0.0/16"]
+    finding = Finding(address="aws_security_group.app", resource_type="aws_security_group",
+                      changes_json=json.dumps([{"path": "ingress", "added": [live], "removed": [old]}]))
+    items = synthesize_fallback_items(finding)
+    assert len(items) == expected_count
+    if not different_source:
+        assert json.loads(items[0]["before_preview"]) == old["description"]
+        assert json.loads(items[0]["after_preview"]) == live["description"]
+
+def test_collection_decision_is_resource_independent():
+    from app.services.a2ui_compiler import compile_decision_surface
+
+    previous = [{"name": "web", "cpu": 256}]
+    current = [{"name": "web", "cpu": 512}]
+    finding = Finding(address="example_service.app", resource_type="example_service",
+                      changes_json=json.dumps([{"path": "containers", "before": previous, "after": current,
+                                                "added": current, "removed": previous}]))
+    items = compile_decision_surface(finding)["compiledItems"]
+    assert len(items) == 1
+    assert items[0]["attribute_path"] == "containers"
+    assert json.loads(items[0]["before_preview"]) == previous
+    assert json.loads(items[0]["after_preview"]) == current
