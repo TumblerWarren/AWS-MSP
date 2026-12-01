@@ -291,7 +291,8 @@ def test_workspace_restores_group_five_findings_into_two_plans(tmp_path: Path):
         assert a[1]["address"] in blocked.json()["detail"]
         dispatch.assert_not_awaited()
 
-        assert prepare(b).status_code == 200
+        other = prepare(b)
+        assert other.status_code == 200
         prepared = prepare(a)
         assert prepared.status_code == 200
         for finding in a:
@@ -322,6 +323,31 @@ def test_workspace_restores_group_five_findings_into_two_plans(tmp_path: Path):
         assert refreshed.json()["status"] == "succeeded"
         assert [client.get(f"/api/findings/{f['id']}").json()["status"] for f in a] == ["resolved", "resolved"]
         assert client.get(f"/api/findings/{b[0]['id']}").json()["status"] == "remediating"
+
+        failed_id = other.json()["remediation"]["id"]
+        step = "Revalidate approved restore on newer commit"
+        with (
+            patch("app.services.github_client.GitHubClient.get_workflow_run", return_value={
+                "id": 17, "status": "completed", "conclusion": "failure", "head_sha": "2" * 40,
+                "html_url": "https://github.com/example/compute/actions/runs/17",
+            }),
+            patch("app.services.github_client.GitHubClient.list_run_jobs", return_value=[{
+                "name": "Plan & Deterministic Policy Gate", "conclusion": "failure",
+                "steps": [{"name": step, "conclusion": "failure"}],
+            }]),
+        ):
+            result = client.get(f"/api/remediations/{failed_id}/refresh").json()
+        assert result["status"] == "blocked"
+        assert result["github_run_url"].endswith("/17")
+        history = client.get("/api/remediations/history")
+        assert history.status_code == 200
+        attempts = {row["id"]: row for row in history.json()}
+        assert attempts[failed_id]["status"] == "blocked"
+        assert attempts[remediation["id"]]["status"] == "succeeded"
+        assert attempts[failed_id]["repo"] == secondary
+        ci = result["policy_result"]["restore_ci"]
+        assert ci["step"] == step and ci["revision_check"]["status"] == "failure"
+        assert client.get(f"/api/findings/{b[0]['id']}").json()["status"] == "open"
 
 
 def test_patch_preview_excludes_linked_directories(tmp_path: Path):

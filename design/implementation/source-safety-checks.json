@@ -1,0 +1,34 @@
+[
+  {
+    "check": "function handleExecute()",
+    "unchanged": true
+  },
+  {
+    "check": "function applyRecommendations()",
+    "unchanged": true
+  },
+  {
+    "check": "expected_fingerprint: detail.fingerprint",
+    "present": true
+  },
+  {
+    "check": "decision_version: payload.decision_version",
+    "present": true
+  },
+  {
+    "check": "expected_head_sha: headSha",
+    "present": true
+  },
+  {
+    "check": "expected_base_sha: baseSha",
+    "present": true
+  },
+  {
+    "check": "!!staleSelections",
+    "present": true
+  },
+  {
+    "check": "fingerprint: reviewing.fingerprints[id]",
+    "present": true
+  }
+]

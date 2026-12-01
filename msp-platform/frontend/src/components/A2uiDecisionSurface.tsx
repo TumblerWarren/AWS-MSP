@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import catalog from "../awsServiceCatalog.json";
+import { useEffect, useMemo, useRef, useState, Fragment, type ReactNode } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,9 +10,6 @@ import {
   GitPullRequest,
   Layers,
   Loader2,
-  PauseCircle,
-  RotateCcw,
-  Sparkles,
   Wand2,
 } from "lucide-react";
 import type {
@@ -26,6 +24,8 @@ import type {
 interface Props {
   surface: A2uiDecisionSurface;
   resourceAddress: string;
+  repository: string;
+  rootDir: string;
   changes: AttrChange[];
   busyAction: string | null;
   structuredPaths: string[];
@@ -40,12 +40,7 @@ interface Props {
   }) => void;
 }
 
-const SEV_STYLE: Record<string, string> = {
-  critical: "border-red-500/40 bg-red-500/10 text-red-300",
-  high: "border-orange-500/40 bg-orange-500/10 text-orange-300",
-  medium: "border-amber-500/40 bg-amber-500/10 text-amber-300",
-  low: "border-zinc-700 bg-zinc-800/70 text-zinc-300",
-};
+
 
 function resolvePointer(bound: unknown): string | null {
   if (typeof bound === "string" && bound.startsWith("/")) return bound;
@@ -105,16 +100,40 @@ function parseSurfaceMessages(surface: A2uiDecisionSurface): {
   return { components, initialData };
 }
 
-export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, busyAction, onSubmit, structuredPaths, renderFieldApproval, onWorkspaceRestore }: Props) {
+const resources: Record<string, string> = catalog.resources;
+const serviceIcons: Record<string, string | null> = catalog.services;
+const iconNames: Record<string, string> = catalog.icons;
+
+function fieldTitle(title: string, address: string, path?: string | null) {
+  if (title !== address || !path) return title;
+  const words = path.replaceAll("_", " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function displayValue(value: unknown) {
+  return value == null ? "Absent" : value === "" ? '""' : String(value);
+}
+
+function serviceArtwork(resourceType: string, address: string) {
+  const tfType = address.match(/(?:^|\.)(aws_[a-z0-9_]+)\./)?.[1] || "";
+  const service = resources[resourceType] || resources[tfType];
+  const namespace = resourceType.match(/^AWS::([^:]+)::/)?.[1];
+  const icon = (service && serviceIcons[service]) || namespace?.toLowerCase();
+  return { icon: icon && Object.hasOwn(iconNames, icon) ? icon : null, label: service || namespace || resourceType || tfType };
+}
+
+export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, rootDir, changes, busyAction, onSubmit, structuredPaths, renderFieldApproval, onWorkspaceRestore }: Props) {
   const parsed = useMemo(() => parseSurfaceMessages(surface), [surface]);
   const [dataModel, setDataModel] = useState<Record<string, unknown>>(parsed.initialData);
   const [activeTab, setActiveTab] = useState(0);
+  const [reviewed, setReviewed] = useState("");
   const [showProtocol, setShowProtocol] = useState(false);
   const [engineerPrompt, setEngineerPrompt] = useState("");
   const [confirmFullRestore, setConfirmFullRestore] = useState(false);
 
   // Reset form state ONLY when surface identity / decisionVersion actually changes (prevents refresh wipes).
   const versionKey = `${surface.surfaceId}:${surface.decisionVersion || surface.boundFingerprint}:${surface.source}`;
+  const reviewKey = JSON.stringify([versionKey, dataModel, engineerPrompt, confirmFullRestore]);
   const lastVersionRef = useRef<string>(versionKey);
   useEffect(() => {
     if (lastVersionRef.current !== versionKey) {
@@ -305,6 +324,55 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
     switch (node.component) {
       case "Column": {
         const children = (node.children as string[] | undefined) ?? [];
+        if (node.id === "root" && children.includes("submit_btn")) {
+          const decisions = surface.compiledItems.flatMap(item => {
+            const option = item.options.find(o => o.option_id === itemsState[item.item_id]?.selectedOptionId);
+            return option
+              ? [{ item, option }] : [];
+          });
+          return <div className="review-layout">
+            <div className="changes-panel min-w-0 space-y-3"><h2>Choose remediation decisions ({surface.compiledItems.length})</h2>{children.filter(id => id !== "submit_btn" && id !== "global_rationale").map(renderNode)}</div>
+            <aside className="review-summary">
+              <h3>Decision summary</h3>
+              {previewStats.activeCount === 0 ? <p>No decisions selected.</p> :
+                <figure className="decision-route" aria-label="Selected reconciliation destinations">
+                  <figcaption>{repository} / {rootDir || "."}</figcaption>
+                  <ul>{decisions.filter(({ option }) => option.execution_kind !== "no_action").map(({ item, option }) => {
+                    const address = item.terraform_address || resourceAddress;
+                    const artwork = serviceArtwork(item.aws_resource_type || "", address);
+                    const restore = option.execution_kind === "restore_aws";
+                    const pullRequest = option.execution_kind === "terraform_pr";
+                    const field = fieldTitle(item.title, address, item.attribute_path);
+                    const target = restore ? item.before_preview : pullRequest && !option.inputs.length && !option.creates?.length ? item.after_preview : null;
+                    const held = restore && previewStats.splitAddrs.includes(address);
+                    return <li key={item.item_id} className="flex items-start gap-2">
+                      {pullRequest ? <GitPullRequest aria-hidden="true" size={24} /> : artwork.icon &&
+                        <img width="24" height="24" alt={iconNames[artwork.icon]} src={`/aws-icons/catalog/${artwork.icon}.svg`} />}
+                      <div className="min-w-0">
+                        <strong>{restore ? "AWS restore" : pullRequest ? "Terraform pull request" : option.label}</strong>
+                        <div>{field}{target != null && <> to <code>{displayValue(target)}</code></>}</div>
+                        {target == null && (restore || pullRequest) && <small>{option.label}</small>}
+                        {held && <small>After the pull request merges and a fresh scan completes</small>}
+                      </div>
+                    </li>;
+                  })}</ul>
+                </figure>}
+
+              {renderNode("submit_btn")}
+            </aside>
+          </div>;
+        }
+        if (children.length && children.every(id => parsed.components.get(id)?.component === "Card")) {
+          return <table key={node.id} className="changes-table" aria-label="Detected changes">
+            <thead><tr>
+              <th scope="col">Resource and field</th>
+              <th scope="col">Terraform</th>
+              <th scope="col">Live AWS</th>
+              <th scope="col">Decision</th>
+            </tr></thead>
+            <tbody>{children.map(renderNode)}</tbody>
+          </table>;
+        }
         return (
           <div key={node.id} className="space-y-3">
             {children.map((cid) => renderNode(cid))}
@@ -320,12 +388,29 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
         );
       }
       case "Card": {
-        const child = node.child as string | undefined;
-        return (
-          <div key={node.id} className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-4">
-            {child ? renderNode(child) : null}
-          </div>
-        );
+        const content = parsed.components.get(String(node.child))?.children as string[] | undefined;
+        if (!content) return null;
+        const field = content.find(id => parsed.components.get(id)?.component === "ResourceBadge");
+        const diff = content.map(id => parsed.components.get(id)).find(part => part?.component === "DiffBlock");
+        const picker = content.find(id => parsed.components.get(id)?.component === "ChoicePicker");
+        const risk = content.find(id => parsed.components.get(id)?.component === "RiskBanner");
+        const supplemental = content.filter(id => {
+          const component = parsed.components.get(id)?.component;
+          return component === "ManualChecklist" || component === "TextField" || component === "OptionInputGroup";
+        }).map(id => {
+          const rendered = renderNode(id);
+          if (!rendered || parsed.components.get(id)?.component !== "TextField") return rendered;
+          return <details key={id} className="decision-notes"><summary>Add item note</summary>{rendered}</details>;
+        }).filter(Boolean);
+        return <Fragment key={node.id}>
+          <tr className={supplemental.length ? "change-row has-details" : "change-row"}>
+            <th scope="row">{field && renderNode(field)}{risk && renderNode(risk)}</th>
+            <td><span className="cell-label">Terraform</span><code className="change-value">{diff ? displayValue(diff.before) : "Unavailable"}</code></td>
+            <td><span className="cell-label">Live AWS</span><code className="change-value">{diff ? displayValue(diff.after) : "Unavailable"}</code></td>
+            <td>{picker && renderNode(picker)}</td>
+          </tr>
+          {supplemental.length > 0 && <tr className="change-details"><td colSpan={4}>{supplemental}</td></tr>}
+        </Fragment>;
       }
       case "Tabs": {
         const tabs = (node.tabs as { title: string; child: string }[] | undefined) ?? [];
@@ -333,7 +418,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
         const clamped = Math.min(activeTab, tabs.length - 1);
         return (
           <div key={node.id} className="space-y-3">
-            <div className="flex flex-wrap items-center gap-1.5 border-b border-zinc-800 pb-2">
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-console-border pb-2">
               {tabs.map((tab, idx) => (
                 <button
                   key={tab.title}
@@ -341,8 +426,8 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
                   onClick={() => setActiveTab(idx)}
                   className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition ${
                     clamped === idx
-                      ? "bg-zinc-800 text-zinc-100 border border-zinc-700"
-                      : "text-zinc-400 hover:text-zinc-200 border border-transparent"
+                      ? "bg-console-selected text-console-text border border-console-border"
+                      : "text-console-secondary hover:text-console-text border border-transparent"
                   }`}
                 >
                   <Layers className="w-3 h-3" />
@@ -359,17 +444,13 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
         const variant = String(node.variant ?? "body");
         if (variant === "caption") {
           return (
-            <div key={node.id} className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
-              <span className="inline-flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-                Select the outcome for each change
-              </span>
+            <div key={node.id} className="flex flex-wrap items-center justify-end gap-2 text-xs text-console-secondary">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={applyRecommendations}
                   disabled={busyAction !== null}
-                  className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded border border-console-success bg-console-success-bg px-2 py-0.5 text-xs font-medium text-console-success hover:bg-console-success-bg disabled:opacity-50 cursor-pointer"
                 >
                   <Wand2 className="w-3 h-3" />
                   Select recommended options
@@ -380,52 +461,22 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
           );
         }
         return (
-          <p key={node.id} className="text-xs text-zinc-300">
+          <p key={node.id} className="text-xs text-console-text">
             {txt}
           </p>
         );
       }
       case "ResourceBadge": {
         const title = String(node.title ?? "");
-        const scopeKind = String(node.scopeKind ?? "managed_resource");
-        const tfAddr = node.terraformAddress ? String(node.terraformAddress) : null;
-        const impId = node.importId ? String(node.importId) : null;
-        const awsId = node.awsResourceId ? String(node.awsResourceId) : null;
-        const awsType = node.awsResourceType ? String(node.awsResourceType) : null;
-        const risk = String(node.risk ?? "medium");
-        const summary = String(node.summary ?? "");
-        return (
-          <div key={node.id} className="space-y-1">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2 min-w-0">
-                <span className="text-sm font-semibold text-zinc-100 break-all">{title}</span>
-                {scopeKind === "unmanaged_component" ? (
-                  <span className="rounded border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5 font-mono text-[10px] uppercase text-violet-300">
-                    New Unmanaged
-                  </span>
-                ) : scopeKind === "sub_attribute" ? (
-                  <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] uppercase text-sky-300">
-                    Parameter / Rule
-                  </span>
-                ) : (
-                  <span className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-300">
-                    Managed
-                  </span>
-                )}
-              </div>
-              <span className={`rounded border px-2 py-0.5 font-mono text-[10px] uppercase ${SEV_STYLE[risk] ?? SEV_STYLE.medium}`}>
-                {risk}
-              </span>
-            </div>
-            <p className="text-xs text-zinc-300">{summary}</p>
-            <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-zinc-500">
-              {tfAddr && <span>tf: {tfAddr}</span>}
-              {impId && <span>import_id: {impId}</span>}
-              {awsId && <span>aws: {awsId}</span>}
-              {awsType && <span>type: {awsType}</span>}
-            </div>
-          </div>
-        );
+        const address = String(node.terraformAddress || resourceAddress);
+        const path = String(node.attributePath || "");
+        const heading = fieldTitle(title, address, path);
+        const artwork = serviceArtwork(String(node.awsResourceType || ""), address);
+        return <header key={node.id} className="field-heading">
+          {artwork.icon && <img src={`/aws-icons/catalog/${artwork.icon}.svg`} width="36" height="36" alt={iconNames[artwork.icon]} />}
+          <div><h3>{heading}</h3><code>{address}</code></div>
+          {node.scopeKind === "unmanaged_component" && <small>Unmanaged</small>}
+        </header>;
       }
       case "RiskBanner": {
         const severity = String(node.severity ?? "high");
@@ -434,10 +485,10 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
         return (
           <div
             key={node.id}
-            className={`flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${
+            className={`flex items-start gap-2 change-risk rounded-md px-2 py-1 text-xs ${
               critical
-                ? "border-red-500/40 bg-red-950/25 text-red-300"
-                : "border-amber-500/35 bg-amber-950/20 text-amber-300"
+                ? "bg-console-error-bg text-console-error"
+                : "bg-console-warning-bg text-console-warning"
             }`}
           >
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
@@ -446,22 +497,10 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
         );
       }
       case "DiffBlock": {
-        const before = node.before ? String(node.before) : null;
-        const after = node.after ? String(node.after) : null;
-        return (
-          <div key={node.id} className="rounded-md border border-zinc-800 bg-[#09090b] overflow-hidden font-mono text-[11px]">
-            {before !== null && (
-              <pre className="bg-red-950/20 text-red-300 px-3 py-1.5 overflow-x-auto whitespace-pre-wrap border-b border-zinc-800/70">
-                - Expected: {before}
-              </pre>
-            )}
-            {after !== null && (
-              <pre className="bg-emerald-950/20 text-emerald-300 px-3 py-1.5 overflow-x-auto whitespace-pre-wrap">
-                + Live AWS: {after}
-              </pre>
-            )}
-          </div>
-        );
+        return <dl key={node.id} className="drift-comparison">
+          {([["Terraform", node.before], ["Live AWS", node.after]] as const).map(([label, value]) =>
+            <div key={label}><dt>{label}</dt><dd><code>{value == null || value === "" ? "Absent" : String(value)}</code></dd></div>)}
+        </dl>;
       }
       case "ChoicePicker": {
         const pointer = resolvePointer(node.value);
@@ -480,11 +519,19 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
           }[]) ?? [];
 
         const selected = options.find(option => option.value === currentVal);
+        const item = surface.compiledItems.find(item => node.id === `picker_${item.item_id}`);
+        const field = item && fieldTitle(item.title, item.terraform_address || resourceAddress, item.attribute_path);
+        const labels: Record<string, string> = {
+          no_action: "Choose an outcome",
+          keep_in_terraform: "Update Terraform",
+          restore_aws: "Restore AWS",
+          customize_value: "Set custom value",
+        };
         return (
-          <div key={node.id} className="space-y-2">
-            <label className="block text-xs font-medium text-zinc-200">
-              What should happen to this change?
-              <select
+          <div key={node.id} className="change-choice space-y-2">
+            <label className="block text-xs font-medium text-console-text">
+              <span className="cell-label">Decision</span>
+              <select aria-label={field ? `Decision for ${field}` : "Decision"}
                 value={currentVal}
                 disabled={busyAction !== null}
                 onChange={event => {
@@ -492,18 +539,18 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
                   setConfirmFullRestore(false);
                   if (pointer) setDataModel(prev => setByPath(prev, pointer, value));
                 }}
-                className="mt-2 block w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm"
+                className="block w-full rounded-md border border-console-border bg-console-inset px-3 py-2 text-sm"
               >
                 {options.map(option => (
                   <option key={option.value} value={option.value}>
-                    {option.executionKind === "no_action" ? "Choose an outcome" : option.label}
+                    {labels[option.value] ?? option.label}
                     {option.recommended && option.executionKind !== "no_action" ? " (recommended)" : ""}
                   </option>
                 ))}
               </select>
             </label>
             {selected && selected.executionKind !== "no_action" && (
-              <p className="text-xs text-zinc-300">{selected.description}</p>
+              <p className="text-xs text-console-text">{selected.description}</p>
             )}
           </div>
         );
@@ -516,8 +563,8 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
         if (activeInputs.length === 0) return null;
 
         return (
-          <div key={node.id} className="rounded-md border border-sky-500/30 bg-sky-950/15 p-3 space-y-2.5">
-            <div className="text-[11px] font-medium uppercase tracking-wider text-sky-300">
+          <div key={node.id} className="rounded-md border border-console-accent bg-console-accent-bg p-3 space-y-2.5">
+            <div className="text-xs font-medium uppercase tracking-wider text-console-accent">
               Option Parameters
             </div>
             {activeInputs.map((inp) => {
@@ -527,30 +574,31 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
               return (
                 <div key={inp.name} className="space-y-1">
                   {inp.input_type === "checkbox" ? (
-                    <label className="flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
+                    <label className="flex items-center gap-2 text-xs text-console-text cursor-pointer">
                       <input
                         type="checkbox"
                         checked={Boolean(val)}
                         disabled={busyAction !== null}
                         onChange={(e) => setDataModel((prev) => setByPath(prev, path, e.target.checked))}
-                        className="accent-emerald-500"
+                        className="accent-console-accent"
                       />
                       <span>
                         {inp.label}
-                        {inp.required && <span className="text-red-400 ml-1">*</span>}
+                        {inp.required && <span className="text-console-error ml-1">*</span>}
                       </span>
                     </label>
                   ) : inp.input_type === "select" ? (
                     <>
-                      <label className="block text-xs text-zinc-200">
+                      <label htmlFor={`parameter-${node.id}-${selectedId}-${inp.name}`} className="block text-xs text-console-text">
                         {inp.label}
-                        {inp.required && <span className="text-red-400 ml-1">*</span>}
+                        {inp.required && <span className="text-console-error ml-1">*</span>}
                       </label>
                       <select
+                        id={`parameter-${node.id}-${selectedId}-${inp.name}`}
                         value={val !== undefined && val !== null ? String(val) : ""}
                         disabled={busyAction !== null}
                         onChange={(e) => setDataModel((prev) => setByPath(prev, path, e.target.value))}
-                        className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 [color-scheme:dark]"
+                        className="w-full rounded border border-console-border bg-console-inset px-2.5 py-1.5 text-xs text-console-text "
                       >
                         <option value="">Select value...</option>
                         {inp.choices.map((ch) => (
@@ -562,57 +610,60 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
                     </>
                   ) : inp.input_type === "number" ? (
                     <>
-                      <label className="block text-xs text-zinc-200">
+                      <label htmlFor={`parameter-${node.id}-${selectedId}-${inp.name}`} className="block text-xs text-console-text">
                         {inp.label}
-                        {inp.required && <span className="text-red-400 ml-1">*</span>}
+                        {inp.required && <span className="text-console-error ml-1">*</span>}
                       </label>
                       <input
+                        id={`parameter-${node.id}-${selectedId}-${inp.name}`}
                         type="number"
                         step="any"
                         value={val === undefined || val === null ? "" : String(val)}
                         disabled={busyAction !== null}
                         placeholder={inp.placeholder ?? ""}
                         onChange={(e) => setDataModel((prev) => setByPath(prev, path, e.target.value))}
-                        className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+                        className="w-full rounded border border-console-border bg-console-inset px-2.5 py-1.5 text-xs font-mono text-console-text placeholder:text-console-secondary focus:border-console-success focus:outline-none"
                       />
                     </>
                   ) : inp.input_type === "json" ? (
                     <>
-                      <label className="block text-xs text-zinc-200">
+                      <label htmlFor={`parameter-${node.id}-${selectedId}-${inp.name}`} className="block text-xs text-console-text">
                         {inp.label}
-                        {inp.required && <span className="text-red-400 ml-1">*</span>}
+                        {inp.required && <span className="text-console-error ml-1">*</span>}
                       </label>
                       <textarea
+                        id={`parameter-${node.id}-${selectedId}-${inp.name}`}
                         rows={3}
                         value={val === undefined ? "" : typeof val === "string" ? val : JSON.stringify(val, null, 2)}
                         disabled={busyAction !== null}
                         placeholder={inp.placeholder ?? "{}"}
                         onChange={(e) => setDataModel((prev) => setByPath(prev, path, e.target.value))}
-                        className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+                        className="w-full rounded border border-console-border bg-console-inset px-2.5 py-1.5 text-xs font-mono text-console-text placeholder:text-console-secondary focus:border-console-success focus:outline-none"
                       />
                     </>
                   ) : (
                     <>
-                      <label className="block text-xs text-zinc-200">
+                      <label htmlFor={`parameter-${node.id}-${selectedId}-${inp.name}`} className="block text-xs text-console-text">
                         {inp.label}
-                        {inp.required && <span className="text-red-400 ml-1">*</span>}
+                        {inp.required && <span className="text-console-error ml-1">*</span>}
                         {inp.degraded_from && (
-                          <span className="ml-2 font-mono text-[10px] text-zinc-500">
+                          <span className="ml-2 font-mono text-xs text-console-secondary">
                             ({inp.degraded_from} → text)
                           </span>
                         )}
                       </label>
                       <input
+                        id={`parameter-${node.id}-${selectedId}-${inp.name}`}
                         type="text"
                         value={val === undefined || val === null ? "" : String(val)}
                         disabled={busyAction !== null}
                         placeholder={inp.placeholder ?? ""}
                         onChange={(e) => setDataModel((prev) => setByPath(prev, path, e.target.value))}
-                        className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+                        className="w-full rounded border border-console-border bg-console-inset px-2.5 py-1.5 text-xs font-mono text-console-text placeholder:text-console-secondary focus:border-console-success focus:outline-none"
                       />
                     </>
                   )}
-                  {inp.help_text && <p className="text-[11px] text-zinc-400">{inp.help_text}</p>}
+                  {inp.help_text && <p className="text-xs text-console-secondary">{inp.help_text}</p>}
                 </div>
               );
             })}
@@ -625,12 +676,12 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
         const steps = stepsByOption[selectedId] ?? [];
         if (steps.length === 0) return null;
         return (
-          <div key={node.id} className="rounded-md border border-violet-500/35 bg-violet-950/15 p-3 space-y-1.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-violet-300">
+          <div key={node.id} className="rounded-md border border-console-accent bg-console-accent-bg p-3 space-y-1.5">
+            <div className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-console-accent">
               <ClipboardCheck className="w-3.5 h-3.5" />
               Manual Handoff Checklist (Recorded for Audit Only)
             </div>
-            <ul className="list-disc pl-4 space-y-1 text-xs text-zinc-300">
+            <ul className="list-disc pl-4 space-y-1 text-xs text-console-text">
               {steps.map((step, i) => (
                 <li key={i}>{step}</li>
               ))}
@@ -648,8 +699,9 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
         const placeholder = String(node.placeholder ?? "");
         return (
           <div key={node.id} className="space-y-1">
-            {label && <label className="block text-[11px] text-zinc-400">{label}</label>}
+            {label && <label htmlFor={`decision-${node.id}`} className="block text-xs text-console-secondary">{label}</label>}
             <input
+              id={`decision-${node.id}`}
               type="text"
               value={val}
               disabled={busyAction !== null}
@@ -657,14 +709,13 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
               onChange={(e) => {
                 if (pointer) setDataModel((prev) => setByPath(prev, pointer, e.target.value));
               }}
-              className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none"
+              className="w-full rounded-md border border-console-border bg-console-inset px-3 py-1.5 text-xs text-console-text placeholder:text-console-secondary focus:border-console-border focus:outline-none"
             />
           </div>
         );
       }
       case "Button": {
-        const labelNode = node.child ? parsed.components.get(String(node.child)) : undefined;
-        const btnLabel = labelNode?.text ? String(labelNode.text) : "Execute Selected Plan";
+
         const {
           byKind,
           activeCount,
@@ -687,7 +738,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
           if (field) { fullFields.add(field); adoptionCount++; }
         }
         if (fullFields.size) {
-          if (adoptionCount !== activeCount) return <p key={node.id} className="text-xs text-amber-300">Submit full-field adoption separately. Clear the other selections to review these fields.</p>;
+          if (adoptionCount !== activeCount) return <p key={node.id} className="text-xs text-console-warning">Submit full-field adoption separately. Clear the other selections to review these fields.</p>;
           return <div key={node.id}>{renderFieldApproval([...fullFields])}</div>;
         }
         const blocked =
@@ -699,71 +750,48 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
 
         return (
           <div key={node.id} className="space-y-2.5 pt-1">
-            {byKind.terraform_pr > 0 && <label className="block text-xs text-zinc-300">
-              Instructions for the coding agent (optional)
-              <textarea value={engineerPrompt} rows={3} maxLength={8000} disabled={busyAction !== null}
-                placeholder="Describe how to implement the approved change."
-                onChange={event => setEngineerPrompt(event.target.value)}
-                className="mt-1 block w-full rounded border border-zinc-700 bg-zinc-950 p-2 text-sm" />
-            </label>}
-            <div className="rounded-lg border border-zinc-800 bg-zinc-950/80 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-zinc-400 font-medium">Execution Plan:</span>
-                {activeCount === 0 && (
-                  <span className="font-mono text-[11px] text-zinc-500">
-                    Select one or more options above (or click Select recommended options)
-                  </span>
-                )}
-                {byKind.terraform_pr > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] text-sky-300">
-                    <GitPullRequest className="w-3 h-3" /> {byKind.terraform_pr} Scoped TF PR
-                  </span>
-                )}
-                {byKind.restore_aws > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-300">
-                    <RotateCcw className="w-3 h-3" /> {byKind.restore_aws} AWS Restore
-                  </span>
-                )}
-                {byKind.defer > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
-                    <PauseCircle className="w-3 h-3" /> {byKind.defer} Defer
-                  </span>
-                )}
-                {byKind.manual_handoff > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded border border-violet-500/35 bg-violet-500/10 px-2 py-0.5 font-mono text-[11px] text-violet-300">
-                    <ClipboardCheck className="w-3 h-3" /> {byKind.manual_handoff} Manual
-                  </span>
-                )}
-                {importPreview.length > 0 && (
-                  <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
-                    import: {importPreview.join(", ")}
-                  </span>
-                )}
-                {createPreview.length > 0 && (
-                  <span className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-300">
-                    create: {createPreview.join(", ")}
-                  </span>
-                )}
-              </div>
-
+            <div className="decision-actions">
+              {reviewed === reviewKey && <div role="status" className="basis-full"><strong>Confirm these decisions</strong><ul>{surface.compiledItems.flatMap(item => {
+                const choice = item.options.find(o => o.option_id === itemsState[item.item_id]?.selectedOptionId);
+                return choice && choice.execution_kind !== "no_action" ? <li key={item.item_id}>{fieldTitle(item.title, item.terraform_address || resourceAddress, item.attribute_path)}<br />{choice.label}</li> : [];
+              })}</ul></div>}
               <button
                 type="button"
                 disabled={blocked}
-                onClick={handleExecute}
-                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer transition"
+                onClick={() => {
+                  if (reviewed !== reviewKey) setReviewed(reviewKey);
+                  else { setReviewed(""); handleExecute(); }
+                }}
+                className="console-primary inline-flex items-center gap-1.5 rounded-md bg-console-primary px-4 py-2 text-xs font-semibold text-console-on-primary hover:bg-console-accent disabled:opacity-50 cursor-pointer transition"
               >
                 {busyAction === "reconcile" ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <CheckCircle2 className="w-3.5 h-3.5" />
                 )}
-                {busyAction === "reconcile" ? "Executing Plan..." : btnLabel}
+                {busyAction === "reconcile" ? "Submitting..." : reviewed === reviewKey ? "Confirm and submit" : `Review ${activeCount} decision${activeCount === 1 ? "" : "s"}`}
               </button>
             </div>
 
-            {byKind.restore_aws > 0 && <button type="button" disabled={busyAction !== null} onClick={onWorkspaceRestore} className="text-xs text-amber-300 underline">Review workspace restore</button>}
+            {(importPreview.length > 0 || createPreview.length > 0) && <p className="text-sm">
+              {importPreview.length > 0 && <span>Import <code>{importPreview.join(", ")}</code></span>}
+              {createPreview.length > 0 && <span> Create <code>{createPreview.join(", ")}</code></span>}
+            </p>}
+            <details className="decision-notes">
+              <summary>Add instructions or rationale</summary>
+              {renderNode("global_rationale")}
+              {byKind.terraform_pr > 0 && <label className="block text-xs text-console-text">
+              Instructions for the coding agent (optional)
+              <textarea value={engineerPrompt} rows={3} maxLength={8000} disabled={busyAction !== null}
+                placeholder="Describe how to implement the approved change."
+                onChange={event => setEngineerPrompt(event.target.value)}
+                className="mt-1 block w-full rounded border border-console-border bg-console-inset p-2 text-sm" />
+            </label>}
+            </details>
+
+            {byKind.restore_aws > 0 && <button type="button" disabled={busyAction !== null} onClick={onWorkspaceRestore} className="text-xs text-console-warning underline">Review workspace restore</button>}
             {splitAddrs.length > 0 && (
-              <div className="rounded-md border border-amber-500/35 bg-amber-950/20 px-3 py-2 text-xs text-amber-300">
+              <div className="rounded-md border border-console-warning bg-console-warning-bg px-3 py-2 text-xs text-console-warning">
                 <strong>Split Sequence Active ({splitAddrs.join(", ")}):</strong> Step 1 opens the Scoped Terraform PR
                 for kept/customized changes; Step 2 AWS restore stays held until PR merge + fresh scan so adopted
                 attributes are preserved.
@@ -771,18 +799,18 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
             )}
 
             {siblingRestoreConflicts.length > 0 && (
-              <div className="rounded-md border border-amber-500/40 bg-amber-950/25 px-3 py-2.5 space-y-2 text-xs text-amber-200">
+              <div className="rounded-md border border-console-warning bg-console-warning-bg px-3 py-2.5 space-y-2 text-xs text-console-warning">
                 <p>
                   <strong>Full-Resource Restore Notice:</strong> Terraform restores whole resource instances. Reverting{" "}
                   {siblingRestoreConflicts.map((c) => `${c.addr} (also reverts: ${c.untouched.join(", ")})`).join("; ")}.
                 </p>
-                <label className="flex items-center gap-2 cursor-pointer text-zinc-100">
+                <label className="flex items-center gap-2 cursor-pointer text-console-text">
                   <input
                     type="checkbox"
                     checked={confirmFullRestore}
                     disabled={busyAction !== null}
                     onChange={(e) => setConfirmFullRestore(e.target.checked)}
-                    className="accent-amber-400"
+                    className="accent-console-accent"
                   />
                   <span>Confirm full-resource restore (I want all listed attributes reverted to Terraform)</span>
                 </label>
@@ -790,12 +818,12 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
             )}
 
             {missingRequired.length > 0 && (
-              <div className="rounded-md border border-red-500/35 bg-red-950/20 px-3 py-2 text-xs text-red-300">
+              <div className="rounded-md border border-console-error bg-console-error-bg px-3 py-2 text-xs text-console-error">
                 Missing required input(s): {missingRequired.join(" · ")}
               </div>
             )}
             {invalidJson.length > 0 && (
-              <div className="rounded-md border border-red-500/35 bg-red-950/20 px-3 py-2 text-xs text-red-300">
+              <div className="rounded-md border border-console-error bg-console-error-bg px-3 py-2 text-xs text-console-error">
                 Invalid JSON input: {invalidJson.join(" · ")}
               </div>
             )}
@@ -811,11 +839,11 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
     <div className="space-y-3">
       {renderNode("root")}
 
-      <div className="rounded-md border border-zinc-800/80 bg-zinc-950/40">
+      <div className="rounded-md border border-console-border bg-console-inset">
         <button
           type="button"
           onClick={() => setShowProtocol((s) => !s)}
-          className="w-full flex items-center justify-between px-3 py-1.5 text-[11px] font-mono text-zinc-400 hover:text-zinc-200 cursor-pointer"
+          className="w-full flex items-center justify-between px-3 py-1.5 text-xs font-mono text-console-secondary hover:text-console-text cursor-pointer"
         >
           <span className="inline-flex items-center gap-1.5">
             <Code2 className="w-3.5 h-3.5" />
@@ -824,7 +852,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, changes, bus
           {showProtocol ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
         </button>
         {showProtocol && (
-          <pre className="border-t border-zinc-800/70 p-3 text-[11px] font-mono text-zinc-400 overflow-x-auto max-h-72">
+          <pre className="border-t border-console-border p-3 text-xs font-mono text-console-secondary overflow-x-auto max-h-72">
             {JSON.stringify({ messages: surface.messages, liveDataModel: dataModel }, null, 2)}
           </pre>
         )}

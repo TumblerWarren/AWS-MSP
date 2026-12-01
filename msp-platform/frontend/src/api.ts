@@ -39,7 +39,13 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export interface HistoryRow {
+  id: string; finding_id: string; repo: string; root: string; address: string;
+  account: string; region: string; direction: string; status: string; time: string;
+}
+
 export const api = {
+  history: () => req<HistoryRow[]>("/api/remediations/history"),
   onboardingTargets: () => req<OnboardingTarget[]>("/api/onboarding/targets"),
   verifyTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/verify`, { method: "POST" }),
   refreshTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/refresh`, { method: "POST" }),

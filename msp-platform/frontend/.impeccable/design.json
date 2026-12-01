@@ -1,0 +1,786 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-01T09:30:31.557749+00:00",
+  "title": "Design System: MSP console",
+  "extensions": {
+    "colorMeta": {
+      "console-page": {
+        "role": "neutral",
+        "displayName": "Page",
+        "tonalRamp": [
+          "oklch(0.1500 0.00000 89.88)",
+          "oklch(0.2643 0.00000 89.88)",
+          "oklch(0.3786 0.00000 89.88)",
+          "oklch(0.4929 0.00000 89.88)",
+          "oklch(0.6071 0.00000 89.88)",
+          "oklch(0.7214 0.00000 89.88)",
+          "oklch(0.8357 0.00000 89.88)",
+          "oklch(0.9500 0.00000 89.88)"
+        ]
+      },
+      "console-surface": {
+        "role": "neutral",
+        "displayName": "Surface",
+        "tonalRamp": [
+          "oklch(0.1500 0.00000 89.88)",
+          "oklch(0.2643 0.00000 89.88)",
+          "oklch(0.3786 0.00000 89.88)",
+          "oklch(0.4929 0.00000 89.88)",
+          "oklch(0.6071 0.00000 89.88)",
+          "oklch(0.7214 0.00000 89.88)",
+          "oklch(0.8357 0.00000 89.88)",
+          "oklch(0.9500 0.00000 89.88)"
+        ]
+      },
+      "console-inset": {
+        "role": "neutral",
+        "displayName": "Inset",
+        "tonalRamp": [
+          "oklch(0.1500 0.00265 106.45)",
+          "oklch(0.2643 0.00265 106.45)",
+          "oklch(0.3786 0.00265 106.45)",
+          "oklch(0.4929 0.00265 106.45)",
+          "oklch(0.6071 0.00265 106.45)",
+          "oklch(0.7214 0.00265 106.45)",
+          "oklch(0.8357 0.00265 106.45)",
+          "oklch(0.9500 0.00265 106.45)"
+        ]
+      },
+      "console-text": {
+        "role": "neutral",
+        "displayName": "Text",
+        "tonalRamp": [
+          "oklch(0.1500 0.00641 78.20)",
+          "oklch(0.2643 0.00641 78.20)",
+          "oklch(0.3786 0.00641 78.20)",
+          "oklch(0.4929 0.00641 78.20)",
+          "oklch(0.6071 0.00641 78.20)",
+          "oklch(0.7214 0.00641 78.20)",
+          "oklch(0.8357 0.00641 78.20)",
+          "oklch(0.9500 0.00641 78.20)"
+        ]
+      },
+      "console-secondary": {
+        "role": "neutral",
+        "displayName": "Secondary",
+        "tonalRamp": [
+          "oklch(0.1500 0.01324 84.59)",
+          "oklch(0.2643 0.01324 84.59)",
+          "oklch(0.3786 0.01324 84.59)",
+          "oklch(0.4929 0.01324 84.59)",
+          "oklch(0.6071 0.01324 84.59)",
+          "oklch(0.7214 0.01324 84.59)",
+          "oklch(0.8357 0.01324 84.59)",
+          "oklch(0.9500 0.01324 84.59)"
+        ]
+      },
+      "console-border": {
+        "role": "neutral",
+        "displayName": "Border",
+        "tonalRamp": [
+          "oklch(0.1500 0.00460 78.30)",
+          "oklch(0.2643 0.00460 78.30)",
+          "oklch(0.3786 0.00460 78.30)",
+          "oklch(0.4929 0.00460 78.30)",
+          "oklch(0.6071 0.00460 78.30)",
+          "oklch(0.7214 0.00460 78.30)",
+          "oklch(0.8357 0.00460 78.30)",
+          "oklch(0.9500 0.00460 78.30)"
+        ]
+      },
+      "console-control-border": {
+        "role": "neutral",
+        "displayName": "Control Border",
+        "tonalRamp": [
+          "oklch(0.1500 0.01258 84.59)",
+          "oklch(0.2643 0.01258 84.59)",
+          "oklch(0.3786 0.01258 84.59)",
+          "oklch(0.4929 0.01258 84.59)",
+          "oklch(0.6071 0.01258 84.59)",
+          "oklch(0.7214 0.01258 84.59)",
+          "oklch(0.8357 0.01258 84.59)",
+          "oklch(0.9500 0.01258 84.59)"
+        ]
+      },
+      "console-primary": {
+        "role": "primary",
+        "displayName": "Primary",
+        "tonalRamp": [
+          "oklch(0.1500 0.00788 84.59)",
+          "oklch(0.2643 0.00788 84.59)",
+          "oklch(0.3786 0.00788 84.59)",
+          "oklch(0.4929 0.00788 84.59)",
+          "oklch(0.6071 0.00788 84.59)",
+          "oklch(0.7214 0.00788 84.59)",
+          "oklch(0.8357 0.00788 84.59)",
+          "oklch(0.9500 0.00788 84.59)"
+        ]
+      },
+      "console-primary-hover": {
+        "role": "primary",
+        "displayName": "Primary Hover",
+        "tonalRamp": [
+          "oklch(0.1500 0.01096 84.59)",
+          "oklch(0.2643 0.01096 84.59)",
+          "oklch(0.3786 0.01096 84.59)",
+          "oklch(0.4929 0.01096 84.59)",
+          "oklch(0.6071 0.01096 84.59)",
+          "oklch(0.7214 0.01096 84.59)",
+          "oklch(0.8357 0.01096 84.59)",
+          "oklch(0.9500 0.01096 84.59)"
+        ]
+      },
+      "console-on-primary": {
+        "role": "primary",
+        "displayName": "On Primary",
+        "tonalRamp": [
+          "oklch(0.1500 0.00000 89.88)",
+          "oklch(0.2643 0.00000 89.88)",
+          "oklch(0.3786 0.00000 89.88)",
+          "oklch(0.4929 0.00000 89.88)",
+          "oklch(0.6071 0.00000 89.88)",
+          "oklch(0.7214 0.00000 89.88)",
+          "oklch(0.8357 0.00000 89.88)",
+          "oklch(0.9500 0.00000 89.88)"
+        ]
+      },
+      "console-accent": {
+        "role": "secondary",
+        "displayName": "Accent",
+        "tonalRamp": [
+          "oklch(0.1500 0.24482 264.92)",
+          "oklch(0.2643 0.24482 264.92)",
+          "oklch(0.3786 0.24482 264.92)",
+          "oklch(0.4929 0.24482 264.92)",
+          "oklch(0.6071 0.24482 264.92)",
+          "oklch(0.7214 0.24482 264.92)",
+          "oklch(0.8357 0.24482 264.92)",
+          "oklch(0.9500 0.24482 264.92)"
+        ]
+      },
+      "console-selected": {
+        "role": "secondary",
+        "displayName": "Selected",
+        "tonalRamp": [
+          "oklch(0.1500 0.01086 274.90)",
+          "oklch(0.2643 0.01086 274.90)",
+          "oklch(0.3786 0.01086 274.90)",
+          "oklch(0.4929 0.01086 274.90)",
+          "oklch(0.6071 0.01086 274.90)",
+          "oklch(0.7214 0.01086 274.90)",
+          "oklch(0.8357 0.01086 274.90)",
+          "oklch(0.9500 0.01086 274.90)"
+        ]
+      },
+      "console-accent-bg": {
+        "role": "secondary",
+        "displayName": "Accent Bg",
+        "tonalRamp": [
+          "oklch(0.1500 0.01828 269.09)",
+          "oklch(0.2643 0.01828 269.09)",
+          "oklch(0.3786 0.01828 269.09)",
+          "oklch(0.4929 0.01828 269.09)",
+          "oklch(0.6071 0.01828 269.09)",
+          "oklch(0.7214 0.01828 269.09)",
+          "oklch(0.8357 0.01828 269.09)",
+          "oklch(0.9500 0.01828 269.09)"
+        ]
+      },
+      "console-success": {
+        "role": "semantic",
+        "displayName": "Success",
+        "tonalRamp": [
+          "oklch(0.1500 0.15299 147.59)",
+          "oklch(0.2643 0.15299 147.59)",
+          "oklch(0.3786 0.15299 147.59)",
+          "oklch(0.4929 0.15299 147.59)",
+          "oklch(0.6071 0.15299 147.59)",
+          "oklch(0.7214 0.15299 147.59)",
+          "oklch(0.8357 0.15299 147.59)",
+          "oklch(0.9500 0.15299 147.59)"
+        ]
+      },
+      "console-success-bg": {
+        "role": "semantic",
+        "displayName": "Success Bg",
+        "tonalRamp": [
+          "oklch(0.1500 0.03411 142.62)",
+          "oklch(0.2643 0.03411 142.62)",
+          "oklch(0.3786 0.03411 142.62)",
+          "oklch(0.4929 0.03411 142.62)",
+          "oklch(0.6071 0.03411 142.62)",
+          "oklch(0.7214 0.03411 142.62)",
+          "oklch(0.8357 0.03411 142.62)",
+          "oklch(0.9500 0.03411 142.62)"
+        ]
+      },
+      "console-error": {
+        "role": "semantic",
+        "displayName": "Error",
+        "tonalRamp": [
+          "oklch(0.1500 0.20977 29.23)",
+          "oklch(0.2643 0.20977 29.23)",
+          "oklch(0.3786 0.20977 29.23)",
+          "oklch(0.4929 0.20977 29.23)",
+          "oklch(0.6071 0.20977 29.23)",
+          "oklch(0.7214 0.20977 29.23)",
+          "oklch(0.8357 0.20977 29.23)",
+          "oklch(0.9500 0.20977 29.23)"
+        ]
+      },
+      "console-error-bg": {
+        "role": "semantic",
+        "displayName": "Error Bg",
+        "tonalRamp": [
+          "oklch(0.1500 0.01628 17.44)",
+          "oklch(0.2643 0.01628 17.44)",
+          "oklch(0.3786 0.01628 17.44)",
+          "oklch(0.4929 0.01628 17.44)",
+          "oklch(0.6071 0.01628 17.44)",
+          "oklch(0.7214 0.01628 17.44)",
+          "oklch(0.8357 0.01628 17.44)",
+          "oklch(0.9500 0.01628 17.44)"
+        ]
+      },
+      "console-warning": {
+        "role": "semantic",
+        "displayName": "Warning",
+        "tonalRamp": [
+          "oklch(0.1500 0.10506 75.60)",
+          "oklch(0.2643 0.10506 75.60)",
+          "oklch(0.3786 0.10506 75.60)",
+          "oklch(0.4929 0.10506 75.60)",
+          "oklch(0.6071 0.10506 75.60)",
+          "oklch(0.7214 0.10506 75.60)",
+          "oklch(0.8357 0.10506 75.60)",
+          "oklch(0.9500 0.10506 75.60)"
+        ]
+      },
+      "console-warning-bg": {
+        "role": "semantic",
+        "displayName": "Warning Bg",
+        "tonalRamp": [
+          "oklch(0.1500 0.04040 104.10)",
+          "oklch(0.2643 0.04040 104.10)",
+          "oklch(0.3786 0.04040 104.10)",
+          "oklch(0.4929 0.04040 104.10)",
+          "oklch(0.6071 0.04040 104.10)",
+          "oklch(0.7214 0.04040 104.10)",
+          "oklch(0.8357 0.04040 104.10)",
+          "oklch(0.9500 0.04040 104.10)"
+        ]
+      },
+      "console-page-dark": {
+        "role": "neutral",
+        "displayName": "Page Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.00440 84.59)",
+          "oklch(0.2643 0.00440 84.59)",
+          "oklch(0.3786 0.00440 84.59)",
+          "oklch(0.4929 0.00440 84.59)",
+          "oklch(0.6071 0.00440 84.59)",
+          "oklch(0.7214 0.00440 84.59)",
+          "oklch(0.8357 0.00440 84.59)",
+          "oklch(0.9500 0.00440 84.59)"
+        ]
+      },
+      "console-surface-dark": {
+        "role": "neutral",
+        "displayName": "Surface Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.00608 91.65)",
+          "oklch(0.2643 0.00608 91.65)",
+          "oklch(0.3786 0.00608 91.65)",
+          "oklch(0.4929 0.00608 91.65)",
+          "oklch(0.6071 0.00608 91.65)",
+          "oklch(0.7214 0.00608 91.65)",
+          "oklch(0.8357 0.00608 91.65)",
+          "oklch(0.9500 0.00608 91.65)"
+        ]
+      },
+      "console-inset-dark": {
+        "role": "neutral",
+        "displayName": "Inset Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.00788 84.59)",
+          "oklch(0.2643 0.00788 84.59)",
+          "oklch(0.3786 0.00788 84.59)",
+          "oklch(0.4929 0.00788 84.59)",
+          "oklch(0.6071 0.00788 84.59)",
+          "oklch(0.7214 0.00788 84.59)",
+          "oklch(0.8357 0.00788 84.59)",
+          "oklch(0.9500 0.00788 84.59)"
+        ]
+      },
+      "console-text-dark": {
+        "role": "neutral",
+        "displayName": "Text Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.01035 87.48)",
+          "oklch(0.2643 0.01035 87.48)",
+          "oklch(0.3786 0.01035 87.48)",
+          "oklch(0.4929 0.01035 87.48)",
+          "oklch(0.6071 0.01035 87.48)",
+          "oklch(0.7214 0.01035 87.48)",
+          "oklch(0.8357 0.01035 87.48)",
+          "oklch(0.9500 0.01035 87.48)"
+        ]
+      },
+      "console-secondary-dark": {
+        "role": "neutral",
+        "displayName": "Secondary Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.01050 87.49)",
+          "oklch(0.2643 0.01050 87.49)",
+          "oklch(0.3786 0.01050 87.49)",
+          "oklch(0.4929 0.01050 87.49)",
+          "oklch(0.6071 0.01050 87.49)",
+          "oklch(0.7214 0.01050 87.49)",
+          "oklch(0.8357 0.01050 87.49)",
+          "oklch(0.9500 0.01050 87.49)"
+        ]
+      },
+      "console-border-dark": {
+        "role": "neutral",
+        "displayName": "Border Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.00927 88.76)",
+          "oklch(0.2643 0.00927 88.76)",
+          "oklch(0.3786 0.00927 88.76)",
+          "oklch(0.4929 0.00927 88.76)",
+          "oklch(0.6071 0.00927 88.76)",
+          "oklch(0.7214 0.00927 88.76)",
+          "oklch(0.8357 0.00927 88.76)",
+          "oklch(0.9500 0.00927 88.76)"
+        ]
+      },
+      "console-control-border-dark": {
+        "role": "neutral",
+        "displayName": "Control Border Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.01324 84.59)",
+          "oklch(0.2643 0.01324 84.59)",
+          "oklch(0.3786 0.01324 84.59)",
+          "oklch(0.4929 0.01324 84.59)",
+          "oklch(0.6071 0.01324 84.59)",
+          "oklch(0.7214 0.01324 84.59)",
+          "oklch(0.8357 0.01324 84.59)",
+          "oklch(0.9500 0.01324 84.59)"
+        ]
+      },
+      "console-primary-dark": {
+        "role": "primary",
+        "displayName": "Primary Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.00460 78.30)",
+          "oklch(0.2643 0.00460 78.30)",
+          "oklch(0.3786 0.00460 78.30)",
+          "oklch(0.4929 0.00460 78.30)",
+          "oklch(0.6071 0.00460 78.30)",
+          "oklch(0.7214 0.00460 78.30)",
+          "oklch(0.8357 0.00460 78.30)",
+          "oklch(0.9500 0.00460 78.30)"
+        ]
+      },
+      "console-primary-hover-dark": {
+        "role": "primary",
+        "displayName": "Primary Hover Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.00265 106.45)",
+          "oklch(0.2643 0.00265 106.45)",
+          "oklch(0.3786 0.00265 106.45)",
+          "oklch(0.4929 0.00265 106.45)",
+          "oklch(0.6071 0.00265 106.45)",
+          "oklch(0.7214 0.00265 106.45)",
+          "oklch(0.8357 0.00265 106.45)",
+          "oklch(0.9500 0.00265 106.45)"
+        ]
+      },
+      "console-on-primary-dark": {
+        "role": "primary",
+        "displayName": "On Primary Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.00608 91.65)",
+          "oklch(0.2643 0.00608 91.65)",
+          "oklch(0.3786 0.00608 91.65)",
+          "oklch(0.4929 0.00608 91.65)",
+          "oklch(0.6071 0.00608 91.65)",
+          "oklch(0.7214 0.00608 91.65)",
+          "oklch(0.8357 0.00608 91.65)",
+          "oklch(0.9500 0.00608 91.65)"
+        ]
+      },
+      "console-accent-dark": {
+        "role": "secondary",
+        "displayName": "Accent Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.15616 268.07)",
+          "oklch(0.2643 0.15616 268.07)",
+          "oklch(0.3786 0.15616 268.07)",
+          "oklch(0.4929 0.15616 268.07)",
+          "oklch(0.6071 0.15616 268.07)",
+          "oklch(0.7214 0.15616 268.07)",
+          "oklch(0.8357 0.15616 268.07)",
+          "oklch(0.9500 0.15616 268.07)"
+        ]
+      },
+      "console-selected-dark": {
+        "role": "secondary",
+        "displayName": "Selected Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.00440 84.59)",
+          "oklch(0.2643 0.00440 84.59)",
+          "oklch(0.3786 0.00440 84.59)",
+          "oklch(0.4929 0.00440 84.59)",
+          "oklch(0.6071 0.00440 84.59)",
+          "oklch(0.7214 0.00440 84.59)",
+          "oklch(0.8357 0.00440 84.59)",
+          "oklch(0.9500 0.00440 84.59)"
+        ]
+      },
+      "console-accent-bg-dark": {
+        "role": "secondary",
+        "displayName": "Accent Bg Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.10835 267.26)",
+          "oklch(0.2643 0.10835 267.26)",
+          "oklch(0.3786 0.10835 267.26)",
+          "oklch(0.4929 0.10835 267.26)",
+          "oklch(0.6071 0.10835 267.26)",
+          "oklch(0.7214 0.10835 267.26)",
+          "oklch(0.8357 0.10835 267.26)",
+          "oklch(0.9500 0.10835 267.26)"
+        ]
+      },
+      "console-success-dark": {
+        "role": "semantic",
+        "displayName": "Success Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.14028 142.75)",
+          "oklch(0.2643 0.14028 142.75)",
+          "oklch(0.3786 0.14028 142.75)",
+          "oklch(0.4929 0.14028 142.75)",
+          "oklch(0.6071 0.14028 142.75)",
+          "oklch(0.7214 0.14028 142.75)",
+          "oklch(0.8357 0.14028 142.75)",
+          "oklch(0.9500 0.14028 142.75)"
+        ]
+      },
+      "console-success-bg-dark": {
+        "role": "semantic",
+        "displayName": "Success Bg Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.05471 150.92)",
+          "oklch(0.2643 0.05471 150.92)",
+          "oklch(0.3786 0.05471 150.92)",
+          "oklch(0.4929 0.05471 150.92)",
+          "oklch(0.6071 0.05471 150.92)",
+          "oklch(0.7214 0.05471 150.92)",
+          "oklch(0.8357 0.05471 150.92)",
+          "oklch(0.9500 0.05471 150.92)"
+        ]
+      },
+      "console-error-dark": {
+        "role": "semantic",
+        "displayName": "Error Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.16265 21.86)",
+          "oklch(0.2643 0.16265 21.86)",
+          "oklch(0.3786 0.16265 21.86)",
+          "oklch(0.4929 0.16265 21.86)",
+          "oklch(0.6071 0.16265 21.86)",
+          "oklch(0.7214 0.16265 21.86)",
+          "oklch(0.8357 0.16265 21.86)",
+          "oklch(0.9500 0.16265 21.86)"
+        ]
+      },
+      "console-error-bg-dark": {
+        "role": "semantic",
+        "displayName": "Error Bg Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.09777 28.11)",
+          "oklch(0.2643 0.09777 28.11)",
+          "oklch(0.3786 0.09777 28.11)",
+          "oklch(0.4929 0.09777 28.11)",
+          "oklch(0.6071 0.09777 28.11)",
+          "oklch(0.7214 0.09777 28.11)",
+          "oklch(0.8357 0.09777 28.11)",
+          "oklch(0.9500 0.09777 28.11)"
+        ]
+      },
+      "console-warning-dark": {
+        "role": "semantic",
+        "displayName": "Warning Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.15202 102.86)",
+          "oklch(0.2643 0.15202 102.86)",
+          "oklch(0.3786 0.15202 102.86)",
+          "oklch(0.4929 0.15202 102.86)",
+          "oklch(0.6071 0.15202 102.86)",
+          "oklch(0.7214 0.15202 102.86)",
+          "oklch(0.8357 0.15202 102.86)",
+          "oklch(0.9500 0.15202 102.86)"
+        ]
+      },
+      "console-warning-bg-dark": {
+        "role": "semantic",
+        "displayName": "Warning Bg Dark",
+        "tonalRamp": [
+          "oklch(0.1500 0.05491 81.19)",
+          "oklch(0.2643 0.05491 81.19)",
+          "oklch(0.3786 0.05491 81.19)",
+          "oklch(0.4929 0.05491 81.19)",
+          "oklch(0.6071 0.05491 81.19)",
+          "oklch(0.7214 0.05491 81.19)",
+          "oklch(0.8357 0.05491 81.19)",
+          "oklch(0.9500 0.05491 81.19)"
+        ]
+      },
+      "chrome-header": {
+        "role": "neutral",
+        "displayName": "Chrome Header",
+        "tonalRamp": [
+          "oklch(0.1500 0.00788 84.59)",
+          "oklch(0.2643 0.00788 84.59)",
+          "oklch(0.3786 0.00788 84.59)",
+          "oklch(0.4929 0.00788 84.59)",
+          "oklch(0.6071 0.00788 84.59)",
+          "oklch(0.7214 0.00788 84.59)",
+          "oklch(0.8357 0.00788 84.59)",
+          "oklch(0.9500 0.00788 84.59)"
+        ]
+      },
+      "chrome-text": {
+        "role": "neutral",
+        "displayName": "Chrome Text",
+        "tonalRamp": [
+          "oklch(0.1500 0.00000 89.88)",
+          "oklch(0.2643 0.00000 89.88)",
+          "oklch(0.3786 0.00000 89.88)",
+          "oklch(0.4929 0.00000 89.88)",
+          "oklch(0.6071 0.00000 89.88)",
+          "oklch(0.7214 0.00000 89.88)",
+          "oklch(0.8357 0.00000 89.88)",
+          "oklch(0.9500 0.00000 89.88)"
+        ]
+      },
+      "chrome-wordmark-rule": {
+        "role": "neutral",
+        "displayName": "Chrome Wordmark Rule",
+        "tonalRamp": [
+          "oklch(0.1500 0.17382 64.55)",
+          "oklch(0.2643 0.17382 64.55)",
+          "oklch(0.3786 0.17382 64.55)",
+          "oklch(0.4929 0.17382 64.55)",
+          "oklch(0.6071 0.17382 64.55)",
+          "oklch(0.7214 0.17382 64.55)",
+          "oklch(0.8357 0.17382 64.55)",
+          "oklch(0.9500 0.17382 64.55)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Page headings."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Container headings."
+      },
+      "section": {
+        "displayName": "Section",
+        "purpose": "Supporting interface hierarchy."
+      },
+      "subsection": {
+        "displayName": "Subsection",
+        "purpose": "Supporting interface hierarchy."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Comfortable body copy."
+      },
+      "body-compact": {
+        "displayName": "Body Compact",
+        "purpose": "Compact body copy."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Supporting interface hierarchy."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "Resource identifiers and code."
+      }
+    },
+    "shadows": [
+      {
+        "name": "preferences-panel",
+        "value": "0 6px 24px #0002",
+        "purpose": "Overlapping display preferences only."
+      }
+    ],
+    "motion": [
+      {
+        "name": "mobile-navigation",
+        "value": "transform .16s ease-out",
+        "purpose": "Drawer opening and closing; disabled by reduced-motion preference."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "small-screen",
+        "value": "560px"
+      },
+      {
+        "name": "mobile-navigation",
+        "value": "900px"
+      },
+      {
+        "name": "narrow-desktop",
+        "value": "1200px"
+      },
+      {
+        "name": "wide-desktop",
+        "value": "1500px"
+      }
+    ],
+    "containerQueries": [
+      {
+        "name": "decision-changes",
+        "value": "759px"
+      }
+    ],
+    "sourceFiles": [
+      "src/index.css",
+      "src/App.tsx",
+      "src/components/ConsoleShell.tsx",
+      "src/components/ConsoleUI.tsx",
+      "src/components/FindingsPage.tsx",
+      "src/components/FindingDetail.tsx",
+      "src/components/RepositoryPage.tsx",
+      "src/components/ActivityPage.tsx",
+      "src/components/HistoryPage.tsx"
+    ],
+    "previewNotes": "Tonal ramps are synthesized OKLCH preview metadata, not application tokens. Component snippets retain live --console-* references with light fallbacks. Static snippets illustrate styles; React owns state, keyboard behavior and API actions.",
+    "implementationNotes": {
+      "workspaceRestoreReview": "Displays repository, Terraform root, AWS account, region, full reviewed revision, state lineage, state serial and selected-resource count directly above resource selection; existing fingerprints, stale-evidence checks, targeted acknowledgement and approval gates remain in force.",
+      "mobileEvidenceEvents": "At viewport widths up to 560px, evidence source, summary and timestamp stack into one wrapping column with a 6px gap."
+    }
+  },
+  "components": [
+    {
+      "name": "Primary button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Standard console action; application handlers and busy states remain in React.",
+      "html": "<button class=\"ds-button-primary\">Run drift scan</button>",
+      "css": ".ds-button-primary{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:32px;border:1px solid var(--console-control-border, #949088);border-radius:4px;padding:5px 12px;font-weight:500;font-family:var(--console-font,Arial,sans-serif);font-size:var(--console-body-size,14px);line-height:20px;background:var(--console-primary, #262420);color:var(--console-on-primary, #f9f9f9);border-color:var(--console-primary, #262420);}.ds-button-primary:hover:enabled{background:var(--console-primary-hover, #3e3b35)}.ds-button-primary:focus-visible{outline:2px solid var(--console-accent, #295eff);outline-offset:3px;}.ds-button-primary:disabled{opacity:.45;cursor:default}"
+    },
+    {
+      "name": "Secondary button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Standard console action; application handlers and busy states remain in React.",
+      "html": "<button class=\"ds-button-secondary\">Refresh</button>",
+      "css": ".ds-button-secondary{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:32px;border:1px solid var(--console-control-border, #949088);border-radius:4px;padding:5px 12px;font-weight:500;font-family:var(--console-font,Arial,sans-serif);font-size:var(--console-body-size,14px);line-height:20px;background:var(--console-page, #f9f9f9);color:var(--console-text, #201e1b);}.ds-button-secondary:hover:enabled{background:var(--console-inset, #f3f3f1)}.ds-button-secondary:focus-visible{outline:2px solid var(--console-accent, #295eff);outline-offset:3px;}.ds-button-secondary:disabled{opacity:.45;cursor:default}"
+    },
+    {
+      "name": "Search field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Compound labelled resource search with focus-within treatment.",
+      "html": "<label class=\"ds-search\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" aria-hidden=\"true\"><circle cx=\"10.5\" cy=\"10.5\" r=\"6.5\"/><path d=\"m16 16 4 4\"/></svg><input aria-label=\"Find resources\" placeholder=\"Find resources\"></label>",
+      "css": ".ds-search{display:flex;align-items:center;gap:8px;padding-left:10px;border:1px solid var(--console-control-border, #949088);border-radius:4px;background:var(--console-surface, #ffffff);color:var(--console-secondary, #6f6b63);font-family:var(--console-font,Arial,sans-serif);font-size:var(--console-body-size,14px);line-height:20px;}.ds-search input{min-width:0;min-height:32px;width:100%;padding:5px 10px;border:0;background:transparent;color:var(--console-text, #201e1b);font-family:var(--console-font,Arial,sans-serif);font-size:var(--console-body-size,14px);line-height:20px;}.ds-search input::placeholder{color:var(--console-secondary, #6f6b63);opacity:1}.ds-search:focus-within{outline:2px solid var(--console-accent, #295eff);outline-offset:2px}.ds-search input:focus{outline:0}"
+    },
+    {
+      "name": "Service navigation",
+      "kind": "nav",
+      "refersTo": "nav-current",
+      "description": "Current page selection uses accent text and border.",
+      "html": "<nav class=\"ds-nav\" aria-label=\"Service navigation\"><button aria-current=\"page\">Drift Inbox</button><button>Repositories</button></nav>",
+      "css": ".ds-nav{display:grid;gap:2px;background:var(--console-surface, #ffffff);padding:16px}.ds-nav button{text-align:left;background:transparent;border:1px solid transparent;border-radius:4px;min-height:32px;padding:8px 12px;color:var(--console-text, #201e1b);font-family:var(--console-font,Arial,sans-serif);font-size:var(--console-body-size,14px);line-height:20px;font-size:13px}.ds-nav button:hover{background:var(--console-inset, #f3f3f1)}.ds-nav button[aria-current]{background:var(--console-selected, #f5f7ff);color:var(--console-accent, #295eff);border-color:var(--console-accent, #295eff);font-weight:600}.ds-nav button:focus-visible{outline:2px solid var(--console-accent, #295eff);outline-offset:3px;}"
+    },
+    {
+      "name": "Finding container",
+      "kind": "card",
+      "refersTo": "container",
+      "description": "Flat bordered operational content with a separate header.",
+      "html": "<section class=\"ds-container\"><header><h2>Findings</h2><p>Select a resource to review drift.</p></header><div>Resource details</div></section>",
+      "css": ".ds-container{border:1px solid var(--console-border, #e3e1de);border-radius:2px;background:var(--console-surface, #ffffff);color:var(--console-text, #201e1b);font-family:var(--console-font,Arial,sans-serif);font-size:var(--console-body-size,14px);line-height:20px;}.ds-container header{padding:16px 20px}.ds-container h2{font-size:20px;line-height:24px;font-weight:500;margin:0}.ds-container p{font-size:12px;line-height:16px;color:var(--console-secondary, #6f6b63);margin:6px 0 0}.ds-container>div{border-top:1px solid var(--console-border, #e3e1de);padding:var(--console-content-y,20px) 20px}"
+    },
+    {
+      "name": "Navigation count",
+      "kind": "chip",
+      "refersTo": "count",
+      "description": "Neutral count capsule; use inline icon-and-text for status.",
+      "html": "<span class=\"ds-count\">12</span>",
+      "css": ".ds-count{display:inline-block;border-radius:12px;padding:0 6px;background:var(--console-inset, #f3f3f1);color:var(--console-secondary, #6f6b63);font-family:var(--console-font,Arial,sans-serif);font-size:var(--console-body-size,14px);line-height:20px;font-size:12px;font-weight:400}"
+    },
+    {
+      "name": "Success status",
+      "kind": "custom",
+      "refersTo": "container",
+      "description": "Status conveys meaning with icon and text.",
+      "html": "<span class=\"ds-status\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"m8 12 3 3 5-6\"/></svg>Verified</span>",
+      "css": ".ds-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;color:var(--console-success, #00802f);font-family:var(--console-font,Arial,sans-serif);font-size:var(--console-body-size,14px);line-height:20px;}.ds-status svg{flex-shrink:0}"
+    },
+    {
+      "name": "Expected and observed values",
+      "kind": "custom",
+      "refersTo": "container",
+      "description": "Paired semantic values wrap long evidence.",
+      "html": "<dl class=\"ds-comparison\"><div><dt>Expected</dt><dd class=\"ds-expected\"><code>false</code></dd></div><div><dt>Observed</dt><dd class=\"ds-observed\"><code>true</code></dd></div></dl>",
+      "css": ".ds-comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;font-family:var(--console-font,Arial,sans-serif);font-size:var(--console-body-size,14px);line-height:20px;}.ds-comparison dt{font-size:12px;color:var(--console-secondary, #6f6b63);margin-bottom:6px}.ds-comparison dd{margin:0;padding:8px 10px;border-radius:2px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto}.ds-comparison code{font:12px/16px var(--console-mono,monospace)}.ds-expected{background:var(--console-success-bg, #e9fce7);color:var(--console-success, #00802f)}.ds-observed{background:var(--console-error-bg, #fceded);color:var(--console-error, #c20000)}"
+    },
+    {
+      "name": "Detail tabs",
+      "kind": "nav",
+      "refersTo": "nav-current",
+      "description": "Active tab has an accent rule; keyboard switching is supplied by ConsoleTabs.",
+      "html": "<div class=\"ds-tabs\" role=\"tablist\" aria-label=\"Finding details\"><button role=\"tab\" aria-selected=\"true\">Configuration changes</button><button role=\"tab\" aria-selected=\"false\" tabindex=\"-1\">Investigation &amp; evidence</button></div>",
+      "css": ".ds-tabs{display:flex;gap:24px;overflow-x:auto;border-bottom:1px solid var(--console-border, #e3e1de);font-family:var(--console-font,Arial,sans-serif);font-size:var(--console-body-size,14px);line-height:20px;}.ds-tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;padding:0 2px 12px;background:transparent;white-space:nowrap;color:var(--console-secondary, #6f6b63);font-family:var(--console-font,Arial,sans-serif);font-size:var(--console-body-size,14px);line-height:20px;font-weight:600}.ds-tabs button[aria-selected=\"true\"]{color:var(--console-text, #201e1b);border-bottom-color:var(--console-accent, #295eff)}.ds-tabs button:hover{color:var(--console-text, #201e1b)}.ds-tabs button:focus-visible{outline:2px solid var(--console-accent, #295eff);outline-offset:3px;}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Cloudscape operations console",
+    "overview": "The approved Cloudscape One Theme direction gives this MSP console a warm neutral canvas, restrained charcoal actions and indigo selection. Flat containers, measured headings and compact operational tables keep resource identifiers, evidence and remediation decisions readable.\n\nThis document describes the implemented React frontend. Its stateful pages use the existing api.ts client; the static mockup is a visual reference, not the application or a data source. Public Cloudscape research informed the proposal; this is an AWS-inspired MSP console, not an assertion of exact parity with an authenticated AWS console.",
+    "keyCharacteristics": [
+      "Warm semantic neutrals in both light and dark appearances.",
+      "Flat bordered containers and restrained action hierarchy.",
+      "Resource tables, explicit evidence and guarded remediation review.",
+      "Persistent navigation with a keyboard-accessible mobile drawer."
+    ],
+    "rules": [
+      {
+        "name": "The Semantic Pair Rule",
+        "body": "A status surface uses its corresponding semantic foreground and background in each appearance.",
+        "section": "colors"
+      },
+      {
+        "name": "The Operational Hierarchy Rule",
+        "body": "New pages use the existing medium heading hierarchy rather than increasing title scale to create emphasis.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat Container Rule",
+        "body": "Reserve shadow for overlapping transient UI; use borders and tone for persistent content.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do use semantic --console-* tokens so light and dark appearances stay paired.",
+      "Do keep page headings at the headline role and container headings at the title role.",
+      "Do preserve selected resource, filters, loading, error and empty states when extending a page.",
+      "Do keep rationale, evidence, fingerprints, reviewed revisions and approval gates visible in remediation flows.",
+      "Do label fields, retain keyboard focus, and keep wide tables scrollable within their containers."
+    ],
+    "donts": [
+      "Don't replace charcoal primary actions with decorative blue or orange fills.",
+      "Don't turn status information into color-only indicators; keep text and icons.",
+      "Don't add heavy shadows or large rounded cards to ordinary content containers.",
+      "Don't present mocked findings, credentials or history as real backend data.",
+      "Don't collapse guarded restore preparation, PR review or verification into an unqualified apply action."
+    ]
+  }
+}

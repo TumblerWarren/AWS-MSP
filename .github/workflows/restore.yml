@@ -78,6 +78,7 @@ jobs:
     name: Plan & Deterministic Policy Gate
     runs-on: ubuntu-latest
     outputs:
+      validated_commit: ${{ steps.gate.outputs.validated_commit }}
       key: ${{ steps.save.outputs.key }}
       sha: ${{ steps.save.outputs.sha }}
     steps:
@@ -90,6 +91,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Configure AWS credentials (Read/Plan Role or Fallback)
         uses: aws-actions/configure-aws-credentials@v4
@@ -111,6 +114,8 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The candidate is generated at the dispatch SHA. The approval still belongs
+      # to EXPECTED_COMMIT until the revision comparison and policy gate pass.
       - name: Validate workspace and generate restore plan
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
@@ -128,17 +133,48 @@ jobs:
           terraform show -json restore.tfplan > plan.raw.json
         env:
           TF_VAR_aws_region: ${{ env.AWS_REGION }}
+          EXPECTED_COMMIT: ${{ github.sha }}
+
+      - name: Revalidate approved restore on newer commit
+        id: revision
+        if: inputs.expected_commit != github.sha
+        env:
+          TF_VAR_aws_region: ${{ env.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$EXPECTED_COMMIT" "$GITHUB_SHA"
+          approved="$RUNNER_TEMP/approved-restore"
+          git worktree add --detach "$approved" "$EXPECTED_COMMIT"
+          cd "$approved/$TF_WORKING_DIR"
+          terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="region=$AWS_REGION"
+          python3 -m msp_policy.workspace check
+          args=()
+          if [[ "$TARGETED_RESTORE" == true ]]; then
+            targets=$(python3 -m msp_policy.workspace target-args)
+            mapfile -t args <<< "$targets"
+          fi
+          terraform plan -input=false -lock-timeout=60s -no-color "${args[@]}" -out="$RUNNER_TEMP/approved.tfplan"
+          terraform show -json "$RUNNER_TEMP/approved.tfplan" > "$RUNNER_TEMP/approved.json"
+          python3 -m msp_policy.workspace check
+          python3 -m msp_policy.workspace compare-revisions "$RUNNER_TEMP/approved.json" "$GITHUB_WORKSPACE/$TF_WORKING_DIR/plan.raw.json"
+          echo "validated_commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "Reviewed commit $EXPECTED_COMMIT and current commit $GITHUB_SHA produced equivalent restore plans." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Gate raw plan and write redacted review summary
         id: gate
+        env:
+          VALIDATED_COMMIT: ${{ steps.revision.outputs.validated_commit || inputs.expected_commit }}
         run: |
           mkdir -p out
           python3 -m msp_policy redact --in "$TF_WORKING_DIR/plan.raw.json" --out out/plan.redacted.json
           python3 -m msp_policy gate --plan "$TF_WORKING_DIR/plan.raw.json" --mode restore \
             --allowed "$ALLOWED_ADDRESSES" --expected-drift-hash "$EXPECTED_DRIFT_HASH" \
-            --expected-commit "$EXPECTED_COMMIT" --actual-commit "$GITHUB_SHA" \
+            --expected-commit "$VALIDATED_COMMIT" --actual-commit "$GITHUB_SHA" \
             --out out/policy.json --markdown "$GITHUB_STEP_SUMMARY"
           python3 -m msp_policy.workspace review out/plan.redacted.json >> "$GITHUB_STEP_SUMMARY"
+
+          echo "validated_commit=$VALIDATED_COMMIT" >> "$GITHUB_OUTPUT"
 
       - name: Store the approved candidate plan in private S3
         id: save
@@ -156,6 +192,8 @@ jobs:
   apply:
     name: Apply Approved Restore Plan
     needs: plan-and-gate
+    env:
+      EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
     if: vars.MSP_ENABLE_RESTORE != 'false'
     runs-on: ubuntu-latest
     environment: sandbox
@@ -213,7 +251,9 @@ jobs:
 
   verify:
     name: Verify Restored Resources
-    needs: apply
+    needs: [apply, plan-and-gate]
+    env:
+      EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
