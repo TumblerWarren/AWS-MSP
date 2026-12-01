@@ -1,3 +1,4 @@
+import { ConsoleSelect } from "./ConsoleSelect";
 import catalog from "../awsServiceCatalog.json";
 import { useEffect, useMemo, useRef, useState, Fragment, type ReactNode } from "react";
 import {
@@ -531,7 +532,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
           <div key={node.id} className="change-choice space-y-2">
             <label className="block text-xs font-medium text-console-text">
               <span className="cell-label">Decision</span>
-              <select aria-label={field ? `Decision for ${field}` : "Decision"}
+              <ConsoleSelect aria-label={field ? `Decision for ${field}` : "Decision"}
                 value={currentVal}
                 disabled={busyAction !== null}
                 onChange={event => {
@@ -547,7 +548,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
                     {option.recommended && option.executionKind !== "no_action" ? " (recommended)" : ""}
                   </option>
                 ))}
-              </select>
+              </ConsoleSelect>
             </label>
             {selected && selected.executionKind !== "no_action" && (
               <p className="text-xs text-console-text">{selected.description}</p>
@@ -593,7 +594,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
                         {inp.label}
                         {inp.required && <span className="text-console-error ml-1">*</span>}
                       </label>
-                      <select
+                      <ConsoleSelect
                         id={`parameter-${node.id}-${selectedId}-${inp.name}`}
                         value={val !== undefined && val !== null ? String(val) : ""}
                         disabled={busyAction !== null}
@@ -606,7 +607,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
                             {ch}
                           </option>
                         ))}
-                      </select>
+                      </ConsoleSelect>
                     </>
                   ) : inp.input_type === "number" ? (
                     <>

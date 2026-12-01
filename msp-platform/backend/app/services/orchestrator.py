@@ -1387,9 +1387,9 @@ class Orchestrator:
             meta.pop("scoped_custom_addresses", None)
             patch_finding = finding.model_copy(update={"changes_json": "[]"})
             scope_instructions = (
-                "These are the exact approved Terraform paths and values. Use each path segment as a literal key. "
-                "Use only these authorizations:\n"
-                + json.dumps(approvals, indent=2)
+                "Implement only the Approved Terraform target values section. "
+                "Each approved_target_value is the full live value to adopt. "
+                "Keep every other Terraform field unchanged."
             )
             notes = "\n".join(note.strip() for note in (rationale, extra_instructions) if note.strip())
             if notes:
@@ -1440,7 +1440,9 @@ class Orchestrator:
                     update={"patcher_model_id": patch_model_id, "patcher_bedrock_region": patch_region}
                 )
                 patch_finding.root_dir = finding.root_dir
-                patch_prompt = build_patch_prompt(patch_finding, extra_instructions)
+                patch_prompt = build_patch_prompt(
+                    patch_finding, extra_instructions, approved_adoptions=meta.get("approved_adoptions"),
+                )
                 patch_trace = self.store.save_model_trace(
                     ModelTrace(
                         finding_id=finding.id,
@@ -1461,6 +1463,7 @@ class Orchestrator:
                         finding=patch_finding,
                         settings=patcher_settings,
                         extra_instructions=extra_instructions,
+                        approved_adoptions=meta.get("approved_adoptions"),
                     )
                 except Exception as patch_exc:
                     patch_trace.status = "failed"
@@ -1815,10 +1818,12 @@ class Orchestrator:
                 original_prompt = str(details.get("engineer_prompt") or "")[:8000]
             if event.event_type == "patch_revision_requested" and len(previous_feedback) < 5:
                 previous_feedback.append(event.summary[:2000])
+        # Keep the evidence schema intact in storage; give the model only explicit live targets.
+        prompt_record = {key: value for key, value in record.items() if key != "approved_adoptions"}
         instructions = ("Revise the current PR implementation within the original approval below. "
                         "Keep its approved paths, values, resource scope and restrictions. "
                         "If feedback requires a new outcome, explain it without editing.\n"
-                        + json.dumps(record) + "\nOriginal engineer prompt:\n" + original_prompt
+                        + json.dumps(prompt_record) + "\nOriginal engineer prompt:\n" + original_prompt
                         + "\nRecent engineer feedback in order:\n" + json.dumps(previous_feedback[::-1])
                         + "\nEngineer feedback:\n" + feedback.strip())
         model, region = self.settings.resolve_patcher_model(self.store.get_model_preferences().patcher)
@@ -1839,11 +1844,14 @@ class Orchestrator:
                 trace = self.store.save_model_trace(ModelTrace(
                     finding_id=finding.id, finding_address=finding.address, kind="patcher", status="running",
                     engine=PATCHER_ENGINE, model_id=model, bedrock_region=region, system_prompt=PATCHER_SYSTEM_PROMPT,
-                    user_prompt=build_patch_prompt(patch_finding, instructions),
+                    user_prompt=build_patch_prompt(
+                        patch_finding, instructions, approved_adoptions=record.get("approved_adoptions"),
+                    ),
                 ))
                 try:
                     patch = await patch_terraform_workspace(repo_dir=work, finding=patch_finding,
-                                                           settings=settings, extra_instructions=instructions)
+                                                           settings=settings, extra_instructions=instructions,
+                                                           approved_adoptions=record.get("approved_adoptions"))
                     trace.reply_text = patch.summary + "\n\n" + patch.diff
                     trace.events_json = json.dumps(patch.trace_events, default=str)
                     trace.status = "completed" if patch.modified_files and patch.diff.strip() else "failed"

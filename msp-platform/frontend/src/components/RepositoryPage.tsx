@@ -1,3 +1,4 @@
+import { ConsoleSelect } from "./ConsoleSelect";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api } from "../api";
 import { RefreshCw } from "lucide-react";
@@ -36,9 +37,9 @@ function ApprovalForm({ target, region, busy, onApprove, onCancel }: {
       <Field label="S3 state location"><input name="state_locator" defaultValue={target.state_locator} required placeholder="s3://bucket/key" className={input} /></Field>
       <Field label="Read-only plan role ARN"><input name="plan_role_arn" defaultValue={target.plan_role_arn} required className={input} /></Field>
       <Field label="Variable files relative to Terraform root (optional, one per line)"><textarea name="variable_files" defaultValue={target.variable_files?.join("\n")} rows={2} className={input} /></Field>
-      <Field label="Plan runner"><select name="runner" required defaultValue={target.runner || ""} className={input}>
+      <Field label="Plan runner"><ConsoleSelect name="runner" required defaultValue={target.runner || ""} className={input}>
         <option disabled value="">Select runner</option><option value="existing">Existing CI workflow</option><option value="central">MSP worker</option>
-      </select></Field>
+      </ConsoleSelect></Field>
     </fieldset>
     <button disabled={busy} className={primary}>{busy ? "Saving…" : "Approve target"}</button>
     <button type="button" disabled={busy} onClick={onCancel} className="ml-3 text-sm text-console-text">Cancel</button>

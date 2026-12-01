@@ -34,6 +34,8 @@ Each agent only accepts models listed for it in AI model settings, including dep
 
 SandboxAgent can search the staged repository, edit files, and run shell commands and local checks. The Docker sandbox has no network access, so commands that need external providers or dependencies require a worker image with those dependencies already installed. Trusted CI runs the authoritative Terraform plan. The backend retrieves the sandbox changes and checks them against the approved root before creating the PR.
 
+Live-value adoption prompts distinguish `terraform_baseline_value`, `live_value` and `approved_target_value` per approved address and literal path. For adoption the target equals the live value. A generated baseline-to-target diff shows the requested configuration change, while redacted resource-scoped plan JSON supplies evidence with explicit drift/restore direction labels. The plan context is the reviewed scan snapshot, not a new plan against the PR checkout; it grants no additional edit scope. The original approval record remains unchanged for evidence checks. An offline preflight rejects directly configured literals that disagree with these targets and gives the patcher one correction attempt before failing without updating the trusted checkout or opening a PR. Expressions, modules and provider defaults still require the trusted CI plan to verify the result and scope.
+
 For local use, start Docker and build the worker image on the daemon that will execute jobs:
 
 ```sh
@@ -61,6 +63,8 @@ The task execution role reads the client TLS secret and the app container uses i
 **Run Drift Scan** and **Sync GitHub** operate on the registered Terraform repositories. In the Drift Inbox, open a finding and choose **Review workspace restore** to select all the resources you want in one workspace plan. An unselected proposed change blocks the request. GitHub Actions generates the full plan, validates the reviewed account, root, revision, state lineage, state serial, and drift, then displays the proposed actions before deployment approval. **Refresh restore status** reads the apply and independent verification jobs before closing findings.
 
 **Restore AWS** supports batching selected findings by workspace. **Update Terraform** opens a PR in the finding's repository. For live-value adoption, CI compares the baseline and candidate plans and requires that only the approved drift fields are reconciled. The currently registered sandbox folders have separate state keys.
+
+For mixed update/restore decisions on different fields of the same resource, only the update selections enter the Terraform adoption targets. The restore is held until that PR is merged and a fresh scan is reviewed, so it preserves the newly adopted configuration. Collection fields (such as security-group lists) require approval of the complete field value; overlapping or ambiguous sub-item decisions are rejected.
 
 ## Split sandbox folders inside `AWS-MSP`
 

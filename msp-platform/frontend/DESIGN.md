@@ -209,7 +209,7 @@ The drawer transitions its transform over .16s with ease-out. Loading indicators
 
 ## Shapes
 
-Content containers, alerts, value blocks and review panels use restrained square corners (2px). Buttons, fields, dropdowns and icon controls use modest control corners (4px). The navigation count is a small capsule (12px radius); running status is a circular dot. Layout and field borders are 1px, semantic notice rules 2px. Focus is a 2px accent outline with 3px offset; the combined search field uses a 2px offset. Normal action/status icons are 16px, typically with a 1.5px stroke.
+Content containers, alerts, value blocks and review panels use restrained square corners (2px). Buttons, fields, dropdowns and icon controls use modest control corners (4px). The navigation count is a small capsule (12px radius); running status is a circular dot. Layout and field borders are 1px, semantic notice rules 2px. Text fields, textareas, dropdown triggers and combined search fields indicate focus through a darker existing border, without an outer ring or glow. Buttons and links retain the 2px accent keyboard-focus outline with 3px offset. Normal action/status icons are 16px, typically with a 1.5px stroke.
 
 ## Components
 
@@ -223,7 +223,7 @@ Shared containers are flat bordered surfaces with distinct header, body and foot
 
 ### Inputs and search
 
-Fields use the surface background, control border, text foreground and 5px 10px padding. Placeholder and search icon use secondary text. Search is a compound labelled field with focus-within treatment. Checkbox/radio controls are 16px and use the accent. Keep associated labels and native field validation. Credentials and AI models are dedicated settings pages in the shell; credential configuration is not an inbox modal.
+Fields use the surface background, control border, text foreground and 5px 10px padding. All single-select dropdowns use the shared ConsoleSelect component: a 4px trigger, floating surface menu with row dividers, accent selection/checkmark and keyboard focus. Menus escape container clipping through a body portal and remain within the viewport. Arrow keys, Home/End, type-ahead, Enter, Escape and Tab are supported. A visually hidden native select preserves existing change handlers, form values and required-field validation. Placeholder and search icon use secondary text. Search is a compound labelled field with focus-within treatment. Checkbox/radio controls are 16px and use the accent. Keep associated labels and native field validation. Credentials and AI models are dedicated settings pages in the shell; credential configuration is not an inbox modal.
 
 ### Navigation, tabs and status
 

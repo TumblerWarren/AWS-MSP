@@ -45,7 +45,8 @@ def test_review_feedback_appends_commits_and_keeps_original_approval(tmp_path, m
     git("checkout", "-q", "main")
     r.branch_name, r.head_sha = branch, first
     r.approval_record_json = json.dumps(dict(repo=f.repo, branch=branch, finding_id=f.id, expected_fingerprint="fp",
-        expected_drift_hash="hash", root_dir="infra", base_sha=base, head_sha=first, approved_adoptions=[{"path":["size"]}]))
+        expected_drift_hash="hash", root_dir="infra", base_sha=base, head_sha=first,
+        approved_adoptions=[{"address": f.address, "path": ["size"], "intended": "micro", "live": "small"}]))
     store.save_remediation(r)
     store.record_audit(f.id, "update_terraform_started", "Started", details={
         "remediation_id": r.id, "engineer_prompt": "Use root overrides"
@@ -61,8 +62,9 @@ def test_review_feedback_appends_commits_and_keeps_original_approval(tmp_path, m
             args = [*args[:-2], str(origin), args[-1]]
         subprocess.run(args, check=True, capture_output=True)
 
-    async def patcher(repo_dir, finding, settings, extra_instructions):
-        assert "approved_adoptions" in extra_instructions
+    async def patcher(repo_dir, finding, settings, extra_instructions, approved_adoptions):
+        assert approved_adoptions == [{"address": f.address, "path": ["size"], "intended": "micro", "live": "small"}]
+        assert '"intended"' not in extra_instructions
         with (Path(repo_dir) / "infra/main.tf").open("a") as file:
             file.write("# "+extra_instructions.split("Engineer feedback:\n")[-1]+"\n")
         return PatchResult("Revised", "changed", ["infra/main.tf"])

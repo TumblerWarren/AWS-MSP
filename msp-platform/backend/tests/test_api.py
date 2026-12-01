@@ -404,7 +404,7 @@ def test_update_terraform_flow_opens_patch(tmp_path: Path):
         model = "in.moonshotai.kimi-k3"
         assert client.put("/api/config/models", json={"investigation": None, "patcher": model}).status_code == 200
 
-        async def fake_patch(*, repo_dir, finding, settings, extra_instructions=""):
+        async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
             tf_file = Path(repo_dir) / finding.root_dir / "compute_and_rds.tf"
             tf_file.write_text(
                 'resource "aws_instance" "app" {\n  tags = {\n    Owner = "payments-oncall"\n  }\n}\n',
@@ -453,9 +453,11 @@ def test_update_terraform_flow_opens_patch(tmp_path: Path):
             assert rem["status"] == "pr_open"
             assert "payments-oncall" in rem["patch_diff"]
             agent_settings = patcher.await_args.kwargs["settings"]
-            approval_prompt = patcher.await_args.kwargs["extra_instructions"]
+            approval_prompt = client.get(f"/api/traces?finding_id={ec2['id']}").json()[0]["user_prompt"]
             assert '"Owner"' in approval_prompt
-            assert "Cost.Center/Team" not in approval_prompt
+            approved_targets = json.loads(approval_prompt.split("```json\n")[1].split("\n```")[0])
+            assert all(target["path"] in (["tags", "Owner"], ["tags_all", "Owner"]) for target in approved_targets)
+            assert all(target["live_value"] == target["approved_target_value"] for target in approved_targets)
             assert agent_settings.patcher_model_id == model
             assert agent_settings.patcher_bedrock_region == "ap-south-1"
 
@@ -868,7 +870,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
     dispatch = AsyncMock(return_value={"workflow_run_id": 901})
     open_pr = AsyncMock(return_value={"number": 77, "html_url": "https://github.com/TumblerWarren/AWS-MSP/pull/77"})
 
-    async def fake_patch(*, repo_dir, finding, settings, extra_instructions=""):
+    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
         target_tf = Path(repo_dir) / finding.root_dir / "sg.tf"
         target_tf.write_text('resource "aws_security_group" "app" {\n  name = "app-sg"\n  # patched\n}\n', encoding="utf-8")
         return PatchResult(
@@ -1024,6 +1026,42 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
         assert "<!-- msp-scope:" not in pr_body
         assert "Decision Version:" in pr_body
         assert "Base / Head Revision:" in pr_body
+
+
+def test_mixed_scalar_decisions_hold_restore_until_selected_adoptions_are_merged(tmp_path: Path):
+    plan = rds_retention_drift_plan()
+    drift = plan["resource_drift"][0]["change"]
+    planned = plan["resource_changes"][0]["change"]
+    for field, original, live in (("instance_class", "db.t3.micro", "db.t3.small"),
+                                   ("allocated_storage", 20, 50)):
+        drift["before"][field] = planned["after"][field] = original
+        drift["after"][field] = planned["before"][field] = live
+    with _make_client(tmp_path) as client:
+        finding = client.post("/api/scans/ingest", json={"plan": plan, "meta": {}}).json()["findings"][0]
+        detail = client.get(f"/api/findings/{finding['id']}").json()
+        surface = detail["decision_surface"]
+        items = {item["attribute_path"]: item for item in surface["compiledItems"]}
+        with (
+            patch.object(Orchestrator, "decide_update_terraform", new=AsyncMock()) as adopt,
+            patch.object(Orchestrator, "decide_restore", new=AsyncMock()) as restore,
+            patch.object(Orchestrator, "restore_workspace", new=AsyncMock()) as workspace_restore,
+        ):
+            response = client.post(f"/api/findings/{finding['id']}/reconcile", json={
+                "expected_fingerprint": finding["fingerprint"], "decision_version": surface["decisionVersion"],
+                "selections": [
+                    {"item_id": items[path]["item_id"], "option_id": option}
+                    for path, option in (("instance_class", "keep_in_terraform"),
+                                         ("allocated_storage", "keep_in_terraform"),
+                                         ("backup_retention_period", "restore_aws"))
+                ],
+            })
+            assert response.status_code == 200, response.text
+            assert response.json()["executed_lanes"] == ["terraform_pr"]
+            assert "sync a fresh drift scan" in " ".join(response.json()["next_steps"])
+            assert adopt.await_args.kwargs["adoption_paths"] == ["allocated_storage", "instance_class"]
+            assert "Explicitly Excluded" in adopt.await_args.kwargs["extra_instructions"]
+            restore.assert_not_awaited()
+            workspace_restore.assert_not_awaited()
 
 
 def test_ecs_github_tf_context_fallback_during_investigation(tmp_path: Path):
@@ -1309,7 +1347,7 @@ def test_s3_approval_record_conditional_write_and_reapprove(tmp_path: Path):
         call_order.append("open_pr")
         return {"number": 88, "html_url": "https://github.com/TumblerWarren/AWS-MSP/pull/88"}
 
-    async def fake_patch(*, repo_dir, finding, settings, extra_instructions=""):
+    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
         p = Path(repo_dir) / finding.root_dir / "sg.tf"
         p.write_text('resource "aws_security_group" "app" {\n  name = "app-sg"\n  description = "updated"\n}\n', encoding="utf-8")
         return PatchResult(
@@ -1511,7 +1549,7 @@ def test_unmanaged_missing_import_id_and_fail_closed_s3_bucket(tmp_path: Path):
     )
     open_pr = AsyncMock(return_value={"number": 99, "html_url": "https://example.invalid/99"})
 
-    async def patch_sg(*, repo_dir, finding, settings, extra_instructions=""):
+    async def patch_sg(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
         (Path(repo_dir) / finding.root_dir / "sg.tf").write_text(
             'resource "aws_security_group" "app" {\n  name = "x"\n}\n', encoding="utf-8"
         )

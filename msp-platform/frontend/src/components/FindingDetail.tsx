@@ -1,3 +1,4 @@
+import { ConsoleSelect } from "./ConsoleSelect";
 import { useState } from "react";
 import {
   AlertTriangle,
@@ -512,14 +513,14 @@ export function FindingDetailView({
             />
           ) : (
             <>
-              <select aria-label="Choose an outcome" value={legacyChoice} onChange={e => {
+              <ConsoleSelect aria-label="Choose an outcome" value={legacyChoice} onChange={e => {
                 setLegacyChoice(e.target.value);
                 setFieldApproval({fingerprint: "", paths: []});
               }} className="rounded border border-console-border bg-console-inset p-2">
                 <option value="">Choose an outcome</option>
                 <option value="restore">Restore AWS</option>
                 {adoptionFields.length > 0 && <option value="adopt">Keep live AWS values</option>}
-              </select>
+              </ConsoleSelect>
               {legacyChoice === "adopt" && renderFieldApproval(adoptionFields)}
 
             </>

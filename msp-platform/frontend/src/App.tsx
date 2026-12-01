@@ -1,3 +1,4 @@
+import { ConsoleSelect } from "./components/ConsoleSelect";
 import { useEffect, useRef, useState } from "react";
 import { Shield, X } from "lucide-react";
 import { api, type SessionStatus } from "./api";
@@ -354,7 +355,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                 return (
                   <div key={key} className="min-w-0 space-y-1.5">
                     <label htmlFor={`model-${key}`} className="block text-xs font-medium text-console-text">{label}</label>
-                    <select
+                    <ConsoleSelect
                       id={`model-${key}`}
                       aria-describedby={`model-${key}-active`}
                       value={modelForm[key] ?? ""}
@@ -364,7 +365,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                     >
                       <option value="">Deployment default</option>
                       {models.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
-                    </select>
+                    </ConsoleSelect>
                     <p id={`model-${key}-active`} className="break-words text-xs text-console-secondary">
                       Active model · {activeLabel}
                     </p>
