@@ -19,7 +19,7 @@ resource "aws_db_instance" "main" {
   username                    = "mspadmin"
   manage_master_user_password = true
   db_subnet_group_name        = aws_db_subnet_group.main.name
-  vpc_security_group_ids      = [data.aws_security_group.rds.id]
+  vpc_security_group_ids      = ["sg-0ffaca8dc74fcb2a7"]
   publicly_accessible         = false
   multi_az                    = false
   backup_retention_period     = var.rds_backup_retention_period
