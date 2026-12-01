@@ -1,68 +1,17 @@
 import type { AttrChange } from "../types";
 
-function formatVal(val: unknown): string {
-  if (val === null || val === undefined) return "null";
-  if (typeof val === "string") return JSON.stringify(val);
-  if (typeof val === "number" || typeof val === "boolean") return String(val);
-  return JSON.stringify(val, null, 2);
+function formatValue(value: unknown): string {
+  if (value === undefined || value === null) return "null";
+  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
 export function DiffView({ changes }: { changes: AttrChange[] }) {
-  if (!changes.length) {
-    return (
-      <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-4 py-3 text-xs text-zinc-400 font-mono">
-        Resource deleted out-of-band or no attribute-level diff reported.
-      </div>
-    );
-  }
-
-  return (
-    <div className="rounded-lg border border-zinc-800 bg-[#0c0c0f] overflow-hidden">
-      <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/50 px-3.5 py-2 text-[11px] font-mono text-zinc-400">
-        <span>Expected (Terraform) → Actual (Live AWS)</span>
-        <span>{changes.length} attribute{changes.length === 1 ? "" : "s"} drifted</span>
-      </div>
-      <div className="divide-y divide-zinc-800/70">
-        {changes.map((c) => {
-          const hasListDelta = c.added.length > 0 || c.removed.length > 0;
-          return (
-            <div key={c.path} className="font-mono text-xs">
-              <div className="bg-zinc-900/30 px-3.5 py-1.5 text-zinc-300 font-medium border-b border-zinc-800/50">
-                {c.path}
-              </div>
-              {hasListDelta ? (
-                <div className="divide-y divide-zinc-900">
-                  {c.removed.map((item, idx) => (
-                    <pre
-                      key={`rm-${idx}`}
-                      className="bg-red-950/25 text-red-300 px-3.5 py-2 overflow-x-auto whitespace-pre-wrap"
-                    >
-                      - {formatVal(item)}
-                    </pre>
-                  ))}
-                  {c.added.map((item, idx) => (
-                    <pre
-                      key={`add-${idx}`}
-                      className="bg-emerald-950/25 text-emerald-300 px-3.5 py-2 overflow-x-auto whitespace-pre-wrap"
-                    >
-                      + {formatVal(item)}
-                    </pre>
-                  ))}
-                </div>
-              ) : (
-                <div className="divide-y divide-zinc-900">
-                  <pre className="bg-red-950/25 text-red-300 px-3.5 py-2 overflow-x-auto whitespace-pre-wrap">
-                    - {formatVal(c.before)}
-                  </pre>
-                  <pre className="bg-emerald-950/25 text-emerald-300 px-3.5 py-2 overflow-x-auto whitespace-pre-wrap">
-                    + {formatVal(c.after)}
-                  </pre>
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
+  return <section className="console-container">
+    <div className="console-container-header"><div><h2>Configuration changes <span className="console-secondary">({changes.length})</span></h2><p>Compare the declared Terraform configuration with the observed AWS values.</p></div></div>
+    {changes.length ? <div className="console-table-scroll" tabIndex={0} role="region" aria-label="Configuration comparison"><table className="console-table console-comparison-table"><thead><tr><th scope="col">Attribute</th><th scope="col">Expected · Terraform</th><th scope="col">Observed · AWS</th></tr></thead><tbody>{changes.map(change => <tr key={change.path}>
+      <th scope="row"><code>{change.path}</code>{(change.added.length > 0 || change.removed.length > 0) && <span className="console-table-secondary">{change.added.length} added · {change.removed.length} removed</span>}</th>
+      <td data-label="Expected · Terraform"><pre className="console-value expected">{formatValue(change.before)}</pre></td>
+      <td data-label="Observed · AWS"><pre className="console-value observed">{formatValue(change.after)}</pre></td>
+    </tr>)}</tbody></table></div> : <p className="console-container-body console-secondary">The resource was deleted outside Terraform, or no attribute-level differences were reported.</p>}
+  </section>;
 }

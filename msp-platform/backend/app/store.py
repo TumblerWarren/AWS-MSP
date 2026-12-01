@@ -138,6 +138,17 @@ class Store:
             return inv
 
     # --- Remediations ---
+    def remediation_history(self):
+        with Session(self.engine) as session:
+            rows = session.exec(
+                select(Remediation, Finding).join(Finding, Finding.id == Remediation.finding_id)
+                .order_by(Remediation.created_at.desc(), Remediation.id)
+            ).all()
+            return [dict(id=r.id, finding_id=f.id, repo=f.repo, root=f.root_dir,
+                         address=f.address, account=f.account_id, region=f.region,
+                         direction=r.direction, status=r.status, time=r.created_at)
+                    for r, f in rows]
+
     def list_remediations(self, finding_id: str) -> list[Remediation]:
         with Session(self.engine) as s:
             stmt = (

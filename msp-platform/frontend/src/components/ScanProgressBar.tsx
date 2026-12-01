@@ -14,38 +14,38 @@ export function ScanProgressBar({ scan, onOpenActivity, onDismiss }: Props) {
   const latestStep = scan.steps.length > 0 ? scan.steps[scan.steps.length - 1] : null;
 
   const barColor = isFailed
-    ? "bg-red-500"
+    ? "bg-console-error"
     : isPartial
-      ? "bg-amber-400"
+      ? "bg-console-warning"
       : isRunning
-        ? "bg-emerald-400"
-        : "bg-emerald-500";
+        ? "bg-console-accent"
+        : "bg-console-accent";
 
   return (
-    <div className="border-b border-zinc-800/90 bg-[#0d0d11] px-4 py-3">
+    <div className="console-scan-progress border-b border-console-border bg-console-surface px-4 py-3">
       <div className="max-w-7xl mx-auto space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             {isRunning ? (
-              <Loader2 className="w-4 h-4 text-emerald-400 animate-spin shrink-0" />
+              <Loader2 className="w-4 h-4 text-console-success animate-spin shrink-0" />
             ) : isFailed ? (
-              <XCircle className="w-4 h-4 text-red-400 shrink-0" />
+              <XCircle className="w-4 h-4 text-console-error shrink-0" />
             ) : (
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 text-console-success shrink-0" />
             )}
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs font-semibold text-zinc-100">{scan.message}</span>
-                <span className="font-mono text-[11px] text-zinc-400">{scan.progress_pct}%</span>
+                <span className="text-xs font-semibold text-console-text">{scan.message}</span>
+                <span className="font-mono text-xs text-console-secondary">{scan.progress_pct}%</span>
                 {isRunning && (
-                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                  <span className="inline-flex items-center gap-1 rounded-full border border-console-success bg-console-success-bg px-2 py-0.5 font-mono text-xs text-console-success">
                     <Radio className="w-2.5 h-2.5 animate-pulse" />
                     auto-syncing
                   </span>
                 )}
               </div>
               {latestStep && (
-                <p className="text-[11px] font-mono text-zinc-400 truncate mt-0.5">
+                <p className="text-xs font-mono text-console-secondary truncate mt-0.5">
                   {latestStep.message}
                 </p>
               )}
@@ -56,16 +56,16 @@ export function ScanProgressBar({ scan, onOpenActivity, onDismiss }: Props) {
             <button
               type="button"
               onClick={onOpenActivity}
-              className="rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              className="rounded-md border border-console-border bg-console-surface px-2.5 py-1 text-xs font-medium text-console-text hover:bg-console-selected cursor-pointer"
             >
-              View Live Activity
+              View scan activity
             </button>
             {!isRunning && (
               <button
                 type="button"
                 onClick={onDismiss}
-                className="rounded p-1 text-zinc-500 hover:text-zinc-200 cursor-pointer"
-                title="Dismiss progress card"
+                className="rounded p-1 text-console-secondary hover:text-console-text cursor-pointer"
+                aria-label="Dismiss scan progress"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -74,7 +74,7 @@ export function ScanProgressBar({ scan, onOpenActivity, onDismiss }: Props) {
         </div>
 
         {/* Progress Bar */}
-        <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+        <div className="h-1.5 w-full rounded-full bg-console-selected overflow-hidden" role="progressbar" aria-label="Drift scan progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={scan.progress_pct}>
           <div
             className={`h-full rounded-full transition-all duration-500 ${barColor} ${isRunning ? "animate-pulse" : ""}`}
             style={{ width: `${Math.max(5, Math.min(100, scan.progress_pct))}%` }}
@@ -87,16 +87,16 @@ export function ScanProgressBar({ scan, onOpenActivity, onDismiss }: Props) {
             const key = `${t.repo}:${t.root_dir ?? "default"}`;
             const pillStyle =
               t.status === "synced"
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                ? "border-console-success bg-console-success-bg text-console-success"
                 : t.status === "failed"
-                  ? "border-red-500/40 bg-red-500/10 text-red-300"
+                  ? "border-console-error bg-console-error-bg text-console-error"
                   : t.status === "in_progress" || t.status === "syncing"
-                    ? "border-sky-500/30 bg-sky-500/10 text-sky-300"
-                    : "border-zinc-800 bg-zinc-900 text-zinc-400";
+                    ? "border-console-accent bg-console-accent-bg text-console-accent"
+                    : "border-console-border bg-console-surface text-console-secondary";
             return (
               <div
                 key={key}
-                className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] ${pillStyle}`}
+                className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-xs ${pillStyle}`}
               >
                 {t.status === "synced" && <CheckCircle2 className="w-3 h-3 shrink-0" />}
                 {t.status === "failed" && <XCircle className="w-3 h-3 shrink-0" />}

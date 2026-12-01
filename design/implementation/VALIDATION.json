@@ -1,0 +1,232 @@
+{
+  "date": "2026-12-01",
+  "scope": "Actual React frontend implementation of the approved AWS-console design",
+  "productionBuild": {
+    "command": "npm --prefix msp-platform/frontend run build",
+    "result": "passed",
+    "typeScript": "passed",
+    "vite": "passed"
+  },
+  "interactionChecks": [
+    {
+      "name": "Inbox resource search",
+      "passed": true
+    },
+    {
+      "name": "Severity filter",
+      "passed": true
+    },
+    {
+      "name": "Restore context retains correct root",
+      "passed": true
+    },
+    {
+      "name": "Restore disabled without selected resources",
+      "passed": true
+    },
+    {
+      "name": "Restore enabled with fingerprint-bound selection",
+      "passed": true
+    },
+    {
+      "name": "Restore request preserves fingerprint",
+      "passed": true
+    },
+    {
+      "name": "Decision first click only reviews",
+      "passed": true
+    },
+    {
+      "name": "Decision submit preserves fingerprint and version",
+      "passed": true
+    },
+    {
+      "name": "Model preferences retain API contract",
+      "passed": true
+    },
+    {
+      "name": "Credential save uses existing endpoint",
+      "passed": true
+    },
+    {
+      "name": "Credential secrets cleared after save",
+      "passed": true
+    },
+    {
+      "name": "Model tool events render",
+      "passed": true
+    },
+    {
+      "name": "Target approval retains root and account",
+      "passed": true
+    },
+    {
+      "name": "Native target validation rejects invalid account",
+      "passed": true
+    },
+    {
+      "name": "Inbox empty state",
+      "passed": true
+    },
+    {
+      "name": "API failure has visible alert",
+      "passed": true
+    },
+    {
+      "name": "Sign out returns to real login component",
+      "passed": true
+    },
+    {
+      "name": "Sign in restores workspace",
+      "passed": true
+    }
+  ],
+  "layoutChecks": {
+    "desktop": {
+      "checks": 24,
+      "failed": [],
+      "headingSize": "24px",
+      "primaryFill": "rgb(38, 36, 32)"
+    },
+    "mobile": {
+      "checks": 24,
+      "failed": []
+    },
+    "viewports": [
+      "1440x1000",
+      "390x844"
+    ],
+    "themes": [
+      "light",
+      "dark"
+    ],
+    "densities": [
+      "comfortable",
+      "compact"
+    ],
+    "mainPages": 6,
+    "totalCombinations": 48
+  },
+  "reviewCorrections": {
+    "restoreContext": "Full reviewed revision, state lineage and serial are visible on the workspace review page alongside account/root/region.",
+    "mobileEvidence": "Source, summary and timestamp stack at mobile widths.",
+    "browserRecheck": {
+      "restoreDesktopOverflow": false,
+      "restoreMobileOverflow": false,
+      "revisionAndLineageVisible": true,
+      "mobileEvidenceSummaryWidthPx": 290
+    }
+  },
+  "mechanicalDetector": {
+    "result": "[]",
+    "findings": 0
+  },
+  "apiSafety": "Browser-only isolated fixture intercepts all /api/ calls and uses the real backend A2UI compiler for decision surfaces. No live AWS, GitHub or application backend mutation was performed.",
+  "sourceSafetyFile": "source-safety-checks.json",
+  "deployment": "Not performed",
+  "limitations": [
+    "Browser interactions use isolated synthetic responses rather than a running backend.",
+    "No full screen-reader conformance certification.",
+    "Ember Modern target uses the already-installed Open Sans Variable fallback."
+  ],
+  "screenshots": [
+    {
+      "path": "screenshots\\01-inbox-desktop.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\01-inbox-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\02-repositories-desktop.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\02-repositories-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\03-activity-desktop.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\03-activity-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\04-history-desktop.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\04-history-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\05-models-desktop.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\05-models-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\06-credentials-desktop.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\06-credentials-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\07-finding-desktop.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\07-finding-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\08-evidence-desktop.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\08-evidence-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\09-restore-desktop.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\09-restore-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\10-target-desktop.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\10-target-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\11-login-desktop.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\11-login-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    },
+    {
+      "path": "screenshots\\12-inbox-dark-compact-mobile.jpg",
+      "source": "Actual React frontend rendered in isolated local browser with synthetic fixture data."
+    }
+  ],
+  "independentReview": {
+    "verdict": "Pass",
+    "report": "REVIEW.txt",
+    "outstandingP1P2": 0
+  },
+  "diffWhitespaceCheck": "git diff --check -- msp-platform/frontend/src: passed"
+}

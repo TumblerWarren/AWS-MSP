@@ -496,6 +496,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return _serialize_finding(s, f, full=True, orch=o)
 
+    @app.get("/api/remediations/history", dependencies=[Depends(require_api_token)])
+    def remediation_history(s: Store = Depends(get_store)):
+        return s.remediation_history()
+
     @app.post("/api/remediations/restore-workspace", dependencies=[Depends(require_api_token)])
     async def restore_workspace(body: RestoreBatchRequest, o: Orchestrator = Depends(get_orch)) -> dict[str, Any]:
         findings, remediation = await o.restore_workspace(
@@ -590,6 +594,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         assets_dir = frontend_dist / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        icon_dir = frontend_dist / "aws-icons"
+        if icon_dir.is_dir():
+            app.mount("/aws-icons", StaticFiles(directory=str(icon_dir)), name="aws-icons")
 
         @app.get("/", include_in_schema=False)
         def serve_spa_index():

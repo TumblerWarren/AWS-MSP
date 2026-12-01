@@ -339,6 +339,12 @@ def test_workspace_restores_group_five_findings_into_two_plans(tmp_path: Path):
             result = client.get(f"/api/remediations/{failed_id}/refresh").json()
         assert result["status"] == "blocked"
         assert result["github_run_url"].endswith("/17")
+        history = client.get("/api/remediations/history")
+        assert history.status_code == 200
+        attempts = {row["id"]: row for row in history.json()}
+        assert attempts[failed_id]["status"] == "blocked"
+        assert attempts[remediation["id"]]["status"] == "succeeded"
+        assert attempts[failed_id]["repo"] == secondary
         ci = result["policy_result"]["restore_ci"]
         assert ci["step"] == step and ci["revision_check"]["status"] == "failure"
         assert client.get(f"/api/findings/{b[0]['id']}").json()["status"] == "open"
