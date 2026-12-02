@@ -24,6 +24,7 @@ from ..models import Finding
 from .bedrock_chat import BedrockPatchModel, bedrock_signer
 from .patcher_sandbox import SANDBOX_USER, patcher_sandbox
 from .patcher_targets import adoption_plan_context, adoption_targets, literal_adoption_errors
+from .prompt_budget import check_budget
 from .patcher_workspace import apply_workspace_changes, read_workspace, seed_workspace, snapshot_checkout
 
 
@@ -131,7 +132,9 @@ def build_patch_prompt(
             "and conclude with a concise summary of what you changed and why.",
         ]
     )
-    return "\n".join(lines)
+    prompt = "\n".join(lines)
+    check_budget(SYSTEM_PROMPT + prompt)
+    return prompt
 
 
 def _bedrock_credentials(settings: Settings, region: str):
@@ -186,6 +189,7 @@ async def patch_terraform_workspace(
     model_id, region = settings.resolve_patcher_model()
     if not re.fullmatch(r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+", region):
         raise ValueError("Invalid Bedrock patcher source region.")
+    prompt = build_patch_prompt(finding, extra_instructions, approved_adoptions=approved_adoptions)
 
     before = await asyncio.to_thread(snapshot_checkout, repo_dir, root)
     async with patcher_sandbox(settings) as sandbox:
@@ -224,7 +228,6 @@ async def patch_terraform_workspace(
                 ),
             )
             trace_events = []
-            prompt = build_patch_prompt(finding, extra_instructions, approved_adoptions=approved_adoptions)
             async with asyncio.timeout(1200):
                 for attempt in range(2):
                     result = await Runner.run(
@@ -256,5 +259,5 @@ async def patch_terraform_workspace(
     trace_events.append({"stage": "sandbox", "detail": f"Verified {len(modified_files)} changed Terraform file(s) from the sandbox."})
     if approved_adoptions:
         trace_events.append({"stage": "validation", "detail":
-            "Offline literal target checks passed. Trusted CI plan must verify adoption outcome and scope."})
+            "Offline checks found no known literal target mismatch. Trusted CI plan must verify adoption outcome, types and scope."})
     return PatchResult(result.final_output.strip(), diff, modified_files, trace_events=trace_events)

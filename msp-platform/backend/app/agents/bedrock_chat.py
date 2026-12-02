@@ -19,6 +19,7 @@ from botocore.credentials import Credentials
 from httpx2 import Request
 from openai.types.chat import ChatCompletion
 from openai.types.responses import ResponseCustomToolCall, ResponseFunctionToolCall, ResponsePromptParam
+from .prompt_budget import MAX_REQUEST_BYTES, check_budget
 
 class _BedrockApplyPatchCall(ResponseCustomToolCall):
     wire_arguments: str
@@ -60,6 +61,9 @@ class BedrockPatchModel(OpenAIChatCompletionsModel):
     ) -> ModelResponse:
         if isinstance(input, list):
             input = [_to_chat_input(item) for item in input]
+        check_budget({"system": system_instructions, "input": input,
+                      "tools": [_wire_tool(tool) for tool in tools if not isinstance(tool, ViewImageTool)],
+                      "extra_body": model_settings.extra_body}, MAX_REQUEST_BYTES)
         # Bedrock's tool messages carry text. Shell handles filesystem inspection
         # while the SDK's native patch tool is exposed as a JSON envelope.
         wire_tools = [tool for tool in tools if not isinstance(tool, ViewImageTool)]

@@ -30,13 +30,13 @@ interface Props {
   changes: AttrChange[];
   busyAction: string | null;
   structuredPaths: string[];
-  renderFieldApproval: (paths: string[]) => ReactNode;
   onWorkspaceRestore: () => void;
   onSubmit: (payload: {
     rationale: string;
     engineer_prompt?: string;
     decision_version: string;
     confirm_full_resource_restore: boolean;
+    approved_full_fields: string[];
     selections: SelectedItemDecision[];
   }) => void;
 }
@@ -123,7 +123,7 @@ function serviceArtwork(resourceType: string, address: string) {
   return { icon: icon && Object.hasOwn(iconNames, icon) ? icon : null, label: service || namespace || resourceType || tfType };
 }
 
-export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, rootDir, changes, busyAction, onSubmit, structuredPaths, renderFieldApproval, onWorkspaceRestore }: Props) {
+export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, rootDir, changes, busyAction, onSubmit, structuredPaths, onWorkspaceRestore }: Props) {
   const parsed = useMemo(() => parseSurfaceMessages(surface), [surface]);
   const [dataModel, setDataModel] = useState<Record<string, unknown>>(parsed.initialData);
   const [activeTab, setActiveTab] = useState(0);
@@ -131,6 +131,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
   const [showProtocol, setShowProtocol] = useState(false);
   const [engineerPrompt, setEngineerPrompt] = useState("");
   const [confirmFullRestore, setConfirmFullRestore] = useState(false);
+  const [fullFieldApproval, setFullFieldApproval] = useState({ key: "", paths: [] as string[] });
 
   // Reset form state ONLY when surface identity / decisionVersion actually changes (prevents refresh wipes).
   const versionKey = `${surface.surfaceId}:${surface.decisionVersion || surface.boundFingerprint}:${surface.source}`;
@@ -143,6 +144,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
       setDataModel(parsed.initialData);
       setActiveTab(0);
       setConfirmFullRestore(false);
+      setFullFieldApproval({ key: "", paths: [] });
     }
   }, [versionKey, parsed.initialData]);
 
@@ -150,6 +152,26 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
     string,
     { selectedOptionId?: string; inputs?: Record<string, Record<string, unknown>>; note?: string } | undefined
   >;
+
+  const selectionKey = JSON.stringify([versionKey, surface.compiledItems.map(item =>
+    [item.item_id, itemsState[item.item_id]?.selectedOptionId, itemsState[item.item_id]?.inputs])]);
+  const approvedFullFields = fullFieldApproval.key === selectionKey ? fullFieldApproval.paths : [];
+  const fullFields = structuredPaths.filter(field => surface.compiledItems.some(item => {
+    const option = item.options.find(opt => opt.option_id === itemsState[item.item_id]?.selectedOptionId);
+    const path = item.attribute_path;
+    return option?.execution_kind === "terraform_pr" && !option.inputs.length && !option.creates?.length &&
+      item.scope_kind !== "unmanaged_component" && item.terraform_address === resourceAddress &&
+      (path === field || path?.startsWith(field + ".") || path?.startsWith(field + "["));
+  }));
+  const conflictingFullFields = fullFields.filter(field => surface.compiledItems.some(item => {
+    const path = item.attribute_path;
+    if (item.scope_kind === "unmanaged_component" || (item.terraform_address || resourceAddress) !== resourceAddress ||
+        !(path === field || path?.startsWith(field + ".") || path?.startsWith(field + "["))) return false;
+    const option = item.options.find(opt => opt.option_id === itemsState[item.item_id]?.selectedOptionId);
+    return option?.execution_kind !== "terraform_pr" || !!option.inputs.length || !!option.creates?.length;
+  }));
+  const pendingFullFields = fullFields.filter(field => !approvedFullFields.includes(field));
+  const fullFieldBlocked = pendingFullFields.length > 0 || conflictingFullFields.length > 0;
 
   const previewStats = useMemo(() => {
     const byKind = { no_action: 0, terraform_pr: 0, restore_aws: 0, defer: 0, manual_handoff: 0 };
@@ -250,6 +272,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
 
   function applyRecommendations() {
     setConfirmFullRestore(false);
+    setFullFieldApproval({ key: "", paths: [] });
     setDataModel((prev) => {
       const next = structuredClone(prev);
       const itemsObj = ((next.items as Record<string, unknown>) ?? {}) as Record<
@@ -275,7 +298,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
       previewStats.missingRequired.length > 0 ||
       previewStats.invalidJson.length > 0 ||
       (previewStats.siblingRestoreConflicts.length > 0 && !confirmFullRestore) ||
-      busyAction !== null
+      busyAction !== null || fullFieldBlocked
     ) {
       return;
     }
@@ -314,6 +337,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
       engineer_prompt: previewStats.byKind.terraform_pr ? engineerPrompt.trim() : undefined,
       decision_version: surface.decisionVersion,
       confirm_full_resource_restore: confirmFullRestore,
+      approved_full_fields: approvedFullFields.filter(field => fullFields.includes(field)),
       selections,
     });
   }
@@ -344,14 +368,17 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
                     const restore = option.execution_kind === "restore_aws";
                     const pullRequest = option.execution_kind === "terraform_pr";
                     const field = fieldTitle(item.title, address, item.attribute_path);
-                    const target = restore ? item.before_preview : pullRequest && !option.inputs.length && !option.creates?.length ? item.after_preview : null;
+                    const fullField = fullFields.find(field => item.attribute_path === field ||
+                      item.attribute_path?.startsWith(field + ".") || item.attribute_path?.startsWith(field + "["));
+                    const target = restore ? item.before_preview : pullRequest && !option.inputs.length && !option.creates?.length
+                      ? fullField ? JSON.stringify(changes.find(change => change.path === fullField)?.after) : item.after_preview : null;
                     const held = restore && previewStats.splitAddrs.includes(address);
                     return <li key={item.item_id} className="flex items-start gap-2">
                       {pullRequest ? <GitPullRequest aria-hidden="true" size={24} /> : artwork.icon &&
                         <img width="24" height="24" alt={iconNames[artwork.icon]} src={`/aws-icons/catalog/${artwork.icon}.svg`} />}
                       <div className="min-w-0">
                         <strong>{restore ? "AWS restore" : pullRequest ? "Terraform pull request" : option.label}</strong>
-                        <div>{field}{target != null && <> to <code>{displayValue(target)}</code></>}</div>
+                        <div>{fullField && pullRequest ? `${fullField} (full field)` : field}{target != null && <> to <code>{displayValue(target)}</code></>}</div>
                         {target == null && (restore || pullRequest) && <small>{option.label}</small>}
                         {held && <small>After the pull request merges and a fresh scan completes</small>}
                       </div>
@@ -538,6 +565,7 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
                 onChange={event => {
                   const value = event.target.value;
                   setConfirmFullRestore(false);
+                  setFullFieldApproval({ key: "", paths: [] });
                   if (pointer) setDataModel(prev => setByPath(prev, pointer, value));
                 }}
                 className="block w-full rounded-md border border-console-border bg-console-inset px-3 py-2 text-sm"
@@ -728,22 +756,9 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
           createPreview,
         } = previewStats;
         if (!activeCount) return null;
-        const fullFields = new Set<string>();
-        let adoptionCount = 0;
-        for (const item of surface.compiledItems) {
-          const opt = item.options.find(o => o.option_id === itemsState[item.item_id]?.selectedOptionId);
-          if (opt?.execution_kind !== "terraform_pr" || opt.inputs.length || opt.creates?.length ||
-              item.scope_kind === "unmanaged_component" || item.terraform_address !== resourceAddress) continue;
-          const path = item.attribute_path;
-          const field = structuredPaths.find(field => path === field || path?.startsWith(field + ".") || path?.startsWith(field + "["));
-          if (field) { fullFields.add(field); adoptionCount++; }
-        }
-        if (fullFields.size) {
-          if (adoptionCount !== activeCount) return <p key={node.id} className="text-xs text-console-warning">Submit full-field adoption separately. Clear the other selections to review these fields.</p>;
-          return <div key={node.id}>{renderFieldApproval([...fullFields])}</div>;
-        }
         const blocked =
           busyAction !== null ||
+          fullFieldBlocked ||
           activeCount === 0 ||
           missingRequired.length > 0 ||
           invalidJson.length > 0 ||
@@ -751,6 +766,21 @@ export function A2uiDecisionSurfaceView({ surface, resourceAddress, repository, 
 
         return (
           <div key={node.id} className="space-y-2.5 pt-1">
+            {fullFields.length > 0 && <fieldset disabled={busyAction !== null} className="space-y-3 rounded-console border border-console-border p-3">
+              <legend className="px-1 text-sm font-medium">Approve full live field values</legend>
+              <p className="text-xs text-console-secondary">Terraform adopts the complete field value shown below. Other selected fields keep their chosen decisions.</p>
+              {fullFields.map(field => <label key={field} className="flex items-start gap-2 text-xs text-console-text">
+                <input type="checkbox" className="mt-0.5 accent-console-accent"
+                  checked={approvedFullFields.includes(field)} disabled={conflictingFullFields.includes(field)}
+                  onChange={event => { setReviewed(""); setFullFieldApproval({ key: selectionKey,
+                    paths: event.target.checked ? [...approvedFullFields, field] : approvedFullFields.filter(path => path !== field) }); }} />
+                <span className="min-w-0"><strong>Adopt the full live value of <code>{field}</code></strong>
+                  <code className="block whitespace-pre-wrap break-all">{JSON.stringify(changes.find(change => change.path === field)?.after, null, 2)}</code>
+                  {conflictingFullFields.includes(field) && <span className="block text-console-warning">Choose Update Terraform for every decision in this field to approve its full value.</span>}
+                </span>
+              </label>)}
+              {pendingFullFields.length > 0 && <p role="status" className="text-xs text-console-secondary">Approve the full field value to review these decisions.</p>}
+            </fieldset>}
             <div className="decision-actions">
               {reviewed === reviewKey && <div role="status" className="basis-full"><strong>Confirm these decisions</strong><ul>{surface.compiledItems.flatMap(item => {
                 const choice = item.options.find(o => o.option_id === itemsState[item.item_id]?.selectedOptionId);

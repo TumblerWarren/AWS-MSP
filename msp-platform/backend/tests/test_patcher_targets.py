@@ -118,3 +118,77 @@ def test_mixed_adoption_preserves_restorable_fields_and_other_resources():
     planned["backup_retention_period"] = 7
     candidate["resource_changes"][1]["change"]["after"]["instance_type"] = "t3.large"
     assert any(c["id"] == "ADOPTION_SCOPE" for c in verdict()["checks"])
+
+
+@pytest.mark.parametrize(("configured", "live"), [
+    ('"7"', 7), ('7.0', 7), ('"true"', True), ('true', "true"),
+    ('["7"]', [7]), ('{ count = "7" }', {"count": 7}),
+])
+def test_offline_guard_defers_possible_terraform_primitive_conversions(configured, live):
+    files = {"infra/main.tf": f'resource "terraform_data" "settings" {{\ninput = {configured}\n}}'.encode()}
+    approval = {"address": "terraform_data.settings", "path": ["input"], "live": live}
+    assert literal_adoption_errors(files, "infra", [approval]) == []
+
+
+@pytest.mark.parametrize(("configured", "live", "wrong"), [
+    ('false', False, True), ('0', 0, 1), ('""', "", "different"),
+    ('[]', [], ["extra"]), ('{}', {}, {"extra": "value"}),
+])
+def test_falsy_and_empty_targets_are_not_treated_as_missing(configured, live, wrong):
+    files = {"infra/main.tf": f'resource "terraform_data" "settings" {{\ninput = {configured}\n}}'.encode()}
+    approval = {"address": "terraform_data.settings", "path": ["input"], "live": live}
+    assert not literal_adoption_errors(files, "infra", [approval])
+    assert literal_adoption_errors(files, "infra", [{**approval, "live": wrong}])
+
+
+def test_literal_map_keys_and_indexed_resource_addresses():
+    files = {"infra/main.tf": b'resource "aws_instance" "app" {\n'
+             b'tags = { "Cost.Center/Team" = "payments", Cost = "unrelated" }\n}'}
+    approval = {"address": 'aws_instance.app["api.eu"]', "path": ["tags", "Cost.Center/Team"], "live": "payments"}
+    assert not literal_adoption_errors(files, "infra", [approval])
+    assert literal_adoption_errors(files, "infra", [{**approval, "live": "old"}])
+
+
+@pytest.mark.parametrize("content", [b'resource "aws_db_instance" "main" {', b'\xff'])
+def test_unparseable_hcl_returns_a_safe_error(content):
+    errors = literal_adoption_errors({"infra/main.tf": content}, "infra", [APPROVAL])
+    assert errors == ["Cannot parse Terraform configuration: infra/main.tf"]
+
+
+@pytest.mark.parametrize("attributes", ["", "input = null", 'input = var.current_value'])
+def test_omitted_null_and_computed_fields_require_ci(attributes):
+    files = {"infra/main.tf": f'resource "terraform_data" "settings" {{\n{attributes}\n}}'.encode()}
+    assert not literal_adoption_errors(files, "infra", [{"address": "terraform_data.settings", "path": ["input"], "live": 7}])
+
+
+def test_nested_module_values_are_not_misread_as_root_resource_literals():
+    files = {"infra/main.tf": b'resource "aws_db_instance" "main" {\nvpc_security_group_ids = ["root-only"]\n}'}
+    assert not literal_adoption_errors(files, "infra", [{**APPROVAL, "address": 'module.db["eu"].aws_db_instance.main'}])
+
+
+def test_one_possible_conversion_does_not_hide_a_separate_wrong_literal():
+    files = {"infra/main.tf": b'resource "terraform_data" "settings" {\n'
+             b'input = { count = "7", owner = "wrong" }\n}'}
+    approval = {"address": "terraform_data.settings", "path": ["input"], "live": {"count": 7, "owner": "correct"}}
+    assert literal_adoption_errors(files, "infra", [approval])
+
+
+def test_ordered_lists_keep_their_order_and_duplicate_declarations_fail_closed():
+    approval = {"address": "terraform_data.settings", "path": ["input"], "live": ["first", "second"]}
+    resource = b'resource "terraform_data" "settings" {\ninput = ["second", "first"]\n}'
+    assert literal_adoption_errors({"infra/a.tf": resource}, "infra", [approval])
+    errors = literal_adoption_errors({"infra/a.tf": resource, "infra/b.tf": resource}, "infra", [approval])
+    assert "Duplicate Terraform resource" in errors[0]
+
+
+def test_nested_sensitive_plan_context_does_not_expose_credentials():
+    data = {"container_definitions": json.dumps([{"name": "api", "environment": [
+        {"name": "DB_PASSWORD", "value": "nested-secret-fixture"},
+    ]}]), "settings": {"private": "masked-secret-fixture"}}
+    plan = {"resource_changes": [{"address": APPROVAL["address"], "change": {
+        "actions": ["update"], "before": data, "after": data,
+        "before_sensitive": {"settings": True}, "after_sensitive": {"settings": True},
+    }}]}
+    finding = Finding(address=APPROVAL["address"], root_dir="infra", redacted_plan_json=json.dumps(plan))
+    prompt = build_patch_prompt(finding, approved_adoptions=[APPROVAL])
+    assert "nested-secret-fixture" not in prompt and "masked-secret-fixture" not in prompt

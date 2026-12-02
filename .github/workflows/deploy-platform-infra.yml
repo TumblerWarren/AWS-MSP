@@ -102,6 +102,7 @@ jobs:
             terraform apply -input=false -lock-timeout=300s -auto-approve \
               "${worker_targets[@]}" \
               -target=aws_ecr_repository.platform \
+              -target=aws_dynamodb_table.operations \
               -target=aws_cloudwatch_log_group.platform \
               -target=aws_iam_role.ecs_execution \
               -target=aws_iam_role_policy_attachment.ecs_execution_default \
@@ -121,6 +122,13 @@ jobs:
               -var="state_bucket_arn=arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}" \
               -var="deploy_ecs_service=false"
           fi
+
+      - name: Verify the protected operation registry is ready
+        shell: bash
+        run: |
+          aws dynamodb wait table-exists --table-name msp-platform-operations
+          aws dynamodb describe-table --table-name msp-platform-operations --output json | \
+            jq -e '.Table | .TableStatus == "ACTIVE" and .DeletionProtectionEnabled == true and (.KeySchema == [{"AttributeName":"key","KeyType":"HASH"}])' >/dev/null
 
       - name: Build & Push Docker image + Enable ECS Fargate (AWS Hosting)
         if: ${{ inputs.host_on_aws_fargate == true }}

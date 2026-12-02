@@ -13,6 +13,7 @@ import hcl2
 from lark.exceptions import LarkError
 from msp_policy import redact_plan
 from msp_policy.adoption import MISSING, at, evidence_equivalent, path_label
+from .prompt_budget import bounded_context
 
 
 def adoption_targets(approvals: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -43,7 +44,8 @@ def adoption_plan_context(approvals: list[dict[str, Any]], plan_json: str) -> st
         name: [entry for entry in plan.get(name, []) if entry.get("address") in addresses]
         for name in ("resource_drift", "resource_changes")
     }
-    if any(context.values()):
+    context, omitted = bounded_context(context)
+    if any(context.values()) or omitted:
         lines.extend([
             "## Reviewed scan plan context (evidence only; not additional permission)",
             "resource_drift: before = saved state, after = refreshed live AWS. "
@@ -53,6 +55,7 @@ def adoption_plan_context(approvals: list[dict[str, Any]], plan_json: str) -> st
             "to adopt; do not mistake its after value for the approved target. Only the approved "
             "target list authorizes HCL edits. Preserve every other field, including restore/defer/skip selections.",
             "```json\n" + json.dumps(context, indent=2) + "\n```",
+            f"Optional plan entries omitted for size: {omitted}. Approved targets above are complete; full evidence remains in the reviewed scan.",
         ])
     return "\n\n".join(lines)
 
@@ -65,6 +68,27 @@ def _literal(value: Any) -> bool:
     if isinstance(value, dict):
         return all(_literal(key) and _literal(item) for key, item in value.items())
     return value is None or isinstance(value, (bool, int, float))
+
+
+def _conversion_requires_plan(candidate: Any, target: Any) -> bool:
+    """Do not reject a value whose primitive representation Terraform can coerce.
+
+    This defers verification, rather than accepting a conversion as the approved outcome.
+    JSON stored inside two string values is still compared strictly by evidence_equivalent.
+    """
+    primitive = (bool, int, float)
+    if isinstance(candidate, str) and isinstance(target, primitive):
+        return True
+    if isinstance(target, str) and isinstance(candidate, primitive):
+        return True
+    if type(candidate) in (int, float) and type(target) in (int, float):
+        return candidate == target
+    if isinstance(candidate, list) and isinstance(target, list) and len(candidate) == len(target):
+        return all(evidence_equivalent(a, b, ()) or _conversion_requires_plan(a, b) for a, b in zip(candidate, target))
+    if isinstance(candidate, dict) and isinstance(target, dict) and candidate.keys() == target.keys():
+        return all(evidence_equivalent(candidate[key], target[key], (key,))
+                   or _conversion_requires_plan(candidate[key], target[key]) for key in candidate)
+    return False
 
 
 def literal_adoption_errors(
@@ -113,6 +137,6 @@ def literal_adoption_errors(
         # Omitted/null attributes can inherit provider defaults or inherited tags.
         if candidate is MISSING or candidate is None or not _literal(candidate):
             continue
-        if not evidence_equivalent(candidate, item["live"], path):
+        if not evidence_equivalent(candidate, item["live"], path) and not _conversion_requires_plan(candidate, item["live"]):
             errors.append(f"Configured literal does not match approved_target_value: {label}")
     return errors

@@ -229,6 +229,17 @@ class ModelPreferences(SQLModel, table=True):
     patcher: str | None = None
 
 
+class OperationState(SQLModel, table=True):
+    key: str = Field(primary_key=True)
+    version: int = 0
+    payload: str = "{}"
+
+
+class OperationArtifact(SQLModel, table=True):
+    key: str = Field(primary_key=True)
+    payload: str  # Base64, local/offline journal only. Production uses private S3.
+
+
 class ModelTrace(SQLModel, table=True):
     """Stores the exact prompt sent to and reply received from each AI model run."""
 
@@ -270,12 +281,13 @@ class TriggerScanRequest(BaseModel):
 
 
 class DecisionRequest(BaseModel):
+    request_id: str | None = PydanticField(default=None, min_length=1, max_length=128)
     engineer_prompt: str = PydanticField(default="", max_length=8000)
-    decided_by: str = "engineer"
-    rationale: str = ""
+    decided_by: str = PydanticField(default="engineer", max_length=128)
+    rationale: str = PydanticField(default="", max_length=8000)
     expected_fingerprint: str | None = None
     # Optional custom instruction for the Terraform patcher agent
-    extra_instructions: str = ""
+    extra_instructions: str = PydanticField(default="", max_length=8000)
     adoption_paths: list[str] | None = None
 
 
@@ -294,16 +306,18 @@ class SelectedItemDecision(BaseModel):
     item_id: str
     option_id: str
     inputs: dict[str, Any] = PydanticField(default_factory=dict)
-    note: str = ""
+    note: str = PydanticField(default="", max_length=4000)
 
 
 class ExecuteDecisionSurfaceRequest(BaseModel):
+    request_id: str | None = PydanticField(default=None, min_length=1, max_length=128)
     engineer_prompt: str = PydanticField(default="", max_length=8000)
-    decided_by: str = "engineer"
-    rationale: str = ""
+    decided_by: str = PydanticField(default="engineer", max_length=128)
+    rationale: str = PydanticField(default="", max_length=8000)
     expected_fingerprint: str
     decision_version: str | None = None
     confirm_full_resource_restore: bool = False
+    approved_full_fields: list[str] = PydanticField(default_factory=list, max_length=50)
     selections: list[SelectedItemDecision] = PydanticField(min_length=1, max_length=50)
 
 

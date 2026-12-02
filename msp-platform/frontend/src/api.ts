@@ -18,6 +18,10 @@ export interface SessionStatus {
   authenticated: boolean;
 }
 
+function requestId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -110,12 +114,14 @@ export const api = {
       engineer_prompt?: string;
       decision_version?: string;
       confirm_full_resource_restore?: boolean;
+      approved_full_fields?: string[];
       selections: SelectedItemDecision[];
+      request_id?: string;
     }
   ) =>
     req<ReconcileResponse>(`/api/findings/${id}/reconcile`, {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, request_id: payload.request_id ?? requestId() }),
     }),
   getRemediationPrStatus: (remId: string) =>
     req<RemediationPrStatus>(`/api/remediations/${remId}/pr-status`),
@@ -142,11 +148,11 @@ export const api = {
     ),
   remediateUpdateTerraform: (
     id: string,
-    payload: { decided_by: string; rationale: string; expected_fingerprint: string; engineer_prompt?: string; extra_instructions?: string; adoption_paths?: string[] }
+    payload: { decided_by: string; rationale: string; expected_fingerprint: string; engineer_prompt?: string; extra_instructions?: string; adoption_paths?: string[]; request_id?: string }
   ) =>
     req<FindingDetail>(`/api/findings/${id}/remediate/update-terraform`, {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, request_id: payload.request_id ?? requestId() }),
     }),
   verify: (id: string, simulateClean = false) =>
     req<FindingDetail>(`/api/findings/${id}/verify`, {

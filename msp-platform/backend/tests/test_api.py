@@ -28,8 +28,14 @@ from app.models import (
     ImpactedResource,
     InvestigationReport,
 )
-from app.services.orchestrator import Orchestrator
+from app.services.orchestrator import Orchestrator, _approved_adoptions
 from app.store import Store
+
+
+@pytest.fixture(autouse=True)
+def publication_reads_are_offline(monkeypatch):
+    monkeypatch.setattr("app.services.github_client.GitHubClient.find_branch_pull_request", AsyncMock(return_value=None))
+    monkeypatch.setattr("app.services.github_client.GitHubClient.get_branch_head", AsyncMock(return_value=None))
 
 
 def _make_client(tmp_path: Path) -> TestClient:
@@ -458,6 +464,14 @@ def test_update_terraform_flow_opens_patch(tmp_path: Path):
             approved_targets = json.loads(approval_prompt.split("```json\n")[1].split("\n```")[0])
             assert all(target["path"] in (["tags", "Owner"], ["tags_all", "Owner"]) for target in approved_targets)
             assert all(target["live_value"] == target["approved_target_value"] for target in approved_targets)
+            duplicate = client.post(f"/api/findings/{ec2['id']}/remediate/update-terraform", json={
+                "decided_by": "bob", "rationale": "Ownership moved to payments-oncall",
+                "expected_fingerprint": ec2["fingerprint"], "adoption_paths": ["tags.Owner"],
+                "request_id": "transport-retry",
+            })
+            assert duplicate.status_code == 200, duplicate.text
+            assert duplicate.json()["latest_remediation"]["id"] == rem["id"]
+            assert patcher.await_count == 1
             assert agent_settings.patcher_model_id == model
             assert agent_settings.patcher_bedrock_region == "ap-south-1"
 
@@ -1166,6 +1180,61 @@ def test_reconcile_requires_explicit_approval_for_whole_collection(tmp_path: Pat
         assert response.status_code == 422
         assert "full structured value" in response.json()["detail"]
         patcher.assert_not_awaited()
+
+
+def test_mixed_collection_adoption_keeps_scalar_restore_held(tmp_path: Path):
+    plan = rds_retention_drift_plan()
+    drift = plan["resource_drift"][0]["change"]
+    planned = plan["resource_changes"][0]["change"]
+    for field, original, live in (("publicly_accessible", False, True),
+                                   ("vpc_security_group_ids", ["sg-original"], ["sg-original", "sg-extra-a", "sg-extra-b"])):
+        drift["before"][field] = planned["after"][field] = original
+        drift["after"][field] = planned["before"][field] = live
+    with _make_client(tmp_path) as client:
+        finding = client.post("/api/scans/ingest", json={"plan": plan, "meta": {}}).json()["findings"][0]
+        url = f"/api/findings/{finding['id']}"
+        surface = client.get(url).json()["decision_surface"]
+        groups = [it for it in surface["compiledItems"] if it["attribute_path"] == "vpc_security_group_ids"]
+        assert len(groups) == 1  # Multiple deltas share one independently approvable field.
+        payload = {
+            "expected_fingerprint": finding["fingerprint"], "decision_version": surface["decisionVersion"],
+            "approved_full_fields": ["vpc_security_group_ids"],
+            "selections": [{"item_id": it["item_id"], "option_id": "restore_aws" if it["attribute_path"] == "backup_retention_period" else "keep_in_terraform"}
+                           for it in surface["compiledItems"]],
+        }
+        with (patch.object(Orchestrator, "decide_update_terraform", new=AsyncMock()) as adopt,
+              patch.object(Orchestrator, "decide_restore", new=AsyncMock()) as restore,
+              patch.object(Orchestrator, "restore_workspace", new=AsyncMock()) as workspace):
+            # Missing confirmation, skipped siblings, conflicting outcomes and forged fields fail before dispatch.
+            for variant in (
+                {**payload, "approved_full_fields": []},
+                {**payload, "approved_full_fields": ["not_reviewed"]},
+                {**payload, "approved_full_fields": ["backup_retention_period"]},
+                {**payload, "approved_full_fields": ["vpc_security_group_ids"] * 2},
+                {**payload, "selections": [sel for sel in payload["selections"] if sel["item_id"] != groups[-1]["item_id"]]},
+                {**payload, "selections": [{**sel, "option_id": "restore_aws"} if sel["item_id"] == groups[-1]["item_id"] else sel for sel in payload["selections"]]},
+            ):
+                rejected = client.post(f"{url}/reconcile", json=variant)
+                assert rejected.status_code == 422, rejected.text
+                adopt.assert_not_awaited()
+            response = client.post(f"{url}/reconcile", json=payload)
+            assert response.status_code == 200, response.text
+            assert response.json()["executed_lanes"] == ["terraform_pr"]
+            assert adopt.await_args.kwargs["adoption_paths"] == ["publicly_accessible", "vpc_security_group_ids"]
+            reviewed = Store(f"sqlite:///{tmp_path / 'test.db'}").get_finding(finding["id"])
+            approvals = _approved_adoptions(reviewed, adopt.await_args.kwargs["adoption_paths"])
+            groups_approval = next(item for item in approvals if item["path"] == ["vpc_security_group_ids"])
+            assert groups_approval["intended"] == ["sg-original"]
+            assert groups_approval["live"] == ["sg-original", "sg-extra-a", "sg-extra-b"]
+            assert all(item["path"] != ["backup_retention_period"] for item in approvals)
+            assert "backup_retention_period" in adopt.await_args.kwargs["extra_instructions"]
+            restore.assert_not_awaited()
+            workspace.assert_not_awaited()
+            adopt.reset_mock()
+            collection_only = client.post(f"{url}/reconcile", json={**payload,
+                "selections": [sel for sel in payload["selections"] if sel["item_id"] == groups[0]["item_id"]]})
+            assert collection_only.status_code == 200, collection_only.text
+            assert adopt.await_args.kwargs["adoption_paths"] == ["vpc_security_group_ids"]
 
 
 def test_restore_sibling_attribute_guard_requires_confirmation(tmp_path: Path):

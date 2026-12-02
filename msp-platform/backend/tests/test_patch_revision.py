@@ -14,7 +14,8 @@ from app.services.orchestrator import Orchestrator
 from app.store import Store
 
 
-def test_review_feedback_appends_commits_and_keeps_original_approval(tmp_path, monkeypatch):
+@pytest.mark.parametrize("restored_projection", [False, True])
+def test_review_feedback_appends_commits_and_keeps_original_approval(tmp_path, monkeypatch, restored_projection):
     origin = tmp_path / "origin"
     origin.mkdir()
 
@@ -51,6 +52,18 @@ def test_review_feedback_appends_commits_and_keeps_original_approval(tmp_path, m
     store.record_audit(f.id, "update_terraform_started", "Started", details={
         "remediation_id": r.id, "engineer_prompt": "Use root overrides"
     })
+    if restored_projection:
+        from app.services.operations import scope
+        key, operation, _ = orch.operations.claim(f, "request", r)
+        context = orch.operations.put_artifact(json.dumps({"engineer_prompt": "Use root overrides"}).encode(), operation["id"])
+        orch.operations.save(key, operation, phase="pr_open", request_context=context, head_sha=first, base_sha=base)
+        record = json.loads(r.approval_record_json)
+        record.update(operation_key=scope(f), operation_id=r.id, operation_revision=operation["revision"],
+                      account_id=f.account_id, region=f.region)
+        r.approval_record_json = json.dumps(record)
+        f = store.save_finding(Finding.model_validate({**f.model_dump(), "id": "restored-finding"}))
+        r.finding_id = f.id
+        store.save_remediation(r)
 
     async def get_pr(self, number):
         info = {"repo": {"full_name": f.repo}}

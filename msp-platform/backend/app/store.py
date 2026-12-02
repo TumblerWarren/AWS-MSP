@@ -116,6 +116,17 @@ class Store:
             s.refresh(finding)
             return finding
 
+    def mark_patch_prepared(self, finding: Finding) -> bool:
+        """Never overwrite a newer scan or a concurrently resolved finding."""
+        with Session(self.engine) as session:
+            changed = session.execute(update(Finding).where(
+                Finding.id == finding.id, Finding.fingerprint == finding.fingerprint,
+                Finding.commit_sha == finding.commit_sha, Finding.state_lineage == finding.state_lineage,
+                Finding.state_serial == finding.state_serial, Finding.status != "resolved",
+            ).values(status="remediating", updated_at=_utcnow())).rowcount
+            session.commit()
+            return bool(changed)
+
     # --- Investigations ---
     def list_investigations(self, finding_id: str) -> list[Investigation]:
         with Session(self.engine) as s:
@@ -184,6 +195,14 @@ class Store:
             s.commit()
             s.refresh(rem)
             return rem
+
+    def restore_remediation_projection(self, rem: Remediation) -> Remediation:
+        """Hydrate a durable operation receipt without inserting a duplicate primary key."""
+        with Session(self.engine) as session:
+            restored = session.merge(rem)
+            session.commit()
+            session.refresh(restored)
+            return restored
 
     # --- Audit ---
     def record_audit(

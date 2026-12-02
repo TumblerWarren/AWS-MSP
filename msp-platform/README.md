@@ -34,7 +34,66 @@ Each agent only accepts models listed for it in AI model settings, including dep
 
 SandboxAgent can search the staged repository, edit files, and run shell commands and local checks. The Docker sandbox has no network access, so commands that need external providers or dependencies require a worker image with those dependencies already installed. Trusted CI runs the authoritative Terraform plan. The backend retrieves the sandbox changes and checks them against the approved root before creating the PR.
 
-Live-value adoption prompts distinguish `terraform_baseline_value`, `live_value` and `approved_target_value` per approved address and literal path. For adoption the target equals the live value. A generated baseline-to-target diff shows the requested configuration change, while redacted resource-scoped plan JSON supplies evidence with explicit drift/restore direction labels. The plan context is the reviewed scan snapshot, not a new plan against the PR checkout; it grants no additional edit scope. The original approval record remains unchanged for evidence checks. An offline preflight rejects directly configured literals that disagree with these targets and gives the patcher one correction attempt before failing without updating the trusted checkout or opening a PR. Expressions, modules and provider defaults still require the trusted CI plan to verify the result and scope.
+Live-value adoption prompts distinguish `terraform_baseline_value`, `live_value` and `approved_target_value` per approved address and literal path. For adoption the target equals the live value. A generated baseline-to-target diff shows the requested configuration change, while redacted resource-scoped plan JSON supplies evidence with explicit drift/restore direction labels. The plan context is the reviewed scan snapshot, not a new plan against the PR checkout; it grants no additional edit scope. The original approval record remains unchanged for evidence checks. An offline preflight rejects directly configured literals that disagree with these targets and gives the patcher one correction attempt before failing without updating the trusted checkout or opening a PR. Expressions, modules, provider defaults and possible primitive type conversions still require the trusted CI plan to verify the result and scope. An offline check that finds no known literal mismatch does not certify a successful remediation.
+
+Mixed remediation decisions use one review/submit flow. Collection adoption displays the complete
+live field value and requires an explicit inline approval (`approved_full_fields`). The backend
+checks that every displayed decision in that field selects ordinary Terraform adoption, then
+binds the approval to the full reviewed field rather than an element preview. Other fields may
+still select Restore AWS; restores on the same resource stay held until PR merge and a fresh scan.
+Deploy the frontend and backend changes together so this approval is validated by the API.
+
+Patch requests are coordinated per repository/account/region/root/workspace/resource. On ECS,
+`MSP_OPERATION_TABLE` selects the shared `msp-platform-operations` DynamoDB registry; ECS refuses
+new patch requests without it. Local development uses transactional SQLite records instead.
+An identical active decision reuses its operation, while a conflicting decision returns HTTP 409.
+Clients may send a stable `request_id` for retries; changing parameters under that ID is rejected.
+After a definitive failure, an explicit new attempt uses a new ID. The frontend supplies these IDs.
+
+New scans fence older proposals. Conditional finding updates preserve newer or resolved findings.
+Generation leases last five minutes and renew while the worker is active. Uncertain publication
+keeps the resource reserved. Retrying the same decision after lease expiry reconciles the existing
+branch/PR and replays the exact immutable approval, using a persisted Git bundle if the worker
+was replaced before pushing. Human branch changes are never overwritten. Revisions require
+review/reapproval; uncertain revisions are held for manual review. The authenticated GET endpoint
+`/api/findings/{finding_id}/patch-operation` exposes phase, branch and known PR receipt without
+exposing ownership credentials. Older uncoordinated PRs are detected and require review before
+starting a new proposal for that address. This conservative check can also flag the same address
+in another Terraform root, so review that PR's root before resolving the conflict.
+
+The registry and immutable `operations/` S3 artifacts persist coordination and publication recovery;
+the existing SQLite UI history/model traces are still local to the task. After replacement, sync
+a fresh scan to rebuild the finding view. This is not a migration of all application data.
+
+The daily `Clean Up Terminal Patch Artifacts` GitHub workflow removes operation-owned recovery
+files 14 days after a confirmed PR close/merge or a failure/stale result before publication.
+Active operations, open PRs, uncertain publications/revisions and published stale proposals retain
+their files regardless of lease age. Artifacts are grouped under `operations/<operation_id>/`;
+older ungrouped artifacts are retained for manual review. Replaced operations keep compact
+registry history. Cleanup leaves registry/request tombstones and marks collected attempts before
+deleting files, so retries still return their compact terminal receipt. It also retries partial
+deletions and collects unused blobs belonging to a safely finished operation. No blanket S3 or
+DynamoDB TTL is used for this data. Apply the bootstrap maintenance permissions before enabling
+the workflow; the schedule runs from the default branch and requires the sandbox environment's
+AWS credentials. Local SQLite artifacts are not processed by this AWS maintenance workflow.
+
+Provisioning explicitly creates and checks the protected operation registry before deploying app
+images. Explicit platform destruction stops the dedicated ECS cluster's writers before emptying
+the report bucket, then disables deletion protection only on the table verified against Terraform
+state and the current AWS account/region. A failed teardown attempts to restore protection on any
+surviving table. These workflow changes do not run provisioning or destruction automatically.
+
+Prompt limits are conservative UTF-8 byte ceilings, not tokenizer estimates: 96,000 bytes for the
+initial system/task prompt, 24,000 for optional plan context, and 192,000 for accumulated input/tool
+history. Complete approved targets and constraints are never truncated. An oversized mandatory
+input fails before model invocation; optional omitted entries are reported explicitly.
+
+Rollout order: pause new patch submissions and drain active workers; merge the trusted CI/policy
+changes; apply the bootstrap IAM additions; provision the operation table and task-role/S3
+permissions; then deploy the backend/frontend and sync fresh scans. Coordinated CI reads the
+registry before planning and again before the policy verdict. Existing legacy approval records
+retain their original CI validation. Do not roll back to an uncoordinated backend while new
+operations are active. No infrastructure changes are applied by the local tests.
 
 For local use, start Docker and build the worker image on the daemon that will execute jobs:
 

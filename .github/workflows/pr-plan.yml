@@ -277,12 +277,15 @@ jobs:
             --key "$KEY" \
             --no-cli-pager "$INTENT_FILE" >/dev/null
           MODE=$(cd /tmp && python3 -I - "$TRUSTED_WT/msp-sandbox-infra/scripts" "$INTENT_FILE" "$REPO_LOWER" "$PR_BRANCH" "$HEAD_SHA" "$BASE_SHA" "$ACCOUNT_ID" <<'PY'
-          import json, os, re, sys
+          import json, os, re, sys, subprocess
           from pathlib import Path
 
           scripts_dir, intent_path, repo, branch, head, base, account = sys.argv[1:]
           with open(intent_path, encoding="utf-8") as stream:
               intent = json.load(stream)
+          sys.path.insert(0, scripts_dir)
+          from msp_policy.operation import validate_current_operation
+          validate_current_operation(intent, os.environ["AWS_REGION"])
           for key, value in {
               "repo": repo, "branch": branch, "head_sha": head, "base_sha": base,
               "account_id": account, "region": os.environ["AWS_REGION"],
@@ -425,6 +428,11 @@ jobs:
           scripts_dir, ws, tf_dir, gate_mode, intent_file, base_raw = sys.argv[1:7]
           sys.path.insert(0, scripts_dir)
           from msp_policy.__main__ import main
+          from msp_policy.operation import validate_current_operation
+          if intent_file:
+              import json, os
+              with open(intent_file, encoding="utf-8") as stream:
+                  validate_current_operation(json.load(stream), os.environ["AWS_REGION"])
 
           plan_raw = f"{ws}/{tf_dir}/plan.raw.json"
           redaction = main(["redact", "--in", plan_raw, "--out", f"{ws}/out/plan.redacted.json"])

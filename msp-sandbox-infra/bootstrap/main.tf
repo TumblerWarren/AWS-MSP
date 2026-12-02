@@ -128,6 +128,13 @@ resource "aws_iam_role" "ci_terraform" {
 
 data "aws_iam_policy_document" "ci_terraform_permissions" {
   statement {
+    sid = "ManagePatchOperationRegistry"
+    actions = ["dynamodb:CreateTable", "dynamodb:DeleteTable", "dynamodb:DescribeTable", "dynamodb:UpdateTable",
+      "dynamodb:DescribeContinuousBackups", "dynamodb:UpdateContinuousBackups", "dynamodb:DescribeTimeToLive",
+    "dynamodb:ListTagsOfResource", "dynamodb:TagResource", "dynamodb:UntagResource"]
+    resources = ["arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/msp-platform-operations"]
+  }
+  statement {
     sid    = "TerraformStateBucket"
     effect = "Allow"
     actions = [
@@ -242,6 +249,29 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
   }
 
   statement {
+    sid       = "ReadPatchOperationRegistry"
+    actions   = ["dynamodb:GetItem"]
+    resources = ["arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/msp-platform-operations"]
+  }
+
+  statement {
+    sid       = "ScanPatchOperationsForMaintenance"
+    actions   = ["dynamodb:Scan"]
+    resources = ["arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/msp-platform-operations"]
+  }
+
+  statement {
+    sid       = "RecordCompletedArtifactCleanup"
+    actions   = ["dynamodb:PutItem"]
+    resources = ["arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/msp-platform-operations"]
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["cleanup:*"]
+    }
+  }
+
+  statement {
     sid       = "ReadApprovalRecords"
     actions   = ["s3:GetObject"]
     resources = ["${local.drift_report_bucket_arn}/approvals/*"]
@@ -309,6 +339,12 @@ data "aws_iam_policy_document" "ci_plan_s3_and_lock" {
       "${local.drift_report_bucket_arn}/restore-plans/*",
       "${local.drift_report_bucket_arn}/deploy-plans/*",
     ]
+  }
+
+  statement {
+    sid       = "ReadPatchOperationRegistry"
+    actions   = ["dynamodb:GetItem"]
+    resources = ["arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/msp-platform-operations"]
   }
 
   statement {

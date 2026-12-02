@@ -43,6 +43,7 @@ interface Props {
     engineer_prompt?: string;
     decision_version: string;
     confirm_full_resource_restore: boolean;
+    approved_full_fields: string[];
     selections: SelectedItemDecision[];
   }) => void;
   onRevisionSaved: () => Promise<void>;
@@ -508,7 +509,6 @@ export function FindingDetailView({
               busyAction={busyAction}
               onWorkspaceRestore={() => onRestore(rationale)}
               structuredPaths={selectableFields}
-              renderFieldApproval={renderFieldApproval}
               onSubmit={onReconcile}
             />
           ) : (

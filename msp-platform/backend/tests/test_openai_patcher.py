@@ -277,8 +277,8 @@ def test_concurrent_target_edits_are_preserved(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("correct_retry", [True, False])
-async def test_adoption_corrects_wrong_literal_once_before_host_changes(tmp_path, monkeypatch, correct_retry):
+@pytest.mark.parametrize(("correct_retry", "retry_exception"), [(True, False), (False, False), (False, True)])
+async def test_adoption_corrects_wrong_literal_once_before_host_changes(tmp_path, monkeypatch, correct_retry, retry_exception):
     _checkout(tmp_path)
     sandbox = _OfflineSandbox()
     groups = ["sg-extra-a", "sg-extra-b", "sg-original"]
@@ -295,6 +295,8 @@ async def test_adoption_corrects_wrong_literal_once_before_host_changes(tmp_path
 
     async def run(_agent, prompt, **_kwargs):
         prompts.append(prompt)
+        if len(prompts) == 2 and retry_exception:
+            raise RuntimeError("Model failed during correction")
         selected = groups if len(prompts) == 2 and correct_retry else ["sg-original"]
         sandbox.files["infra/database.tf"] = _File(0o644, (
             'resource "aws_db_instance" "main" {\n'
@@ -315,13 +317,26 @@ async def test_adoption_corrects_wrong_literal_once_before_host_changes(tmp_path
         assert groups == json.loads((tmp_path / "infra/database.tf").read_text().split(" = ")[1].split("\n")[0])
         assert result.trace_events[0]["stage"] == "target_mismatch"
     else:
-        with pytest.raises(RuntimeError, match="after two attempts"):
+        with pytest.raises(RuntimeError, match="during correction" if retry_exception else "after two attempts"):
             await patcher.patch_terraform_workspace(**args)
         assert not (tmp_path / "infra/database.tf").exists()
         assert not _git(tmp_path, "status", "--porcelain")
     assert len(prompts) == 2 and sandbox.closed
     assert '"approved_target_value"' in prompts[0] and '"intended"' not in prompts[0]
     assert "Trusted offline target check rejected" in prompts[1][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_invalid_approval_fails_before_sandbox_or_credentials(tmp_path, monkeypatch):
+    sandbox = AsyncMock()
+    credentials = AsyncMock()
+    monkeypatch.setattr(patcher, "patcher_sandbox", sandbox)
+    monkeypatch.setattr(patcher, "_bedrock_credentials", credentials)
+    with pytest.raises(ValueError, match="At least one approved adoption"):
+        await patcher.patch_terraform_workspace(repo_dir=tmp_path, finding=_finding(),
+            settings=Settings(_env_file=None), approved_adoptions=[])
+    sandbox.assert_not_called()
+    credentials.assert_not_called()
 
 
 def test_sandbox_can_delete_a_tracked_terraform_file(tmp_path):

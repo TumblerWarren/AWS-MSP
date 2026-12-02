@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from contextlib import suppress, asynccontextmanager
 from collections.abc import Collection
 from contextlib import closing
 from datetime import datetime, timezone
@@ -52,6 +53,7 @@ from ..models import (
 from ..services.a2ui_compiler import compile_decision_surface
 from ..services.github_client import GitHubClient, GitHubError
 from ..store import Store
+from .operations import Operations, digest, revision, scope
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +165,7 @@ class Orchestrator:
     def __init__(self, store: Store, settings: Settings) -> None:
         self.store = store
         self.settings = settings
+        self.operations = Operations(store, settings)
         self._restore_lock = asyncio.Lock()
         self._scans: dict[str, dict[str, Any]] = {}
         self._latest_scan_id: str | None = None
@@ -276,6 +279,7 @@ class Orchestrator:
                     details={"fingerprint": fp, "drift_hash": d_hash, "severity": severity},
                 )
             saved.append(finding)
+            self.operations.observe(finding)
         return saved
 
     async def _dispatch_scan(
@@ -665,6 +669,7 @@ class Orchestrator:
                 continue
             if finding.status != "resolved" and finding.updated_at.replace(tzinfo=timezone.utc) < observed:
                 self.store.resolve_from_report(finding, meta)
+                self.operations.observe(self.store.get_finding(finding.id), timestamp=plan.get("timestamp"), state_serial=meta["state_serial"])
         return self.ingest_plan(plan, report_meta, clean_addresses=clean.keys())
 
     async def sync_latest_drift_run(self, repo: str | None = None) -> dict[str, Any]:
@@ -1358,7 +1363,10 @@ class Orchestrator:
         allow_create: bool = False,
         approval_meta: dict[str, Any] | None = None,
         adoption_paths: list[str] | None = None,
+        request_id: str | None = None,
     ) -> Finding:
+        if os.environ.get("AWS_EXECUTION_ENV", "").startswith("AWS_ECS") and not self.settings.operation_table:
+            raise HTTPException(503, "Configure the shared operation registry before enabling patches on ECS.")
         finding = self.store.get_finding(finding_id)
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found")
@@ -1411,7 +1419,37 @@ class Orchestrator:
         )
         branch_name = f"msp/drift-fix-{finding.id}-{rem.id}"
         rem.branch_name = branch_name
+        request_hash = digest({"revision": revision(finding), "meta": meta, "scope": scoped_addresses,
+            "instructions": extra_instructions, "engineer_prompt": engineer_prompt, "rationale": rationale,
+            "actor": decided_by})
+        operation_key, operation, acquired = self.operations.claim(finding, request_hash, rem, request_id=request_id)
+        rem = Remediation.model_validate(self.operations.remediation(operation))
+        rem.finding_id = finding.id  # Rebuild the local projection after task replacement.
+        if operation.get("receipt"):
+            rem.pr_number = operation["receipt"]["number"]
+            rem.pr_url = operation["receipt"]["url"]
+        branch_name = rem.branch_name
+        if not acquired:
+            rem.status = {"generating": "running", "publishing": "running", "stale": "blocked",
+                          "revising": "pr_open", "revision_review_required": "pr_open",
+                          "publication_review_required": "pr_open" if rem.pr_number else "blocked"}.get(operation["phase"], operation["phase"])
+            self.store.restore_remediation_projection(rem)
+            if operation["phase"] in ("failed", "stale"):
+                raise HTTPException(409, "This attempt ended. Review its result and submit a new request_id to retry.")
+            return self.store.get_finding(finding.id)
+        rem = self.store.restore_remediation_projection(rem)
+        if operation["phase"] == "publishing":
+            try:
+                pr, base_sha, head_sha, approval_rec = await self._recover_publication(finding, operation_key, operation)
+                rem.pr_number, rem.pr_url = pr["number"], pr["html_url"]
+                rem.base_sha, rem.head_sha = base_sha, head_sha
+                rem.approval_record_json = json.dumps(approval_rec)
+                return self._finish_patch(finding, rem, operation_key, operation)
+            except Exception:
+                # Retain publishing state and receipts; a network failure is not proof of no PR.
+                raise
         rem = self.store.save_remediation(rem)
+        heartbeat = asyncio.create_task(self._operation_heartbeat(operation_key, operation))
         self.store.record_audit(
             finding.id,
             "update_terraform_started",
@@ -1430,6 +1468,15 @@ class Orchestrator:
         with tempfile.TemporaryDirectory(prefix="msp-patch-") as tmp:
             work_dir = Path(tmp) / "repo"
             try:
+                if not operation.get("request_context"):
+                    context_key = self.operations.put_artifact(json.dumps({"engineer_prompt": engineer_prompt,
+                        "extra_instructions": extra_instructions}).encode(), operation["id"])
+                    self.operations.save(operation_key, operation, request_context=context_key)
+                if self.operations.table and not operation.get("legacy_checked"):
+                    legacy = await self._gh(finding.repo).find_open_resource_proposals(finding.address)
+                    if legacy:
+                        raise HTTPException(409, "An existing drift PR needs review before starting a coordinated proposal.")
+                    self.operations.save(operation_key, operation, legacy_checked=True)
                 self._prepare_repo_workspace(work_dir, branch_name, finding)
                 _, resolved_rel = _resolve_tf_dir(work_dir, finding.root_dir, strict=True)
                 finding.root_dir = resolved_rel
@@ -1500,6 +1547,8 @@ class Orchestrator:
                     work_dir, finding.root_dir, protect_adoption=not dedicated_approval
                 )
                 warning_note = ("\nWarnings: " + "; ".join(boundary_warnings)) if boundary_warnings else ""
+                self._check_patch_revision(finding, operation_key, operation)
+                self.operations.save(operation_key, operation, remediation=rem.model_dump(mode="json"))
 
                 if self.settings.github_configured:
                     pr, base_sha, head_sha, approval_rec = await self._commit_push_and_open_pr(
@@ -1514,6 +1563,7 @@ class Orchestrator:
                         allow_scoped_changes=allow_scoped_changes,
                         allow_create=allow_create,
                         approval_meta=approval_meta,
+                        operation=(operation_key, operation),
                     )
                     rem.pr_number = pr.get("number")
                     rem.pr_url = pr.get("html_url")
@@ -1529,9 +1579,7 @@ class Orchestrator:
                         "Connect MSP_GITHUB_REPO & MSP_GITHUB_TOKEN to push the branch and open a real PR.)"
                     )
 
-                self.store.save_remediation(rem)
-                finding.status = "remediating"
-                self.store.save_finding(finding)
+                finding = self._finish_patch(finding, rem, operation_key, operation)
                 self.store.record_audit(
                     finding.id,
                     "terraform_patch_prepared",
@@ -1547,15 +1595,11 @@ class Orchestrator:
                     },
                 )
                 return finding
-            except HTTPException:
-                rem.status = "failed"
-                rem.error = "Failed during S3 approval or GitHub PR creation."
-                self.store.save_remediation(rem)
+            except HTTPException as exc:
+                self._patch_failed(rem, operation_key, operation, str(exc.detail), stale=exc.status_code == 409)
                 raise
             except Exception as exc:
-                rem.status = "failed"
-                rem.error = str(exc)
-                self.store.save_remediation(rem)
+                self._patch_failed(rem, operation_key, operation, "Patch operation failed; inspect its trace and publication status.")
                 self.store.record_audit(
                     finding.id,
                     "update_terraform_failed",
@@ -1563,6 +1607,75 @@ class Orchestrator:
                     actor=PATCHER_ENGINE,
                 )
                 raise HTTPException(status_code=500, detail=f"Update Terraform failed: {exc}") from exc
+            finally:
+                heartbeat.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat
+
+    async def _operation_heartbeat(self, key, op):
+        while True:
+            await asyncio.sleep(60)
+            try:
+                await run_in_threadpool(self.operations.check, key, op)
+                await run_in_threadpool(self.operations.save, key, op)
+            except Exception:
+                return  # Subsequent publication checks fail closed.
+
+    @asynccontextmanager
+    async def _approval_owner(self, finding, rem):
+        key, op = self.operations.acquire_revision(finding, rem.id, review=True)
+        heartbeat = asyncio.create_task(self._operation_heartbeat(key, op)) if op else None
+        try:
+            yield key, op
+        except Exception:
+            if op:
+                with suppress(HTTPException):
+                    self.operations.save(key, op, phase="revision_review_required")
+            raise
+        finally:
+            if heartbeat:
+                heartbeat.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat
+
+    def _check_patch_revision(self, finding, key, op):
+        latest = self.store.get_finding(finding.id)
+        if not latest or latest.status == "resolved" or revision(latest) != revision(finding):
+            raise HTTPException(409, "Evidence changed while preparing this proposal. Review a fresh scan.")
+        self.operations.check(key, op)
+
+    def _finish_patch(self, finding, rem, key, op):
+        self._check_patch_revision(finding, key, op)
+        rem.status = "pr_open"
+        self.operations.save(key, op, phase="pr_open", remediation=rem.model_dump(mode="json"))
+        self.store.save_remediation(rem)
+        if not self.store.mark_patch_prepared(finding):
+            self.operations.save(key, op, phase="stale")
+            rem.status = "blocked"
+            self.store.save_remediation(rem)
+            raise HTTPException(409, "A newer finding revision superseded this proposal.")
+        return self.store.get_finding(finding.id)
+
+    def _patch_failed(self, rem, key, op, message, *, stale=False):
+        # Unknown publication outcomes keep their recoverable journal and resource claim.
+        if op["phase"] == "publishing":
+            if stale:
+                with suppress(HTTPException):
+                    self.operations.save(key, op, phase="publication_review_required", error=message)
+                    receipt = op.get("receipt")
+                    rem.status, rem.error = ("pr_open" if receipt else "blocked"), message
+                    if receipt:
+                        rem.pr_number, rem.pr_url = receipt["number"], receipt["url"]
+                    self.store.save_remediation(rem)
+            return
+        if op["phase"] in ("pr_closed", "pr_merged"):
+            return
+        rem.status, rem.error = ("blocked" if stale else "failed"), message
+        try:
+            self.operations.save(key, op, phase="stale" if stale else "failed", remediation=rem.model_dump(mode="json"))
+        except HTTPException:
+            return  # An expired owner must not change the current operation/projection.
+        self.store.save_remediation(rem)
 
     @staticmethod
     def _run_authenticated_git(args: list[str], operation: str, token: str) -> None:
@@ -1646,6 +1759,7 @@ class Orchestrator:
         allow_scoped_changes: bool = False,
         allow_create: bool = False,
         approval_meta: dict[str, Any] | None = None,
+        operation: tuple | None = None,
     ) -> tuple[dict[str, Any], str, str, dict[str, Any]]:
         base_sha = subprocess.check_output(["git", "-C", str(work_dir), "rev-parse", "HEAD"], text=True).strip()
         if base_sha != finding.commit_sha:
@@ -1696,6 +1810,20 @@ class Orchestrator:
                 state_lineage=finding.state_lineage,
                 state_serial=finding.state_serial,
             )
+        if operation:
+            key, op = operation
+            approval_record.update(operation_key=key, operation_id=op["id"], operation_revision=op["revision"])
+            self._check_patch_revision(finding, key, op)
+            bundle_path = work_dir.parent / "publication.bundle"
+            subprocess.run(["git", "-C", str(work_dir), "bundle", "create", str(bundle_path), f"{base_sha}..HEAD"],
+                           check=True, capture_output=True)
+            bundle_key = await run_in_threadpool(self.operations.put_artifact, bundle_path.read_bytes(), op["id"])
+            publication = {"approval": approval_record, "bundle": bundle_key, "summary": patch_summary,
+                           "rationale": rationale, "branch": branch_name}
+            publication_key = await run_in_threadpool(self.operations.put_artifact, json.dumps(publication).encode(), op["id"])
+            self.operations.save(key, op, phase="publishing", publication=publication_key,
+                                 head_sha=commit_head_sha, base_sha=base_sha)
+            return await self._recover_publication(finding, key, op, work_dir=work_dir)
         await run_in_threadpool(
             self._write_s3_approval_record,
             finding.repo,
@@ -1731,6 +1859,89 @@ class Orchestrator:
             head=branch_name,
         )
         return pr, base_sha, commit_head_sha, approval_record
+
+    async def _recover_publication(self, finding, key, op, *, work_dir=None):
+        publication = json.loads(await run_in_threadpool(self.operations.get_artifact, op["publication"]))
+        record, branch = publication["approval"], publication["branch"]
+        base, head = record["base_sha"], record["head_sha"]
+        gh = self._gh(finding.repo)
+        self._check_patch_revision(finding, key, op)
+        existing = await gh.find_branch_pull_request(branch)
+        if existing:
+            self.operations.save(key, op, receipt={"number": existing["number"], "url": existing["html_url"], "head": head})
+            if existing.get("state") == "closed":
+                closed_status = "pr_merged" if existing.get("merged_at") else "pr_closed"
+                closed_rem = Remediation.model_validate(self.operations.remediation(op))
+                closed_rem.finding_id = finding.id
+                closed_rem.pr_number, closed_rem.pr_url, closed_rem.status = existing["number"], existing["html_url"], closed_status
+                self.operations.save(key, op, phase=closed_status, remediation=closed_rem.model_dump(mode="json"))
+                self.store.restore_remediation_projection(closed_rem)
+                raise HTTPException(409, "The operation's PR was closed. A new decision requires a new request_id.")
+            self._validate_recovered_pr(existing, record, gh)
+            return existing, base, head, record
+        self._check_patch_revision(finding, key, op)
+        # Retry the exact immutable payload, including its original created_at.
+        await run_in_threadpool(self._write_s3_approval_record, finding.repo, branch, head, base, record)
+        self._check_patch_revision(finding, key, op)
+        if work_dir is None:
+            with tempfile.TemporaryDirectory(prefix="msp-publication-") as tmp:
+                work = Path(tmp) / "repo"
+                subprocess.run(["git", "init", "-q", str(work)], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "remote", "add", "origin", f"https://github.com/{gh.repo}.git"],
+                               check=True, capture_output=True)
+                await run_in_threadpool(self._run_authenticated_git,
+                    ["git", "-C", str(work), "fetch", "--no-tags", "origin", base], "fetch", gh.token)
+                bundle = Path(tmp) / "publication.bundle"
+                bundle.write_bytes(await run_in_threadpool(self.operations.get_artifact, publication["bundle"]))
+                subprocess.run(["git", "-C", str(work), "fetch", str(bundle), head], check=True, capture_output=True)
+                await self._push_publication(finding, key, op, work, head, branch, gh)
+        else:
+            await self._push_publication(finding, key, op, work_dir, head, branch, gh)
+        self._check_patch_revision(finding, key, op)
+        try:
+            pr = await gh.open_pull_request(
+                title=f"Reconcile drift on {finding.address} ({record['finding_id']})", head=branch,
+                body=(f"## Drift Reconciliation PR\n\n- **Finding:** `{record['finding_id']}`\n"
+                      f"- **Decision Version:** `{record.get('decision_version') or 'legacy'}`\n"
+                      f"- **Base / Head Revision:** `{base[:8]}` → `{head[:8]}`\n"
+                      f"- **Approved Evidence Fingerprint:** `{record['expected_fingerprint']}`\n"
+                      f"- **Operation:** `{op['id']}`\n- **Engineer Rationale:** {publication['rationale'] or '_none provided_'}\n\n"
+                      f"### Patch Summary\n{publication['summary']}\n\n"
+                      "> `pr-plan.yml` validates trusted policy and the immutable approval record."))
+        except Exception:
+            # GitHub can create a PR and lose its response. Reconcile before retrying.
+            pr = await gh.find_branch_pull_request(branch)
+            if not pr:
+                raise
+        self.operations.save(key, op, receipt={"number": pr["number"], "url": pr["html_url"], "head": head})
+        self._validate_recovered_pr(pr, record, gh, require_metadata=False)
+        return pr, base, head, record
+
+    @staticmethod
+    def _validate_recovered_pr(pr, record, gh, *, require_metadata=True):
+        # Creation responses and recovery lookups must identify the same reviewed proposal.
+        if pr.get("state", "open") != "open":
+            raise HTTPException(409, "The operation's PR was closed. Review it before starting a new proposal.")
+        for side, sha in (("head", record["head_sha"]), ("base", record["base_sha"])):
+            metadata = pr.get(side)
+            if require_metadata and not metadata:
+                raise HTTPException(409, "The recovered PR metadata is incomplete. Review it manually.")
+            if metadata and (metadata.get("sha") != sha or
+                    (metadata.get("repo") or {}).get("full_name", "").lower() != gh.repo.lower()):
+                raise HTTPException(409, "The recovered PR revision differs from the approval. Review it manually.")
+
+    async def _push_publication(self, finding, key, op, work, head, branch, gh):
+        self._check_patch_revision(finding, key, op)
+        # Only create a missing branch. On a retry accept exactly our persisted commit;
+        # never fast-forward or overwrite an engineer's later changes.
+        remote = await gh.get_branch_head(branch)
+        if remote == head:
+            return
+        if remote:
+            raise HTTPException(409, "The publication branch changed. Review the existing branch.")
+        await run_in_threadpool(self._run_authenticated_git,
+            ["git", "-C", str(work), "push", f"--force-with-lease=refs/heads/{branch}:", "origin",
+             f"{head}:refs/heads/{branch}"], "push", gh.token)
 
     async def get_remediation_pr_status(self, remediation_id: str) -> dict[str, Any]:
         """Inspect live PR head/base SHAs and changed files so engineer can review before reapproval."""
@@ -1784,12 +1995,19 @@ class Orchestrator:
         if not finding or finding.status == "resolved" or rem.status != "pr_open":
             raise HTTPException(409, "Select an open remediation on an unresolved finding.")
         self._assert_fresh_fingerprint(finding, expected_fingerprint)
-        branch = f"msp/drift-fix-{finding.id}-{rem.id}"
         repo = finding.repo.strip().lower()
         record = json.loads(rem.approval_record_json or "{}")
+        original_finding_id = record.get("finding_id")
+        branch = f"msp/drift-fix-{original_finding_id}-{rem.id}"
+        if record.get("operation_id"):
+            if (record["operation_id"] != rem.id or record.get("operation_key") != scope(finding)
+                    or record.get("account_id") != finding.account_id or record.get("region") != finding.region):
+                raise HTTPException(409, "The coordinated approval belongs to a different resource scope.")
+        elif original_finding_id != finding.id:
+            raise HTTPException(409, "The original approval belongs to a different finding.")
         if (not self.settings.github_configured or branch != rem.branch_name or
                 any(record.get(key) != value for key, value in {
-                    "repo": repo, "branch": branch, "finding_id": finding.id,
+                    "repo": repo, "branch": branch, "finding_id": original_finding_id,
                     "expected_fingerprint": finding.fingerprint, "expected_drift_hash": finding.drift_hash,
                     "root_dir": finding.root_dir, "head_sha": rem.head_sha, "base_sha": expected_base_sha,
                 }.items()) or rem.bound_fingerprint != finding.fingerprint or
@@ -1818,6 +2036,14 @@ class Orchestrator:
                 original_prompt = str(details.get("engineer_prompt") or "")[:8000]
             if event.event_type == "patch_revision_requested" and len(previous_feedback) < 5:
                 previous_feedback.append(event.summary[:2000])
+        _, existing_operation = self.operations.read(scope(finding))
+        durable = existing_operation.get("operation") or {}
+        if durable.get("id") == rem.id:
+            if not original_prompt and durable.get("request_context"):
+                context = json.loads(self.operations.get_artifact(durable["request_context"]))
+                original_prompt = "\n".join(str(context.get(name) or "") for name in ("engineer_prompt", "extra_instructions"))
+            if not previous_feedback:
+                previous_feedback = list(reversed(durable.get("feedback", [])))
         # Keep the evidence schema intact in storage; give the model only explicit live targets.
         prompt_record = {key: value for key, value in record.items() if key != "approved_adoptions"}
         instructions = ("Revise the current PR implementation within the original approval below. "
@@ -1830,6 +2056,8 @@ class Orchestrator:
         settings = self.settings.model_copy(update={"patcher_model_id": model, "patcher_bedrock_region": region})
         self.store.record_audit(finding.id, "patch_revision_requested", feedback.strip(), actor=decided_by,
                                 details={"remediation_id": rem.id, "reviewed_head": expected_head_sha})
+        revision_key, revision_operation = self.operations.acquire_revision(finding, rem.id)
+        heartbeat = asyncio.create_task(self._operation_heartbeat(revision_key, revision_operation)) if revision_operation else None
         with tempfile.TemporaryDirectory(prefix="msp-revise-") as tmp:
             work = Path(tmp) / "repo"
             git = ["git", "-C", str(work)]
@@ -1876,13 +2104,31 @@ class Orchestrator:
                 latest = self.store.get_finding(finding.id)
                 if not latest or latest.status == "resolved" or latest.fingerprint != expected_fingerprint:
                     raise HTTPException(409, "Finding changed while preparing this revision.")
+                if revision_operation:
+                    self._check_patch_revision(finding, revision_key, revision_operation)
                 await run_in_threadpool(self._run_authenticated_git,
                     [*git, "push", f"--force-with-lease=refs/heads/{branch}:{expected_head_sha}", "origin",
                      f"HEAD:refs/heads/{branch}"], "push", gh.token)
+                if revision_operation:
+                    self._check_patch_revision(finding, revision_key, revision_operation)
+                    self.operations.save(revision_key, revision_operation, phase="pr_open", head_sha=new_head,
+                        feedback=([*revision_operation.get("feedback", []), feedback.strip()[:2000]])[-5:])
             except HTTPException:
+                if revision_operation:
+                    # Ambiguous revision publication keeps the resource held for manual reconciliation.
+                    with suppress(HTTPException):
+                        self.operations.save(revision_key, revision_operation, phase="revision_review_required")
                 raise
             except (RuntimeError, subprocess.CalledProcessError) as exc:
+                if revision_operation:
+                    with suppress(HTTPException):
+                        self.operations.save(revision_key, revision_operation, phase="revision_review_required")
                 raise HTTPException(502, f"Could not publish PR revision: {exc}") from exc
+            finally:
+                if heartbeat:
+                    heartbeat.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await heartbeat
 
         self.store.record_audit(finding.id, "patch_revision_published", patch.summary, actor=decided_by,
                                 details={"remediation_id": rem.id, "previous_head": expected_head_sha,
@@ -1966,7 +2212,7 @@ class Orchestrator:
             "root_dir": base_record.get("root_dir") or finding.root_dir,
             "account_id": base_record.get("account_id") or finding.account_id,
             "region": base_record.get("region") or finding.region,
-            "finding_id": finding.id,
+            "finding_id": base_record.get("finding_id") or finding.id,
             "expected_fingerprint": base_record.get("expected_fingerprint") or finding.fingerprint,
             "expected_drift_hash": base_record.get("expected_drift_hash") or finding.drift_hash,
             "decision_version": rem.decision_version or base_record.get("decision_version"),
@@ -1982,48 +2228,64 @@ class Orchestrator:
             "reapprove_rationale": rationale,
             "reapproved_at": _utcnow().isoformat(),
         }
-        await run_in_threadpool(
-            self._write_s3_approval_record,
-            finding.repo,
-            branch,
-            head_sha,
-            base_sha,
-            new_record,
-        )
-
-        rem.head_sha = head_sha
-        rem.base_sha = base_sha
-        rem.approval_record_json = json.dumps(new_record, default=str)
-        rem = self.store.save_remediation(rem)
-
-        try:
-            await gh.dispatch_workflow(
-                "pr-plan.yml",
-                inputs={
-                    "pr_number": str(rem.pr_number),
-                    "head_sha": head_sha,
-                    "base_sha": base_sha,
-                    "branch": branch,
-                },
+        async with self._approval_owner(finding, rem) as (approval_key, approval_op):
+            if approval_op:
+                self._check_patch_revision(finding, approval_key, approval_op)
+                prior_key = approval_op.get("reapproval")
+                if prior_key:
+                    prior = json.loads(self.operations.get_artifact(prior_key))
+                    if prior.get("head_sha") == head_sha and prior.get("base_sha") == base_sha:
+                        new_record = prior
+                new_record.update(operation_key=approval_key, operation_id=approval_op["id"],
+                                  operation_revision=approval_op["revision"])
+                record_key = self.operations.put_artifact(json.dumps(new_record).encode(), approval_op["id"])
+                self.operations.save(approval_key, approval_op, reapproval=record_key)
+            await run_in_threadpool(
+                self._write_s3_approval_record,
+                finding.repo,
+                branch,
+                head_sha,
+                base_sha,
+                new_record,
             )
-        except (GitHubError, httpx.RequestError) as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Approval saved, but retriggering pr-plan.yml failed: {exc}",
-            ) from exc
 
-        self.store.record_audit(
-            finding.id,
-            "pr_revision_reapproved",
-            f"Reapproved PR #{rem.pr_number} at head={head_sha[:8]} base={base_sha[:8]} and dispatched pr-plan.yml.",
-            actor=decided_by,
-            details={"remediation_id": rem.id, "head_sha": head_sha, "base_sha": base_sha, "rationale": rationale},
-        )
-        return {
-            "remediation": rem,
-            "finding": self.store.get_finding(finding.id) or finding,
-            "message": f"Reapproved PR #{rem.pr_number} ({head_sha[:8]}) and retriggered pr-plan.yml check.",
-        }
+            rem.head_sha = head_sha
+            rem.base_sha = base_sha
+            rem.approval_record_json = json.dumps(new_record, default=str)
+            rem = self.store.save_remediation(rem)
+            if approval_op:
+                self._check_patch_revision(finding, approval_key, approval_op)
+                self.operations.save(approval_key, approval_op, phase="pr_open", head_sha=head_sha, base_sha=base_sha,
+                                     remediation=rem.model_dump(mode="json"))
+
+            try:
+                await gh.dispatch_workflow(
+                    "pr-plan.yml",
+                    inputs={
+                        "pr_number": str(rem.pr_number),
+                        "head_sha": head_sha,
+                        "base_sha": base_sha,
+                        "branch": branch,
+                    },
+                )
+            except (GitHubError, httpx.RequestError) as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Approval saved, but retriggering pr-plan.yml failed: {exc}",
+                ) from exc
+
+            self.store.record_audit(
+                finding.id,
+                "pr_revision_reapproved",
+                f"Reapproved PR #{rem.pr_number} at head={head_sha[:8]} base={base_sha[:8]} and dispatched pr-plan.yml.",
+                actor=decided_by,
+                details={"remediation_id": rem.id, "head_sha": head_sha, "base_sha": base_sha, "rationale": rationale},
+            )
+            return {
+                "remediation": rem,
+                "finding": self.store.get_finding(finding.id) or finding,
+                "message": f"Reapproved PR #{rem.pr_number} ({head_sha[:8]}) and retriggered pr-plan.yml check.",
+            }
 
     @staticmethod
     def _validate_and_coerce_inputs(opt: dict[str, Any], raw_inputs: dict[str, Any], item_title: str) -> dict[str, Any]:
@@ -2167,6 +2429,29 @@ class Orchestrator:
         if not (pr_items or restore_items or defer_items or manual_items):
             raise HTTPException(status_code=422, detail="Select at least one non-skip action to execute.")
 
+        atomic_paths = {
+            change["path"] for change in json.loads(finding.changes_json or "[]")
+            if any(isinstance(json_collection(change.get(key)), (dict, list)) for key in ("before", "after"))
+        }
+        full_fields = set(req.approved_full_fields)
+        if len(full_fields) != len(req.approved_full_fields) or not full_fields <= atomic_paths:
+            raise HTTPException(status_code=422, detail="Approve only distinct structured fields from the reviewed drift.")
+        # A full collection approval must agree with every displayed decision in that field.
+        # Never turn a skipped, restored or customized element into an implicit adoption.
+        for field in full_fields:
+            peers = [it for it in surface["compiledItems"]
+                     if (it.get("terraform_address") or finding.address) == finding.address
+                     and it["scope_kind"] != "unmanaged_component"
+                     and (it.get("attribute_path") == field
+                          or str(it.get("attribute_path") or "").startswith((field + ".", field + "[")))]
+            ordinary = {it["item_id"] for it, opt, _, inputs in pr_items
+                        if not (inputs or opt.get("creates") or it.get("import_id"))}
+            if not peers or any(it["item_id"] not in ordinary for it in peers):
+                raise HTTPException(status_code=422, detail=(
+                    f"Adopting the full live value of {field} requires Update Terraform for every decision in that field. "
+                    "Clear conflicting choices or review the field separately."
+                ))
+
         selected_scopes: dict[str, list[str]] = {}
         for item, _, _, _ in pr_items + restore_items + defer_items + manual_items:
             if item["scope_kind"] == "unmanaged_component":
@@ -2175,6 +2460,8 @@ class Orchestrator:
             path = str(item.get("attribute_path") or "").strip()
             previous = selected_scopes.setdefault(address, [])
             for other in previous:
+                if address == finding.address and path == other and path in full_fields:
+                    continue  # All element decisions explicitly approve this same complete field.
                 if (not path or not other or path == other
                         or path.startswith((other + ".", other + "["))
                         or other.startswith((path + ".", path + "["))):
@@ -2381,21 +2668,18 @@ class Orchestrator:
                 if pr_addrs != {finding.address}:
                     raise HTTPException(status_code=422, detail="Select drift on the finding's Terraform instance.")
                 paths = [it.get("attribute_path") for it, _, _, _ in pr_items]
-                atomic_paths = [
-                    change["path"] for change in json.loads(finding.changes_json or "[]")
-                    if any(
-                        isinstance(json_collection(change.get(key)), (dict, list))
-                        for key in ("before", "after")
-                    )
-                ]
                 if any(
-                    not path or path == field or path.startswith(field + ".") or path.startswith(field + "[")
+                    (not path or path == field or path.startswith(field + ".") or path.startswith(field + "["))
+                    and field not in full_fields
                     for field in atomic_paths for path in paths
                 ):
                     raise HTTPException(
                         status_code=422,
-                        detail="Open the Approve full live field values section, review the full structured value, select its field, and choose Update Terraform with selected fields.",
+                        detail="Review the full structured value and explicitly approve the field before submitting these decisions.",
                     )
+                # Bind an element's approval to its complete reviewed field, never its preview.
+                paths = [next((field for field in full_fields if path == field or
+                               str(path or "").startswith((field + ".", field + "["))), path) for path in paths]
                 if all(paths):
                     adoption_paths = sorted(set(paths))
                 elif excluded or omitted_no_action or len(paths) != 1:
@@ -2412,8 +2696,10 @@ class Orchestrator:
                 allow_scoped_changes=allow_scoped_changes,
                 allow_create=allow_create,
                 adoption_paths=adoption_paths,
+                request_id=req.request_id,
                 approval_meta={
                     "decision_version": surface["decisionVersion"],
+                    "approved_full_fields": sorted(full_fields),
                     "scoped_custom_addresses": sorted(custom_scoped_addrs),
                     "allowed_imports": allowed_imports,
                     "approved_creates": approved_creates,

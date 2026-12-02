@@ -171,6 +171,26 @@ resource "aws_iam_role_policy" "investigator_guardrails" {
 # Task role can invoke Bedrock and assume only the read-only investigator role
 data "aws_iam_policy_document" "platform_task_permissions" {
   statement {
+    sid       = "CoordinatePatchOperations"
+    actions   = ["dynamodb:GetItem", "dynamodb:PutItem"]
+    resources = [aws_dynamodb_table.operations.arn]
+  }
+  statement {
+    sid       = "PatchPublicationArtifacts"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.drift_reports.arn}/operations/*"]
+  }
+  statement {
+    sid       = "WriteImmutablePatchArtifacts"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.drift_reports.arn}/operations/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "s3:if-none-match"
+      values   = ["*"]
+    }
+  }
+  statement {
     sid    = "AllowBedrockInference"
     effect = "Allow"
     actions = [
@@ -300,6 +320,7 @@ resource "aws_ecs_task_definition" "platform" {
       ]
       environment = concat([
         { name = "MSP_AWS_REGION", value = var.aws_region },
+        { name = "MSP_OPERATION_TABLE", value = aws_dynamodb_table.operations.name },
         { name = "MSP_BEDROCK_REGION", value = var.bedrock_region },
         { name = "MSP_INVESTIGATOR_ROLE_ARN", value = aws_iam_role.investigator_readonly.arn },
         { name = "MSP_STRANDS_MODEL_ID", value = var.strands_model_id },

@@ -694,6 +694,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                     decision_version: payload.decision_version,
                     engineer_prompt: payload.engineer_prompt,
                     confirm_full_resource_restore: payload.confirm_full_resource_restore,
+                    approved_full_fields: payload.approved_full_fields,
                     selections: payload.selections,
                   });
                   setDetail(res.finding);

@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     )
 
     database_url: str = "sqlite:///./msp.db"
+    operation_table: str = ""  # Shared DynamoDB registry on Fargate; SQLite for local use.
 
     # Target IaC repository (GitHub + local path fallback)
     github_repo: str = "TumblerWarren/AWS-MSP"  # owner/repo
