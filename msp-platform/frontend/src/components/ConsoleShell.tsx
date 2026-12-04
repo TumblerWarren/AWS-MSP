@@ -1,3 +1,4 @@
+import { ConsoleSelect } from "./ConsoleSelect";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, Menu, Settings, ShieldCheck, X } from "lucide-react";
 
@@ -89,8 +90,8 @@ export function ConsoleShell({ page, onNavigate, region, findingCount, activityR
         <details className="console-preferences">
           <summary aria-label="Display preferences"><Settings size={16} /><span>Preferences</span><ChevronDown size={12} /></summary>
           <div className="console-preferences-panel">
-            <label>Appearance<select value={appearance} onChange={event => setAppearance(event.target.value as Appearance)}><option value="light">Light</option><option value="dark">Dark</option></select></label>
-            <label>Content density<select value={density} onChange={event => setDensity(event.target.value as Density)}><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select></label>
+            <label>Appearance<ConsoleSelect value={appearance} onChange={event => setAppearance(event.target.value as Appearance)}><option value="light">Light</option><option value="dark">Dark</option></ConsoleSelect></label>
+            <label>Content density<ConsoleSelect value={density} onChange={event => setDensity(event.target.value as Density)}><option value="comfortable">Comfortable</option><option value="compact">Compact</option></ConsoleSelect></label>
           </div>
         </details>
         {onLogout && <><span className="console-global-divider" /><button className="console-signout" onClick={onLogout} disabled={busy}>Sign out</button></>}

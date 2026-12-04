@@ -28,8 +28,14 @@ from app.models import (
     ImpactedResource,
     InvestigationReport,
 )
-from app.services.orchestrator import Orchestrator
+from app.services.orchestrator import Orchestrator, _approved_adoptions
 from app.store import Store
+
+
+@pytest.fixture(autouse=True)
+def publication_reads_are_offline(monkeypatch):
+    monkeypatch.setattr("app.services.github_client.GitHubClient.find_branch_pull_request", AsyncMock(return_value=None))
+    monkeypatch.setattr("app.services.github_client.GitHubClient.get_branch_head", AsyncMock(return_value=None))
 
 
 def _make_client(tmp_path: Path) -> TestClient:
@@ -404,7 +410,7 @@ def test_update_terraform_flow_opens_patch(tmp_path: Path):
         model = "in.moonshotai.kimi-k3"
         assert client.put("/api/config/models", json={"investigation": None, "patcher": model}).status_code == 200
 
-        async def fake_patch(*, repo_dir, finding, settings, extra_instructions=""):
+        async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
             tf_file = Path(repo_dir) / finding.root_dir / "compute_and_rds.tf"
             tf_file.write_text(
                 'resource "aws_instance" "app" {\n  tags = {\n    Owner = "payments-oncall"\n  }\n}\n',
@@ -453,9 +459,19 @@ def test_update_terraform_flow_opens_patch(tmp_path: Path):
             assert rem["status"] == "pr_open"
             assert "payments-oncall" in rem["patch_diff"]
             agent_settings = patcher.await_args.kwargs["settings"]
-            approval_prompt = patcher.await_args.kwargs["extra_instructions"]
+            approval_prompt = client.get(f"/api/traces?finding_id={ec2['id']}").json()[0]["user_prompt"]
             assert '"Owner"' in approval_prompt
-            assert "Cost.Center/Team" not in approval_prompt
+            approved_targets = json.loads(approval_prompt.split("```json\n")[1].split("\n```")[0])
+            assert all(target["path"] in (["tags", "Owner"], ["tags_all", "Owner"]) for target in approved_targets)
+            assert all(target["live_value"] == target["approved_target_value"] for target in approved_targets)
+            duplicate = client.post(f"/api/findings/{ec2['id']}/remediate/update-terraform", json={
+                "decided_by": "bob", "rationale": "Ownership moved to payments-oncall",
+                "expected_fingerprint": ec2["fingerprint"], "adoption_paths": ["tags.Owner"],
+                "request_id": "transport-retry",
+            })
+            assert duplicate.status_code == 200, duplicate.text
+            assert duplicate.json()["latest_remediation"]["id"] == rem["id"]
+            assert patcher.await_count == 1
             assert agent_settings.patcher_model_id == model
             assert agent_settings.patcher_bedrock_region == "ap-south-1"
 
@@ -868,7 +884,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
     dispatch = AsyncMock(return_value={"workflow_run_id": 901})
     open_pr = AsyncMock(return_value={"number": 77, "html_url": "https://github.com/TumblerWarren/AWS-MSP/pull/77"})
 
-    async def fake_patch(*, repo_dir, finding, settings, extra_instructions=""):
+    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
         target_tf = Path(repo_dir) / finding.root_dir / "sg.tf"
         target_tf.write_text('resource "aws_security_group" "app" {\n  name = "app-sg"\n  # patched\n}\n', encoding="utf-8")
         return PatchResult(
@@ -1026,6 +1042,42 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
         assert "Base / Head Revision:" in pr_body
 
 
+def test_mixed_scalar_decisions_hold_restore_until_selected_adoptions_are_merged(tmp_path: Path):
+    plan = rds_retention_drift_plan()
+    drift = plan["resource_drift"][0]["change"]
+    planned = plan["resource_changes"][0]["change"]
+    for field, original, live in (("instance_class", "db.t3.micro", "db.t3.small"),
+                                   ("allocated_storage", 20, 50)):
+        drift["before"][field] = planned["after"][field] = original
+        drift["after"][field] = planned["before"][field] = live
+    with _make_client(tmp_path) as client:
+        finding = client.post("/api/scans/ingest", json={"plan": plan, "meta": {}}).json()["findings"][0]
+        detail = client.get(f"/api/findings/{finding['id']}").json()
+        surface = detail["decision_surface"]
+        items = {item["attribute_path"]: item for item in surface["compiledItems"]}
+        with (
+            patch.object(Orchestrator, "decide_update_terraform", new=AsyncMock()) as adopt,
+            patch.object(Orchestrator, "decide_restore", new=AsyncMock()) as restore,
+            patch.object(Orchestrator, "restore_workspace", new=AsyncMock()) as workspace_restore,
+        ):
+            response = client.post(f"/api/findings/{finding['id']}/reconcile", json={
+                "expected_fingerprint": finding["fingerprint"], "decision_version": surface["decisionVersion"],
+                "selections": [
+                    {"item_id": items[path]["item_id"], "option_id": option}
+                    for path, option in (("instance_class", "keep_in_terraform"),
+                                         ("allocated_storage", "keep_in_terraform"),
+                                         ("backup_retention_period", "restore_aws"))
+                ],
+            })
+            assert response.status_code == 200, response.text
+            assert response.json()["executed_lanes"] == ["terraform_pr"]
+            assert "sync a fresh drift scan" in " ".join(response.json()["next_steps"])
+            assert adopt.await_args.kwargs["adoption_paths"] == ["allocated_storage", "instance_class"]
+            assert "Explicitly Excluded" in adopt.await_args.kwargs["extra_instructions"]
+            restore.assert_not_awaited()
+            workspace_restore.assert_not_awaited()
+
+
 def test_ecs_github_tf_context_fallback_during_investigation(tmp_path: Path):
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'test.db'}",
@@ -1128,6 +1180,61 @@ def test_reconcile_requires_explicit_approval_for_whole_collection(tmp_path: Pat
         assert response.status_code == 422
         assert "full structured value" in response.json()["detail"]
         patcher.assert_not_awaited()
+
+
+def test_mixed_collection_adoption_keeps_scalar_restore_held(tmp_path: Path):
+    plan = rds_retention_drift_plan()
+    drift = plan["resource_drift"][0]["change"]
+    planned = plan["resource_changes"][0]["change"]
+    for field, original, live in (("publicly_accessible", False, True),
+                                   ("vpc_security_group_ids", ["sg-original"], ["sg-original", "sg-extra-a", "sg-extra-b"])):
+        drift["before"][field] = planned["after"][field] = original
+        drift["after"][field] = planned["before"][field] = live
+    with _make_client(tmp_path) as client:
+        finding = client.post("/api/scans/ingest", json={"plan": plan, "meta": {}}).json()["findings"][0]
+        url = f"/api/findings/{finding['id']}"
+        surface = client.get(url).json()["decision_surface"]
+        groups = [it for it in surface["compiledItems"] if it["attribute_path"] == "vpc_security_group_ids"]
+        assert len(groups) == 1  # Multiple deltas share one independently approvable field.
+        payload = {
+            "expected_fingerprint": finding["fingerprint"], "decision_version": surface["decisionVersion"],
+            "approved_full_fields": ["vpc_security_group_ids"],
+            "selections": [{"item_id": it["item_id"], "option_id": "restore_aws" if it["attribute_path"] == "backup_retention_period" else "keep_in_terraform"}
+                           for it in surface["compiledItems"]],
+        }
+        with (patch.object(Orchestrator, "decide_update_terraform", new=AsyncMock()) as adopt,
+              patch.object(Orchestrator, "decide_restore", new=AsyncMock()) as restore,
+              patch.object(Orchestrator, "restore_workspace", new=AsyncMock()) as workspace):
+            # Missing confirmation, skipped siblings, conflicting outcomes and forged fields fail before dispatch.
+            for variant in (
+                {**payload, "approved_full_fields": []},
+                {**payload, "approved_full_fields": ["not_reviewed"]},
+                {**payload, "approved_full_fields": ["backup_retention_period"]},
+                {**payload, "approved_full_fields": ["vpc_security_group_ids"] * 2},
+                {**payload, "selections": [sel for sel in payload["selections"] if sel["item_id"] != groups[-1]["item_id"]]},
+                {**payload, "selections": [{**sel, "option_id": "restore_aws"} if sel["item_id"] == groups[-1]["item_id"] else sel for sel in payload["selections"]]},
+            ):
+                rejected = client.post(f"{url}/reconcile", json=variant)
+                assert rejected.status_code == 422, rejected.text
+                adopt.assert_not_awaited()
+            response = client.post(f"{url}/reconcile", json=payload)
+            assert response.status_code == 200, response.text
+            assert response.json()["executed_lanes"] == ["terraform_pr"]
+            assert adopt.await_args.kwargs["adoption_paths"] == ["publicly_accessible", "vpc_security_group_ids"]
+            reviewed = Store(f"sqlite:///{tmp_path / 'test.db'}").get_finding(finding["id"])
+            approvals = _approved_adoptions(reviewed, adopt.await_args.kwargs["adoption_paths"])
+            groups_approval = next(item for item in approvals if item["path"] == ["vpc_security_group_ids"])
+            assert groups_approval["intended"] == ["sg-original"]
+            assert groups_approval["live"] == ["sg-original", "sg-extra-a", "sg-extra-b"]
+            assert all(item["path"] != ["backup_retention_period"] for item in approvals)
+            assert "backup_retention_period" in adopt.await_args.kwargs["extra_instructions"]
+            restore.assert_not_awaited()
+            workspace.assert_not_awaited()
+            adopt.reset_mock()
+            collection_only = client.post(f"{url}/reconcile", json={**payload,
+                "selections": [sel for sel in payload["selections"] if sel["item_id"] == groups[0]["item_id"]]})
+            assert collection_only.status_code == 200, collection_only.text
+            assert adopt.await_args.kwargs["adoption_paths"] == ["vpc_security_group_ids"]
 
 
 def test_restore_sibling_attribute_guard_requires_confirmation(tmp_path: Path):
@@ -1309,7 +1416,7 @@ def test_s3_approval_record_conditional_write_and_reapprove(tmp_path: Path):
         call_order.append("open_pr")
         return {"number": 88, "html_url": "https://github.com/TumblerWarren/AWS-MSP/pull/88"}
 
-    async def fake_patch(*, repo_dir, finding, settings, extra_instructions=""):
+    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
         p = Path(repo_dir) / finding.root_dir / "sg.tf"
         p.write_text('resource "aws_security_group" "app" {\n  name = "app-sg"\n  description = "updated"\n}\n', encoding="utf-8")
         return PatchResult(
@@ -1511,7 +1618,7 @@ def test_unmanaged_missing_import_id_and_fail_closed_s3_bucket(tmp_path: Path):
     )
     open_pr = AsyncMock(return_value={"number": 99, "html_url": "https://example.invalid/99"})
 
-    async def patch_sg(*, repo_dir, finding, settings, extra_instructions=""):
+    async def patch_sg(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
         (Path(repo_dir) / finding.root_dir / "sg.tf").write_text(
             'resource "aws_security_group" "app" {\n  name = "x"\n}\n', encoding="utf-8"
         )

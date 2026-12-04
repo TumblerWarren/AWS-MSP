@@ -130,6 +130,42 @@ class GitHubClient:
                 raise GitHubError(f"get PR #{pr_number} failed ({resp.status_code}): {resp.text}")
             return resp.json()
 
+    async def find_branch_pull_request(self, branch: str) -> dict[str, Any] | None:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(f"{self.base_url}/pulls", headers=self._headers(),
+                params={"state": "all", "head": f"{self.repo.split('/')[0]}:{branch}", "per_page": 100})
+            if response.status_code != 200:
+                raise GitHubError("Could not reconcile publication status.", status_code=response.status_code)
+            matches = response.json()
+            if len(matches) > 1:
+                raise GitHubError("Multiple pull requests exist for the operation branch; review them manually.")
+            return matches[0] if matches else None
+
+    async def get_branch_head(self, branch: str) -> str | None:
+        from urllib.parse import quote
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(f"{self.base_url}/git/ref/heads/{quote(branch, safe='')}", headers=self._headers())
+            if response.status_code == 404:
+                return None
+            if response.status_code != 200:
+                raise GitHubError("Could not reconcile publication branch.", status_code=response.status_code)
+            return response.json()["object"]["sha"]
+
+    async def find_open_resource_proposals(self, address: str) -> list[dict]:
+        matches = []
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for page in range(1, 101):
+                response = await client.get(f"{self.base_url}/pulls", headers=self._headers(),
+                    params={"state": "open", "per_page": 100, "page": page})
+                if response.status_code != 200:
+                    raise GitHubError("Could not check for existing resource proposals.")
+                rows = response.json()
+                matches.extend(pr for pr in rows if (pr.get("head") or {}).get("ref", "").startswith("msp/drift-fix-")
+                               and pr.get("title", "").startswith(f"Reconcile drift on {address} ("))
+                if len(rows) < 100:
+                    return matches
+        raise GitHubError("Too many open proposals to safely check resource ownership.")
+
     async def get_pull_request_files(self, pr_number: int) -> list[dict[str, Any]]:
         url = f"{self.base_url}/pulls/{pr_number}/files"
         async with httpx.AsyncClient(timeout=30.0) as client:

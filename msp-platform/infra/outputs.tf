@@ -29,3 +29,7 @@ output "ecs_cluster_name" {
 output "drift_report_bucket" {
   value = aws_s3_bucket.drift_reports.bucket
 }
+
+output "operation_table" {
+  value = aws_dynamodb_table.operations.name
+}

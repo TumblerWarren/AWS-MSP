@@ -1,3 +1,4 @@
+import { ConsoleSelect } from "./ConsoleSelect";
 import { useState } from "react";
 import {
   AlertTriangle,
@@ -42,6 +43,7 @@ interface Props {
     engineer_prompt?: string;
     decision_version: string;
     confirm_full_resource_restore: boolean;
+    approved_full_fields: string[];
     selections: SelectedItemDecision[];
   }) => void;
   onRevisionSaved: () => Promise<void>;
@@ -507,19 +509,18 @@ export function FindingDetailView({
               busyAction={busyAction}
               onWorkspaceRestore={() => onRestore(rationale)}
               structuredPaths={selectableFields}
-              renderFieldApproval={renderFieldApproval}
               onSubmit={onReconcile}
             />
           ) : (
             <>
-              <select aria-label="Choose an outcome" value={legacyChoice} onChange={e => {
+              <ConsoleSelect aria-label="Choose an outcome" value={legacyChoice} onChange={e => {
                 setLegacyChoice(e.target.value);
                 setFieldApproval({fingerprint: "", paths: []});
               }} className="rounded border border-console-border bg-console-inset p-2">
                 <option value="">Choose an outcome</option>
                 <option value="restore">Restore AWS</option>
                 {adoptionFields.length > 0 && <option value="adopt">Keep live AWS values</option>}
-              </select>
+              </ConsoleSelect>
               {legacyChoice === "adopt" && renderFieldApproval(adoptionFields)}
 
             </>

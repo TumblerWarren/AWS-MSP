@@ -11,6 +11,7 @@ from ..config import Settings
 from ..models import Finding, Remediation
 from ..store import Store
 from .github_client import GitHubClient, GitHubError
+from .operations import Operations
 
 
 async def sync_pr_statuses(settings: Settings, store: Store,
@@ -56,4 +57,8 @@ async def sync_pr_statuses(settings: Settings, store: Store,
                     notices.append(f"PR #{rem.pr_number} merged. Verifying {finding.root_dir}.")
                 except HTTPException as exc:
                     notices.append(f"PR #{rem.pr_number} merged. Verification requires a retry: {exc.detail}")
+        if changed.rowcount:
+            finding = store.get_finding(rem.finding_id)
+            if finding:
+                Operations(store, settings).closed(finding, rem, status)
     return notices

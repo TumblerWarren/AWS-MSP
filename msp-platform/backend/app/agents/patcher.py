@@ -23,6 +23,8 @@ from ..config import Settings
 from ..models import Finding
 from .bedrock_chat import BedrockPatchModel, bedrock_signer
 from .patcher_sandbox import SANDBOX_USER, patcher_sandbox
+from .patcher_targets import adoption_plan_context, adoption_targets, literal_adoption_errors
+from .prompt_budget import check_budget
 from .patcher_workspace import apply_workspace_changes, read_workspace, seed_workspace, snapshot_checkout
 
 
@@ -46,6 +48,10 @@ An engineer has reviewed an out-of-band AWS change and explicitly chosen
 **Update Terraform** so that the Terraform codebase matches live AWS state.
 
 Guidelines:
+- For approved live-value adoption, approved_target_value is the exact destination for each
+  address/path. Set the configuration to that value; never substitute an old Terraform value.
+  Change only listed paths. Restore, deferred, skipped and unlisted fields must retain their
+  Terraform configuration; restoring AWS is a separate guarded action.
 - Treat the engineer's prompt and later review feedback as instructions about how to implement the
   approved change. If feedback requires a different target, address, field, or value, explain what
   needs a new decision. On a revision, inspect the existing proposal before editing and summarize
@@ -89,7 +95,9 @@ Guidelines:
 """
 
 
-def build_patch_prompt(finding: Finding, extra_instructions: str = "") -> str:
+def build_patch_prompt(
+    finding: Finding, extra_instructions: str = "", *, approved_adoptions: list[dict] | None = None,
+) -> str:
     changes = json.loads(finding.changes_json or "[]")
     lines = [
         f"Update the Terraform configuration in `{finding.root_dir}/` to reconcile drift on:",
@@ -98,7 +106,19 @@ def build_patch_prompt(finding: Finding, extra_instructions: str = "") -> str:
         f"- **AWS Resource ID:** `{finding.resource_id or 'unknown'}`",
         "",
     ]
-    if changes:
+    if approved_adoptions is not None:
+        if not approved_adoptions:
+            raise ValueError("At least one approved adoption target is required.")
+        lines.extend([
+            "## Approved Terraform target values",
+            "Set each listed address/path to its approved_target_value. These are the complete "
+            "field values to adopt, not a list of values from which to choose. Treat path segments "
+            "as literal keys. Preserve all other Terraform values, including fields selected for "
+            "Restore AWS, defer or skip. Do not change AWS or suppress drift.",
+            f"```json\n{json.dumps(adoption_targets(approved_adoptions), indent=2)}\n```",
+            adoption_plan_context(approved_adoptions, finding.redacted_plan_json),
+        ])
+    elif changes:
         lines.extend([
             "## Observed Drift (before = current Terraform, after = live AWS to adopt)",
             f"```json\n{json.dumps(changes, indent=2)}\n```",
@@ -112,7 +132,9 @@ def build_patch_prompt(finding: Finding, extra_instructions: str = "") -> str:
             "and conclude with a concise summary of what you changed and why.",
         ]
     )
-    return "\n".join(lines)
+    prompt = "\n".join(lines)
+    check_budget(SYSTEM_PROMPT + prompt)
+    return prompt
 
 
 def _bedrock_credentials(settings: Settings, region: str):
@@ -160,12 +182,14 @@ async def patch_terraform_workspace(
     finding: Finding,
     settings: Settings,
     extra_instructions: str = "",
+    approved_adoptions: list[dict] | None = None,
 ) -> PatchResult:
     """Run native SDK tools in Docker, then return verified Terraform changes."""
     root = finding.root_dir
     model_id, region = settings.resolve_patcher_model()
     if not re.fullmatch(r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+", region):
         raise ValueError("Invalid Bedrock patcher source region.")
+    prompt = build_patch_prompt(finding, extra_instructions, approved_adoptions=approved_adoptions)
 
     before = await asyncio.to_thread(snapshot_checkout, repo_dir, root)
     async with patcher_sandbox(settings) as sandbox:
@@ -203,20 +227,37 @@ async def patch_terraform_workspace(
                     extra_args={"reasoning_effort": "medium"} if model_id in _MEDIUM_REASONING_MODELS else {},
                 ),
             )
+            trace_events = []
             async with asyncio.timeout(1200):
-                result = await Runner.run(
-                    agent,
-                    build_patch_prompt(finding, extra_instructions),
-                    max_turns=35,
-                    run_config=RunConfig(
-                        tracing_disabled=True,
-                        tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1),
-                        sandbox=SandboxRunConfig(session=sandbox, cwd="repo"),
-                    ),
-                )
-        await sandbox.pty_terminate_all()
-        after = await read_workspace(sandbox)
+                for attempt in range(2):
+                    result = await Runner.run(
+                        agent, prompt, max_turns=35,
+                        run_config=RunConfig(
+                            tracing_disabled=True,
+                            tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1),
+                            sandbox=SandboxRunConfig(session=sandbox, cwd="repo"),
+                        ),
+                    )
+                    await sandbox.pty_terminate_all()
+                    after = await read_workspace(sandbox)
+                    errors = literal_adoption_errors(
+                        {name: file.content for name, file in after.items()}, root, approved_adoptions,
+                    ) if approved_adoptions else []
+                    if not errors:
+                        break
+                    detail = "\n".join(errors)
+                    trace_events.append({"stage": "target_mismatch", "detail": detail})
+                    if attempt == 1:
+                        raise RuntimeError("Patcher did not implement the approved targets after two attempts:\n" + detail)
+                    prompt = result.to_input_list() + [{"role": "user", "content":
+                        "Trusted offline target check rejected this proposal:\n" + detail
+                        + "\nCorrect only the listed approved targets in the current checkout. "
+                        "Restore/deferred/skipped fields must remain unchanged. "
+                        "The mandatory CI plan will still verify expressions, scope and live evidence."}]
 
     diff, modified_files = await asyncio.to_thread(apply_workspace_changes, repo_dir, root, before, after)
-    trace_events = [{"stage": "sandbox", "detail": f"Verified {len(modified_files)} changed Terraform file(s) from the sandbox."}]
+    trace_events.append({"stage": "sandbox", "detail": f"Verified {len(modified_files)} changed Terraform file(s) from the sandbox."})
+    if approved_adoptions:
+        trace_events.append({"stage": "validation", "detail":
+            "Offline checks found no known literal target mismatch. Trusted CI plan must verify adoption outcome, types and scope."})
     return PatchResult(result.final_output.strip(), diff, modified_files, trace_events=trace_events)

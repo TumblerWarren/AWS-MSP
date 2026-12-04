@@ -559,8 +559,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             engineer_prompt=body.engineer_prompt,
             extra_instructions=body.extra_instructions,
             adoption_paths=body.adoption_paths,
+            request_id=body.request_id,
         )
         return _serialize_finding(s, f, full=True, orch=o)
+
+    @app.get("/api/findings/{finding_id}/patch-operation", dependencies=[Depends(require_api_token)])
+    def patch_operation_status(finding_id: str, o: Orchestrator = Depends(get_orch), s: Store = Depends(get_store)):
+        from .services.operations import scope, revision
+        finding = s.get_finding(finding_id)
+        if not finding:
+            raise HTTPException(404, "Finding not found.")
+        _, document = o.operations.read(scope(finding))
+        operation = document.get("operation")
+        if not operation:
+            return None
+        return {"remediation_id": operation["id"], "phase": operation["phase"],
+                "stale": document.get("resolved", False) or document.get("conflicted", False) or operation["revision"] != document.get("revision")
+                         or revision(finding) != document.get("revision"),
+                "branch": operation["remediation"].get("branch_name"), "pr": operation.get("receipt"),
+                "error": operation.get("error")}
 
     @app.post("/api/findings/{finding_id}/reconcile", dependencies=[Depends(require_api_token)])
     async def reconcile_finding(
