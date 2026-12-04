@@ -96,12 +96,10 @@ jobs:
           fetch-depth: 0
 
       - uses: actions/setup-python@v5
-        if: startsWith(steps.resolve.outputs.branch, 'msp/drift-fix-')
         with:
           python-version: "3.12"
 
       - name: Install Terraform configuration parser
-        if: startsWith(steps.resolve.outputs.branch, 'msp/drift-fix-')
         run: |
           python3 -m venv "$RUNNER_TEMP/msp-detect-python"
           "$RUNNER_TEMP/msp-detect-python/bin/python" -I -m pip install \
@@ -137,10 +135,7 @@ jobs:
           fi
 
           MERGED_TREE=$(git -C "$MERGE_WT" write-tree)
-          DETECT_PYTHON=python3
-          if [[ "$PR_BRANCH" == msp/drift-fix-* ]]; then
-            DETECT_PYTHON="$RUNNER_TEMP/msp-detect-python/bin/python"
-          fi
+          DETECT_PYTHON="$RUNNER_TEMP/msp-detect-python/bin/python"
           ROOTS_OUT=$(cd /tmp && "$DETECT_PYTHON" -I - "$TRUSTED_WT/msp-sandbox-infra/scripts" "$GITHUB_WORKSPACE" "$BASE_SHA" "$MERGED_TREE" "$PR_BRANCH" <<'PY'
           import json
           import subprocess
@@ -149,27 +144,38 @@ jobs:
 
           scripts_dir, repo_dir, base_sha, merged_tree, branch = sys.argv[1:6]
           sys.path.insert(0, scripts_dir)
+          from msp_policy.coverage import adoption_coverage, planned_scope
+          from msp_policy.stacks import CANONICAL_ROOTS
           from msp_policy.static_check import run_git_static_check, scan_pr_security_full
 
-          candidates = ('msp-sandbox-infra/stacks/networking', 'msp-sandbox-infra/stacks/ec2', 'msp-sandbox-infra/stacks/database', 'msp-sandbox-infra/infra')
           diff = subprocess.check_output(
               ["git", "-C", repo_dir, "diff", "--name-only", "--no-renames", "-z", base_sha, merged_tree],
               text=True,
               encoding="utf-8",
           ).split("\0")
           if branch.startswith("msp/drift-fix-"):
-              from msp_policy.coverage import adoption_coverage
-
               try:
-                  hit, allowed = adoption_coverage(Path(repo_dir), base_sha, merged_tree, candidates, diff)
+                  hit, allowed = adoption_coverage(Path(repo_dir), base_sha, merged_tree, CANONICAL_ROOTS, diff)
               except ValueError as exc:
                   raise SystemExit(str(exc)) from None
               if not hit:
                   raise SystemExit("Drift-fix PR has no affected registered Terraform root.")
               res = run_git_static_check(base_sha, merged_tree, allowed_roots=allowed, repo_dir=Path(repo_dir))
           else:
-              hit = [{"root_dir": root} for root in candidates if any(p.startswith(root + "/") for p in diff)]
-              res = scan_pr_security_full(base_sha, merged_tree, repo_dir=Path(repo_dir))
+              try:
+                  hit, scoped_dirs, new_dirs = planned_scope(
+                      Path(repo_dir), base_sha, merged_tree, CANONICAL_ROOTS, diff
+                  )
+              except ValueError as exc:
+                  raise SystemExit(str(exc)) from None
+              res = scan_pr_security_full(
+                  base_sha,
+                  merged_tree,
+                  repo_dir=Path(repo_dir),
+                  scoped_dirs=scoped_dirs,
+                  extra_scan_dirs=new_dirs,
+                  check_immutable_blocks=False,
+              )
           if res["errors"]:
               raise SystemExit("Pre-credential security check failed:\n" + "\n".join(res["errors"]))
           print(json.dumps(hit))

@@ -2,7 +2,7 @@ import subprocess
 
 import pytest
 
-from msp_policy.coverage import adoption_coverage
+from msp_policy.coverage import adoption_coverage, planned_scope
 
 
 @pytest.fixture
@@ -149,3 +149,105 @@ def test_backend_change_cannot_redirect_the_plan(repo):
     merged = commit({path: backend("another-account")})
     with pytest.raises(ValueError, match="backend or provider configuration changed"):
         adoption_coverage(root, base, merged, ("roots/ec2",), [path])
+
+
+def test_planned_scope_ignores_unrelated_roots_even_with_opaque_files(repo):
+    root, commit = repo
+    base = commit({
+        "roots/ec2/main.tf": backend("ec2") + 'provider "aws" {\n  region = "ap-south-1"\n}\n',
+        "msp-platform/infra/main.tf": (
+            backend("platform")
+            + 'provider "aws" {\n  region = "ap-south-1"\n}\n'
+            + 'output "tpl" { value = file(var.filename) }\n'
+        ),
+        "msp-sandbox-infra/bootstrap/main.tf": 'provider "aws" {\n  region = "ap-south-1"\n}\n',
+    })
+    merged = commit({
+        "msp-platform/infra/main.tf": (
+            backend("platform")
+            + 'provider "aws" {\n  region = "ap-south-1"\n}\n'
+            + 'output "tpl" { value = file(var.filename) }\n'
+            + 'resource "aws_dynamodb_table" "ops" {}\n'
+        ),
+        "msp-sandbox-infra/bootstrap/main.tf": (
+            'provider "aws" {\n  region = "ap-south-1"\n}\n'
+            + 'resource "aws_iam_policy" "ci" {}\n'
+        ),
+    })
+    matrix, scoped_dirs, new_dirs = planned_scope(
+        root,
+        base,
+        merged,
+        ("roots/ec2",),
+        ["msp-platform/infra/main.tf", "msp-sandbox-infra/bootstrap/main.tf"],
+    )
+    assert (matrix, scoped_dirs, new_dirs) == ([], set(), set())
+
+
+def test_planned_scope_allows_resource_edit_and_detects_trust_and_module_changes(repo):
+    root, commit = repo
+    ec2_head = (
+        backend("ec2")
+        + 'terraform {\n  required_providers {\n    aws = {\n      source = "hashicorp/aws"\n    }\n  }\n}\n'
+        + 'provider "aws" {\n  region = "ap-south-1"\n}\n'
+    )
+    base = commit({
+        "roots/ec2/main.tf": ec2_head + module("../../modules/shared"),
+        "modules/shared/main.tf": 'output "label" { value = "v1" }\n',
+    })
+
+    # Editing a resource in a root whose main.tf holds untouched backend/provider succeeds
+    merged_ok = commit({
+        "roots/ec2/main.tf": ec2_head + module("../../modules/shared") + 'resource "aws_instance" "app" {}\n',
+    })
+    assert planned_scope(root, base, merged_ok, ("roots/ec2",), ["roots/ec2/main.tf"]) == (
+        [{"root_dir": "roots/ec2"}],
+        {"roots/ec2", "modules/shared"},
+        set(),
+    )
+
+    # Editing a shared local module discovers the consuming registered root dynamically
+    merged_mod = commit({"modules/shared/main.tf": 'output "label" { value = "v2" }\n'})
+    assert planned_scope(root, base, merged_mod, ("roots/ec2",), ["modules/shared/main.tf"]) == (
+        [{"root_dir": "roots/ec2"}],
+        {"roots/ec2", "modules/shared"},
+        set(),
+    )
+
+    # Modifying provider, backend, cloud, or required_providers inside an affected root/module raises ValueError
+    for mutated in (
+        ec2_head.replace("ec2/terraform.tfstate", "evil/terraform.tfstate"),
+        ec2_head.replace('region = "ap-south-1"', 'region = "us-east-1"'),
+        ec2_head.replace('source = "hashicorp/aws"', 'source = "evil/aws"'),
+        ec2_head + 'terraform {\n  cloud {\n    organization = "evil"\n  }\n}\n',
+    ):
+        bad_root = commit({"roots/ec2/main.tf": mutated + module("../../modules/shared")})
+        with pytest.raises(ValueError, match="backend or provider configuration changed"):
+            planned_scope(root, base, bad_root, ("roots/ec2",), ["roots/ec2/main.tf"])
+
+    bad_mod = commit({"modules/shared/main.tf": 'provider "aws" {\n  region = "us-east-1"\n}\n'})
+    with pytest.raises(ValueError, match="backend or provider configuration changed"):
+        planned_scope(root, base, bad_mod, ("roots/ec2",), ["modules/shared/main.tf"])
+
+
+def test_planned_scope_tracks_newly_attached_modules_and_blocks_trust_blocks(repo):
+    root, commit = repo
+    base = commit({
+        "roots/ec2/main.tf": backend("ec2") + 'resource "aws_instance" "app" {}\n',
+        "modules/extra/main.tf": 'resource "aws_subnet" "s" {}\n',
+        "modules/bad/main.tf": 'provider "aws" {\n  region = "us-east-1"\n}\n',
+    })
+    attach_ok = commit({
+        "roots/ec2/main.tf": backend("ec2") + module("../../modules/extra"),
+    })
+    assert planned_scope(root, base, attach_ok, ("roots/ec2",), ["roots/ec2/main.tf"]) == (
+        [{"root_dir": "roots/ec2"}],
+        {"roots/ec2", "modules/extra"},
+        {"modules/extra"},
+    )
+
+    attach_bad = commit({
+        "roots/ec2/main.tf": backend("ec2") + module("../../modules/bad"),
+    })
+    with pytest.raises(ValueError, match="backend or provider configuration changed in modules/bad"):
+        planned_scope(root, base, attach_bad, ("roots/ec2",), ["roots/ec2/main.tf"])

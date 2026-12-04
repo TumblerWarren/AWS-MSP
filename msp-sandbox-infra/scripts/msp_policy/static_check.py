@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path, PurePosixPath
-from typing import Iterable
+from typing import Any, Iterable
 
 ALLOWED_PATCH_EXTENSIONS: frozenset[str] = frozenset({".tf", ".tfvars", ".json", ".tftpl"})
 
@@ -40,7 +40,64 @@ def adoption_suppression_errors(content: str, rel_path: str) -> list[str]:
     return []
 
 
-def scan_hcl_content(content: str, rel_path: str) -> list[str]:
+_EXECUTION_RISK_TAGS: tuple[str, ...] = (
+    "local_exec",
+    "external_data_source",
+    "provisioner",
+    "external",
+    "Invalid JSON",
+)
+
+
+def _normalize_dirs(dirs: Iterable[str]) -> list[PurePosixPath]:
+    return [PurePosixPath(d.replace("\\", "/").strip("/")) for d in dirs if d.replace("\\", "/").strip("/")]
+
+
+def _path_in_dirs(rel: str, dirs: list[PurePosixPath]) -> bool:
+    norm = rel.replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    p = PurePosixPath(norm)
+    return any(p.is_relative_to(d) for d in dirs)
+
+
+def _extract_trust_boundary_blocks(content: str, rel_path: str) -> tuple[list[Any], list[Any]] | None:
+    if not content.strip():
+        return [], []
+    if rel_path.endswith(".tf.json"):
+        try:
+            data = json.loads(content)
+        except Exception as exc:
+            raise ValueError(f"Invalid JSON Terraform configuration: {rel_path}") from exc
+    else:
+        try:
+            import hcl2
+        except ImportError:
+            return None
+        try:
+            data = hcl2.loads(content)
+        except Exception as exc:
+            raise ValueError(f"Invalid HCL Terraform configuration: {rel_path}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid Terraform configuration structure: {rel_path}")
+
+    backend_blocks: list[Any] = []
+    provider_blocks: list[Any] = []
+    terraform = data.get("terraform", [])
+    for block in terraform if isinstance(terraform, list) else [terraform]:
+        if not isinstance(block, dict):
+            continue
+        for field in ("backend", "cloud"):
+            if field in block:
+                backend_blocks.append({field: block[field]})
+        if "required_providers" in block:
+            provider_blocks.append({"required_providers": block["required_providers"]})
+    providers = data.get("provider", [])
+    provider_blocks.extend(providers if isinstance(providers, list) else [providers])
+    return backend_blocks, provider_blocks
+
+
+def scan_hcl_content(content: str, rel_path: str, *, include_trust_boundary: bool = True) -> list[str]:
     """Return error reasons if added HCL/JSON lines introduce disallowed constructs."""
     errors: list[str] = []
     suffix = Path(rel_path).suffix.lower()
@@ -49,14 +106,18 @@ def scan_hcl_content(content: str, rel_path: str) -> list[str]:
         return errors
 
     if rel_path.endswith(".tf.json"):
-        for pat_name, rx in _DISALLOWED_HCL_PATTERNS:
-            if pat_name == "provider_block" and '"provider"' in content:
+        try:
+            normalized = json.dumps(json.loads(content)) if content.strip() else "{}"
+        except ValueError:
+            return [f"Invalid JSON Terraform configuration: {rel_path}"]
+        for pat_name, _ in _DISALLOWED_HCL_PATTERNS:
+            if pat_name == "provider_block" and include_trust_boundary and '"provider"' in normalized:
                 errors.append(f"Disallowed provider override in {rel_path}")
-            elif pat_name == "backend_block" and '"backend"' in content:
+            elif pat_name == "backend_block" and include_trust_boundary and '"backend"' in normalized:
                 errors.append(f"Disallowed backend configuration in {rel_path}")
-            elif pat_name == "local_exec" and ("local-exec" in content or "remote-exec" in content):
+            elif pat_name == "local_exec" and ("local-exec" in normalized or "remote-exec" in normalized):
                 errors.append(f"Disallowed provisioner in {rel_path}")
-            elif pat_name == "external_data_source" and '"external"' in content:
+            elif pat_name == "external_data_source" and '"external"' in normalized:
                 errors.append(f"Disallowed external data source in {rel_path}")
         return errors
 
@@ -74,6 +135,8 @@ def scan_hcl_content(content: str, rel_path: str) -> list[str]:
             if not code:
                 continue
             for pat_name, rx in _DISALLOWED_HCL_PATTERNS:
+                if not include_trust_boundary and pat_name in ("backend_block", "provider_block"):
+                    continue
                 if rx.search(code):
                     errors.append(f"Disallowed HCL construct ({pat_name}) in {rel_path}: {stripped[:80]}")
     return errors
@@ -135,11 +198,22 @@ def validate_changed_paths(
     return {"errors": errors, "warnings": warnings}
 
 
+def _mode_error(mode: str, rel: str) -> str | None:
+    if mode == "120000":
+        return f"Symlink file mode forbidden in PR: {rel}"
+    if mode == "160000":
+        return f"Git submodule / gitlink mode forbidden in PR: {rel}"
+    if mode == "100755":
+        return f"Executable file mode (100755) forbidden in Terraform PR: {rel}"
+    return None
+
+
 def _collect_git_diff_entries(
     base_sha: str,
     head_sha: str,
     *,
     repo_dir: Path | None = None,
+    scoped_dirs: Iterable[str] | None = None,
 ) -> tuple[list[tuple[str, str]], list[str]]:
     import subprocess
 
@@ -147,7 +221,9 @@ def _collect_git_diff_entries(
     raw_out = subprocess.check_output(
         [*git_prefix, "diff", "--no-renames", "--raw", "-z", f"{base_sha}..{head_sha}"],
         text=True,
+        encoding="utf-8",
     )
+    normalized_dirs = _normalize_dirs(scoped_dirs) if scoped_dirs is not None else None
     tokens = [t for t in raw_out.split("\0") if t != ""]
     entries: list[tuple[str, str]] = []
     errors: list[str] = []
@@ -156,18 +232,49 @@ def _collect_git_diff_entries(
         meta = tokens[i]
         rel = tokens[i + 1]
         i += 2
+        if normalized_dirs is not None and not _path_in_dirs(rel, normalized_dirs):
+            continue
         parts = meta.lstrip(":").split()
         status = parts[4] if len(parts) >= 5 else "M"
         entries.append((rel, status))
         if len(parts) >= 2:
-            new_mode = parts[1]
-            if new_mode == "120000":
-                errors.append(f"Symlink file mode forbidden in PR: {rel}")
-            elif new_mode == "160000":
-                errors.append(f"Git submodule / gitlink mode forbidden in PR: {rel}")
-            elif new_mode == "100755":
-                errors.append(f"Executable file mode (100755) forbidden in Terraform PR: {rel}")
+            err = _mode_error(parts[1], rel)
+            if err:
+                errors.append(err)
     return entries, errors
+
+
+def _list_git_tf_files_in_dirs(
+    head_sha: str,
+    dirs: Iterable[str],
+    *,
+    repo_dir: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    import subprocess
+
+    normalized_dirs = _normalize_dirs(dirs)
+    if not normalized_dirs:
+        return [], []
+    git_prefix = ["git"] if repo_dir is None else ["git", "-C", str(repo_dir)]
+    raw_out = subprocess.check_output(
+        [*git_prefix, "ls-tree", "-rz", "--full-tree", head_sha],
+        text=True,
+        encoding="utf-8",
+    )
+    files: list[str] = []
+    errors: list[str] = []
+    for record in filter(None, raw_out.split("\0")):
+        metadata, rel = record.split("\t", 1)
+        if not _path_in_dirs(rel, normalized_dirs):
+            continue
+        mode = metadata.split()[0]
+        err = _mode_error(mode, rel)
+        if err:
+            errors.append(err)
+        p = PurePosixPath(rel)
+        if not p.name.startswith(".") and rel.endswith((".tf", ".tf.json")):
+            files.append(rel)
+    return files, errors
 
 
 def _read_git_blob_at(head_sha: str, rel: str, *, repo_dir: Path | None = None) -> str:
@@ -178,9 +285,34 @@ def _read_git_blob_at(head_sha: str, rel: str, *, repo_dir: Path | None = None) 
         [*git_prefix, "show", f"{head_sha}:{rel}"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     return proc.stdout if proc.returncode == 0 else ""
+
+
+def _trust_boundary_change_errors(
+    base_sha: str,
+    head_sha: str,
+    rel: str,
+    head_content: str,
+    *,
+    repo_dir: Path | None = None,
+) -> list[str]:
+    base_content = _read_git_blob_at(base_sha, rel, repo_dir=repo_dir)
+    try:
+        base_blocks = _extract_trust_boundary_blocks(base_content, rel)
+        head_blocks = _extract_trust_boundary_blocks(head_content, rel)
+    except ValueError:
+        return [f"Unable to parse Terraform configuration for security check in {rel}"]
+    if base_blocks is None or head_blocks is None:
+        return [
+            err for err in scan_hcl_content(head_content, rel, include_trust_boundary=True)
+            if any(tag in err for tag in ("backend_block", "provider_block", "backend", "provider"))
+        ]
+    if base_blocks != head_blocks:
+        return [f"Disallowed backend or provider configuration change in {rel}"]
+    return []
 
 
 def run_git_static_check(
@@ -214,7 +346,9 @@ def run_git_static_check(
             errors.append(f"Modifying provider lockfile forbidden in bot PR: {rel}")
             continue
         if content:
-            errors.extend(scan_hcl_content(content, rel))
+            errors.extend(scan_hcl_content(content, rel, include_trust_boundary=False))
+        if norm.endswith((".tf", ".tf.json")):
+            errors.extend(_trust_boundary_change_errors(base_sha, head_sha, rel, content, repo_dir=repo_dir))
 
     return {"errors": errors, "warnings": warnings, "changed_paths": changed_paths}
 
@@ -224,9 +358,17 @@ def scan_pr_security_full(
     head_sha: str,
     *,
     repo_dir: Path | None = None,
+    scoped_dirs: Iterable[str] | None = None,
+    extra_scan_dirs: Iterable[str] | None = None,
+    check_immutable_blocks: bool = True,
 ) -> dict[str, list[str]]:
     """Pre-credential security check for human PRs inspecting FULL changed TF files at head_sha."""
-    entries, errors = _collect_git_diff_entries(base_sha, head_sha, repo_dir=repo_dir)
+    entries, errors = _collect_git_diff_entries(
+        base_sha,
+        head_sha,
+        repo_dir=repo_dir,
+        scoped_dirs=scoped_dirs,
+    )
     changed_paths = [rel for rel, _ in entries]
     deleted_paths = {rel for rel, status in entries if status.startswith("D")}
     warnings: list[str] = []
@@ -239,13 +381,24 @@ def scan_pr_security_full(
         if rel in deleted_paths or not (norm.endswith(".tf") or norm.endswith(".tf.json")):
             continue
         content = _read_git_blob_at(head_sha, rel, repo_dir=repo_dir)
-        if not content:
-            continue
-        for err in scan_hcl_content(content, rel):
-            if any(
-                tag in err
-                for tag in ("local_exec", "external_data_source", "backend_block", "provider_block", "provisioner", "external", "backend", "provider")
-            ):
-                errors.append(err)
+        if content:
+            for err in scan_hcl_content(content, rel, include_trust_boundary=False):
+                if any(tag in err for tag in _EXECUTION_RISK_TAGS):
+                    errors.append(err)
+        if check_immutable_blocks:
+            errors.extend(_trust_boundary_change_errors(base_sha, head_sha, rel, content, repo_dir=repo_dir))
+
+    if extra_scan_dirs:
+        extra_files, mode_errors = _list_git_tf_files_in_dirs(head_sha, extra_scan_dirs, repo_dir=repo_dir)
+        errors.extend(mode_errors)
+        scanned = {rel.replace("\\", "/") for rel in changed_paths}
+        for rel in extra_files:
+            if rel.replace("\\", "/") in scanned:
+                continue
+            content = _read_git_blob_at(head_sha, rel, repo_dir=repo_dir)
+            if content:
+                for err in scan_hcl_content(content, rel, include_trust_boundary=False):
+                    if any(tag in err for tag in _EXECUTION_RISK_TAGS):
+                        errors.append(err)
 
     return {"errors": errors, "warnings": warnings, "changed_paths": changed_paths}

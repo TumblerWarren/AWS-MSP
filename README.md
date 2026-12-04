@@ -1,6 +1,6 @@
 # MSP — AWS AI Infrastructure Drift Investigation & Reconciliation Platform (MVP 1)
 
-Two repositories live in this workspace, ready to be pushed to GitHub when you are ready:
+This repository contains the platform and sandbox infrastructure. Active GitHub Actions workflows live in `.github/workflows/`; the sandbox uses independent Terraform stacks.
 
 | Directory | Role |
 |---|---|
@@ -28,18 +28,11 @@ cd msp-platform\backend
 uv run pytest
 ```
 
-## Connecting Real AWS & GitHub (When Ready)
-1. Push `msp-sandbox-infra/` to a GitHub repo (`<owner>/msp-sandbox-infra`).
-2. With temporary AWS IAM keys configured on your machine:
-   - Run `terraform apply` in `msp-sandbox-infra/bootstrap` (`-var="github_repo=<owner>/msp-sandbox-infra"`).
-   - Run `terraform apply` in `msp-platform/infra` (`-var="state_bucket_arn=<state_bucket_arn>"`) to create the read-only `msp-investigator-readonly` IAM role.
-   - Add GitHub repo secrets/vars (`AWS_CI_ROLE_ARN`, `TF_STATE_BUCKET`, `AWS_REGION`) and create a `sandbox` GitHub Environment with yourself as required reviewer.
-   - Run `terraform apply` in `msp-sandbox-infra/infra` (`-backend-config="bucket=<state_bucket_name>"`).
-3. Copy `msp-platform/backend/.env.example` to `.env` and fill in `MSP_GITHUB_REPO`, `MSP_GITHUB_TOKEN`, and `MSP_INVESTIGATOR_ROLE_ARN`.
-4. Introduce real out-of-band drift with:
-   ```powershell
-   uv --directory msp-platform/backend run python ..\scripts\simulate_drift.py sg-open-ssh --sg-id <sg-id>
-   ```
+## Connecting Real AWS & GitHub
+1. Follow the [sandbox setup](msp-sandbox-infra/README.md) to bootstrap credentials and deploy the split stacks in this repository.
+2. Deploy the platform with **Deploy Platform AWS Infrastructure**, or configure `msp-platform/backend/.env` from `.env.example` for local use.
+3. Configure `MSP_GITHUB_REPO` for this repository, `MSP_GITHUB_TOKEN`, `MSP_INVESTIGATOR_ROLE_ARN`, and `MSP_TERRAFORM_ROOTS` for the deployed stack folders.
+4. Use **Inject Sandbox Test Drift**, then **Drift Check** and **Sync GitHub**. See the [scenario matrix and CLI examples](msp-sandbox-infra/README.md#inject-sandbox-test-drift).
 5. Tear down sandbox resources when done to avoid ongoing EC2/RDS charges:
    ```powershell
    powershell -ExecutionPolicy Bypass -File msp-platform\scripts\destroy.ps1 -StateBucket <state_bucket_name>

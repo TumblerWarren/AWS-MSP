@@ -134,7 +134,7 @@ The sandbox infrastructure is organized as three independent Terraform stack fol
 
 All workflows live directly under `.github/workflows/` in `TumblerWarren/AWS-MSP`:
 1. **Deploy Sandbox Infrastructure** (`deploy-infra.yml`) — choose `networking` first, then `ec2` and/or `database`.
-2. **Inject Sandbox Test Drift** (`test-drift.yml`) — choose a stack (`networking`, `ec2`, `database`) and scenario (`tag` or `configuration`).
+2. **Inject Sandbox Test Drift** (`test-drift.yml`) — choose a supported stack/scenario from the [injection matrix](../msp-sandbox-infra/README.md#inject-sandbox-test-drift), including EC2 `instance-resize`.
 3. **Drift Check** (`drift-check.yml`) — scans the selected stack folder (or click **Run Drift Scan** in the UI to dispatch all configured `MSP_TERRAFORM_ROOTS` folders, then **Sync GitHub** to ingest the latest report per folder).
 4. **Restore AWS from Terraform** (`restore.yml`) — dispatched per workspace/folder via `expected_root` with full plan gating, private S3 plan checksum verification, `sandbox` environment human approval, and post-apply verification.
 5. **Destroy Sandbox Infrastructure** (`destroy-infra.yml`) — destroy `ec2` and `database` before `networking` (includes an ENI safety check on `networking`).

@@ -1180,3 +1180,91 @@ def test_restore_revision_revalidation(tmp_path, field):
     new.write_text(json.dumps({**approved, field: "changed"}))
     with pytest.raises(SystemExit, match=field):
         _compare_revisions(str(old), str(new))
+
+
+def test_static_check_allows_untouched_trust_blocks_and_blocks_mutations(tmp_path: Path):
+    pytest.importorskip("hcl2")
+    from msp_policy.static_check import run_git_static_check, scan_pr_security_full
+
+    repo = tmp_path / "repo"
+    ec2_dir = repo / "msp-sandbox-infra" / "stacks" / "ec2"
+    other_dir = repo / "msp-platform" / "infra"
+    mod_dir = repo / "msp-sandbox-infra" / "modules" / "preexisting_bad"
+    ec2_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+    mod_dir.mkdir(parents=True)
+
+    header = (
+        'terraform {\n'
+        '  backend "s3" {\n'
+        '    key = "ec2/terraform.tfstate"\n'
+        '  }\n'
+        '}\n'
+        'provider "aws" {\n'
+        '  region = "ap-south-1"\n'
+        '}\n'
+    )
+    (ec2_dir / "main.tf").write_text(header + 'resource "aws_instance" "app" {\n  ami = "ami-1"\n}\n', encoding="utf-8")
+    (other_dir / "main.tf").write_text(header + 'resource "aws_s3_bucket" "b" {}\n', encoding="utf-8")
+    (mod_dir / "main.tf").write_text(
+        'resource "null_resource" "x" {\n  provisioner "local-exec" {\n    command = "id"\n  }\n}\n',
+        encoding="utf-8",
+    )
+
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@local"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+    base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    # 1. Editing only a resource in a file with untouched backend/provider passes both checks
+    (ec2_dir / "main.tf").write_text(header + 'resource "aws_instance" "app" {\n  ami = "ami-2"\n}\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "safe-edit"], check=True)
+    head_ok = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    assert run_git_static_check(base_sha, head_ok, allowed_roots=["msp-sandbox-infra/stacks/ec2"], repo_dir=repo)["errors"] == []
+    assert scan_pr_security_full(base_sha, head_ok, repo_dir=repo, scoped_dirs={"msp-sandbox-infra/stacks/ec2"})["errors"] == []
+
+    # 2. Modifying or adding provider/backend fails both checks
+    (ec2_dir / "main.tf").write_text(
+        header.replace("ap-south-1", "us-east-1") + 'resource "aws_instance" "app" {\n  ami = "ami-2"\n}\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "mutated-provider"], check=True)
+    head_bad_provider = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    bot_err = run_git_static_check(base_sha, head_bad_provider, allowed_roots=["msp-sandbox-infra/stacks/ec2"], repo_dir=repo)
+    assert any("backend or provider" in e for e in bot_err["errors"])
+    human_err = scan_pr_security_full(base_sha, head_bad_provider, repo_dir=repo, scoped_dirs={"msp-sandbox-infra/stacks/ec2"})
+    assert any("backend or provider" in e for e in human_err["errors"])
+
+    # 3. scoped_dirs=set() ignores unrelated TF files and unrelated 100755 scripts,
+    #    while extra_scan_dirs catches pre-existing local-exec in newly attached modules.
+    (ec2_dir / "main.tf").write_text(header + 'resource "aws_instance" "app" {\n  ami = "ami-1"\n}\n', encoding="utf-8")
+    (other_dir / "main.tf").write_text(header + 'resource "aws_s3_bucket" "b" {\n  bucket = "x"\n}\n', encoding="utf-8")
+    (other_dir / "helper.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "--chmod=+x", str(other_dir / "helper.sh")], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "unrelated-and-exec"], check=True)
+    head_unrelated = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    assert scan_pr_security_full(
+        base_sha,
+        head_unrelated,
+        repo_dir=repo,
+        scoped_dirs=set(),
+        check_immutable_blocks=False,
+    )["errors"] == []
+
+    extra_err = scan_pr_security_full(
+        base_sha,
+        head_unrelated,
+        repo_dir=repo,
+        scoped_dirs=set(),
+        extra_scan_dirs={"msp-sandbox-infra/modules/preexisting_bad"},
+        check_immutable_blocks=False,
+    )
+    assert any("local_exec" in e for e in extra_err["errors"])
