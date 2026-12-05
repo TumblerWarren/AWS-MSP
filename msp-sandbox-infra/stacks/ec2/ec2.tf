@@ -17,6 +17,7 @@ data "aws_ami" "al2023" {
 resource "aws_instance" "app" {
   ami                         = var.ec2_ami_id != "" ? var.ec2_ami_id : data.aws_ami.al2023[0].id
   instance_type               = var.ec2_instance_type
+  ebs_optimized               = true
   subnet_id                   = data.aws_subnet.private_a.id
   vpc_security_group_ids      = [data.aws_security_group.app.id]
   associate_public_ip_address = false
