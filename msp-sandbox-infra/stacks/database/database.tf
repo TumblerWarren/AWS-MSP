@@ -28,6 +28,6 @@ resource "aws_db_instance" "main" {
 
   tags = {
     Name    = "${var.project_name}-postgres"
-    Service = "orders-db"
+    Service = "msp-drift-test-47504917787-1"
   }
 }
