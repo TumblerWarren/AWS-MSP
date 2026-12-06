@@ -1,11 +1,13 @@
-# MSP — AWS AI Infrastructure Drift Investigation & Reconciliation Platform (MVP 1)
+# MSP — AWS AI Infrastructure Drift Investigation & Reconciliation Platform
 
-This repository contains the platform and sandbox infrastructure. Active GitHub Actions workflows live in `.github/workflows/`; the sandbox uses independent Terraform stacks.
+This repository contains the MSP platform application, its AWS infrastructure, the OIDC/state bootstrap Terraform, and the central GitHub Actions workflows used to verify, scan, gate PRs, and restore onboarded Terraform repositories.
 
 | Directory | Role |
 |---|---|
-| [`msp-sandbox-infra/`](./msp-sandbox-infra) | **Infrastructure deployment repo** — Sandbox Terraform (VPC, Subnets, Security Groups, EC2, RDS), AWS bootstrap (state bucket + GitHub OIDC role), vendored `msp_policy`, and GitHub Actions workflows (`drift-check.yml`, `restore.yml`, `pr-plan.yml`). |
-| [`msp-platform/`](./msp-platform) | **Application + application-infra repo** — Shared `msp_policy` safety core, platform IAM Terraform (`msp-investigator-readonly` role), FastAPI backend, **AWS Strands** Investigation Agent (with official AWS Labs MCP servers), **OpenAI Agents SDK** Terraform Patcher on Amazon Bedrock, and Greptile-style React UI. |
+| [`msp-platform/bootstrap/`](./msp-platform/bootstrap) | One-time AWS bootstrap Terraform (S3 state bucket + GitHub OIDC provider and CI roles `msp-ci-terraform`, `msp-ci-plan-readonly`, `msp-ci-apply`). |
+| [`msp-platform/infra/`](./msp-platform/infra) | Platform AWS infrastructure Terraform (`msp-investigator-readonly`, ECS Fargate cluster/service, ECR repositories, managed coding worker, `msp-platform-operations` DynamoDB table, private S3 drift-reports bucket). |
+| [`msp-platform/`](./msp-platform) | Shared `msp_policy` safety core, FastAPI backend, **AWS Strands** Investigation Agent (with official AWS Labs MCP servers), **OpenAI Agents SDK** Terraform Patcher on Amazon Bedrock, React UI, and central runner scripts. |
+| [`.github/workflows/`](./.github/workflows) | Platform deploy/destroy workflows (`deploy-platform-infra.yml`, `destroy-platform-infra.yml`), central target workflows (`verify-target.yml`, `central-drift-check.yml`, `central-pr-plan.yml`, `central-restore.yml`), and artifact maintenance (`cleanup-operation-artifacts.yml`). |
 
 ## Quick Start (Local — Zero AWS/GitHub Needed First)
 
@@ -20,7 +22,7 @@ uv run uvicorn app.main:app --reload --port 8000
 cd msp-platform\frontend
 npm run dev
 ```
-Open `http://localhost:5173`, click **Load Demo Drift**, run **Investigate with AI**, and exercise both **Restore AWS** and **Update Terraform** + **Verify**.
+Open `http://localhost:5173`, click **Load Demo Drift**, run **Investigate with AI**, and exercise **Restore AWS** or **Update Terraform**.
 
 ### 3. Run the Automated Test Suite
 ```powershell
@@ -28,12 +30,9 @@ cd msp-platform\backend
 uv run pytest
 ```
 
-## Connecting Real AWS & GitHub
-1. Follow the [sandbox setup](msp-sandbox-infra/README.md) to bootstrap credentials and deploy the split stacks in this repository.
-2. Deploy the platform with **Deploy Platform AWS Infrastructure**, or configure `msp-platform/backend/.env` from `.env.example` for local use.
-3. Configure `MSP_GITHUB_REPO` for this repository, `MSP_GITHUB_TOKEN`, `MSP_INVESTIGATOR_ROLE_ARN`, and `MSP_TERRAFORM_ROOTS` for the deployed stack folders.
-4. Use **Inject Sandbox Test Drift**, then **Drift Check** and **Sync GitHub**. See the [scenario matrix and CLI examples](msp-sandbox-infra/README.md#inject-sandbox-test-drift).
-5. Tear down sandbox resources when done to avoid ongoing EC2/RDS charges:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File msp-platform\scripts\destroy.ps1 -StateBucket <state_bucket_name>
-   ```
+## Deploying to AWS & Onboarding External Repositories
+1. Bootstrap state & GitHub OIDC once via [`msp-platform/scripts/deploy_aws.ps1`](msp-platform/scripts/deploy_aws.ps1) (targeting `msp-platform/bootstrap`), or ensure `AWS_CI_ROLE_ARN` / `AWS_CI_PLAN_ROLE_ARN` / `AWS_CI_APPLY_ROLE_ARN`, `TF_STATE_BUCKET`, and `AWS_REGION` are configured on the repository.
+2. Run **Deploy Platform AWS Infrastructure** ([deploy-platform-infra.yml](.github/workflows/deploy-platform-infra.yml)) with `host_on_aws_fargate=true` (requires `MSP_API_TOKEN` secret and `MSP_ALLOWED_UI_CIDRS` variable) or `false` for IAM/ECR/S3/DynamoDB only.
+3. Configure `MSP_GITHUB_REPO` (`TumblerWarren/AWS-MSP`), `MSP_GITHUB_TOKEN` (with access to target IaC repositories), `MSP_DRIFT_REPORT_BUCKET`, and `MSP_INVESTIGATOR_ROLE_ARN` for local runs, or sign in to the hosted Fargate UI as `admin` with `MSP_API_TOKEN`.
+4. Use the **Repositories** page to discover, approve, and verify external Terraform repositories (`verify-target.yml`), then run drift scans (`central-drift-check.yml`), PR policy gates (`central-pr-plan.yml`), and guarded restores (`central-restore.yml`).
+5. Tear down platform AWS resources when done using **Destroy Platform AWS Infrastructure** ([destroy-platform-infra.yml](.github/workflows/destroy-platform-infra.yml)) — recommended when ECS/DynamoDB/report bucket are deployed — or [`msp-platform/scripts/destroy.ps1`](msp-platform/scripts/destroy.ps1).

@@ -23,6 +23,8 @@ function ApprovalForm({ target, region, busy, onApprove, onCancel }: {
     void onApprove({
       environment: value("environment"), workspace: value("workspace"), region: value("region"),
       account_id: value("account_id"), state_locator: value("state_locator"), plan_role_arn: value("plan_role_arn"),
+      apply_role_arn: value("apply_role_arn") || undefined,
+      terraform_version: value("terraform_version") || "1.10.5",
       variable_files: value("variable_files").split(/\r?\n/).map(path => path.trim()).filter(Boolean),
       runner: value("runner") as OnboardingBinding["runner"],
     });
@@ -36,6 +38,8 @@ function ApprovalForm({ target, region, busy, onApprove, onCancel }: {
       <Field label="AWS region"><input name="region" required defaultValue={target.region ?? region} className={input} /></Field>
       <Field label="S3 state location"><input name="state_locator" defaultValue={target.state_locator} required placeholder="s3://bucket/key" className={input} /></Field>
       <Field label="Read-only plan role ARN"><input name="plan_role_arn" defaultValue={target.plan_role_arn} required className={input} /></Field>
+      <Field label="Restore apply role ARN (optional, required for central Restore AWS)"><input name="apply_role_arn" defaultValue={target.apply_role_arn} placeholder="arn:aws:iam::123456789012:role/..." className={input} /></Field>
+      <Field label="Terraform version"><input name="terraform_version" defaultValue={target.terraform_version || "1.10.5"} required pattern="[0-9]+\.[0-9]+\.[0-9]+" className={input} /></Field>
       <Field label="Variable files relative to Terraform root (optional, one per line)"><textarea name="variable_files" defaultValue={target.variable_files?.join("\n")} rows={2} className={input} /></Field>
       <Field label="Plan runner"><ConsoleSelect name="runner" required defaultValue={target.runner || ""} className={input}>
         <option disabled value="">Select runner</option><option value="existing">Existing CI workflow</option><option value="central">MSP worker</option>
@@ -46,7 +50,20 @@ function ApprovalForm({ target, region, busy, onApprove, onCancel }: {
   </form>;
 }
 
-export function RepositoryPage({ config }: { config: PlatformConfig | null }) {
+export interface OnboardingFiltersProps {
+  config: PlatformConfig | null;
+  onScanTarget?: (targetId: string) => void;
+  scanBusy?: boolean;
+}
+
+const ONBOARDING_STEPS = [
+  { key: "discover", label: "1. Discover repository", hint: "Scan Terraform roots on GitHub" },
+  { key: "approve", label: "2. Approve binding", hint: "Bind AWS account, region, state & IAM roles" },
+  { key: "verify", label: "3. Verify access", hint: "Automated read-only plan check" },
+  { key: "ready", label: "4. Continuous scanning", hint: "Drift scan, PR gate & restore enabled" },
+] as const;
+
+export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFiltersProps) {
   const [targets, setTargets] = useState<OnboardingTarget[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [busy, setBusy] = useState(true);
@@ -60,6 +77,37 @@ export function RepositoryPage({ config }: { config: PlatformConfig | null }) {
       .finally(() => { if (active) setBusy(false); });
     return () => { active = false; };
   }, []);
+
+  // Auto-poll verifying targets every 5 seconds until verified or failed
+  const verifyingKey = targets
+    .filter(item => item.status === "verifying")
+    .map(item => item.id)
+    .sort()
+    .join(",");
+
+  useEffect(() => {
+    if (!verifyingKey) return;
+    let cancelled = false;
+    const poll = async () => {
+      const ids = verifyingKey.split(",").filter(Boolean);
+      const refreshed = await Promise.allSettled(ids.map(id => api.refreshTarget(id)));
+      if (cancelled) return;
+      const updates = new Map<string, OnboardingTarget>();
+      for (const res of refreshed) {
+        if (res.status === "fulfilled") {
+          updates.set(res.value.id, res.value);
+        }
+      }
+      if (updates.size > 0) {
+        setTargets(prev => prev.map(item => updates.get(item.id) ?? item));
+      }
+    };
+    const timer = window.setInterval(() => { void poll(); }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [verifyingKey]);
 
   async function run(action: () => Promise<string>) {
     if (busy) return;
@@ -84,11 +132,29 @@ export function RepositoryPage({ config }: { config: PlatformConfig | null }) {
     });
   }
   const target = targets.find(item => item.id === editing);
-  return <main className="console-page repository-console">
+  const hasVerified = targets.some(item => item.status === "verified");
+  const hasVerifying = targets.some(item => item.status === "verifying");
+  const hasApprovedOrDraft = targets.some(item => ["needs_input", "approved"].includes(item.status));
+  const activeStepIdx = target
+    ? target.status === "verified" ? 3 : target.status === "verifying" ? 2 : 1
+    : hasVerified ? 3 : hasVerifying ? 2 : hasApprovedOrDraft ? 1 : 0;
+
+  return <main className="console-page repository-console console-fade-in">
     <Breadcrumbs current={target ? "Review deployment target" : "Repositories"} />
     <PageHeader title={target ? "Review deployment target" : "Repository onboarding"}
-      description={target ? "Review the account, Terraform state and runner binding for this target." : "Discover Terraform roots, approve deployment bindings and verify access."}
+      description={target ? "Review the account, Terraform state and runner binding for this target." : "Connect any AWS Terraform GitHub repository, verify read-only access, and run continuous drift detection."}
       actions={<button className="console-button" disabled={busy} onClick={() => void run(async () => "")}><RefreshCw />Refresh</button>} />
+    <ol className="console-onboarding-steps" aria-label="Onboarding stages">
+      {ONBOARDING_STEPS.map((step, idx) => {
+        const state = idx < activeStepIdx ? "done" : idx === activeStepIdx ? "active" : "pending";
+        return (
+          <li key={step.key} className={`console-step-item is-${state}`}>
+            <span className="console-step-title">{step.label}</span>
+            <span className="console-step-hint">{step.hint}</span>
+          </li>
+        );
+      })}
+    </ol>
     {error && <p role="alert" className="console-alert error">{error}</p>}
     {message && <p role="status" className="console-alert success">{message}</p>}
     {target ? <div className="console-stack console-form-width">
@@ -96,21 +162,27 @@ export function RepositoryPage({ config }: { config: PlatformConfig | null }) {
         <div><dt>Repository</dt><dd>{target.repo}</dd></div><div><dt>Terraform root</dt><dd><code>{target.root_dir || "."}</code></dd></div>
         <div><dt>Branch</dt><dd>{target.branch}</dd></div><div><dt>Revision</dt><dd><code>{target.revision}</code></dd></div>
       </dl></section>
-      {target.status === "needs_input" ? <section className="console-container console-container-body"><h2>Environment binding</h2><ApprovalForm key={target.id} target={target} region={config?.aws_region} busy={busy} onCancel={() => setEditing(null)} onApprove={binding => run(async () => { await api.approveTarget(target.id, binding, target.revision); setEditing(null); return `Approved ${binding.environment} for ${target.root_dir || "."}.`; })} /></section> : <section className="console-container"><div className="console-container-header"><h2>Environment binding</h2></div><dl className="console-metadata console-container-body">{[["Environment",target.environment],["Workspace",target.workspace],["AWS account",target.account_id],["Region",target.region],["S3 state location",target.state_locator],["Read-only plan role",target.plan_role_arn],["Plan runner",target.runner],["Variable files",target.variable_files?.join(", ")]].map(([label,value]) => <div key={label}><dt>{label}</dt><dd><code>{value || "Not configured"}</code></dd></div>)}</dl></section>}
+      {target.status === "needs_input" ? <section className="console-container console-container-body"><h2>Environment binding</h2><ApprovalForm key={target.id} target={target} region={config?.aws_region} busy={busy} onCancel={() => setEditing(null)} onApprove={binding => run(async () => { await api.approveTarget(target.id, binding, target.revision); setEditing(null); return `Approved ${binding.environment} for ${target.root_dir || "."}. Click Verify target to validate read-only AWS access.`; })} /></section> : <section className="console-container"><div className="console-container-header"><h2>Environment binding</h2></div><dl className="console-metadata console-container-body">{[["Environment",target.environment],["Workspace",target.workspace],["AWS account",target.account_id],["Region",target.region],["S3 state location",target.state_locator],["Read-only plan role",target.plan_role_arn],["Restore apply role",target.apply_role_arn],["Terraform version",target.terraform_version || "1.10.5"],["Plan runner",target.runner],["Variable files",target.variable_files?.join(", ")]].map(([label,value]) => <div key={label}><dt>{label}</dt><dd><code>{value || "Not configured"}</code></dd></div>)}</dl></section>}
       <section className="console-container"><div className="console-container-header"><h2>Discovery and verification evidence</h2></div><div className="console-container-body space-y-3">
         {target.verification_message && <p>{target.verification_message}</p>}{target.ai_note && <p><strong>AI review</strong> · {target.ai_note}</p>}
         {!!target.evidence?.length && <ul className="list-disc space-y-2 pl-5">{target.evidence.map((item,index) => <li className="break-words" key={index}>{item}</li>)}</ul>}
         {target.verification_url?.startsWith("https://") && <a href={target.verification_url} target="_blank" rel="noreferrer">View verification run</a>}
-      </div></section><button type="button" className="console-button justify-self-start" onClick={() => setEditing(null)}>Back to repositories</button>
+      </div></section>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className="console-button" onClick={() => setEditing(null)}>Back to repositories</button>
+        {target.status === "verified" && onScanTarget && (
+          <button type="button" className="console-button console-primary" disabled={scanBusy} onClick={() => onScanTarget(target.id)}>Run drift scan</button>
+        )}
+      </div>
     </div> : <div className="console-stack">
       <section className="console-container"><div className="console-container-header"><h2>Discover repository</h2></div><form onSubmit={discover} className="console-container-body"><fieldset disabled={busy} className="console-form-grid">
         <Field label="GitHub repository"><input name="repo" required defaultValue={config?.github_repo} placeholder="owner/repository" className={input} /></Field>
-        <Field label="Branch"><input name="branch" required placeholder="main" className={input} /></Field>
+        <Field label="Branch"><input name="branch" required defaultValue="main" placeholder="main" className={input} /></Field>
       </fieldset><div className="console-form-actions"><button className="console-button console-primary" disabled={busy}>{busy ? "Loading…" : "Discover targets"}</button></div></form></section>
-      <section className="console-container"><div className="console-container-header"><div><h2>Deployment targets <span className="console-secondary">({targets.length})</span></h2><p>Only approved and verified targets participate in drift scans.</p></div></div>
+      <section className="console-container"><div className="console-container-header"><div><h2>Deployment targets <span className="console-secondary">({targets.length})</span></h2><p>Only approved and verified targets participate in drift scans. Verifying targets update automatically.</p></div></div>
       {!targets.length ? <EmptyState loading={busy} title={busy ? "Loading targets…" : "No deployment targets"} description="Discover a repository to review its Terraform roots." /> : <div className="console-table-scroll" tabIndex={0} role="region" aria-label="Deployment targets"><table className="console-table"><thead><tr>{["Terraform root", "Environment / Workspace", "Account / Region", "Status", "Actions"].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead><tbody>{targets.map(item => <tr key={item.id}>
         <td><button className="console-resource-link" onClick={() => setEditing(item.id)}><code>{item.root_dir || "."}</code></button><span className="console-table-secondary">{item.repo} · {item.branch}</span></td><td>{item.environment || "Not configured"}<code className="console-table-secondary">{item.workspace || "—"}</code></td><td><code>{item.account_id || "—"}</code><span className="console-table-secondary">{item.region || "—"}</span></td><td><Status value={item.status} /></td>
-        <td><div className="console-actions"><button disabled={busy} className="console-button" onClick={() => setEditing(item.id)}>{item.status === "needs_input" ? "Review target" : "View binding"}</button>{["approved", "verification_failed", "verifying"].includes(item.status) && <button className="console-button" disabled={busy} onClick={() => void run(async () => { const updated = item.status === "verifying" ? await api.refreshTarget(item.id) : await api.verifyTarget(item.id); return updated.verification_message || `Verification status: ${updated.status.replaceAll("_", " ")}.`; })}>{item.status === "verifying" ? "Check verification" : item.status === "verification_failed" ? "Retry verification" : "Verify target"}</button>}</div></td>
+        <td><div className="console-actions"><button disabled={busy} className="console-button" onClick={() => setEditing(item.id)}>{item.status === "needs_input" ? "Review target" : "View binding"}</button>{["approved", "verification_failed", "verifying"].includes(item.status) && <button className="console-button" disabled={busy} onClick={() => void run(async () => { const updated = item.status === "verifying" ? await api.refreshTarget(item.id) : await api.verifyTarget(item.id); return updated.verification_message || `Verification status: ${updated.status.replaceAll("_", " ")}.`; })}>{item.status === "verifying" ? "Check verification" : item.status === "verification_failed" ? "Retry verification" : "Verify target"}</button>}{item.status === "verified" && onScanTarget && <button className="console-button console-primary" disabled={busy || scanBusy} onClick={() => onScanTarget(item.id)}>Scan now</button>}</div></td>
       </tr>)}</tbody></table></div>}</section></div>}
   </main>;
 }

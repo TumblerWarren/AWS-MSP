@@ -131,31 +131,34 @@ def _infer_severity(resource_type: str, changes: list[dict[str, Any]], drift_kin
     return "medium"
 
 
-def _resolve_tf_dir(base_root: Path, root_dir: str = "infra", *, strict: bool = False) -> tuple[Path, str]:
+def _resolve_tf_dir(
+    base_root: Path, root_dir: str = "infra", *, strict: bool = False, allow_any_relative: bool = False
+) -> tuple[Path, str]:
     """Resolve an approved Terraform root directory without silent fallback to another stack."""
     try:
-        cleaned = validate_root_dir(root_dir, allow_legacy_infra=True)
+        cleaned = validate_root_dir(root_dir, allow_legacy_infra=True, allow_any_relative=allow_any_relative)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     for base in (base_root, base_root.parent):
-        p = base / cleaned
+        p = base if cleaned == "." else base / cleaned
         if p.is_dir():
             return p, cleaned
     if strict:
         raise RuntimeError(f"Approved Terraform root directory '{cleaned}' not found in workspace.")
-    return base_root / cleaned, cleaned
+    return (base_root if cleaned == "." else base_root / cleaned), cleaned
 
 
 def _read_local_tf_context(infra_root: Path, root_dir: str = "infra") -> str:
     """Read Terraform .tf files from the local infra checkout to give agents full context."""
-    tf_dir, rel_dir = _resolve_tf_dir(infra_root, root_dir, strict=False)
+    tf_dir, rel_dir = _resolve_tf_dir(infra_root, root_dir, strict=False, allow_any_relative=True)
     if not tf_dir.is_dir():
         return ""
     chunks: list[str] = []
+    prefix = "" if rel_dir == "." else f"{rel_dir}/"
     for path in sorted(tf_dir.glob("*.tf")):
         try:
             content = path.read_text(encoding="utf-8")
-            chunks.append(f"### File: {rel_dir}/{path.name}\n```hcl\n{content}\n```")
+            chunks.append(f"### File: {prefix}{path.name}\n```hcl\n{content}\n```")
         except OSError:
             continue
     return "\n\n".join(chunks)
@@ -170,13 +173,73 @@ class Orchestrator:
         self._scans: dict[str, dict[str, Any]] = {}
         self._latest_scan_id: str | None = None
 
+    def _verified_target_for(self, finding: Finding) -> dict[str, Any] | None:
+        return self.store.find_verified_target(
+            target_id=getattr(finding, "target_id", None),
+            repo=finding.repo,
+            root_dir=finding.root_dir,
+            workspace=getattr(finding, "workspace", "default") or "default",
+            account_id=finding.account_id,
+            region=finding.region,
+        )
+
+    def _finding_branch(self, finding: Finding) -> str | None:
+        target = self._verified_target_for(finding)
+        return (target or {}).get("branch")
+
+    def _target_payload(self, target: dict[str, Any]) -> dict[str, Any]:
+        bucket, _, key = str(target.get("state_locator") or "").removeprefix("s3://").partition("/")
+        payload: dict[str, Any] = {
+            "target_id": target.get("id"),
+            "repo": target["repo"],
+            "branch": target.get("branch") or "main",
+            "revision": target.get("revision") or "",
+            "root": target["root_dir"],
+            "workspace": target.get("workspace") or "default",
+            "account_id": target["account_id"],
+            "region": target["region"],
+            "state_bucket": bucket,
+            "state_key": key,
+            "var_files": target.get("variable_files") or [],
+            "plan_role_arn": target.get("plan_role_arn") or "",
+            "terraform_version": target.get("terraform_version") or self.settings.default_terraform_version,
+        }
+        ws_prefix = str(target.get("workspace_key_prefix") or "").strip()
+        if ws_prefix and ws_prefix != "env:":
+            payload["workspace_key_prefix"] = ws_prefix
+        if target.get("apply_role_arn"):
+            payload["apply_role_arn"] = target["apply_role_arn"]
+        return payload
+
     def _gh(self, repo: str | None = None) -> GitHubClient:
         repo = repo or self.settings.github_repo
-        branch = self.settings.registered_repositories.get(repo.strip().lower())
-        if not branch:
+        repo_key = repo.strip().lower()
+        resolved_branch = self.settings.registered_repositories.get(repo_key)
+        if not resolved_branch:
+            resolved_branch = next(
+                (t.get("branch") for t in self.store.list_verified_targets() if (t.get("repo") or "").strip().lower() == repo_key),
+                None,
+            )
+        if not resolved_branch:
             raise HTTPException(status_code=409, detail="The Terraform repository is not registered for GitHub Actions.")
         return GitHubClient(
             repo=repo,
+            token=self.settings.github_token,
+            default_branch=resolved_branch,
+        )
+
+    def _gh_for_finding(self, finding: Finding) -> GitHubClient:
+        gh = self._gh(finding.repo)
+        branch = self._finding_branch(finding)
+        if branch and hasattr(gh, "default_branch"):
+            gh.default_branch = branch
+        return gh
+
+    def _central_gh(self) -> GitHubClient:
+        central_repo = self.settings.resolved_central_runner_repo
+        branch = self.settings.registered_repositories.get(central_repo, self.settings.github_default_branch)
+        return GitHubClient(
+            repo=central_repo,
             token=self.settings.github_token,
             default_branch=branch,
         )
@@ -196,6 +259,8 @@ class Orchestrator:
         region = str(meta.get("region") or self.settings.aws_region)
         repo = str(meta.get("repo") or self.settings.github_repo or "msp-sandbox-infra").strip().lower()
         root_dir = str(meta.get("root_dir") or "infra")
+        workspace = str(meta.get("workspace") or "default").strip() or "default"
+        target_id = str(meta.get("target_id") or "").strip() or None
         commit_sha = meta.get("commit_sha") or "local-head"
         state_serial = meta.get("state_serial")
         state_lineage = meta.get("state_lineage")
@@ -218,6 +283,7 @@ class Orchestrator:
             candidate = Finding(
                 address=entry.address, resource_type=entry.type, resource_name=entry.name,
                 account_id=account_id, region=region, repo=repo, root_dir=root_dir,
+                workspace=workspace, target_id=target_id,
                 state_lineage=state_lineage, drift_hash=d_hash, fingerprint=fp,
             )
             identity_key = f"{account_id}:{region}:{entry.resource_id}" if entry.resource_id else ""
@@ -225,6 +291,9 @@ class Orchestrator:
             if existing:
                 changed_evidence = existing.fingerprint != fp
                 existing.repo = repo
+                existing.workspace = workspace
+                if target_id:
+                    existing.target_id = target_id
                 existing.resource_id = entry.resource_id or existing.resource_id
                 if identity_key:
                     existing.aws_identity_key = identity_key
@@ -262,6 +331,8 @@ class Orchestrator:
                         region=region,
                         repo=repo,
                         root_dir=root_dir,
+                        workspace=workspace,
+                        target_id=target_id,
                         commit_sha=commit_sha,
                         state_serial=state_serial,
                         state_lineage=state_lineage,
@@ -356,36 +427,120 @@ class Orchestrator:
             )
         return scan
 
-    async def trigger_scan(self, ref: str | None = None) -> dict[str, Any]:
+    async def trigger_scan(
+        self,
+        ref: str | None = None,
+        *,
+        repo: str | None = None,
+        target_id: str | None = None,
+    ) -> dict[str, Any]:
         if not self.settings.github_configured:
             raise HTTPException(status_code=400, detail="GitHub token/repo not configured.")
         correlation_id = f"scan-{uuid4().hex[:8]}"
         started_at = _utcnow().isoformat()
+        verified = self.store.list_verified_targets()
+        if target_id:
+            verified = [t for t in verified if t.get("id") == target_id]
+            if not verified:
+                raise HTTPException(status_code=404, detail="Verified deployment target not found.")
+        elif repo:
+            repo_norm = repo.strip().lower()
+            verified = [t for t in verified if (t.get("repo") or "").strip().lower() == repo_norm]
+        if verified:
+            central_repo = self.settings.resolved_central_runner_repo
+            specs: list[dict[str, Any]] = []
+            for t in verified:
+                if t.get("runner") == "central":
+                    specs.append({
+                        "repo": t["repo"],
+                        "root_dir": t["root_dir"],
+                        "workspace": t.get("workspace") or "default",
+                        "runner_repo": central_repo,
+                        "workflow_file": "central-drift-check.yml",
+                        "ref": None,
+                        "inputs": {"target": json.dumps(self._target_payload(t))},
+                        "target_id": t["id"],
+                    })
+                else:
+                    specs.append({
+                        "repo": t["repo"],
+                        "root_dir": t["root_dir"],
+                        "workspace": t.get("workspace") or "default",
+                        "runner_repo": t["repo"],
+                        "workflow_file": "drift-check.yml",
+                        "ref": ref or t.get("branch"),
+                        "inputs": {"root_dir": t["root_dir"]},
+                        "target_id": t["id"],
+                    })
+            return await self._start_scan_specs(specs, correlation_id, started_at)
+
         repos = list(self.settings.registered_repositories)
+        if repo:
+            repo_norm = repo.strip().lower()
+            repos = [r for r in repos if r == repo_norm]
+            if not repos:
+                raise HTTPException(status_code=404, detail="Repository not found or not verified.")
         primary = self.settings.github_repo.strip().lower()
         targets_spec: list[tuple[str, str | None]] = []
-        for repo in repos:
-            if repo == primary and self.settings.terraform_roots:
-                targets_spec.extend((repo, root) for root in self.settings.terraform_roots)
+        for r in repos:
+            if r == primary and self.settings.terraform_roots:
+                targets_spec.extend((r, root) for root in self.settings.terraform_roots)
             else:
-                targets_spec.append((repo, None))
+                targets_spec.append((r, None))
         return await self._start_scan(targets_spec, ref, correlation_id, started_at)
 
     async def _start_scan(
         self, targets_spec: list[tuple[str, str | None]], ref: str | None,
         correlation_id: str, started_at: str,
     ) -> dict[str, Any]:
+        specs = [
+            {
+                "repo": repo,
+                "root_dir": root,
+                "workspace": "default",
+                "runner_repo": repo,
+                "workflow_file": "drift-check.yml",
+                "ref": ref,
+                "inputs": {"root_dir": root} if root else {},
+                "target_id": None,
+            }
+            for repo, root in targets_spec
+        ]
+        return await self._start_scan_specs(specs, correlation_id, started_at)
+
+    async def _start_scan_specs(
+        self, specs: list[dict[str, Any]], correlation_id: str, started_at: str,
+    ) -> dict[str, Any]:
         results = []
         scan_targets: list[dict[str, Any]] = []
-        for repo, root in targets_spec:
-            label = root.split("/")[-1] if root else repo.split("/")[-1]
+        central_repo = self.settings.resolved_central_runner_repo
+        for idx, spec in enumerate(specs):
+            repo = spec["repo"]
+            root = spec.get("root_dir")
+            wf_file = spec.get("workflow_file") or "drift-check.yml"
+            runner_repo = spec.get("runner_repo") or repo
+            dispatch_cid = correlation_id if len(specs) == 1 else f"{correlation_id}-{idx + 1}"
+            label = root.split("/")[-1] if root and root != "." else repo.split("/")[-1]
             full_label = f"{repo} ({root})" if root else repo
             try:
-                dispatched = await self._dispatch_scan(repo, ref, correlation_id, root_dir=root)
+                if wf_file == "drift-check.yml" and runner_repo == repo:
+                    dispatched = await self._dispatch_scan(repo, spec.get("ref"), dispatch_cid, root_dir=root)
+                else:
+                    gh = self._central_gh() if runner_repo == central_repo and wf_file.startswith("central-") else self._gh(runner_repo)
+                    dispatched = await gh.dispatch_workflow(
+                        wf_file,
+                        inputs={"correlation_id": dispatch_cid, **(spec.get("inputs") or {})},
+                        ref=spec.get("ref"),
+                    )
                 results.append(f"{full_label}: dispatched")
                 scan_targets.append({
                     "repo": repo,
                     "root_dir": root,
+                    "workspace": spec.get("workspace") or "default",
+                    "target_id": spec.get("target_id"),
+                    "dispatch_correlation_id": dispatch_cid,
+                    "runner_repo": runner_repo,
+                    "workflow_file": wf_file,
                     "label": label,
                     "status": "queued",
                     "conclusion": None,
@@ -395,13 +550,21 @@ class Orchestrator:
                     "findings_count": 0,
                     "error": None,
                 })
-            except HTTPException as exc:
-                if len(targets_spec) == 1:
-                    raise
-                results.append(f"{full_label}: {exc.detail}")
+            except (HTTPException, GitHubError, httpx.RequestError) as exc:
+                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                if len(specs) == 1:
+                    if isinstance(exc, HTTPException):
+                        raise
+                    raise HTTPException(status_code=502, detail=detail) from exc
+                results.append(f"{full_label}: {detail}")
                 scan_targets.append({
                     "repo": repo,
                     "root_dir": root,
+                    "workspace": spec.get("workspace") or "default",
+                    "target_id": spec.get("target_id"),
+                    "dispatch_correlation_id": dispatch_cid,
+                    "runner_repo": runner_repo,
+                    "workflow_file": wf_file,
                     "label": label,
                     "status": "failed",
                     "conclusion": "failure",
@@ -409,7 +572,7 @@ class Orchestrator:
                     "run_number": None,
                     "run_url": None,
                     "findings_count": 0,
-                    "error": exc.detail,
+                    "error": detail,
                 })
         scan = self._recompute_scan_progress({
             "correlation_id": correlation_id,
@@ -420,11 +583,11 @@ class Orchestrator:
             "completed_count": 0,
             "total_count": len(scan_targets),
             "findings_ingested": 0,
-            "message": "Dispatched drift-check.yml on GitHub Actions...",
+            "message": f"Dispatched drift checks across {len(scan_targets)} target(s)...",
             "steps": [
                 {
                     "time": started_at,
-                    "message": f"Dispatched drift-check.yml for {len(scan_targets)} stack(s): {', '.join(t['label'] for t in scan_targets)}.",
+                    "message": f"Dispatched drift checks for {len(scan_targets)} stack(s): {', '.join(t['label'] for t in scan_targets)}.",
                 }
             ],
             "targets": scan_targets,
@@ -460,37 +623,46 @@ class Orchestrator:
         if scan["status"] in ("completed", "partial_failure", "failed"):
             return scan
 
-        by_repo: dict[str, list[dict[str, Any]]] = {}
+        by_runner: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for t in scan["targets"]:
             if t["status"] not in ("synced", "failed"):
-                by_repo.setdefault(t["repo"], []).append(t)
+                runner_repo = t.get("runner_repo") or t["repo"]
+                wf_file = t.get("workflow_file") or "drift-check.yml"
+                by_runner.setdefault((runner_repo, wf_file), []).append(t)
 
         started_dt = datetime.fromisoformat(scan["started_at"])
-        for repo, pending_targets in by_repo.items():
-            gh = self._gh(repo)
+        central_repo = self.settings.resolved_central_runner_repo
+        for (runner_repo, wf_file), pending_targets in by_runner.items():
+            gh = self._central_gh() if runner_repo == central_repo and wf_file.startswith("central-") else self._gh(runner_repo)
             try:
-                runs = await gh.list_workflow_runs("drift-check.yml", per_page=25)
+                runs = await gh.list_workflow_runs(wf_file, per_page=25)
             except (GitHubError, httpx.RequestError) as exc:
-                logger.warning("Poll list_workflow_runs failed for %s: %s", repo, exc)
+                logger.warning("Poll list_workflow_runs failed for %s/%s: %s", runner_repo, wf_file, exc)
                 continue
 
             claimed_ids = {t["run_id"] for t in scan["targets"] if t.get("run_id")}
             for target in pending_targets:
+                repo = target["repo"]
+                target_cid = target.get("dispatch_correlation_id") or correlation_id
                 run = None
                 if target.get("run_id"):
                     run = next((r for r in runs if r.get("id") == target["run_id"]), None)
                 if run is None:
-                    # Match by correlation_id + root_dir in display_title
+                    # Match by per-target dispatch_correlation_id (or root_dir fallback)
                     for candidate in runs:
                         cid = candidate.get("id")
                         if cid in claimed_ids:
                             continue
                         title = str(candidate.get("display_title") or "")
-                        if f"[{correlation_id}]" in title:
+                        if f"[{target_cid}]" in title or f"({target_cid})" in title:
+                            if wf_file.startswith("central-") or not target["root_dir"] or target["root_dir"] in title:
+                                run = candidate
+                                break
+                        elif wf_file.startswith("drift-check") and (f"[{correlation_id}]" in title or f"({correlation_id})" in title):
                             if not target["root_dir"] or target["root_dir"] in title:
                                 run = candidate
                                 break
-                if run is None and not correlation_id.startswith("verify-"):
+                if run is None and not correlation_id.startswith("verify-") and not wf_file.startswith("central-"):
                     # Fallback for older workflow runs without correlation_id in run-name:
                     # match runs created shortly before/after scan start for this root_dir
                     for candidate in runs:
@@ -507,6 +679,8 @@ class Orchestrator:
                         if (created_dt - started_dt).total_seconds() < -15:
                             continue
                         title = str(candidate.get("display_title") or "")
+                        if "[scan-" in title or "(scan-" in title:
+                            continue
                         if not target["root_dir"] or target["root_dir"] in title:
                             run = candidate
                             break
@@ -608,7 +782,10 @@ class Orchestrator:
             files = await run_in_threadpool(self._read_s3_drift_report, run["id"], run.get("run_attempt") or 1, repo)
         if files is None:
             artifacts = await gh.list_run_artifacts(run["id"])
-            drift_art = next((a for a in artifacts if str(a.get("name", "")).startswith("drift-report-")), None)
+            drift_art = next(
+                (a for a in artifacts if str(a.get("name", "")).startswith("drift-report-") and not a.get("expired")),
+                None,
+            )
             if drift_art is None:
                 return None
             files = await gh.download_artifact_files(drift_art["id"])
@@ -616,13 +793,33 @@ class Orchestrator:
 
     def _ingest_workflow_report(self, plan: dict, meta: dict, repo: str, run: dict) -> list[Finding]:
         report_meta = {**meta, "repo": repo}
+        workflow_name = meta.get("workflow")
+        is_central = workflow_name == "central-drift-check"
         branch = self.settings.registered_repositories.get(repo.lower())
+        verified_target = None
+        if not branch or is_central:
+            verified_target = self.store.find_verified_target(
+                target_id=meta.get("target_id"),
+                repo=repo,
+                root_dir=meta.get("root_dir"),
+                workspace=str(meta.get("workspace") or "default"),
+                account_id=meta.get("account_id"),
+                region=meta.get("region"),
+            )
+            if verified_target:
+                branch = verified_target.get("branch") or branch
+        central_branch = self.settings.registered_repositories.get(
+            self.settings.resolved_central_runner_repo, self.settings.github_default_branch
+        )
+        expected_run_branch = central_branch if is_central else branch
+        expected_commit = meta.get("commit_sha") if is_central else run.get("head_sha")
         if not (
-            branch and run.get("head_branch") == branch and meta.get("ref") == f"refs/heads/{branch}"
+            branch and expected_run_branch and run.get("head_branch") == expected_run_branch
+            and meta.get("ref") == f"refs/heads/{branch}"
             and run.get("status") == "completed" and run.get("conclusion") == "success"
-            and meta.get("workflow") == "drift-check" and run.get("id")
-            and str(meta.get("run_id")) == str(run["id"]) and run.get("head_sha")
-            and meta.get("commit_sha") == run["head_sha"] and plan.get("msp_redacted") is True
+            and workflow_name in ("drift-check", "central-drift-check") and run.get("id")
+            and str(meta.get("run_id")) == str(run["id"]) and expected_commit
+            and meta.get("commit_sha") == expected_commit and plan.get("msp_redacted") is True
             and plan.get("complete") is True and plan.get("errored") is False
             and isinstance(plan.get("resource_drift", []), list) and meta.get("state_lineage")
             and type(meta.get("state_serial")) is int
@@ -661,10 +858,11 @@ class Orchestrator:
                             or drift_change.get("actions") != ["update"] or drift_change.get("after") != before):
                         continue
                 clean[address] = (entry.get("type"), before["id"])
+        ws_name = str(meta.get("workspace") or "default")
         for finding in self.store.list_findings() if clean else ():
             if (clean.get(finding.address) != (finding.resource_type, finding.resource_id)
-                    or (finding.repo.lower(), finding.root_dir, finding.account_id, finding.region, finding.state_lineage)
-                    != (repo.lower(), meta.get("root_dir"), meta.get("account_id"), meta.get("region"), meta["state_lineage"])
+                    or (finding.repo.lower(), finding.root_dir, getattr(finding, "workspace", "default") or "default", finding.account_id, finding.region, finding.state_lineage)
+                    != (repo.lower(), meta.get("root_dir"), ws_name, meta.get("account_id"), meta.get("region"), meta["state_lineage"])
                     or finding.state_serial is None or finding.state_serial > meta["state_serial"]):
                 continue
             if finding.status != "resolved" and finding.updated_at.replace(tzinfo=timezone.utc) < observed:
@@ -676,6 +874,73 @@ class Orchestrator:
         """Ingest the latest successful drift report(s) per Terraform folder in the repository."""
         if not self.settings.github_configured:
             raise HTTPException(status_code=400, detail="GitHub token/repo not configured.")
+        verified_central = [t for t in self.store.list_verified_targets() if t.get("runner") == "central"]
+        if verified_central and (repo is None or repo.strip().lower() in {t["repo"].strip().lower() for t in verified_central}):
+            central_gh = self._central_gh()
+            runs = await central_gh.list_workflow_runs("central-drift-check.yml", per_page=40)
+            completed_runs = [r for r in runs if r.get("status") == "completed" and r.get("conclusion") == "success"]
+            wanted = {
+                (t["repo"].strip().lower(), t["root_dir"], t.get("workspace") or "default"): t
+                for t in verified_central
+                if repo is None or t["repo"].strip().lower() == repo.strip().lower()
+            }
+            wanted_repos = sorted({t["repo"].strip().lower() for t in wanted.values()})
+            seen_targets: set[tuple[str, str, str]] = set()
+            all_findings: list[Finding] = []
+            summaries: list[str] = []
+            for completed in completed_runs:
+                files = None
+                artifacts = await central_gh.list_run_artifacts(completed["id"])
+                drift_art = next(
+                    (a for a in artifacts if str(a.get("name", "")).startswith("drift-report-") and not a.get("expired")),
+                    None,
+                )
+                if drift_art is not None:
+                    files = await central_gh.download_artifact_files(drift_art["id"])
+                elif self.settings.drift_report_bucket:
+                    for candidate_repo in wanted_repos:
+                        files = await run_in_threadpool(
+                            self._read_s3_drift_report,
+                            completed["id"],
+                            completed.get("run_attempt") or 1,
+                            candidate_repo,
+                        )
+                        if files is not None:
+                            break
+                if files is None:
+                    continue
+                plan = files.get("plan.redacted.json")
+                meta = files.get("meta.json") or {}
+                if not isinstance(plan, dict) or not plan or not isinstance(meta, dict):
+                    continue
+                meta_repo = str(meta.get("repo") or "").strip().lower()
+                matched = next(
+                    (
+                        key for key, t in wanted.items()
+                        if (meta.get("target_id") and t["id"] == meta.get("target_id"))
+                        or (meta_repo and key == (meta_repo, meta.get("root_dir"), str(meta.get("workspace") or "default")))
+                    ),
+                    None,
+                )
+                if matched is None or matched in seen_targets:
+                    continue
+                seen_targets.add(matched)
+                ingested = self._ingest_workflow_report(plan, meta, matched[0], completed)
+                all_findings.extend(ingested)
+                summaries.append(f"{matched[1]} (#{completed['run_number']}: {len(ingested)})")
+                if len(seen_targets) == len(wanted):
+                    break
+            if seen_targets:
+                return {
+                    "synced": True,
+                    "run_id": completed_runs[0]["id"] if completed_runs else None,
+                    "run_url": completed_runs[0].get("html_url") if completed_runs else None,
+                    "findings": all_findings,
+                    "message": f"Synced {len(seen_targets)} central target(s): {', '.join(summaries)}.",
+                }
+            if repo is not None and repo.strip().lower() not in self.settings.registered_repositories:
+                raise HTTPException(status_code=404, detail="No completed central-drift-check.yml runs found on GitHub.")
+
         repo = (repo or self.settings.github_repo).strip().lower()
         gh = self._gh(repo)
         expected_roots = (
@@ -776,12 +1041,14 @@ class Orchestrator:
         tf_context = ""
         tf_context_source = "none"
         if not self.settings.github_configured or finding.repo.lower() == self.settings.github_repo.strip().lower():
-            tf_context = _read_local_tf_context(self.settings.resolved_local_infra_path, finding.root_dir)
-            if tf_context:
-                tf_context_source = "local"
+            local_path = self.settings.resolved_local_infra_path
+            if local_path is not None:
+                tf_context = _read_local_tf_context(local_path, finding.root_dir)
+                if tf_context:
+                    tf_context_source = "local"
         if not tf_context and self.settings.github_configured:
             try:
-                tf_context = await self._gh(finding.repo).read_tf_files(
+                tf_context = await self._gh_for_finding(finding).read_tf_files(
                     finding.root_dir, ref=finding.commit_sha or None
                 )
                 if tf_context:
@@ -1051,7 +1318,16 @@ class Orchestrator:
             findings.append(finding)
 
         def workspace(f: Finding) -> tuple:
-            return f.repo, f.root_dir, f.account_id, f.region, f.state_lineage, f.state_serial, f.commit_sha
+            return (
+                f.repo,
+                f.root_dir,
+                getattr(f, "workspace", "default") or "default",
+                f.account_id,
+                f.region,
+                f.state_lineage,
+                f.state_serial,
+                f.commit_sha,
+            )
 
         first = findings[0]
         if not first.state_lineage or first.state_serial is None or not first.commit_sha or any(
@@ -1061,9 +1337,10 @@ class Orchestrator:
         for f in self.store.list_findings():
             if f.status != "resolved" and (f.account_id, f.region, f.state_lineage) == (first.account_id, first.region, first.state_lineage) and (
                 f.repo != first.repo or f.root_dir != first.root_dir
+                or (getattr(f, "workspace", "default") or "default") != (getattr(first, "workspace", "default") or "default")
             ):
                 raise HTTPException(status_code=409, detail="This state is reported by multiple Terraform owners. Resolve the ownership conflict first.")
-            if workspace(f)[:5] == workspace(first)[:5] and self.store.has_active_restore(f.id):
+            if workspace(f)[:6] == workspace(first)[:6] and self.store.has_active_restore(f.id):
                 raise HTTPException(status_code=409, detail="Refresh the workspace's existing restore before starting another.")
 
         plan = json.loads(first.redacted_plan_json)
@@ -1089,28 +1366,55 @@ class Orchestrator:
             ]
             raise HTTPException(status_code=409, detail=" ".join(reasons))
 
-        gh = self._gh(first.repo)
+        central_target = self._verified_target_for(first)
+        use_central = bool(central_target and central_target.get("runner") == "central")
+        if use_central and not (central_target.get("apply_role_arn") or "").strip():
+            raise HTTPException(
+                status_code=409,
+                detail="Configure a restore apply role ARN on the onboarding target before running central Restore AWS.",
+            )
+
+        gh = self._central_gh() if use_central else self._gh(first.repo)
         correlation_id = f"restore-{uuid4().hex}"
-        workflow_inputs = {
-            "finding_id": first.id,
-            "correlation_id": correlation_id,
-            "allowed_addresses": json.dumps(addresses),
-            "expected_drift_hash": bound_hash,
-            "expected_commit": first.commit_sha,
-            "expected_account": first.account_id,
-            "expected_region": first.region,
-            "expected_root": first.root_dir,
-            "expected_lineage": first.state_lineage,
-            "expected_serial": str(first.state_serial),
-        }
-        if targeted:
-            workflow_inputs["targeted"] = "true"
+        if use_central:
+            workflow_name = "central-restore.yml"
+            workflow_inputs = {
+                "finding_id": first.id,
+                "correlation_id": correlation_id,
+                "target": json.dumps(self._target_payload(central_target)),
+                "allowed_addresses": json.dumps(addresses),
+                "expected_drift_hash": bound_hash,
+                "expected_commit": first.commit_sha,
+                "expected_lineage": first.state_lineage,
+                "expected_serial": str(first.state_serial),
+                "targeted": "true" if targeted else "false",
+            }
+        else:
+            workflow_name = "restore.yml"
+            workflow_inputs = {
+                "finding_id": first.id,
+                "correlation_id": correlation_id,
+                "allowed_addresses": json.dumps(addresses),
+                "expected_drift_hash": bound_hash,
+                "expected_commit": first.commit_sha,
+                "expected_account": first.account_id,
+                "expected_region": first.region,
+                "expected_root": first.root_dir,
+                "expected_lineage": first.state_lineage,
+                "expected_serial": str(first.state_serial),
+            }
+            if targeted:
+                workflow_inputs["targeted"] = "true"
         try:
-            run = await gh.dispatch_workflow("restore.yml", inputs=workflow_inputs)
+            run = await gh.dispatch_workflow(workflow_name, inputs=workflow_inputs)
         except (GitHubError, httpx.RequestError) as exc:
             raise HTTPException(status_code=502, detail="GitHub could not start the workspace restore plan.") from exc
 
-        policy["restore_ci"] = {"phase": "queued", "approved_commit": first.commit_sha}
+        policy["restore_ci"] = {
+            "phase": "queued",
+            "approved_commit": first.commit_sha,
+            **({"runner": "central"} if use_central else {}),
+        }
         remediations = []
         for finding in findings:
             finding.status = "remediating"
@@ -1118,7 +1422,7 @@ class Orchestrator:
                 finding_id=finding.id, direction="restore", status="running", decided_by=decided_by,
                 rationale=rationale, bound_fingerprint=finding.fingerprint, bound_drift_hash=bound_hash,
                 correlation_id=correlation_id, github_run_id=(run or {}).get("workflow_run_id"),
-                github_run_url=(run or {}).get("html_url") or f"https://github.com/{first.repo}/actions/workflows/restore.yml",
+                github_run_url=(run or {}).get("html_url") or f"https://github.com/{gh.repo}/actions/workflows/{workflow_name}",
                 policy_result_json=json.dumps(policy),
             ))
         self.store.save_restore_batch(findings, remediations)
@@ -1141,11 +1445,15 @@ class Orchestrator:
         first = self.store.get_finding(rem.finding_id)
         if not first:
             raise HTTPException(status_code=404, detail="Restore finding not found.")
-        gh = self._gh(first.repo)
+        restore_ci = (json.loads(rem.policy_result_json or "{}").get("restore_ci") or {})
+        use_central = restore_ci.get("runner") == "central"
+        gh = self._central_gh() if use_central else self._gh(first.repo)
+        wf_file = "central-restore.yml" if use_central else "restore.yml"
+        expected_title = f"Central Restore {rem.correlation_id}" if use_central else f"Restore {rem.correlation_id}"
         try:
             run = await gh.get_workflow_run(rem.github_run_id) if rem.github_run_id else next((
-                candidate for candidate in await gh.list_workflow_runs("restore.yml", per_page=100)
-                if candidate.get("display_title") == f"Restore {rem.correlation_id}"
+                candidate for candidate in await gh.list_workflow_runs(wf_file, per_page=100)
+                if candidate.get("display_title") == expected_title
             ), None)
             if run is None:
                 return rem
@@ -1477,8 +1785,11 @@ class Orchestrator:
                     if legacy:
                         raise HTTPException(409, "An existing drift PR needs review before starting a coordinated proposal.")
                     self.operations.save(operation_key, operation, legacy_checked=True)
+                target_obj = self._verified_target_for(finding)
                 self._prepare_repo_workspace(work_dir, branch_name, finding)
-                _, resolved_rel = _resolve_tf_dir(work_dir, finding.root_dir, strict=True)
+                _, resolved_rel = _resolve_tf_dir(
+                    work_dir, finding.root_dir, strict=True, allow_any_relative=bool(target_obj)
+                )
                 finding.root_dir = resolved_rel
                 patch_model_id, patch_region = self.settings.resolve_patcher_model(
                     self.store.get_model_preferences().patcher
@@ -1709,7 +2020,7 @@ class Orchestrator:
 
     def _prepare_repo_workspace(self, work_dir: Path, branch_name: str, finding: Finding) -> None:
         if self.settings.github_configured:
-            gh = self._gh(finding.repo)
+            gh = self._gh_for_finding(finding)
             clone_url = f"https://github.com/{gh.repo}.git"
             self._run_authenticated_git(
                 ["git", "clone", "--depth", "1", "--branch", gh.default_branch, clone_url, str(work_dir)],
@@ -1719,13 +2030,15 @@ class Orchestrator:
             head = subprocess.check_output(["git", "-C", str(work_dir), "rev-parse", "HEAD"], text=True).strip()
             if head != finding.commit_sha:
                 raise RuntimeError("The Terraform revision changed. Sync a fresh scan before preparing a patch.")
-            _resolve_tf_dir(work_dir, finding.root_dir, strict=True)
+            _resolve_tf_dir(
+                work_dir, finding.root_dir, strict=True, allow_any_relative=bool(self._verified_target_for(finding))
+            )
             subprocess.run(["git", "-C", str(work_dir), "checkout", "-b", branch_name], check=True, capture_output=True)
             return
 
         src = self.settings.resolved_local_infra_path
-        if not src.exists():
-            raise RuntimeError(f"Local infra repo path not found: {src}")
+        if src is None or not src.exists():
+            raise RuntimeError(f"Local infra repo path not found: {src or '(not configured)'}")
         ignore_generated = shutil.ignore_patterns(".git", ".terraform", "*.tfstate*")
 
         def ignore_preview_entries(directory: str, names: list[str]) -> set[str]:
@@ -1737,7 +2050,9 @@ class Orchestrator:
             return ignored
 
         shutil.copytree(src, work_dir, symlinks=True, ignore=ignore_preview_entries)
-        _resolve_tf_dir(work_dir, finding.root_dir, strict=True)
+        _resolve_tf_dir(
+            work_dir, finding.root_dir, strict=True, allow_any_relative=bool(self._verified_target_for(finding))
+        )
         subprocess.run(["git", "init", "-q", str(work_dir)], check=True)
         subprocess.run(["git", "-C", str(work_dir), "config", "user.email", "msp-bot@local"], check=True)
         subprocess.run(["git", "-C", str(work_dir), "config", "user.name", "MSP Bot"], check=True)
@@ -1806,10 +2121,12 @@ class Orchestrator:
         if "approved_adoptions" in meta:
             approval_record.update(
                 approved_adoptions=meta["approved_adoptions"],
-                workspace="default",
+                workspace=(getattr(finding, "workspace", None) or "default").strip() or "default",
                 state_lineage=finding.state_lineage,
                 state_serial=finding.state_serial,
             )
+        if self.settings.operation_table:
+            approval_record["operation_table"] = self.settings.operation_table
         if operation:
             key, op = operation
             approval_record.update(operation_key=key, operation_id=op["id"], operation_revision=op["revision"])
@@ -1833,7 +2150,7 @@ class Orchestrator:
             approval_record,
         )
 
-        gh = self._gh(finding.repo)
+        gh = self._gh_for_finding(finding)
         self._run_authenticated_git(
             ["git", "-C", str(work_dir), "push", "-u", "origin", branch_name], "push", gh.token,
         )
@@ -1858,13 +2175,31 @@ class Orchestrator:
             body=body,
             head=branch_name,
         )
+        await self._dispatch_central_pr_plan(finding, pr["number"], commit_head_sha, base_sha, branch_name)
         return pr, base_sha, commit_head_sha, approval_record
+
+    async def _dispatch_central_pr_plan(
+        self, finding: Finding, pr_number: int, head_sha: str, base_sha: str, branch: str
+    ) -> None:
+        target = self._verified_target_for(finding)
+        if not target or target.get("runner") != "central":
+            return
+        await self._central_gh().dispatch_workflow(
+            "central-pr-plan.yml",
+            inputs={
+                "target": json.dumps(self._target_payload(target)),
+                "pr_number": str(pr_number),
+                "head_sha": head_sha,
+                "base_sha": base_sha,
+                "branch": branch,
+            },
+        )
 
     async def _recover_publication(self, finding, key, op, *, work_dir=None):
         publication = json.loads(await run_in_threadpool(self.operations.get_artifact, op["publication"]))
         record, branch = publication["approval"], publication["branch"]
         base, head = record["base_sha"], record["head_sha"]
-        gh = self._gh(finding.repo)
+        gh = self._gh_for_finding(finding)
         self._check_patch_revision(finding, key, op)
         existing = await gh.find_branch_pull_request(branch)
         if existing:
@@ -1878,6 +2213,7 @@ class Orchestrator:
                 self.store.restore_remediation_projection(closed_rem)
                 raise HTTPException(409, "The operation's PR was closed. A new decision requires a new request_id.")
             self._validate_recovered_pr(existing, record, gh)
+            await self._dispatch_central_pr_plan(finding, existing["number"], head, base, branch)
             return existing, base, head, record
         self._check_patch_revision(finding, key, op)
         # Retry the exact immutable payload, including its original created_at.
@@ -1915,6 +2251,7 @@ class Orchestrator:
                 raise
         self.operations.save(key, op, receipt={"number": pr["number"], "url": pr["html_url"], "head": head})
         self._validate_recovered_pr(pr, record, gh, require_metadata=False)
+        await self._dispatch_central_pr_plan(finding, pr["number"], head, base, branch)
         return pr, base, head, record
 
     @staticmethod
@@ -1952,7 +2289,7 @@ class Orchestrator:
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found.")
 
-        gh = self._gh(finding.repo)
+        gh = self._gh_for_finding(finding)
         pr = await gh.get_pull_request(rem.pr_number)
         files = await gh.get_pull_request_files(rem.pr_number)
         head_obj = pr.get("head") or {}
@@ -2015,7 +2352,7 @@ class Orchestrator:
             raise HTTPException(409, "The original approval no longer matches this target. Review the finding again.")
         if not feedback.strip():
             raise HTTPException(422, "Enter feedback for the coding agent.")
-        gh = self._gh(repo)
+        gh = self._gh_for_finding(finding)
 
         async def check_revision():
             pr = await gh.get_pull_request(rem.pr_number)
@@ -2067,7 +2404,9 @@ class Orchestrator:
                     "clone", gh.token)
                 if subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip() != expected_head_sha:
                     raise HTTPException(409, "PR branch moved before checkout. Reload the diff.")
-                _resolve_tf_dir(work, finding.root_dir, strict=True)
+                _resolve_tf_dir(
+                    work, finding.root_dir, strict=True, allow_any_relative=bool(self._verified_target_for(finding))
+                )
                 patch_finding = finding.model_copy(update={"changes_json": "[]"})
                 trace = self.store.save_model_trace(ModelTrace(
                     finding_id=finding.id, finding_address=finding.address, kind="patcher", status="running",
@@ -2157,7 +2496,7 @@ class Orchestrator:
         if finding.status == "resolved" or rem.status != "pr_open":
             raise HTTPException(409, "Reapproval requires an open remediation and unresolved finding.")
 
-        gh = self._gh(finding.repo)
+        gh = self._gh_for_finding(finding)
         pr = await gh.get_pull_request(rem.pr_number)
         if pr.get("state") != "open":
             raise HTTPException(status_code=409, detail=f"PR #{rem.pr_number} is {pr.get('state')}, not open.")
@@ -2258,33 +2597,48 @@ class Orchestrator:
                 self.operations.save(approval_key, approval_op, phase="pr_open", head_sha=head_sha, base_sha=base_sha,
                                      remediation=rem.model_dump(mode="json"))
 
+            target_obj = self._verified_target_for(finding)
+            use_central = bool(target_obj and target_obj.get("runner") == "central")
+            wf_disp = "central-pr-plan.yml" if use_central else "pr-plan.yml"
             try:
-                await gh.dispatch_workflow(
-                    "pr-plan.yml",
-                    inputs={
-                        "pr_number": str(rem.pr_number),
-                        "head_sha": head_sha,
-                        "base_sha": base_sha,
-                        "branch": branch,
-                    },
-                )
+                if use_central:
+                    await self._central_gh().dispatch_workflow(
+                        "central-pr-plan.yml",
+                        inputs={
+                            "target": json.dumps(self._target_payload(target_obj)),
+                            "pr_number": str(rem.pr_number),
+                            "head_sha": head_sha,
+                            "base_sha": base_sha,
+                            "branch": branch,
+                        },
+                    )
+                else:
+                    await gh.dispatch_workflow(
+                        "pr-plan.yml",
+                        inputs={
+                            "pr_number": str(rem.pr_number),
+                            "head_sha": head_sha,
+                            "base_sha": base_sha,
+                            "branch": branch,
+                        },
+                    )
             except (GitHubError, httpx.RequestError) as exc:
                 raise HTTPException(
                     status_code=502,
-                    detail=f"Approval saved, but retriggering pr-plan.yml failed: {exc}",
+                    detail=f"Approval saved, but retriggering {wf_disp} failed: {exc}",
                 ) from exc
 
             self.store.record_audit(
                 finding.id,
                 "pr_revision_reapproved",
-                f"Reapproved PR #{rem.pr_number} at head={head_sha[:8]} base={base_sha[:8]} and dispatched pr-plan.yml.",
+                f"Reapproved PR #{rem.pr_number} at head={head_sha[:8]} base={base_sha[:8]} and dispatched {wf_disp}.",
                 actor=decided_by,
                 details={"remediation_id": rem.id, "head_sha": head_sha, "base_sha": base_sha, "rationale": rationale},
             )
             return {
                 "remediation": rem,
                 "finding": self.store.get_finding(finding.id) or finding,
-                "message": f"Reapproved PR #{rem.pr_number} ({head_sha[:8]}) and retriggered pr-plan.yml check.",
+                "message": f"Reapproved PR #{rem.pr_number} ({head_sha[:8]}) and retriggered {wf_disp} check.",
             }
 
     @staticmethod
@@ -2749,8 +3103,26 @@ class Orchestrator:
                         for f in self.store.list_findings()
                         if f.status != "resolved"
                         and f.address in immediate_addrs
-                        and (f.repo, f.root_dir, f.account_id, f.region, f.state_lineage, f.state_serial, f.commit_sha)
-                        == (finding.repo, finding.root_dir, finding.account_id, finding.region, finding.state_lineage, finding.state_serial, finding.commit_sha)
+                        and (
+                            f.repo,
+                            f.root_dir,
+                            getattr(f, "workspace", "default") or "default",
+                            f.account_id,
+                            f.region,
+                            f.state_lineage,
+                            f.state_serial,
+                            f.commit_sha,
+                        )
+                        == (
+                            finding.repo,
+                            finding.root_dir,
+                            getattr(finding, "workspace", "default") or "default",
+                            finding.account_id,
+                            finding.region,
+                            finding.state_lineage,
+                            finding.state_serial,
+                            finding.commit_sha,
+                        )
                     ]
                     missing = set(immediate_addrs) - {f.address for f in same_ws_targets}
                     if missing:
@@ -2880,11 +3252,37 @@ class Orchestrator:
             correlation_id = f"verify-{finding.id}-{uuid4().hex[:6]}"
             if not finding.root_dir.strip():
                 raise HTTPException(status_code=409, detail="Sync the finding to establish its Terraform root.")
-            await self._start_scan([(finding.repo, finding.root_dir)], None, correlation_id, _utcnow().isoformat())
+            target_obj = self._verified_target_for(finding)
+            if target_obj and target_obj.get("runner") == "central":
+                await self._start_scan_specs(
+                    [
+                        {
+                            "repo": target_obj["repo"],
+                            "root_dir": target_obj["root_dir"],
+                            "workspace": target_obj.get("workspace") or "default",
+                            "runner_repo": self.settings.resolved_central_runner_repo,
+                            "workflow_file": "central-drift-check.yml",
+                            "ref": None,
+                            "inputs": {"target": json.dumps(self._target_payload(target_obj))},
+                            "target_id": target_obj["id"],
+                        }
+                    ],
+                    correlation_id,
+                    _utcnow().isoformat(),
+                )
+                wf_used = "central-drift-check.yml"
+            else:
+                await self._start_scan(
+                    [(finding.repo, finding.root_dir)],
+                    self._finding_branch(finding),
+                    correlation_id,
+                    _utcnow().isoformat(),
+                )
+                wf_used = "drift-check.yml"
             self.store.record_audit(
                 finding.id,
                 "verification_dispatched",
-                f"Dispatched independent verification drift-check.yml (correlation={correlation_id}).",
+                f"Dispatched independent verification {wf_used} (correlation={correlation_id}).",
             )
             return finding
 

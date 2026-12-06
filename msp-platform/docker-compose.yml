@@ -12,11 +12,10 @@ services:
     environment:
       # Persist SQLite DB in the mounted /data volume
       MSP_DATABASE_URL: sqlite:////data/msp.db
-      MSP_LOCAL_INFRA_REPO_PATH: /workspace/msp-sandbox-infra
       MSP_AWS_REGION: ${MSP_AWS_REGION:-ap-south-1}
       MSP_INVESTIGATOR_ROLE_ARN: ${MSP_INVESTIGATOR_ROLE_ARN:-}
       MSP_GITHUB_REPO: ${MSP_GITHUB_REPO:-TumblerWarren/AWS-MSP}
-      MSP_TERRAFORM_ROOTS: ${MSP_TERRAFORM_ROOTS:-["msp-sandbox-infra/stacks/networking","msp-sandbox-infra/stacks/ec2","msp-sandbox-infra/stacks/database"]}
+      MSP_TERRAFORM_ROOTS: ${MSP_TERRAFORM_ROOTS:-[]}
       MSP_GITHUB_TOKEN: ${MSP_GITHUB_TOKEN:-}
       MSP_STRANDS_MODEL_ID: ${MSP_STRANDS_MODEL_ID:-apac.amazon.nova-pro-v1:0}
       MSP_PATCHER_MODEL_ID: ${MSP_PATCHER_MODEL_ID:-in.moonshotai.kimi-k3.1}
@@ -28,7 +27,6 @@ services:
       AWS_REGION: ${MSP_AWS_REGION:-ap-south-1}
     volumes:
       - msp-data:/data
-      - ../msp-sandbox-infra:/workspace/msp-sandbox-infra:ro
     restart: unless-stopped
 
 volumes:

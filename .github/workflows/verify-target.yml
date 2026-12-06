@@ -52,6 +52,9 @@ jobs:
         name: Validate target binding and restrict session permissions
         env:
           MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
+          MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
         run: python -I trusted/msp-platform/scripts/verify_target.py inputs
 
       - uses: actions/checkout@v4
@@ -59,7 +62,7 @@ jobs:
           repository: ${{ steps.inputs.outputs.repo }}
           ref: ${{ steps.inputs.outputs.revision }}
           path: candidate
-          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || github.token }}
+          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
           persist-credentials: false
           lfs: false
           submodules: false
@@ -69,7 +72,7 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
+          role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
           aws-region: ${{ steps.inputs.outputs.region }}
           allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
           inline-session-policy: ${{ steps.inputs.outputs.policy }}

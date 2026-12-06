@@ -15,8 +15,9 @@ export function Status({ value, severity = false }: { value: string; severity?: 
     : ["critical", "high", "blocked", "failed", "verification_failed", "deny", "fail"].includes(value) ? "error"
     : ["medium", "needs_input", "awaiting_approval", "partial_failure"].includes(value) ? "warning"
     : ["running", "remediating", "in_progress", "syncing", "verifying", "pr_open", "pr_merged"].includes(value) ? "info" : "neutral";
+  const active = ["running", "remediating", "in_progress", "syncing", "verifying"].includes(value);
   const Icon = kind === "success" ? CheckCircle2 : kind === "error" || kind === "warning" ? CircleAlert : kind === "info" ? Loader2 : severity ? Info : Clock3;
-  return <span className={`console-status ${kind}`}><Icon size={16} />{text}</span>;
+  return <span className={`console-status ${kind}`}><Icon size={16} className={active ? "animate-spin" : undefined} />{text}</span>;
 }
 
 export function EmptyState({ title, description, action, loading = false }: { title: string; description?: string; action?: ReactNode; loading?: boolean }) {

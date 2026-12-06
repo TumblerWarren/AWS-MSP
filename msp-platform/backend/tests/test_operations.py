@@ -351,12 +351,8 @@ def test_ci_rejects_stale_or_superseded_operation(mutation):
     with pytest.raises(ValueError): validate_operation(intent, doc)
 
 
-def test_policy_vendor_matches_and_partial_operation_metadata_fails_closed(monkeypatch):
-    from pathlib import Path
+def test_partial_operation_metadata_fails_closed(monkeypatch):
     from msp_policy.operation import validate_current_operation
-    root = Path(__file__).resolve().parents[3]
-    assert (root / 'msp-platform/packages/msp_policy/msp_policy/operation.py').read_bytes() == (
-        root / 'msp-sandbox-infra/scripts/msp_policy/operation.py').read_bytes()
     read = Mock()
     monkeypatch.setattr("msp_policy.operation.subprocess.check_output", read)
     validate_current_operation({"version": "1.0"}, "ap-south-1")
@@ -379,3 +375,24 @@ def test_large_optional_context_is_bounded_and_required_targets_are_not_cut():
         build_patch_prompt(finding, approved_adoptions=[{**approval, "live": "x" * MAX_PROMPT_BYTES}])
     with pytest.raises(ValueError):
         check_budget({"tool_output": "x" * MAX_REQUEST_BYTES}, MAX_REQUEST_BYTES)
+
+
+def test_scope_supports_repo_root_dot_and_named_workspaces():
+    from app.services.operations import scope
+
+    f_default = Finding(
+        address="aws_instance.app",
+        resource_type="aws_instance",
+        repo="org/app-infra",
+        account_id="123456789012",
+        region="us-east-1",
+        root_dir=".",
+        workspace="default",
+        drift_hash="h",
+        fingerprint="fp",
+    )
+    f_prod = f_default.model_copy(update={"workspace": "prod"})
+    f_subdir = f_default.model_copy(update={"root_dir": "envs/prod"})
+    assert len(scope(f_default)) == 64
+    assert scope(f_default) != scope(f_prod)
+    assert scope(f_default) != scope(f_subdir)

@@ -105,13 +105,9 @@ variable "terraform_repositories" {
 }
 
 variable "terraform_roots" {
-  type = list(string)
-  default = [
-    "msp-sandbox-infra/stacks/networking",
-    "msp-sandbox-infra/stacks/ec2",
-    "msp-sandbox-infra/stacks/database",
-  ]
-  description = "Terraform stack folders inside github_repo scanned by Drift Check and Sync GitHub."
+  type        = list(string)
+  default     = []
+  description = "Optional legacy Terraform stack folders inside github_repo; onboard external repos dynamically via the UI."
 }
 
 variable "github_token" {

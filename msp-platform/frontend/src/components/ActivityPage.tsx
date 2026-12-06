@@ -37,9 +37,7 @@ export function ActivityPage({
   const [findingFilter, setFindingFilter] = useState<string>(initialFindingFilter ?? "");
 
   useEffect(() => {
-    if (initialFindingFilter) {
-      setFindingFilter(initialFindingFilter);
-    }
+    setFindingFilter(initialFindingFilter ?? "");
   }, [initialFindingFilter]);
 
   const filteredTraces = findingFilter
@@ -130,9 +128,9 @@ export function ActivityPage({
 
               {/* Per-stack cards */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                {activeScan.targets.map((t) => (
+                {activeScan.targets.map((t, idx) => (
                   <div
-                    key={`${t.repo}:${t.root_dir ?? "default"}`}
+                    key={`${t.repo}:${t.root_dir ?? "default"}:${t.workspace ?? "default"}:${t.target_id ?? idx}`}
                     className="rounded-console border border-console-border bg-console-inset p-3.5 space-y-2"
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -147,7 +145,9 @@ export function ActivityPage({
                         {t.status}
                       </span>
                     </div>
-                    <div className="font-mono text-xs text-console-secondary truncate">{t.root_dir ?? t.repo}</div>
+                    <div className="font-mono text-xs text-console-secondary truncate">
+                      {t.repo} / {t.root_dir ?? "."}{t.workspace && t.workspace !== "default" ? ` · ${t.workspace}` : ""}
+                    </div>
                     <div className="flex items-center justify-between text-xs font-mono">
                       <span className="text-console-secondary">
                         {t.status === "synced" ? `${t.findings_count} drift finding(s)` : t.error ?? "Waiting for GitHub Actions..."}

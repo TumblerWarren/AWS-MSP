@@ -30,10 +30,16 @@ def digest(value):
 
 
 def scope(finding):
-    root = PurePosixPath(finding.root_dir.replace("\\", "/").strip())
-    if root.is_absolute() or ".." in root.parts or not root.parts:
-        raise ValueError("Operation requires a valid relative Terraform root.")
-    return digest([finding.repo.lower().strip(), finding.account_id, finding.region, root.as_posix(), "default", finding.address])
+    raw = (finding.root_dir or "").replace("\\", "/").strip()
+    if raw in (".", "./"):
+        root_str = "."
+    else:
+        root = PurePosixPath(raw.strip("/"))
+        if not raw or raw.startswith("/") or root.is_absolute() or ".." in root.parts or not root.parts:
+            raise ValueError("Operation requires a valid relative Terraform root.")
+        root_str = root.as_posix()
+    workspace = (getattr(finding, "workspace", None) or "default").strip() or "default"
+    return digest([finding.repo.lower().strip(), finding.account_id, finding.region, root_str, workspace, finding.address])
 
 
 def revision(finding):

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import time
 
@@ -111,7 +112,9 @@ def main():
     options = {"region_name": args.region, "config": Config(connect_timeout=5, read_timeout=30,
                                                             retries={"max_attempts": 3})}
     account = boto3.client("sts", **options).get_caller_identity()["Account"]
-    if args.table != "msp-platform-operations" or args.bucket != f"msp-drift-reports-{account}-{args.region}":
+    expected_table = os.environ.get("MSP_OPERATION_TABLE", "msp-platform-operations").strip() or "msp-platform-operations"
+    expected_bucket = os.environ.get("MSP_DRIFT_REPORT_BUCKET", "").strip() or f"msp-drift-reports-{account}-{args.region}"
+    if args.table != expected_table or args.bucket != expected_bucket:
         parser.error("Maintenance requires the platform table and current account's report bucket")
     registry = DynamoRegistry(boto3.client("dynamodb", **options), args.table)
     try:

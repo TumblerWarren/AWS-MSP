@@ -1,26 +1,27 @@
 # msp-platform
 
-Application repository for the AWS AI Infrastructure Drift Investigation & Reconciliation Platform (MVP 1).
+Application and platform infrastructure for the AWS AI Infrastructure Drift Investigation & Reconciliation Platform.
 
 ## Structure
-- `packages/msp_policy/` — Stdlib-only deterministic Terraform plan parser, redactor, evidence fingerprinter, and remediation policy gate. Vendored into `msp-sandbox-infra/scripts/msp_policy` via `scripts/sync_policy_vendor.ps1`.
-- `infra/` — Application infrastructure Terraform: creates the `msp-investigator-readonly` IAM role (`ReadOnlyAccess` + `AWSCloudTrail_ReadOnlyAccess` + Bedrock inference + explicit **Deny** on Secrets Manager, SSM Parameter Store, KMS Decrypt, and the Terraform state S3 bucket).
+- `bootstrap/` — One-time AWS bootstrap Terraform creating the Terraform S3 state bucket, GitHub OIDC provider, and CI roles (`msp-ci-terraform`, `msp-ci-plan-readonly`, `msp-ci-apply`).
+- `packages/msp_policy/` — Stdlib-only deterministic Terraform plan parser, redactor, evidence fingerprinter, adoption coverage analyzer, and remediation policy gate.
+- `infra/` — Application infrastructure Terraform: creates `msp-investigator-readonly` IAM role (`ReadOnlyAccess` + `AWSCloudTrail_ReadOnlyAccess` + Bedrock inference + explicit **Deny** on Secrets Manager, SSM Parameter Store, KMS Decrypt, and the Terraform state S3 bucket), ECS Fargate service, ECR repositories, managed Docker worker, `msp-platform-operations` DynamoDB table, and private S3 drift-reports bucket.
 - `backend/` — FastAPI + SQLModel (SQLite) backend:
-  - `app/agents/investigator.py` — **AWS Strands Agents SDK** (`BedrockModel`) mounting official AWS Labs MCP servers (`awslabs.aws-api-mcp-server` in `READ_OPERATIONS_ONLY=true` mode + `awslabs.cloudtrail-mcp-server`) under the read-only STS role. Zero custom agent loop or brittle tool glue.
+  - `app/agents/investigator.py` — **AWS Strands Agents SDK** (`BedrockModel`) mounting official AWS Labs MCP servers (`awslabs.aws-api-mcp-server` in `READ_OPERATIONS_ONLY=true` mode + `awslabs.cloudtrail-mcp-server`) under the read-only STS role.
   - `app/agents/patcher.py` — **OpenAI Agents SDK SandboxAgent** with built-in coding tools on an isolated checkout for **Update Terraform** PRs.
   - `app/services/orchestrator.py` — End-to-end orchestration: drift ingestion, investigation, fingerprint-bound decisions (`restore` vs `update_terraform`), deterministic policy checks, verification, and audit logging.
-- `frontend/` — React + TypeScript + Vite + Tailwind dark developer UI.
-- `scripts/` — `simulate_drift.py`, `sync_policy_vendor.ps1`, `destroy.ps1`.
+- `frontend/` — React + TypeScript + Vite + Tailwind Cloudscape-themed console UI.
+- `scripts/` — `central_runner.py`, `verify_target.py`, `deploy_aws.ps1`, `destroy.ps1`.
 
 ## Drift reports in S3
 
-The Drift Check workflow writes its redacted plan, metadata, and drift summary as one JSON object under `drift-reports/<owner>/<repo>/<run-id>/<attempt>.json`. The platform stack creates a private, encrypted report bucket with a 14-day expiration policy. The ECS task role reads these reports when you click **Sync GitHub**. Older GitHub reports can still be imported while their artifacts are available.
+The central Drift Check workflow (`central-drift-check.yml`) writes its redacted plan, metadata, and drift summary as one JSON object under `drift-reports/<owner>/<repo>/<run-id>/<attempt>.json`. The platform stack creates a private, encrypted report bucket with a 14-day expiration policy. The ECS task role reads these reports when you click **Sync GitHub**. Older GitHub reports can still be imported while their artifacts are available.
 
-When deploying with the bootstrap OIDC role, apply the updated sandbox bootstrap stack to grant the CI role access to the report bucket. If CI uses AWS access keys, grant their IAM principal the report bucket permissions defined in the bootstrap policy. Run **Deploy Platform AWS Infrastructure** with `host_on_aws_fargate=true` for ECS, using the same AWS account and region as Drift Check. The deploy summary shows the bucket name. Local backend or Docker Compose users can set `MSP_DRIFT_REPORT_BUCKET` in `backend/.env` and use AWS credentials with report read access.
+When deploying with the bootstrap OIDC role, apply `bootstrap/` to grant the CI roles access to the report bucket. If CI uses AWS access keys, grant their IAM principal the report bucket permissions defined in the bootstrap policy. Run **Deploy Platform AWS Infrastructure** with `host_on_aws_fargate=true` for ECS, using the same AWS account and region as Drift Check. The deploy summary shows the bucket name. Local backend or Docker Compose users can set `MSP_DRIFT_REPORT_BUCKET` in `backend/.env` and use AWS credentials with report read access.
 
 For the hosted UI, sign in as `admin` using the value of the `MSP_API_TOKEN` deployment secret as your password. The browser session lasts 12 hours and survives a page refresh. Local operators can set `MSP_LOGIN_USERNAME` and `MSP_API_TOKEN` in the backend environment. API automation can continue to use the bearer header.
 
-Back up or remove any retained reports before destroying the platform stack. Terraform protects the report bucket from deletion while it contains objects.
+Use **Destroy Platform AWS Infrastructure** (`destroy-platform-infra.yml`) to tear down the platform stack cleanly: it stops ECS writers, unlocks DynamoDB deletion protection on `msp-platform-operations`, and empties the drift-reports bucket before calling `terraform destroy`.
 
 ## Bedrock model routing
 
@@ -32,7 +33,7 @@ Each agent only accepts models listed for it in AI model settings, including dep
 
 ## Coding sandbox
 
-SandboxAgent can search the staged repository, edit files, and run shell commands and local checks. The Docker sandbox has no network access, so commands that need external providers or dependencies require a worker image with those dependencies already installed. Trusted CI runs the authoritative Terraform plan. The backend retrieves the sandbox changes and checks them against the approved root before creating the PR.
+SandboxAgent can search the staged repository, edit files, and run shell commands and local checks. The Docker sandbox has no network access, so commands that need external providers or dependencies require a worker image with those dependencies already installed. Trusted CI (`central-pr-plan.yml`) runs the authoritative Terraform plan. The backend retrieves the sandbox changes and checks them against the approved root before creating the PR.
 
 Live-value adoption prompts distinguish `terraform_baseline_value`, `live_value` and `approved_target_value` per approved address and literal path. For adoption the target equals the live value. A generated baseline-to-target diff shows the requested configuration change, while redacted resource-scoped plan JSON supplies evidence with explicit drift/restore direction labels. The plan context is the reviewed scan snapshot, not a new plan against the PR checkout; it grants no additional edit scope. The original approval record remains unchanged for evidence checks. An offline preflight rejects directly configured literals that disagree with these targets and gives the patcher one correction attempt before failing without updating the trusted checkout or opening a PR. Expressions, modules, provider defaults and possible primitive type conversions still require the trusted CI plan to verify the result and scope. An offline check that finds no known literal mismatch does not certify a successful remediation.
 
@@ -117,24 +118,12 @@ For an **external Docker worker**, install the sandbox image on the daemon and r
 
 The task execution role reads the client TLS secret and the app container uses it to authenticate to the Docker worker. The worker sandbox receives the working files. The app retains the TLS material and its AWS and GitHub credentials. Scans and investigations can run when the worker is unavailable. [OpenAI sandbox clients](https://openai.github.io/openai-agents-python/sandbox/clients/) · [Fargate container isolation](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-security-considerations.html)
 
-## Repository and workspace restores
+## Central repository onboarding and remediation
 
-**Run Drift Scan** and **Sync GitHub** operate on the registered Terraform repositories. In the Drift Inbox, open a finding and choose **Review workspace restore** to select all the resources you want in one workspace plan. An unselected proposed change blocks the request. GitHub Actions generates the full plan, validates the reviewed account, root, revision, state lineage, state serial, and drift, then displays the proposed actions before deployment approval. **Refresh restore status** reads the apply and independent verification jobs before closing findings.
+Use the **Repositories** page to discover any external AWS Terraform repository and branch, approve a target (`runner: central`, S3 state locator, `plan_role_arn`, `apply_role_arn`, optional `workspace` and `var_files`), and run **Verify** (`verify-target.yml`).
 
-**Restore AWS** supports batching selected findings by workspace. **Update Terraform** opens a PR in the finding's repository. For live-value adoption, CI compares the baseline and candidate plans and requires that only the approved drift fields are reconciled. The currently registered sandbox folders have separate state keys.
-
-For mixed update/restore decisions on different fields of the same resource, only the update selections enter the Terraform adoption targets. The restore is held until that PR is merged and a fresh scan is reviewed, so it preserves the newly adopted configuration. Collection fields (such as security-group lists) require approval of the complete field value; overlapping or ambiguous sub-item decisions are rejected.
-
-## Split sandbox folders inside `AWS-MSP`
-
-The sandbox infrastructure is organized as three independent Terraform stack folders inside `msp-sandbox-infra/stacks/`, each with its own S3 state key under `split-sandbox/` and `msp-split-sandbox` resource prefix:
-- `msp-sandbox-infra/stacks/networking/` (`split-sandbox/networking/terraform.tfstate`) — VPC, subnets, IGW, route table, `app-sg`, `rds-sg`
-- `msp-sandbox-infra/stacks/ec2/` (`split-sandbox/ec2/terraform.tfstate`) — EC2 instance (with `disable_api_termination = false`), looking up networking by name
-- `msp-sandbox-infra/stacks/database/` (`split-sandbox/database/terraform.tfstate`) — RDS subnet group and PostgreSQL instance, looking up networking by name
-
-All workflows live directly under `.github/workflows/` in `TumblerWarren/AWS-MSP`:
-1. **Deploy Sandbox Infrastructure** (`deploy-infra.yml`) — choose `networking` first, then `ec2` and/or `database`.
-2. **Inject Sandbox Test Drift** (`test-drift.yml`) — choose a supported stack/scenario from the [injection matrix](../msp-sandbox-infra/README.md#inject-sandbox-test-drift), including EC2 `instance-resize`.
-3. **Drift Check** (`drift-check.yml`) — scans the selected stack folder (or click **Run Drift Scan** in the UI to dispatch all configured `MSP_TERRAFORM_ROOTS` folders, then **Sync GitHub** to ingest the latest report per folder).
-4. **Restore AWS from Terraform** (`restore.yml`) — dispatched per workspace/folder via `expected_root` with full plan gating, private S3 plan checksum verification, `sandbox` environment human approval, and post-apply verification.
-5. **Destroy Sandbox Infrastructure** (`destroy-infra.yml`) — destroy `ec2` and `database` before `networking` (includes an ENI safety check on `networking`).
+- **Run Drift Scan** dispatches `central-drift-check.yml` per verified target, projecting HCL safely and running read-only Terraform plans in a container.
+- **Sync GitHub** ingests the redacted drift reports from S3 (or workflow artifacts).
+- **Review workspace restore** / **Restore AWS** dispatches `central-restore.yml` with full plan gating, private S3 plan checksum verification, `sandbox` environment human approval, and independent post-apply verification.
+- **Update Terraform** opens a PR in the target repository and validates exact revisions and changed roots via `central-pr-plan.yml`.
+- For mixed update/restore decisions on different fields of the same resource, only the update selections enter the Terraform adoption targets. The restore is held until that PR is merged and a fresh scan is reviewed, so it preserves the newly adopted configuration. Collection fields (such as security-group lists) require approval of the complete field value; overlapping or ambiguous sub-item decisions are rejected.

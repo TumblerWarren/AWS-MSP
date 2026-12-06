@@ -173,7 +173,7 @@ def snapshot_checkout(repo: Path, root: str) -> dict[str, _File]:
         if len(content) > MAX_SOURCE_BYTES or total > MAX_REPO_BYTES or len(files) >= MAX_FILES:
             raise ValueError("The Terraform checkout exceeds the sandbox transfer limits.")
         files[name] = _File(int(mode[-3:], 8), content)
-    approved_root = _path(root)
+    approved_root = PurePosixPath(".") if root.strip() in ("", ".", "./") else _path(root)
     if not any(_is_terraform(name) and _path(name).parent == approved_root for name in files):
         raise ValueError("No tracked Terraform configuration in the approved stack root.")
     return files

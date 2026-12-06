@@ -86,10 +86,11 @@ export const api = {
     }),
   listFindings: () => req<FindingSummary[]>("/api/findings"),
   getFinding: (id: string) => req<FindingDetail>(`/api/findings/${id}`),
-  triggerScan: () => req<{ mode: string; correlation_id: string; message: string; scan?: ScanProgress }>("/api/scans/trigger", {
-    method: "POST",
-    body: JSON.stringify({}),
-  }),
+  triggerScan: (options?: { ref?: string; repo?: string; target_id?: string }) =>
+    req<{ mode: string; correlation_id: string; message: string; scan?: ScanProgress }>("/api/scans/trigger", {
+      method: "POST",
+      body: JSON.stringify(options ?? {}),
+    }),
   listScans: () => req<ScanProgress[]>("/api/scans"),
   activeScan: () => req<ScanProgress | null>("/api/scans/active"),
   pollScan: (correlationId: string) => req<ScanProgress>(`/api/scans/${correlationId}`),

@@ -1,7 +1,9 @@
 import { ConsoleSelect } from "./ConsoleSelect";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -22,6 +24,7 @@ import {
 } from "lucide-react";
 import type {
   FindingDetail,
+  ModelTrace,
   PolicyResult,
   Remediation,
   RemediationPrStatus,
@@ -35,6 +38,12 @@ import { ConsoleTabs, EmptyState, Status } from "./ConsoleUI";
 interface Props {
   finding: FindingDetail;
   busyAction: string | null;
+  activeTrace?: ModelTrace | null;
+  prevFindingId?: string | null;
+  nextFindingId?: string | null;
+  positionLabel?: string | null;
+  onNavigateFinding?: (id: string) => void;
+  onPrStatusChanged?: () => Promise<void> | void;
   onInvestigate: () => void;
   onRestore: (rationale: string) => void;
   onUpdateTerraform: (rationale: string, adoptionPaths: string[], engineerPrompt: string) => void;
@@ -333,6 +342,12 @@ function RevisionReview({ rem, fingerprint, disabled, onSaved }: {
 export function FindingDetailView({
   finding,
   busyAction,
+  activeTrace,
+  prevFindingId,
+  nextFindingId,
+  positionLabel,
+  onNavigateFinding,
+  onPrStatusChanged,
   onInvestigate,
   onRestore,
   onUpdateTerraform,
@@ -412,23 +427,91 @@ export function FindingDetailView({
   const [tab, setTab] = useState<"changes" | "evidence" | "plan" | "attempts">("changes");
   const [showAudit, setShowAudit] = useState(false);
   const [editingDecision, setEditingDecision] = useState("");
-  const activePr = finding.status !== "resolved" && finding.remediations.find(
+  const [livePr, setLivePr] = useState<RemediationPrStatus | null>(null);
+  const activePr = finding.status !== "resolved" ? finding.remediations.find(
     rem => rem.pr_url && ["pr_open", "pr_merged"].includes(rem.status)
-  );
+  ) : undefined;
+  const activeRestore = finding.remediations.find(rem => rem.direction === "restore");
   const decisionKey = activePr ? finding.id + activePr.id : "";
 
   const inv = finding.latest_investigation;
   const report = inv?.report ?? null;
 
+  // Auto-poll live PR status while a reconciliation PR is open on GitHub
+  const openPrId = githubConfigured && activePr?.status === "pr_open" && activePr.pr_number ? activePr.id : null;
+  useEffect(() => {
+    setLivePr(null);
+    if (!openPrId) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const st = await api.getRemediationPrStatus(openPrId);
+        if (cancelled) return;
+        setLivePr(st);
+        if (st.state === "closed") {
+          await onPrStatusChanged?.();
+        }
+      } catch {
+        // transient GitHub API error; next interval will retry
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => { void poll(); }, 10000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [openPrId]);
+
+  const isAiBusy = busyAction === "investigate" || busyAction === "update" || busyAction === "reconcile";
+  const latestTraceEvent = activeTrace?.events?.length ? activeTrace.events[activeTrace.events.length - 1] : null;
+  const latestRem = finding.remediations[0] ?? null;
+  const invDone = inv?.status === "completed" || !!report;
+  const remSucceededOrMerged = finding.remediations.some(r => ["succeeded", "pr_merged"].includes(r.status));
+  const remInProgress = Boolean(activePr?.status === "pr_open" || finding.remediations.some(r => ["running", "awaiting_approval"].includes(r.status)));
+  const remFailed = latestRem && ["blocked", "failed"].includes(latestRem.status) && !remSucceededOrMerged && !remInProgress;
+  const lifecycleStages = [
+    {
+      id: "detected",
+      label: "1. Drift detected",
+      state: "done" as const,
+      targetTab: "changes" as const,
+    },
+    {
+      id: "investigate",
+      label: "2. AI investigation",
+      state: (busyAction === "investigate" ? "active" : invDone ? "done" : inv?.status === "failed" ? "error" : "pending") as "done" | "active" | "error" | "pending",
+      targetTab: "evidence" as const,
+    },
+    {
+      id: "remediate",
+      label: "3. Decision & execution",
+      state: (finding.status === "resolved" || remSucceededOrMerged ? "done" : (busyAction === "update" || busyAction === "reconcile" || remInProgress) ? "active" : remFailed ? "error" : "pending") as "done" | "active" | "error" | "pending",
+      targetTab: finding.remediations.length ? ("attempts" as const) : ("changes" as const),
+    },
+    {
+      id: "verify",
+      label: "4. Verification",
+      state: (finding.status === "resolved" ? "done" : (busyAction === "verify" || activePr?.status === "pr_merged") ? "active" : "pending") as "done" | "active" | "error" | "pending",
+      targetTab: "changes" as const,
+    },
+    {
+      id: "resolved",
+      label: "5. Resolved",
+      state: (finding.status === "resolved" ? "done" : "pending") as "done" | "active" | "error" | "pending",
+      targetTab: "attempts" as const,
+    },
+  ];
+
   return (
-    <div className="console-detail space-y-6">
+    <div className="console-detail console-fade-in space-y-6">
       {/* Header */}
       <div className="console-detail-header flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1.5">
           <div className="flex items-center gap-2.5 flex-wrap">
             <Status value={finding.severity} severity /><Status value={finding.status} />
             <span className="font-mono text-xs text-console-secondary">
-              {finding.account_id} · {finding.region}
+              {finding.account_id} · {finding.region}{finding.workspace && finding.workspace !== "default" ? ` · ws:${finding.workspace}` : ""}
             </span>
           </div>
           <h1 className="console-title">{finding.address}</h1><p className="console-secondary">{finding.resource_type}</p>
@@ -436,6 +519,29 @@ export function FindingDetailView({
         </div>
 
         <div className="console-actions">
+          {(prevFindingId || nextFindingId) && onNavigateFinding && (
+            <div className="inline-flex items-center gap-1 mr-1" aria-label="Step between findings">
+              <button
+                type="button"
+                disabled={!prevFindingId || busyAction !== null}
+                onClick={() => prevFindingId && onNavigateFinding(prevFindingId)}
+                className="console-button"
+                title="Previous finding"
+              >
+                <ArrowLeft />Prev
+              </button>
+              {positionLabel && <span className="px-2 font-mono text-xs text-console-secondary">{positionLabel}</span>}
+              <button
+                type="button"
+                disabled={!nextFindingId || busyAction !== null}
+                onClick={() => nextFindingId && onNavigateFinding(nextFindingId)}
+                className="console-button"
+                title="Next finding"
+              >
+                Next<ArrowRight />
+              </button>
+            </div>
+          )}
           {onInspectTrace && (
             <button
               type="button"
@@ -462,7 +568,7 @@ export function FindingDetailView({
               onClick={() => onVerify(!githubConfigured)}
               disabled={busyAction !== null}
               className="inline-flex items-center gap-1.5 rounded-md border border-console-border bg-console-surface px-3 py-1.5 text-xs font-medium text-console-text hover:bg-console-selected disabled:opacity-50 cursor-pointer transition"
-              title={githubConfigured ? "Dispatch fresh drift-check.yml to verify" : "Verify against a clean plan (local preview)"}
+              title={githubConfigured ? "Dispatch fresh drift verification run" : "Verify against a clean plan (local preview)"}
             >
               {busyAction === "verify" ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -475,9 +581,48 @@ export function FindingDetailView({
         </div>
       </div>
 
+      {/* Continuous Finding Lifecycle Stepper */}
+      <ol className="console-lifecycle-stepper" aria-label="Finding remediation progress">
+        {lifecycleStages.map(stage => (
+          <li key={stage.id} className={`console-step-item is-${stage.state}`}>
+            <button type="button" onClick={() => setTab(stage.targetTab)} className="console-step-button">
+              {stage.state === "done" && <CheckCircle2 className="w-3.5 h-3.5 text-console-success shrink-0" />}
+              {stage.state === "active" && <Loader2 className="w-3.5 h-3.5 text-console-accent animate-spin shrink-0" />}
+              {stage.state === "error" && <XCircle className="w-3.5 h-3.5 text-console-error shrink-0" />}
+              {stage.state === "pending" && <Clock className="w-3.5 h-3.5 text-console-secondary shrink-0" />}
+              <span>{stage.label}</span>
+            </button>
+          </li>
+        ))}
+      </ol>
+
+      {/* Live Inline AI Progress Ticker */}
+      {isAiBusy && (
+        <div role="status" aria-live="polite" className="console-ai-live-bar">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Loader2 className="w-4 h-4 text-console-accent animate-spin shrink-0" />
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-console-text">
+                {busyAction === "investigate"
+                  ? "AI Investigator inspecting AWS CloudTrail, live resource state, and Terraform configuration…"
+                  : "Terraform Patcher generating and sandbox-validating HCL changes…"}
+              </div>
+              <div className="font-mono text-xs text-console-secondary truncate">
+                {activeTrace ? `${activeTrace.model_id} · ${latestTraceEvent ? `[${latestTraceEvent.stage}] ${latestTraceEvent.detail}` : activeTrace.status}` : "Starting Bedrock agent session…"}
+              </div>
+            </div>
+          </div>
+          {onInspectTrace && (
+            <button type="button" onClick={onInspectTrace} className="console-button shrink-0">
+              Inspect trace
+            </button>
+          )}
+        </div>
+      )}
+
       <section className="console-container"><div className="console-container-header"><h2>Resource overview</h2></div><dl className="console-metadata console-container-body">
         <div><dt>AWS account</dt><dd><code>{finding.account_id || "Not recorded"}</code></dd></div><div><dt>Region</dt><dd><code>{finding.region || "Not recorded"}</code></dd></div>
-        <div><dt>Repository</dt><dd>{finding.repo}</dd></div><div><dt>Terraform root</dt><dd><code>{finding.root_dir || "."}</code></dd></div>
+        <div><dt>Repository</dt><dd>{finding.repo}</dd></div><div><dt>Terraform root / workspace</dt><dd><code>{finding.root_dir || "."}</code> <span className="text-console-secondary">({finding.workspace || "default"})</span></dd></div>
         <div><dt>Resource ID</dt><dd><code>{finding.resource_id || "Not recorded"}</code></dd></div><div><dt>Reviewed revision</dt><dd><code>{finding.commit_sha?.slice(0, 12) || "Not recorded"}</code></dd></div>
         <div><dt>State lineage</dt><dd><code>{finding.state_lineage || "Not recorded"}</code></dd></div><div><dt>State serial</dt><dd><code>{finding.state_serial ?? "Not recorded"}</code></dd></div>
       </dl></section>
@@ -488,6 +633,25 @@ export function FindingDetailView({
       <div id="finding-details-panel" role="tabpanel" aria-labelledby={`finding-details-${tab}`} className="console-stack">
       {tab === "changes" && <>
         <DiffView changes={finding.changes} />
+        {report && (
+          <section className="console-ai-callout">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Sparkles className="w-4 h-4 text-console-success shrink-0" />
+                <strong className="text-sm text-console-text truncate">{report.headline}</strong>
+                <span className="font-mono text-xs text-console-success shrink-0">
+                  {report.recommended_action === "restore" ? "Recommended: Restore AWS" : report.recommended_action === "update_terraform" ? "Recommended: Update Terraform" : "Needs review"} · {Math.round(report.confidence * 100)}%
+                </span>
+              </div>
+              <button type="button" onClick={() => setTab("evidence")} className="text-xs text-console-accent underline cursor-pointer shrink-0">
+                Full evidence & blast radius →
+              </button>
+            </div>
+            <p className="text-xs text-console-secondary mt-1.5">
+              Actor: <code className="text-console-text">{report.actor}</code> — {report.recommendation_rationale}
+            </p>
+          </section>
+        )}
       {/* Dynamic A2UI 1.0 Choose how to resolve this drift Surface */}
       {finding.status !== "resolved" && (!activePr || editingDecision === decisionKey) && (
         <section className="console-review">
@@ -542,7 +706,20 @@ export function FindingDetailView({
 
       {activePr && (
         <section className="rounded-console border border-console-accent bg-console-accent-bg p-5 space-y-3">
-          <h2 className="text-sm font-semibold text-console-text">{activePr.status === "pr_merged" ? "Pull request merged. Awaiting drift verification" : "Terraform pull request awaiting review"}</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-console-text">{activePr.status === "pr_merged" ? "Pull request merged. Awaiting drift verification" : "Terraform pull request awaiting review"}</h2>
+            {livePr && (
+              <span className={`font-mono text-xs ${livePr.needs_reapproval ? "text-console-warning" : "text-console-success"}`}>
+                Live PR #{livePr.pr_number} ({livePr.state}) · {livePr.changed_files.length} file(s) · {livePr.needs_reapproval ? "Reapproval needed" : "SHA aligned"}
+              </span>
+            )}
+          </div>
+          {activeRestore && activeRestore.status !== "superseded" && (
+            <div className="console-split-lane-strip text-xs">
+              <span><strong>Split reconciliation:</strong> Lane 1 Terraform PR (<code>{activePr.status}</code>)</span>
+              <span>→ Lane 2 AWS Restore (<code>{activeRestore.policy_result?.restore_ci?.phase || activeRestore.status}</code>)</span>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-4 text-sm">
             {activePr.status === "pr_merged" && <button
               onClick={() => onVerify(!githubConfigured)}
@@ -551,6 +728,16 @@ export function FindingDetailView({
               Verify drift resolution
             </button>}
             <a href={activePr.pr_url!} target="_blank" rel="noreferrer" className={activePr.status === "pr_open" ? "rounded bg-console-primary px-3 py-2 font-medium text-console-on-primary" : "text-console-accent underline"}>{activePr.status === "pr_open" ? "Review" : "View"} PR #{activePr.pr_number}</a>
+            {livePr && livePr.needs_reapproval && activePr.status === "pr_open" && livePr.state === "open" && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => onReapproveRemediation(activePr.id, livePr.head_sha, livePr.base_sha, "Approved latest PR revision")}
+                className="console-button"
+              >
+                Approve latest commit ({livePr.head_sha.slice(0, 7)})
+              </button>
+            )}
             <button onClick={() => setEditingDecision(editingDecision === decisionKey ? "" : decisionKey)} className="text-console-text underline">
               {editingDecision === decisionKey ? "Hide decision options" : "Change decision"}
             </button>

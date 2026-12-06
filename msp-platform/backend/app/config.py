@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -28,6 +29,23 @@ PATCHER_MODELS = {
 }
 
 
+def _merge_model_catalog(
+    base: dict[str, tuple[str, str]],
+    raw_json: str,
+) -> dict[str, tuple[str, str]]:
+    catalog = dict(base)
+    if raw_json.strip():
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                for mid, entry in parsed.items():
+                    if isinstance(mid, str) and mid.strip() and isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                        catalog[mid.strip()] = (str(entry[0]), str(entry[1]))
+        except ValueError:
+            pass
+    return catalog
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="MSP_",
@@ -44,9 +62,11 @@ class Settings(BaseSettings):
     github_repo: str = "TumblerWarren/AWS-MSP"  # owner/repo
     github_token: str = ""
     github_default_branch: str = "master"
+    central_runner_repo: str = ""  # Defaults to github_repo when unset
+    default_terraform_version: str = "1.10.5"
     terraform_repositories: dict[str, str] = Field(default_factory=dict)
     terraform_roots: list[str] = Field(default_factory=list)
-    local_infra_repo_path: str = "../../msp-sandbox-infra"
+    local_infra_repo_path: str = ""
     dry_run_github: bool = False
     drift_report_bucket: str = ""
     api_token: str = ""  # Operator password and automation bearer secret (MSP_API_TOKEN)
@@ -74,6 +94,7 @@ class Settings(BaseSettings):
     # Strands Investigation Agent (AWS Bedrock + pinned AWS Labs MCP servers)
     bedrock_region: str = ""
     strands_model_id: str = DEFAULT_INVESTIGATION_MODEL_ID
+    bedrock_models_json: str = ""
     aws_mcp_enabled: bool = True
     aws_api_mcp_version: str = "1.6.1"
     cloudtrail_mcp_version: str = "0.1.2"
@@ -81,25 +102,41 @@ class Settings(BaseSettings):
     # OpenAI Agents SDK Patcher (Bedrock Chat Completions)
     patcher_model_id: str = DEFAULT_PATCHER_MODEL_ID
     patcher_bedrock_region: str = ""
+    patcher_models_json: str = ""
     patcher_sandbox_backend: Literal["disabled", "docker"] = "disabled"
     patcher_sandbox_image: str = "msp-terraform-sandbox:1.10.5"
 
+    def available_bedrock_models(self) -> dict[str, tuple[str, str]]:
+        return _merge_model_catalog(BEDROCK_MODELS, self.bedrock_models_json)
+
+    def available_patcher_models(self) -> dict[str, tuple[str, str]]:
+        return _merge_model_catalog(PATCHER_MODELS, self.patcher_models_json)
+
     def resolve_bedrock_model(self, selected_id: str | None = None) -> tuple[str, str]:
-        if selected_id and selected_id in BEDROCK_MODELS:
-            return selected_id, BEDROCK_MODELS[selected_id][1]
+        catalog = self.available_bedrock_models()
+        if selected_id and selected_id in catalog:
+            region = catalog[selected_id][1]
+            if selected_id == self.strands_model_id and self.bedrock_region:
+                region = self.bedrock_region
+            return selected_id, region
         default_id = self.strands_model_id
-        if default_id in BEDROCK_MODELS:
-            return default_id, self.bedrock_region or BEDROCK_MODELS[default_id][1]
-        return DEFAULT_INVESTIGATION_MODEL_ID, BEDROCK_MODELS[DEFAULT_INVESTIGATION_MODEL_ID][1]
+        if default_id in catalog:
+            return default_id, self.bedrock_region or catalog[default_id][1]
+        return DEFAULT_INVESTIGATION_MODEL_ID, catalog[DEFAULT_INVESTIGATION_MODEL_ID][1]
 
     def resolve_patcher_model(self, selected_id: str | None = None) -> tuple[str, str]:
+        catalog = self.available_patcher_models()
         default_id = self.patcher_model_id
         region_override = self.patcher_bedrock_region
-        if default_id not in PATCHER_MODELS:
+        if default_id not in catalog:
             default_id = DEFAULT_PATCHER_MODEL_ID
             region_override = ""
-        model_id = selected_id if selected_id in PATCHER_MODELS else default_id
-        return model_id, region_override or PATCHER_MODELS[model_id][1]
+        model_id = selected_id if selected_id in catalog else default_id
+        return model_id, region_override or catalog[model_id][1]
+
+    @property
+    def resolved_central_runner_repo(self) -> str:
+        return (self.central_runner_repo or self.github_repo).strip().lower()
 
     @property
     def github_configured(self) -> bool:
@@ -113,9 +150,12 @@ class Settings(BaseSettings):
         return repos
 
     @property
-    def resolved_local_infra_path(self) -> Path:
+    def resolved_local_infra_path(self) -> Path | None:
+        raw = self.local_infra_repo_path.strip()
+        if not raw:
+            return None
         base = Path(__file__).resolve().parent.parent
-        return (base / self.local_infra_repo_path).resolve()
+        return (base / raw).resolve()
 
     def sync_aws_env(self) -> None:
         """Propagate configured AWS credentials into os.environ for SDKs and subprocesses."""

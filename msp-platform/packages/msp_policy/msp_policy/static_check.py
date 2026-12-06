@@ -7,6 +7,8 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
+from .coverage import is_pinned_registry_module
+
 ALLOWED_PATCH_EXTENSIONS: frozenset[str] = frozenset({".tf", ".tfvars", ".json", ".tftpl"})
 
 _DISALLOWED_HCL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -50,7 +52,14 @@ _EXECUTION_RISK_TAGS: tuple[str, ...] = (
 
 
 def _normalize_dirs(dirs: Iterable[str]) -> list[PurePosixPath]:
-    return [PurePosixPath(d.replace("\\", "/").strip("/")) for d in dirs if d.replace("\\", "/").strip("/")]
+    out: list[PurePosixPath] = []
+    for raw_dir in dirs:
+        raw = raw_dir.replace("\\", "/").strip()
+        if raw in (".", "./"):
+            out.append(PurePosixPath("."))
+        elif raw.strip("/"):
+            out.append(PurePosixPath(raw.strip("/")))
+    return out
 
 
 def _path_in_dirs(rel: str, dirs: list[PurePosixPath]) -> bool:
@@ -58,12 +67,12 @@ def _path_in_dirs(rel: str, dirs: list[PurePosixPath]) -> bool:
     if not norm:
         return False
     p = PurePosixPath(norm)
-    return any(p.is_relative_to(d) for d in dirs)
+    return any((p.parent == d if d == PurePosixPath(".") else p.is_relative_to(d)) for d in dirs)
 
 
-def _extract_trust_boundary_blocks(content: str, rel_path: str) -> tuple[list[Any], list[Any]] | None:
+def _extract_trust_boundary_blocks(content: str, rel_path: str) -> tuple[list[Any], list[Any], list[tuple[str, str, str]]] | None:
     if not content.strip():
-        return [], []
+        return [], [], []
     if rel_path.endswith(".tf.json"):
         try:
             data = json.loads(content)
@@ -83,6 +92,7 @@ def _extract_trust_boundary_blocks(content: str, rel_path: str) -> tuple[list[An
 
     backend_blocks: list[Any] = []
     provider_blocks: list[Any] = []
+    remote_modules: list[tuple[str, str, str]] = []
     terraform = data.get("terraform", [])
     for block in terraform if isinstance(terraform, list) else [terraform]:
         if not isinstance(block, dict):
@@ -94,7 +104,102 @@ def _extract_trust_boundary_blocks(content: str, rel_path: str) -> tuple[list[An
             provider_blocks.append({"required_providers": block["required_providers"]})
     providers = data.get("provider", [])
     provider_blocks.extend(providers if isinstance(providers, list) else [providers])
-    return backend_blocks, provider_blocks
+    modules = data.get("module", [])
+    for block in modules if isinstance(modules, list) else [modules]:
+        if not isinstance(block, dict):
+            continue
+        for mod_name, conf in block.items():
+            confs = conf if isinstance(conf, list) else [conf]
+            for entry in confs:
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Invalid Terraform module block for {mod_name} in {rel_path}")
+                src = entry.get("source")
+                if not isinstance(src, str) or not src.startswith(("./", "../")):
+                    ver = entry.get("version")
+                    remote_modules.append((str(mod_name), str(src or ""), str(ver or "")))
+    remote_modules.sort()
+    return backend_blocks, provider_blocks, remote_modules
+
+
+def _strip_hcl_block_comments(content: str) -> str:
+    """Replace HCL /* ... */ comments outside strings, #/ // comments, and heredocs while keeping line structure."""
+    out: list[str] = []
+    i = 0
+    n = len(content)
+    in_string = False
+    in_comment = False
+    heredoc_tag: str | None = None
+    heredoc_indented = False
+    heredoc_re = re.compile(r"<<(-?)([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\r?\n")
+
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+        if heredoc_tag is not None:
+            nl = content.find("\n", i)
+            line = content[i:] if nl == -1 else content[i : nl + 1]
+            out.append(line)
+            trimmed = line.rstrip("\r\n")
+            if (trimmed.lstrip(" \t") if heredoc_indented else trimmed) == heredoc_tag:
+                heredoc_tag = None
+            i = n if nl == -1 else nl + 1
+            continue
+        if in_comment:
+            if ch == "*" and nxt == "/":
+                in_comment = False
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == "#" or (ch == "/" and nxt == "/"):
+            nl = content.find("\n", i)
+            line = content[i:] if nl == -1 else content[i : nl + 1]
+            out.append(line)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "<" and nxt == "<":
+            m = heredoc_re.match(content, i)
+            if m:
+                heredoc_indented = bool(m.group(1))
+                heredoc_tag = m.group(2)
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_comment = True
+            out.append("  ")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _iter_json_dicts(obj: Any) -> Iterable[dict[str, Any]]:
+    if isinstance(obj, dict):
+        yield obj
+        for value in obj.values():
+            yield from _iter_json_dicts(value)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_json_dicts(item)
 
 
 def scan_hcl_content(content: str, rel_path: str, *, include_trust_boundary: bool = True) -> list[str]:
@@ -107,39 +212,77 @@ def scan_hcl_content(content: str, rel_path: str, *, include_trust_boundary: boo
 
     if rel_path.endswith(".tf.json"):
         try:
-            normalized = json.dumps(json.loads(content)) if content.strip() else "{}"
+            data = json.loads(content) if content.strip() else {}
         except ValueError:
             return [f"Invalid JSON Terraform configuration: {rel_path}"]
-        for pat_name, _ in _DISALLOWED_HCL_PATTERNS:
-            if pat_name == "provider_block" and include_trust_boundary and '"provider"' in normalized:
+        if not isinstance(data, dict):
+            return [f"Invalid JSON Terraform configuration: {rel_path}"]
+        for node in _iter_json_dicts(data):
+            if "provisioner" in node:
+                prov = node["provisioner"]
+                prov_list = prov if isinstance(prov, list) else [prov]
+                for pblock in prov_list:
+                    if isinstance(pblock, dict) and ("local-exec" in pblock or "remote-exec" in pblock):
+                        errors.append(f"Disallowed provisioner in {rel_path}")
+                    else:
+                        errors.append(f"Disallowed provisioner in {rel_path}")
+            data_blocks = node.get("data")
+            if data_blocks is not None:
+                for dblock in (data_blocks if isinstance(data_blocks, list) else [data_blocks]):
+                    if isinstance(dblock, dict) and "external" in dblock:
+                        errors.append(f"Disallowed external data source in {rel_path}")
+        if include_trust_boundary:
+            if "provider" in data:
                 errors.append(f"Disallowed provider override in {rel_path}")
-            elif pat_name == "backend_block" and include_trust_boundary and '"backend"' in normalized:
-                errors.append(f"Disallowed backend configuration in {rel_path}")
-            elif pat_name == "local_exec" and ("local-exec" in normalized or "remote-exec" in normalized):
-                errors.append(f"Disallowed provisioner in {rel_path}")
-            elif pat_name == "external_data_source" and '"external"' in normalized:
-                errors.append(f"Disallowed external data source in {rel_path}")
-        return errors
+            tf_blocks = data.get("terraform")
+            for tblock in (tf_blocks if isinstance(tf_blocks, list) else [tf_blocks]):
+                if isinstance(tblock, dict):
+                    if "backend" in tblock or "cloud" in tblock:
+                        errors.append(f"Disallowed backend configuration in {rel_path}")
+                    if "required_providers" in tblock:
+                        errors.append(f"Disallowed required_providers override in {rel_path}")
+            mod_blocks = data.get("module")
+            for mblock in (mod_blocks if isinstance(mod_blocks, list) else [mod_blocks]):
+                if not isinstance(mblock, dict):
+                    continue
+                for conf in mblock.values():
+                    for entry in (conf if isinstance(conf, list) else [conf]):
+                        src = entry.get("source") if isinstance(entry, dict) else None
+                        if not isinstance(src, str) or not src.startswith(("./", "../")):
+                            errors.append(f"Disallowed remote module source in {rel_path}")
+        return list(dict.fromkeys(errors))
 
     if suffix == ".tf":
-        in_block_comment = False
-        for raw_line in content.splitlines():
+        cleaned = _strip_hcl_block_comments(content)
+        for raw_line in cleaned.splitlines():
             stripped = raw_line.strip()
-            if "/*" in stripped:
-                in_block_comment = True
-            if in_block_comment:
-                if "*/" in stripped:
-                    in_block_comment = False
-                continue
             code = _strip_hcl_comment(raw_line)
-            if not code:
+            if not code.strip():
                 continue
             for pat_name, rx in _DISALLOWED_HCL_PATTERNS:
-                if not include_trust_boundary and pat_name in ("backend_block", "provider_block"):
+                if not include_trust_boundary and pat_name in ("backend_block", "provider_block", "remote_module_source"):
                     continue
                 if rx.search(code):
                     errors.append(f"Disallowed HCL construct ({pat_name}) in {rel_path}: {stripped[:80]}")
-    return errors
+        try:
+            import hcl2
+        except ImportError:
+            hcl2 = None  # type: ignore[assignment]
+        if hcl2 is not None and content.strip():
+            try:
+                ast_doc = hcl2.loads(content)
+            except Exception:
+                ast_doc = None
+            if isinstance(ast_doc, dict):
+                for node in _iter_json_dicts(ast_doc):
+                    if "provisioner" in node:
+                        errors.append(f"Disallowed provisioner in {rel_path}")
+                    data_blocks = node.get("data")
+                    if data_blocks is not None:
+                        for dblock in (data_blocks if isinstance(data_blocks, list) else [data_blocks]):
+                            if isinstance(dblock, dict) and "external" in dblock:
+                                errors.append(f"Disallowed external data source in {rel_path}")
+    return list(dict.fromkeys(errors))
 
 
 def validate_changed_paths(
@@ -151,7 +294,13 @@ def validate_changed_paths(
     """Validate changed repo-relative paths against root containment, symlinks, and extensions."""
     errors: list[str] = []
     warnings: list[str] = []
-    roots = [PurePosixPath(r.strip("/")) for r in allowed_roots if r.strip("/")]
+    roots: list[PurePosixPath] = []
+    for raw_root in allowed_roots:
+        norm_root = raw_root.replace("\\", "/").strip()
+        if norm_root in (".", "./"):
+            roots.append(PurePosixPath("."))
+        elif norm_root.strip("/"):
+            roots.append(PurePosixPath(norm_root.strip("/")))
 
     for rel in sorted(set(paths)):
         norm = rel.replace("\\", "/").strip("/")
@@ -165,7 +314,7 @@ def validate_changed_paths(
         if p.suffix.lower() not in ALLOWED_PATCH_EXTENSIONS:
             errors.append(f"Unsupported file type '{p.suffix}' for {rel}; allowed: {sorted(ALLOWED_PATCH_EXTENSIONS)}")
             continue
-        if not roots or not any(p.is_relative_to(r) for r in roots):
+        if not roots or not any((p.parent == r if r == PurePosixPath(".") else p.is_relative_to(r)) for r in roots):
             errors.append(f"Changed file outside approved Terraform root(s): {rel}")
             continue
         if norm.endswith(".tf.json"):
@@ -185,7 +334,7 @@ def validate_changed_paths(
                     break
             if not symlink_hit and cur.exists():
                 resolved_file = cur.resolve()
-                matched_root = next((r for r in roots if p.is_relative_to(r)), None)
+                matched_root = next((r for r in roots if (p.parent == r if r == PurePosixPath(".") else p.is_relative_to(r))), None)
                 if matched_root:
                     expected_root = (base_resolved / matched_root).resolve()
                     try:
@@ -308,10 +457,15 @@ def _trust_boundary_change_errors(
     if base_blocks is None or head_blocks is None:
         return [
             err for err in scan_hcl_content(head_content, rel, include_trust_boundary=True)
-            if any(tag in err for tag in ("backend_block", "provider_block", "backend", "provider"))
+            if any(tag in err for tag in ("backend_block", "provider_block", "remote_module_source", "backend", "provider"))
         ]
-    if base_blocks != head_blocks:
+    if base_blocks[:2] != head_blocks[:2]:
         return [f"Disallowed backend or provider configuration change in {rel}"]
+    if base_blocks[2] != head_blocks[2]:
+        return [f"Disallowed remote module source or version change in {rel}"]
+    for mod_name, source, version in head_blocks[2]:
+        if not is_pinned_registry_module(source, version):
+            return [f"Disallowed unpinned or non-registry remote module ({mod_name}) in {rel}"]
     return []
 
 
@@ -349,6 +503,18 @@ def run_git_static_check(
             errors.extend(scan_hcl_content(content, rel, include_trust_boundary=False))
         if norm.endswith((".tf", ".tf.json")):
             errors.extend(_trust_boundary_change_errors(base_sha, head_sha, rel, content, repo_dir=repo_dir))
+
+    if protect_adoption:
+        all_tf, _ = _list_git_tf_files_in_dirs(head_sha, allowed_roots, repo_dir=repo_dir)
+        scanned = {rel.replace("\\", "/") for rel in changed_paths}
+        for rel in all_tf:
+            if rel.replace("\\", "/") in scanned:
+                continue
+            head_tf = _read_git_blob_at(head_sha, rel, repo_dir=repo_dir)
+            base_tf = _read_git_blob_at(base_sha, rel, repo_dir=repo_dir)
+            for err in adoption_suppression_errors(base_tf, rel) + adoption_suppression_errors(head_tf, rel):
+                if err not in errors:
+                    errors.append(err)
 
     return {"errors": errors, "warnings": warnings, "changed_paths": changed_paths}
 

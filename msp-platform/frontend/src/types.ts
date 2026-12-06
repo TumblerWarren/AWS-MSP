@@ -224,6 +224,8 @@ export interface FindingSummary {
   region: string;
   repo: string;
   root_dir: string;
+  workspace?: string;
+  target_id?: string | null;
   commit_sha: string | null;
   state_serial: number | null;
   state_lineage: string | null;
@@ -253,6 +255,8 @@ export interface ModelPreferences {
 export interface ScanTargetProgress {
   repo: string;
   root_dir: string | null;
+  workspace?: string;
+  target_id?: string | null;
   label: string;
   status: "queued" | "in_progress" | "syncing" | "synced" | "failed";
   conclusion: string | null;
@@ -330,6 +334,8 @@ export interface OnboardingBinding {
   region: string;
   state_locator: string;
   plan_role_arn: string;
+  apply_role_arn?: string;
+  terraform_version?: string;
   variable_files: string[];
   runner: "existing" | "central";
 }

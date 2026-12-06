@@ -12,7 +12,7 @@ provider "aws" {
   region = var.aws_region
   default_tags {
     tags = {
-      Project   = "msp-sandbox"
+      Project   = "msp-platform"
       ManagedBy = "terraform-bootstrap"
     }
   }
@@ -27,7 +27,7 @@ variable "aws_region" {
 
 variable "github_repo" {
   type        = string
-  description = "Sandbox IaC GitHub repository in 'owner/repo' format (e.g. 'your-org/msp-sandbox-infra')."
+  description = "Central MSP GitHub repository in 'owner/repo' format (e.g. 'TumblerWarren/AWS-MSP')."
 }
 
 variable "platform_github_repo" {
@@ -39,7 +39,7 @@ variable "platform_github_repo" {
 variable "additional_github_repositories" {
   type        = set(string)
   default     = []
-  description = "Additional Terraform repositories allowed to assume the sandbox CI role."
+  description = "Optional additional Terraform repositories allowed to assume the CI roles."
 }
 
 variable "state_bucket_name" {
@@ -181,6 +181,8 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
       "secretsmanager:CreateSecret",
       "secretsmanager:DeleteSecret",
       "secretsmanager:DescribeSecret",
+      "secretsmanager:GetResourcePolicy",
+      "secretsmanager:ListSecretVersionIds",
       "secretsmanager:PutSecretValue",
       "secretsmanager:TagResource",
       "secretsmanager:UpdateSecret",

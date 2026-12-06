@@ -255,3 +255,37 @@
 .console-preferences-panel .console-select, .console-form-grid .console-select, .repository-console form .console-select { width: 100%; }
 .console-preferences-panel .console-select { margin-top: 0; }
 @media(max-width: 560px) { .console-filter-bar>.console-select { flex: 1; max-width: 100%; width: 100px; } }
+
+/* Continuous UI polish: lifecycle stepper, onboarding steps, live AI bar & subtle fades */
+@keyframes consoleFadeIn { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: translateY(0); } }
+.console-fade-in { animation: consoleFadeIn .14s ease-out; }
+.console-lifecycle-stepper, .console-onboarding-steps {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px;
+  list-style: none; padding: 0; margin: 0 0 20px;
+}
+.console-step-item {
+  border: 1px solid var(--console-border); border-radius: 2px; background: var(--console-surface);
+  padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; transition: border-color .15s ease;
+}
+.console-step-item.is-done { border-color: var(--console-success); background: var(--console-success-bg); }
+.console-step-item.is-active { border-color: var(--console-accent); background: var(--console-accent-bg); }
+.console-step-item.is-error { border-color: var(--console-error); background: var(--console-error-bg); }
+.console-step-title { font-size: 12px; font-weight: 600; color: var(--console-text); }
+.console-step-hint { font-size: 11px; color: var(--console-secondary); }
+.aws-shell .console-step-button {
+  width: 100%; border: 0; background: transparent; padding: 0; min-height: 0;
+  display: flex; align-items: center; gap: 8px; text-align: left; font-size: 12px; font-weight: 600; color: var(--console-text);
+}
+.console-ai-live-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 16px; border: 1px solid var(--console-accent); border-left-width: 3px;
+  border-radius: 2px; background: var(--console-accent-bg);
+}
+.console-ai-callout {
+  padding: 12px 16px; border: 1px solid var(--console-border); border-left: 3px solid var(--console-success);
+  border-radius: 2px; background: var(--console-surface);
+}
+.console-split-lane-strip {
+  display: flex; flex-wrap: wrap; gap: 12px; padding: 8px 12px;
+  border: 1px solid var(--console-border); border-radius: 2px; background: var(--console-surface);
+}

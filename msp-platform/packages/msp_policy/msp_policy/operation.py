@@ -1,15 +1,22 @@
 """Validate a coordinated approval against the current shared publication record."""
 import json
+import os
+import re
 import subprocess
 
+_TABLE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,255}$")
 
-def validate_current_operation(intent, region):
+
+def validate_current_operation(intent, region, *, table_name=None):
     if not any(key.startswith("operation_") for key in intent):
         return  # Existing, immutable legacy approvals keep their original CI checks.
     if not all(intent.get(key) for key in ("operation_key", "operation_id", "operation_revision")):
         raise ValueError("Coordinated approval has incomplete operation metadata.")
+    table = (table_name or os.environ.get("MSP_OPERATION_TABLE") or intent.get("operation_table") or "msp-platform-operations").strip()
+    if not _TABLE_NAME_RE.fullmatch(table):
+        raise ValueError("Invalid operation table name.")
     response = json.loads(subprocess.check_output([
-        "aws", "dynamodb", "get-item", "--table-name", "msp-platform-operations", "--consistent-read",
+        "aws", "dynamodb", "get-item", "--table-name", table, "--consistent-read",
         "--key", json.dumps({"key": {"S": intent["operation_key"]}}),
         "--region", region, "--output", "json", "--no-cli-pager",
     ], text=True, timeout=45))

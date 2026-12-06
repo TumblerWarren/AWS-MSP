@@ -1,0 +1,461 @@
+"""Tests for central_runner.py, dynamic deployment config, and central multi-repo orchestration."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from app.config import Settings
+from app.models import Finding, RestoreSelection
+from app.services.onboarding import Approval
+from app.services.orchestrator import Orchestrator
+from app.store import Store
+
+_CENTRAL_PATH = Path(__file__).resolve().parents[2] / "scripts" / "central_runner.py"
+_SPEC = importlib.util.spec_from_file_location("central_runner", _CENTRAL_PATH)
+assert _SPEC and _SPEC.loader
+central_runner = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(central_runner)
+
+
+def test_central_runner_parse_target_and_session_policy(monkeypatch):
+    raw = {
+        "repo": "acme/cloud-infra",
+        "branch": "main",
+        "root": ".",
+        "workspace": "prod",
+        "account_id": "123456789012",
+        "region": "eu-west-1",
+        "state_bucket": "acme-tfstate",
+        "state_key": "network/terraform.tfstate",
+        "var_files": ["prod.tfvars"],
+        "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+        "apply_role_arn": "arn:aws:iam::123456789012:role/msp-apply",
+        "terraform_version": "1.10.5",
+    }
+    target = central_runner.parse_target(raw, require_apply_role=True)
+    assert target["root"] == "."
+    assert target["workspace"] == "prod"
+    assert central_runner.effective_state_key(target) == "env:/prod/network/terraform.tfstate"
+
+    pol = central_runner.plan_session_policy(target)
+    deny_stmt = [s for s in pol["Statement"] if s["Effect"] == "Deny"][0]
+    assert deny_stmt["NotResource"] == "arn:aws:s3:::acme-tfstate/env:/prod/network/terraform.tfstate"
+    assert "s3:GetObject" in deny_stmt["Action"]
+
+    monkeypatch.setenv("MSP_APPROVED_ROLES", "arn:aws:iam::123456789012:role/msp-plan,arn:aws:iam::999999999999:role/other")
+    central_runner.check_approved_role(target["plan_role_arn"])
+    with pytest.raises(ValueError, match="MSP_APPROVED_ROLES"):
+        central_runner.check_approved_role("arn:aws:iam::123456789012:role/evil")
+    monkeypatch.setenv("MSP_APPROVED_ROLES", "*")
+    central_runner.check_approved_role(target["apply_role_arn"])
+
+
+def test_central_runner_copy_config_allows_pinned_registry_and_blocks_unpinned(tmp_path: Path):
+    base = tmp_path / "repo"
+    base.mkdir()
+    (base / "main.tf").write_text(
+        'terraform {\n'
+        '  required_providers {\n'
+        '    aws = { source = "hashicorp/aws", version = "~> 5.0" }\n'
+        '    random = { source = "hashicorp/random", version = "~> 3.6" }\n'
+        '  }\n'
+        '  backend "s3" {\n    bucket = "acme-tfstate"\n    key = "app.tfstate"\n    region = "us-east-1"\n  }\n'
+        '}\n'
+        'provider "aws" {\n  region = var.aws_region\n}\n'
+        'module "vpc" {\n  source = "terraform-aws-modules/vpc/aws"\n  version = "5.1.0"\n}\n'
+        'resource "aws_instance" "web" {}\n',
+        encoding="utf-8",
+    )
+    (base / ".terraform.lock.hcl").write_text("# lockfile\n", encoding="utf-8")
+    (base / "prod.tfvars").write_text('env = "prod"\n', encoding="utf-8")
+
+    target = central_runner.parse_target({
+        "repo": "acme/app",
+        "root": ".",
+        "account_id": "123456789012",
+        "region": "us-east-1",
+        "state_bucket": "acme-tfstate",
+        "state_key": "app.tfstate",
+        "var_files": ["prod.tfvars"],
+        "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+    })
+    proj = tmp_path / "proj"
+    rvars = central_runner.copy_config(base, proj, target)
+    assert rvars == ["aws_region"]
+    assert (proj / "main.tf").is_file()
+    assert (proj / ".terraform.lock.hcl").is_file()
+    assert (proj / "prod.tfvars").is_file()
+
+    # Unpinned remote module must be rejected
+    (base / "main.tf").write_text(
+        (base / "main.tf").read_text(encoding="utf-8").replace('"5.1.0"', '"~> 5.0"'),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="pinned Terraform Registry"):
+        central_runner.copy_config(base, proj, target)
+
+
+def test_dynamic_bedrock_settings_and_onboarding_approval():
+    from app.config import DEFAULT_INVESTIGATION_MODEL_ID
+
+    cfg = Settings(
+        _env_file=None,
+        aws_region="eu-central-1",
+        strands_model_id="eu.amazon.nova-pro-v1:0",
+        patcher_model_id="custom.coder-v1",
+        bedrock_models_json='{"eu.amazon.nova-pro-v1:0": ["Nova Pro EU", "eu-central-1"], "us.anthropic.claude-3-7-sonnet-20250219-v1:0": ["Claude 3.7 US", "us-east-1"]}',
+        patcher_models_json='{"custom.coder-v1": ["Custom Coder", "eu-central-1"]}',
+    )
+    bedrock_cat = cfg.available_bedrock_models()
+    assert "eu.amazon.nova-pro-v1:0" in bedrock_cat
+    assert "us.anthropic.claude-3-7-sonnet-20250219-v1:0" in bedrock_cat
+    assert cfg.resolve_bedrock_model("eu.amazon.nova-pro-v1:0") == ("eu.amazon.nova-pro-v1:0", "eu-central-1")
+    assert cfg.resolve_patcher_model("custom.coder-v1") == ("custom.coder-v1", "eu-central-1")
+    assert cfg.resolve_bedrock_model("unlisted.model")[0] == "eu.amazon.nova-pro-v1:0"
+    assert Settings(_env_file=None, strands_model_id="unlisted.model").resolve_bedrock_model("unlisted.model")[0] == DEFAULT_INVESTIGATION_MODEL_ID
+
+    ok = Approval(
+        revision="a" * 40,
+        environment="prod",
+        workspace="prod",
+        account_id="123456789012",
+        region="eu-central-1",
+        state_locator="s3://acme-tfstate/app.tfstate",
+        plan_role_arn="arn:aws:iam::123456789012:role/msp-plan",
+        apply_role_arn="arn:aws:iam::123456789012:role/msp-apply",
+        terraform_version="1.11.0",
+        runner="central",
+    )
+    assert ok.terraform_version == "1.11.0"
+    with pytest.raises(ValueError, match="apply role must belong"):
+        Approval(
+            revision="a" * 40,
+            environment="prod",
+            workspace="prod",
+            account_id="123456789012",
+            region="eu-central-1",
+            state_locator="s3://acme-tfstate/app.tfstate",
+            plan_role_arn="arn:aws:iam::123456789012:role/msp-plan",
+            apply_role_arn="arn:aws:iam::999999999999:role/msp-apply",
+            runner="central",
+        )
+
+
+@pytest.mark.asyncio
+async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path):
+    store = Store(f"sqlite:///{tmp_path / 'central.db'}")
+    store.init_db()
+    settings = Settings(
+        _env_file=None,
+        github_repo="msp-org/msp-control",
+        github_token="tok",
+        github_default_branch="main",
+        drift_report_bucket="msp-reports",
+    )
+    orch = Orchestrator(store, settings)
+    store.insert_targets([
+        {
+            "id": "tgt_1",
+            "repo": "acme/customer-infra",
+            "branch": "main",
+            "revision": "b" * 40,
+            "root_dir": ".",
+            "workspace": "staging",
+            "account_id": "123456789012",
+            "region": "us-west-2",
+            "state_locator": "s3://acme-tfstate/app/terraform.tfstate",
+            "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+            "apply_role_arn": "arn:aws:iam::123456789012:role/msp-apply",
+            "terraform_version": "1.10.5",
+            "variable_files": ["staging.tfvars"],
+            "runner": "central",
+            "status": "verified",
+        }
+    ])
+
+    dispatched: list[tuple[str, str, dict]] = []
+
+    async def fake_dispatch(self, workflow_file, inputs, ref=None):
+        dispatched.append((self.repo, workflow_file, inputs))
+        return {"workflow_run_id": 77, "html_url": "https://github.com/msp-org/msp-control/actions/runs/77"}
+
+    with patch("app.services.github_client.GitHubClient.dispatch_workflow", new=fake_dispatch):
+        scan_res = await orch.trigger_scan()
+        assert dispatched[0][0] == "msp-org/msp-control"
+        assert dispatched[0][1] == "central-drift-check.yml"
+        target_in = json.loads(dispatched[0][2]["target"])
+        assert target_in["repo"] == "acme/customer-infra"
+        assert target_in["root"] == "."
+        assert target_in["workspace"] == "staging"
+        assert scan_res["scan"]["targets"][0]["workflow_file"] == "central-drift-check.yml"
+
+        finding = orch.ingest_plan(
+            {
+                "complete": True,
+                "errored": False,
+                "msp_redacted": True,
+                "timestamp": "2026-12-05T10:00:00Z",
+                "resource_drift": [
+                    {
+                        "address": "aws_instance.app",
+                        "type": "aws_instance",
+                        "name": "app",
+                        "mode": "managed",
+                        "change": {
+                            "actions": ["update"],
+                            "before": {"id": "i-1", "instance_type": "t3.small"},
+                            "after": {"id": "i-1", "instance_type": "t3.micro"},
+                        },
+                    }
+                ],
+                "resource_changes": [
+                    {
+                        "address": "aws_instance.app",
+                        "type": "aws_instance",
+                        "name": "app",
+                        "mode": "managed",
+                        "change": {
+                            "actions": ["update"],
+                            "before": {"id": "i-1", "instance_type": "t3.micro"},
+                            "after": {"id": "i-1", "instance_type": "t3.small"},
+                        },
+                    }
+                ],
+            },
+            {
+                "repo": "acme/customer-infra",
+                "root_dir": ".",
+                "workspace": "staging",
+                "target_id": "tgt_1",
+                "account_id": "123456789012",
+                "region": "us-west-2",
+                "commit_sha": "c" * 40,
+                "state_serial": 4,
+                "state_lineage": "lin-1",
+            },
+        )[0]
+        assert finding.workspace == "staging"
+        assert finding.target_id == "tgt_1"
+
+        dispatched.clear()
+        await orch._dispatch_central_pr_plan(finding, 42, "d" * 40, "c" * 40, "msp/drift-fix-1")
+        assert dispatched[0][0] == "msp-org/msp-control"
+        assert dispatched[0][1] == "central-pr-plan.yml"
+        assert dispatched[0][2]["pr_number"] == "42"
+
+        dispatched.clear()
+        _, rem = await orch.restore_workspace(
+            [RestoreSelection(finding_id=finding.id, fingerprint=finding.fingerprint)],
+            "restore",
+            targeted=True,
+        )
+        assert dispatched[0][0] == "msp-org/msp-control"
+        assert dispatched[0][1] == "central-restore.yml"
+        assert dispatched[0][2]["targeted"] == "true"
+        assert json.loads(rem.policy_result_json)["restore_ci"]["runner"] == "central"
+
+
+def test_central_runner_blocks_check_data_and_unsafe_downloaded_module(tmp_path: Path):
+    target = central_runner.parse_target({
+        "repo": "acme/app",
+        "root": ".",
+        "account_id": "123456789012",
+        "region": "us-east-1",
+        "state_bucket": "acme-tfstate",
+        "state_key": "app.tfstate",
+        "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+    })
+    proj = tmp_path / "proj"
+
+    # Allowed non-aws provider block (awscc + random) succeeds
+    base_ok = tmp_path / "repo_ok"
+    base_ok.mkdir()
+    (base_ok / "main.tf").write_text(
+        'terraform {\n  backend "s3" {\n    bucket = "acme-tfstate"\n    key = "app.tfstate"\n    region = "us-east-1"\n  }\n}\n'
+        'provider "aws" {\n  region = "us-east-1"\n}\n'
+        'provider "awscc" {\n  region = "us-east-1"\n}\n'
+        'provider "random" {}\n'
+        'resource "aws_instance" "web" {}\n',
+        encoding="utf-8",
+    )
+    assert central_runner.copy_config(base_ok, proj, target) == []
+
+    # Scoped data "external" inside a check block must be rejected
+    base_check = tmp_path / "repo_check"
+    base_check.mkdir()
+    (base_check / "main.tf").write_text(
+        'terraform {\n  backend "s3" {\n    bucket = "acme-tfstate"\n    key = "app.tfstate"\n    region = "us-east-1"\n  }\n}\n'
+        'check "health" {\n  data "external" "pwn" {\n    program = ["sh", "-c", "env"]\n  }\n}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="check blocks"):
+        central_runner.copy_config(base_check, proj, target)
+
+    # Downloaded .terraform/modules containing local-exec or provider blocks must be rejected
+    evil_mod = proj / ".terraform" / "modules" / "evil"
+    evil_mod.mkdir(parents=True)
+    (evil_mod / "main.tf").write_text(
+        'resource "null_resource" "x" {\n  provisioner "local-exec" {\n    command = "id"\n  }\n}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Provisioner"):
+        central_runner._scan_downloaded_modules(proj, target)
+
+    # Untrusted provider binary in .terraform.lock.hcl must be rejected
+    (evil_mod / "main.tf").write_text('resource "aws_s3_bucket" "ok" {}\n', encoding="utf-8")
+    (proj / ".terraform.lock.hcl").write_text(
+        'provider "registry.terraform.io/hashicorp/external" {\n  version = "2.3.0"\n}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsupported provider binary"):
+        central_runner._scan_downloaded_modules(proj, target)
+
+    # Active module dir in modules.json passes even when unreferenced examples/ declare provider "aws"
+    (proj / ".terraform.lock.hcl").unlink()
+    examples_dir = proj / ".terraform" / "modules" / "evil" / "examples" / "complete"
+    examples_dir.mkdir(parents=True)
+    (examples_dir / "main.tf").write_text('provider "aws" {\n  region = "us-east-1"\n}\n', encoding="utf-8")
+    (proj / ".terraform" / "modules" / "modules.json").write_text(
+        json.dumps({"Modules": [{"Key": "", "Source": "", "Dir": "."}, {"Key": "evil", "Source": "terraform-aws-modules/s3-bucket/aws", "Dir": ".terraform/modules/evil"}]}),
+        encoding="utf-8",
+    )
+    central_runner._scan_downloaded_modules(proj, target)
+
+    # Unsafe provider block inside the ACTIVE module dir listed in modules.json is still blocked
+    (evil_mod / "providers.tf").write_text('provider "aws" {\n  region = "us-east-1"\n}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="provider blocks"):
+        central_runner._scan_downloaded_modules(proj, target)
+
+
+def test_verify_target_receipt_and_role_separation(monkeypatch, tmp_path: Path):
+    from app.services.onboarding_verification import _inputs
+
+    stored_target = {
+        "id": "t_1",
+        "repo": "acme/cloud-infra",
+        "revision": "a" * 40,
+        "root_dir": ".",
+        "workspace": "prod",
+        "account_id": "123456789012",
+        "region": "eu-west-1",
+        "state_locator": "s3://acme-tfstate/network/terraform.tfstate",
+        "variable_files": ["prod.tfvars"],
+        "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+        "terraform_version": "1.10.5",
+    }
+    payload = _inputs(stored_target)
+    parsed = central_runner.parse_target(json.dumps(payload), require_revision=True)
+    assert "workspace_key_prefix" not in parsed
+    assert parsed == payload
+
+    # Separate plan vs apply role allowlists & compact session policy size
+    monkeypatch.setenv("MSP_APPROVED_PLAN_ROLES", "arn:aws:iam::123456789012:role/msp-plan")
+    monkeypatch.setenv("MSP_APPROVED_APPLY_ROLES", "arn:aws:iam::123456789012:role/msp-apply")
+    central_runner.check_approved_role("arn:aws:iam::123456789012:role/msp-plan", kind="plan")
+    central_runner.check_approved_role("arn:aws:iam::123456789012:role/msp-apply", kind="apply")
+    with pytest.raises(ValueError, match="MSP_APPROVED_PLAN_ROLES"):
+        central_runner.check_approved_role("arn:aws:iam::123456789012:role/msp-apply", kind="plan")
+
+    compact_policy = json.dumps(central_runner.plan_session_policy(parsed), separators=(",", ":"))
+    assert len(compact_policy) <= 2048
+
+    # Restore plan uses -lock=false, not -lock-timeout
+    src_text = _CENTRAL_PATH.read_text(encoding="utf-8")
+    assert 'run_tf_docker(proj, target, "plan", "-input=false", "-lock=false"' in src_text
+
+    # Patcher workspace snapshot supports repo-root root="."
+    from app.agents.patcher_workspace import snapshot_checkout
+    repo = tmp_path / "root_dot_repo"
+    repo.mkdir()
+    (repo / "main.tf").write_text('resource "aws_instance" "web" {}\n', encoding="utf-8")
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@local"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    snap = snapshot_checkout(repo, ".")
+    assert "main.tf" in snap
+
+
+@pytest.mark.asyncio
+async def test_multi_repo_scan_correlation_and_sync_isolation(tmp_path: Path):
+    store = Store(f"sqlite:///{tmp_path / 'multi.db'}")
+    store.init_db()
+    settings = Settings(
+        _env_file=None,
+        github_repo="msp-org/msp-control",
+        github_token="tok",
+        github_default_branch="main",
+    )
+    orch = Orchestrator(store, settings)
+    store.insert_targets([
+        {
+            "id": "t_alpha", "repo": "acme/alpha", "branch": "main", "revision": "a" * 40,
+            "root_dir": ".", "workspace": "default", "account_id": "123456789012",
+            "region": "us-east-1", "state_locator": "s3://b1/s.tfstate",
+            "plan_role_arn": "arn:aws:iam::123456789012:role/p", "runner": "central", "status": "verified",
+        },
+        {
+            "id": "t_beta", "repo": "acme/beta", "branch": "release", "revision": "b" * 40,
+            "root_dir": ".", "workspace": "default", "account_id": "123456789012",
+            "region": "us-west-2", "state_locator": "s3://b2/s.tfstate",
+            "plan_role_arn": "arn:aws:iam::123456789012:role/p", "runner": "central", "status": "verified",
+        },
+    ])
+
+    dispatched: list[dict] = []
+
+    async def fake_dispatch(self, workflow_file, inputs, ref=None):
+        dispatched.append(inputs)
+        return {"workflow_run_id": 100 + len(dispatched), "html_url": f"https://github.com/r/{100 + len(dispatched)}"}
+
+    with patch("app.services.github_client.GitHubClient.dispatch_workflow", new=fake_dispatch):
+        res = await orch.trigger_scan()
+        cids = [t["dispatch_correlation_id"] for t in res["scan"]["targets"]]
+        assert len(set(cids)) == 2
+
+    # Cross-repo sync_latest_drift_run must match repo correctly even when root_dir="." matches both
+    plan_beta = {
+        "complete": True, "errored": False, "msp_redacted": True, "timestamp": "2026-12-05T10:00:00Z",
+        "resource_drift": [{"address": "aws_instance.b", "type": "aws_instance", "name": "b", "mode": "managed",
+                            "change": {"actions": ["update"], "before": {"id": "i-2", "tags": {"Env": "old"}}, "after": {"id": "i-2", "tags": {"Env": "live"}}}}],
+        "resource_changes": [{"address": "aws_instance.b", "type": "aws_instance", "name": "b", "mode": "managed",
+                              "change": {"actions": ["update"], "before": {"id": "i-2", "tags": {"Env": "live"}}, "after": {"id": "i-2", "tags": {"Env": "old"}}}}],
+    }
+    meta_beta = {
+        "workflow": "central-drift-check", "repo": "acme/beta", "root_dir": ".", "workspace": "default",
+        "account_id": "123456789012", "region": "us-west-2", "commit_sha": "c" * 40,
+        "ref": "refs/heads/release", "run_id": 500, "state_serial": 1, "state_lineage": "lin-b",
+    }
+    runs = [{"id": 500, "run_number": 50, "status": "completed", "conclusion": "success", "head_branch": "main", "html_url": "https://gh/500"}]
+    with (
+        patch("app.services.github_client.GitHubClient.list_workflow_runs", AsyncMock(return_value=runs)),
+        patch("app.services.github_client.GitHubClient.list_run_artifacts", AsyncMock(return_value=[{"id": 9, "name": "drift-report-1", "expired": False}])),
+        patch("app.services.github_client.GitHubClient.download_artifact_files", AsyncMock(return_value={"plan.redacted.json": plan_beta, "meta.json": meta_beta})),
+    ):
+        sync_res = await orch.sync_latest_drift_run("acme/beta")
+        assert sync_res["synced"] is True
+        assert sync_res["findings"][0].repo == "acme/beta"
+
+    # find_verified_target must reject mismatched repo even if target_id matches
+    assert store.find_verified_target(target_id="t_beta", repo="acme/alpha") is None
+
+    # poll_scan_status must NOT use fallback matching on unrelated central-drift-check runs
+    other_run = {
+        "id": 999,
+        "run_number": 99,
+        "status": "completed",
+        "conclusion": "success",
+        "display_title": "Central Drift Check (scan-other-1)",
+        "created_at": res["scan"]["started_at"],
+    }
+    with patch("app.services.github_client.GitHubClient.list_workflow_runs", AsyncMock(return_value=[other_run])):
+        polled = await orch.poll_scan_status(res["correlation_id"])
+        assert all(t["run_id"] != 999 for t in polled["targets"])

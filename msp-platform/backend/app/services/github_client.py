@@ -174,6 +174,43 @@ class GitHubClient:
                 raise GitHubError(f"list PR #{pr_number} files failed ({resp.status_code}): {resp.text}")
             return resp.json()
 
+    async def create_commit_status(
+        self,
+        sha: str,
+        *,
+        state: str,
+        context: str,
+        description: str,
+        target_url: str = "",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "state": state,
+            "context": context,
+            "description": description[:140],
+        }
+        if target_url:
+            payload["target_url"] = target_url
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                f"{self.base_url}/statuses/{sha}",
+                headers=self._headers(),
+                json=payload,
+            )
+            if resp.status_code not in (200, 201):
+                raise GitHubError(f"create status failed ({resp.status_code}): {resp.text}", status_code=resp.status_code)
+            return resp.json()
+
+    async def create_issue_comment(self, issue_number: int, body: str) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                f"{self.base_url}/issues/{issue_number}/comments",
+                headers=self._headers(),
+                json={"body": body},
+            )
+            if resp.status_code not in (200, 201):
+                raise GitHubError(f"create comment failed ({resp.status_code}): {resp.text}", status_code=resp.status_code)
+            return resp.json()
+
     async def read_tf_files(
         self,
         root_dir: str,
@@ -182,10 +219,11 @@ class GitHubClient:
     ) -> str:
         """Fetch .tf files under root_dir via GitHub Contents API for cloud/ECS deployments."""
         clean_root = root_dir.strip("/")
+        contents_path = f"{self.base_url}/contents" if clean_root in ("", ".") else f"{self.base_url}/contents/{clean_root}"
         params = {"ref": ref or self.default_branch}
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(
-                f"{self.base_url}/contents/{clean_root}",
+                contents_path,
                 headers=self._headers(),
                 params=params,
             )
@@ -204,7 +242,7 @@ class GitHubClient:
             chunks: list[str] = []
             total = 0
             for entry in tf_entries:
-                file_path = str(entry.get("path") or f"{clean_root}/{entry['name']}")
+                file_path = str(entry.get("path") or (entry["name"] if clean_root in ("", ".") else f"{clean_root}/{entry['name']}"))
                 f_resp = await client.get(
                     f"{self.base_url}/contents/{file_path}",
                     headers=self._headers(),

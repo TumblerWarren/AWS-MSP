@@ -154,6 +154,8 @@ class Finding(SQLModel, table=True):
     region: str = "us-east-1"
     repo: str = "msp-sandbox-infra"
     root_dir: str = "infra"
+    workspace: str = "default"
+    target_id: str | None = Field(default=None, index=True)
     commit_sha: str | None = None
     state_serial: int | None = None
     state_lineage: str | None = None
@@ -278,6 +280,8 @@ class IngestPlanRequest(BaseModel):
 
 class TriggerScanRequest(BaseModel):
     ref: str | None = None
+    repo: str | None = None
+    target_id: str | None = None
 
 
 class DecisionRequest(BaseModel):

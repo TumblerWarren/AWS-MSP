@@ -24,7 +24,14 @@ async def sync_pr_statuses(settings: Settings, store: Store,
         ).where(Remediation.direction == "update_terraform", Remediation.status == "pr_open",
                 Remediation.pr_number.is_not(None))).all()
     notices = []
-    repos = settings.registered_repositories
+    repos = {
+        **{
+            str(target.get("repo") or "").strip().lower(): str(target.get("branch") or "main")
+            for target in store.list_verified_targets()
+            if target.get("repo")
+        },
+        **settings.registered_repositories,
+    }
     for rem, repo in pending:
         repo = repo.lower()
         if repo not in repos:

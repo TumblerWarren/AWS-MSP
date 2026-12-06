@@ -38,6 +38,9 @@ class Approval(BaseModel):
     region: str = Field(pattern=r"^[a-z]{2}(-[a-z]+)+-[0-9]+$")
     state_locator: str = Field(pattern=r"^s3://[a-z0-9][a-z0-9.-]+/[A-Za-z0-9_./=-]+$", max_length=1100)
     plan_role_arn: str = Field(pattern=r"^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+$", max_length=512)
+    apply_role_arn: str = Field(default="", max_length=512)
+    terraform_version: str = Field(default="", max_length=32)
+    workspace_key_prefix: str = Field(default="env:", max_length=128)
     runner: Literal["central", "existing"]
     variable_files: list[str] = Field(default_factory=list, max_length=32)
 
@@ -45,6 +48,20 @@ class Approval(BaseModel):
     def check_binding(self):
         if self.plan_role_arn.split(":")[4] != self.account_id:
             raise ValueError("The plan role must belong to the expected account.")
+        if self.apply_role_arn:
+            if not re.fullmatch(r"^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+$", self.apply_role_arn):
+                raise ValueError("Invalid restore apply role ARN.")
+            if self.apply_role_arn.split(":")[4] != self.account_id:
+                raise ValueError("The apply role must belong to the expected account.")
+        if self.terraform_version and not re.fullmatch(r"^\d+\.\d+\.\d+$", self.terraform_version):
+            raise ValueError("Invalid Terraform version (expected X.Y.Z).")
+        if self.workspace_key_prefix:
+            if (
+                ".." in self.workspace_key_prefix
+                or self.workspace_key_prefix.startswith("/")
+                or not re.fullmatch(r"^[A-Za-z0-9_./:-]+$", self.workspace_key_prefix)
+            ):
+                raise ValueError("Invalid workspace_key_prefix.")
         if len(set(self.variable_files)) != len(self.variable_files):
             raise ValueError("Variable files must be unique.")
         for path in self.variable_files:
@@ -132,6 +149,8 @@ def router(settings: Settings, store: Store) -> APIRouter:
             if str(PurePosixPath(candidate["root_dir"]) / file) not in paths:
                 raise HTTPException(422, f"Variable file is missing from this revision: {file}")
         binding = body.model_dump()
+        if not binding.get("terraform_version"):
+            binding["terraform_version"] = settings.default_terraform_version
         record_id = identify("target", repo_id, candidate["branch"], candidate["root_dir"], body.environment)
         record = {**candidate, **binding, "id": record_id, "status": "approved",
                   "approved_at": datetime.now(timezone.utc).isoformat(), "candidate_id": target_id}

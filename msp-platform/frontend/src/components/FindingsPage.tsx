@@ -4,36 +4,91 @@ import { ArrowDown, ArrowUp, Play, RefreshCw, Search } from "lucide-react";
 import type { FindingSummary, ScanProgress } from "../types";
 import { Breadcrumbs, EmptyState, formatTime, PageHeader, Status } from "./ConsoleUI";
 
-export function FindingsPage({ findings, loading, scan, busy, onOpen, onScan, onSync, onRefresh }: {
-  findings: FindingSummary[]; loading: boolean; scan: ScanProgress | null; busy: boolean;
-  onOpen: (id: string) => void; onScan: () => void; onSync: () => void; onRefresh: () => void;
+export interface InboxFilters {
+  query: string;
+  repo: string;
+  severity: string;
+  status: string;
+  workspace: string;
+  ascending: boolean;
+}
+
+export function filterAndSortFindings(findings: FindingSummary[], filters: InboxFilters): FindingSummary[] {
+  const q = filters.query.trim().toLowerCase();
+  return findings.filter(f =>
+    (filters.repo === "all" || f.repo === filters.repo) &&
+    (filters.severity === "all" || f.severity === filters.severity) &&
+    (filters.status === "all" || f.status === filters.status) &&
+    (filters.workspace === "all" || JSON.stringify([f.repo, f.root_dir, f.workspace || "default", f.account_id, f.region]) === filters.workspace) &&
+    (!q || [f.address, f.resource_id, f.resource_type, f.repo, f.root_dir, f.workspace].some(value => value?.toLowerCase().includes(q)))
+  ).sort((a, b) => filters.ascending ? a.address.localeCompare(b.address) : b.address.localeCompare(a.address));
+}
+
+export function FindingsPage({
+  findings, loading, scan, busy, filters, onFiltersChange, onOpen, onScan, onSync, onRefresh,
+}: {
+  findings: FindingSummary[];
+  loading: boolean;
+  scan: ScanProgress | null;
+  busy: boolean;
+  filters: InboxFilters;
+  onFiltersChange: (next: InboxFilters) => void;
+  onOpen: (id: string) => void;
+  onScan: (repo?: string) => void;
+  onSync: () => void;
+  onRefresh: () => void;
 }) {
-  const [query, setQuery] = useState("");
-  const [severity, setSeverity] = useState("all");
-  const [status, setStatus] = useState("all");
-  const [workspace, setWorkspace] = useState("all");
-  const [ascending, setAscending] = useState(true);
   const [page, setPage] = useState(1);
   const pageSize = 20;
-  const roots = [...new Set(findings.map(f => JSON.stringify([f.repo, f.root_dir, f.account_id, f.region])))];
-  const visible = useMemo(() => findings.filter(f =>
-    (severity === "all" || f.severity === severity) && (status === "all" || f.status === status) &&
-    (workspace === "all" || JSON.stringify([f.repo, f.root_dir, f.account_id, f.region]) === workspace) &&
-    [f.address, f.resource_id, f.resource_type, f.repo, f.root_dir].some(value => value?.toLowerCase().includes(query.trim().toLowerCase()))
-  ).sort((a, b) => ascending ? a.address.localeCompare(b.address) : b.address.localeCompare(a.address)), [findings, severity, status, workspace, query, ascending]);
+  const repos = useMemo(() => [...new Set(findings.map(f => f.repo))].sort(), [findings]);
+  const roots = useMemo(
+    () => [...new Set(
+      findings
+        .filter(f => filters.repo === "all" || f.repo === filters.repo)
+        .map(f => JSON.stringify([f.repo, f.root_dir, f.workspace || "default", f.account_id, f.region])),
+    )],
+    [findings, filters.repo],
+  );
+  const visible = useMemo(() => filterAndSortFindings(findings, filters), [findings, filters]);
   const pageCount = Math.max(1, Math.ceil(visible.length / pageSize));
   const current = Math.min(page, pageCount);
   const open = findings.filter(f => f.status !== "resolved");
   const high = open.filter(f => ["high", "critical"].includes(f.severity)).length;
 
-  return <main className="console-page">
+  function patchFilters(partial: Partial<InboxFilters>) {
+    onFiltersChange({ ...filters, ...partial });
+    setPage(1);
+  }
+
+  return <main className="console-page console-fade-in">
     <Breadcrumbs current="Drift Inbox" />
-    <PageHeader title="Drift Inbox" count={open.length} description="Review configuration differences between Terraform and your AWS resources." actions={<><button className="console-button" onClick={onSync} disabled={busy}><RefreshCw />Sync GitHub</button><button className="console-button console-primary" onClick={onScan} disabled={busy || scan?.status === "running"}><Play />{scan?.status === "running" ? "Scanning…" : "Run drift scan"}</button></>} />
-    <dl className="console-summary-strip"><div><dt>Open findings</dt><dd>{open.length}</dd></div><div><dt>High / critical severity</dt><dd className={high ? "console-error-text" : undefined}>{high}</dd></div><div><dt>Terraform workspaces</dt><dd>{roots.length}</dd></div><div><dt>Last scan</dt><dd className="console-summary-status">{scan ? <Status value={scan.status} /> : <span className="console-secondary">Not run</span>}</dd>{scan && <small>{formatTime(scan.updated_at || scan.started_at)}</small>}</div></dl>
+    <PageHeader title="Drift Inbox" count={open.length} description="Review configuration differences between Terraform and your AWS resources across all connected repositories." actions={<>
+      <button className="console-button" onClick={onSync} disabled={busy}><RefreshCw />Sync GitHub</button>
+      <button className="console-button console-primary" onClick={() => onScan(filters.repo !== "all" ? filters.repo : undefined)} disabled={busy || scan?.status === "running"}>
+        <Play />{scan?.status === "running" ? "Scanning…" : filters.repo !== "all" ? `Scan ${filters.repo.split("/")[1] || filters.repo}` : "Run drift scan"}
+      </button>
+    </>} />
+    <dl className="console-summary-strip">
+      <div><dt>Open findings</dt><dd>{open.length}</dd></div>
+      <div><dt>High / critical severity</dt><dd className={high ? "console-error-text" : undefined}>{high}</dd></div>
+      <div><dt>Terraform workspaces</dt><dd>{new Set(findings.map(f => JSON.stringify([f.repo, f.root_dir, f.workspace || "default", f.account_id, f.region]))).size}</dd></div>
+      <div><dt>Last scan</dt><dd className="console-summary-status">{scan ? <Status value={scan.status} /> : <span className="console-secondary">Not run</span>}</dd>{scan && <small>{formatTime(scan.updated_at || scan.started_at)}</small>}</div>
+    </dl>
     <section className="console-container">
       <div className="console-container-header"><div><h2>Findings <span className="console-secondary">({visible.length})</span></h2><p>Select a resource to investigate its drift and review remediation options.</p></div><button className="console-button" onClick={onRefresh} disabled={busy || loading}><RefreshCw />Refresh</button></div>
-      <div className="console-filter-bar"><label className="console-search"><Search /><input aria-label="Find resources" placeholder="Find by resource, repository or Terraform root" value={query} onChange={e => { setQuery(e.target.value); setPage(1); }} /></label><ConsoleSelect aria-label="Filter by severity" value={severity} onChange={e => { setSeverity(e.target.value); setPage(1); }}><option value="all">All severities</option>{["critical", "high", "medium", "low"].map(s => <option key={s} value={s}>{s[0].toUpperCase() + s.slice(1)}</option>)}</ConsoleSelect><ConsoleSelect aria-label="Filter by finding status" value={status} onChange={e => { setStatus(e.target.value); setPage(1); }}><option value="all">All statuses</option>{["open", "investigated", "deferred", "remediating", "resolved"].map(s => <option key={s} value={s}>{s}</option>)}</ConsoleSelect><ConsoleSelect aria-label="Filter by workspace" value={workspace} onChange={e => { setWorkspace(e.target.value); setPage(1); }}><option value="all">All workspaces</option>{roots.map(root => { const [repo, path, account, region] = JSON.parse(root) as string[]; return <option key={root} value={root}>{repo} / {path || "."} · {account} · {region}</option>; })}</ConsoleSelect></div>
-      {loading ? <EmptyState loading title="Loading findings…" /> : visible.length === 0 ? <EmptyState title={findings.length ? "No matching findings" : "No drift findings"} description={findings.length ? "Try another search or clear your filters." : "Run a drift scan or sync GitHub to import the latest report."} action={findings.length ? <button className="console-button" onClick={() => { setQuery(""); setSeverity("all"); setStatus("all"); setWorkspace("all"); }}>Clear filters</button> : undefined} /> : <div className="console-table-scroll" tabIndex={0} role="region" aria-label="Drift findings"><table className="console-table"><thead><tr><th scope="col" aria-sort={ascending ? "ascending" : "descending"}><button className="console-sort" onClick={() => setAscending(!ascending)}>Resource{ascending ? <ArrowDown /> : <ArrowUp />}</button></th><th scope="col">Severity</th><th scope="col">Status</th><th scope="col">Repository / Terraform root</th><th scope="col">Account / Region</th></tr></thead><tbody>{visible.slice((current - 1) * pageSize, current * pageSize).map(f => <tr key={f.id}><td><button className="console-resource-link" onClick={() => onOpen(f.id)}><code>{f.address}</code></button><span className="console-table-secondary">{f.resource_id || f.resource_type}</span></td><td><Status value={f.severity} severity /></td><td><Status value={f.status} /></td><td><span>{f.repo}</span><code className="console-table-secondary">{f.root_dir || "."}</code></td><td><code>{f.account_id || "Not recorded"}</code><span className="console-table-secondary">{f.region || "Not recorded"}</span></td></tr>)}</tbody></table></div>}
+      <div className="console-filter-bar">
+        <label className="console-search"><Search /><input aria-label="Find resources" placeholder="Find by resource, repository, root or workspace" value={filters.query} onChange={e => patchFilters({ query: e.target.value })} /></label>
+        {repos.length > 1 && (
+          <ConsoleSelect aria-label="Filter by repository" value={filters.repo} onChange={e => patchFilters({ repo: e.target.value, workspace: "all" })}>
+            <option value="all">All repositories ({repos.length})</option>
+            {repos.map(r => <option key={r} value={r}>{r}</option>)}
+          </ConsoleSelect>
+        )}
+        <ConsoleSelect aria-label="Filter by severity" value={filters.severity} onChange={e => patchFilters({ severity: e.target.value })}><option value="all">All severities</option>{["critical", "high", "medium", "low"].map(s => <option key={s} value={s}>{s[0].toUpperCase() + s.slice(1)}</option>)}</ConsoleSelect>
+        <ConsoleSelect aria-label="Filter by finding status" value={filters.status} onChange={e => patchFilters({ status: e.target.value })}><option value="all">All statuses</option>{["open", "investigated", "deferred", "remediating", "resolved"].map(s => <option key={s} value={s}>{s}</option>)}</ConsoleSelect>
+        <ConsoleSelect aria-label="Filter by workspace" value={filters.workspace} onChange={e => patchFilters({ workspace: e.target.value })}><option value="all">All workspaces</option>{roots.map(root => { const [repo, path, ws, account, region] = JSON.parse(root) as string[]; return <option key={root} value={root}>{repo} / {path || "."}{ws && ws !== "default" ? ` [${ws}]` : ""} · {account} · {region}</option>; })}</ConsoleSelect>
+      </div>
+      {loading ? <EmptyState loading title="Loading findings…" /> : visible.length === 0 ? <EmptyState title={findings.length ? "No matching findings" : "No drift findings"} description={findings.length ? "Try another search or clear your filters." : "Run a drift scan or sync GitHub to import the latest report."} action={findings.length ? <button className="console-button" onClick={() => patchFilters({ query: "", repo: "all", severity: "all", status: "all", workspace: "all" })}>Clear filters</button> : undefined} /> : <div className="console-table-scroll" tabIndex={0} role="region" aria-label="Drift findings"><table className="console-table"><thead><tr><th scope="col" aria-sort={filters.ascending ? "ascending" : "descending"}><button className="console-sort" onClick={() => patchFilters({ ascending: !filters.ascending })}>Resource{filters.ascending ? <ArrowDown /> : <ArrowUp />}</button></th><th scope="col">Severity</th><th scope="col">Status</th><th scope="col">Repository / Terraform root</th><th scope="col">Account / Region</th></tr></thead><tbody>{visible.slice((current - 1) * pageSize, current * pageSize).map(f => <tr key={f.id}><td><button className="console-resource-link" onClick={() => onOpen(f.id)}><code>{f.address}</code></button><span className="console-table-secondary">{f.resource_id || f.resource_type}</span></td><td><Status value={f.severity} severity /></td><td><Status value={f.status} /></td><td><span>{f.repo}</span><code className="console-table-secondary">{f.root_dir || "."}{f.workspace && f.workspace !== "default" ? ` · ws:${f.workspace}` : ""}</code></td><td><code>{f.account_id || "Not recorded"}</code><span className="console-table-secondary">{f.region || "Not recorded"}</span></td></tr>)}</tbody></table></div>}
       <div className="console-container-footer"><span>{visible.length ? `${(current - 1) * pageSize + 1}–${Math.min(current * pageSize, visible.length)} of ${visible.length} findings` : "No findings displayed"}</span><div className="console-pagination"><button className="console-button" disabled={current <= 1} onClick={() => setPage(current - 1)}>Previous</button><span aria-current="page">{current}</span><button className="console-button" disabled={current >= pageCount} onClick={() => setPage(current + 1)}>Next</button></div></div>
     </section>
   </main>;

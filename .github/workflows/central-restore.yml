@@ -1,0 +1,306 @@
+name: Central Restore AWS from Terraform
+run-name: Central Restore ${{ inputs.correlation_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      finding_id:
+        description: Primary MSP finding ID
+        type: string
+        required: true
+      correlation_id:
+        description: MSP restore request ID
+        type: string
+        required: true
+      target:
+        description: Verified deployment target JSON
+        type: string
+        required: true
+      allowed_addresses:
+        description: JSON array of resource instances reviewed for restore
+        type: string
+        required: true
+      expected_drift_hash:
+        description: Reviewed drift evidence hash
+        type: string
+        required: true
+      expected_commit:
+        description: Reviewed Terraform commit
+        type: string
+        required: true
+      expected_lineage:
+        description: Reviewed Terraform state lineage
+        type: string
+        required: true
+      expected_serial:
+        description: Reviewed Terraform state serial
+        type: string
+        required: true
+      targeted:
+        description: Run guarded targeted restore strictly for allowed_addresses
+        type: string
+        required: false
+        default: "false"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: terraform-central-restore-${{ inputs.expected_lineage || inputs.finding_id }}
+  cancel-in-progress: false
+
+env:
+  MSP_TARGET: ${{ inputs.target }}
+  ALLOWED_ADDRESSES: ${{ inputs.allowed_addresses }}
+  EXPECTED_DRIFT_HASH: ${{ inputs.expected_drift_hash }}
+  EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+  EXPECTED_LINEAGE: ${{ inputs.expected_lineage }}
+  EXPECTED_SERIAL: ${{ inputs.expected_serial }}
+  TARGETED_RESTORE: ${{ inputs.targeted }}
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+
+jobs:
+  plan-and-gate:
+    name: Plan & Deterministic Policy Gate
+    environment: msp-onboarding
+    runs-on: ubuntu-latest
+    outputs:
+      validated_commit: ${{ steps.plan.outputs.validated_commit }}
+      key: ${{ steps.save.outputs.key }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+
+      - uses: actions/checkout@v4
+        with:
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned HCL parser in trusted workspace
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
+          python-hcl2==7.3.1 --hash=sha256:6bf6036d3dffac04e05e6aa58ff6e9a3710bba2171325584dfd7b3f8c99c6d4d
+          lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
+          regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
+          REQ
+
+      - id: inputs
+        name: Validate target binding and roles
+        env:
+          MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
+          MSP_APPROVED_APPLY_ROLE: ${{ secrets.AWS_CI_APPLY_ROLE_ARN || '' }}
+          MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_APPLY_ROLES: ${{ vars.MSP_APPROVED_APPLY_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-inputs
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.inputs.outputs.repo }}
+          ref: ${{ steps.inputs.outputs.branch }}
+          fetch-depth: 0
+          path: candidate
+          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
+          persist-credentials: false
+          lfs: false
+          submodules: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
+          aws-region: ${{ steps.inputs.outputs.region }}
+          allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
+          inline-session-policy: ${{ steps.inputs.outputs.policy }}
+          role-session-name: msp-restore-plan-${{ github.run_id }}
+
+      - id: plan
+        name: Generate & gate restore plan in hardened container
+        env:
+          MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-plan
+
+      - name: Upload redacted restore plan & policy verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: central-restore-plan-${{ inputs.correlation_id }}
+          path: |
+            out/plan.redacted.json
+            out/policy.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Configure central AWS credentials to store reviewed plan
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN != '' && secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: save
+        name: Store approved candidate plan in private S3
+        env:
+          PLAN_PATH: ${{ steps.plan.outputs.plan_path }}
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
+          TARGET_REPO: ${{ steps.inputs.outputs.repo }}
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="${MSP_DRIFT_REPORT_BUCKET:-msp-drift-reports-${ACCOUNT_ID}-${AWS_REGION}}"
+          KEY="restore-plans/${TARGET_REPO,,}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}.tfplan"
+          aws s3api put-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
+            --key "$KEY" --body "$PLAN_PATH" --no-cli-pager >/dev/null
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+  apply:
+    name: Apply Approved Restore Plan
+    needs: plan-and-gate
+    if: vars.MSP_ENABLE_RESTORE != 'false'
+    runs-on: ubuntu-latest
+    environment: sandbox
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+
+      - uses: actions/checkout@v4
+        with:
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned HCL parser in trusted workspace
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
+          python-hcl2==7.3.1 --hash=sha256:6bf6036d3dffac04e05e6aa58ff6e9a3710bba2171325584dfd7b3f8c99c6d4d
+          lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
+          regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
+          REQ
+
+      - id: inputs
+        name: Validate target binding and roles
+        env:
+          MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
+          MSP_APPROVED_APPLY_ROLE: ${{ secrets.AWS_CI_APPLY_ROLE_ARN || '' }}
+          MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_APPLY_ROLES: ${{ vars.MSP_APPROVED_APPLY_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-inputs
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.inputs.outputs.repo }}
+          ref: ${{ needs.plan-and-gate.outputs.validated_commit }}
+          path: candidate
+          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
+          persist-credentials: false
+          lfs: false
+          submodules: false
+
+      - name: Configure central AWS credentials to download reviewed plan
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN != '' && secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download reviewed plan from central S3
+        env:
+          REVIEWED_KEY: ${{ needs.plan-and-gate.outputs.key }}
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="${MSP_DRIFT_REPORT_BUCKET:-msp-drift-reports-${ACCOUNT_ID}-${AWS_REGION}}"
+          aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
+            --key "$REVIEWED_KEY" --no-cli-pager "$RUNNER_TEMP/reviewed.tfplan" >/dev/null
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ steps.inputs.outputs.apply_role_arn }}
+          aws-region: ${{ steps.inputs.outputs.region }}
+          allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
+          role-session-name: msp-restore-apply-${{ github.run_id }}
+
+      - name: Recheck fresh plan & apply reviewed restore plan
+        env:
+          REVIEWED_PLAN_PATH: ${{ runner.temp }}/reviewed.tfplan
+          REVIEWED_SHA: ${{ needs.plan-and-gate.outputs.sha }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-apply
+
+  verify:
+    name: Verify Restored Resources
+    needs: [apply, plan-and-gate]
+    runs-on: ubuntu-latest
+    environment: msp-onboarding
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+
+      - uses: actions/checkout@v4
+        with:
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned HCL parser in trusted workspace
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
+          python-hcl2==7.3.1 --hash=sha256:6bf6036d3dffac04e05e6aa58ff6e9a3710bba2171325584dfd7b3f8c99c6d4d
+          lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
+          regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
+          REQ
+
+      - id: inputs
+        name: Validate target binding and roles
+        env:
+          MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
+          MSP_APPROVED_APPLY_ROLE: ${{ secrets.AWS_CI_APPLY_ROLE_ARN || '' }}
+          MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_APPLY_ROLES: ${{ vars.MSP_APPROVED_APPLY_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-inputs
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.inputs.outputs.repo }}
+          ref: ${{ needs.plan-and-gate.outputs.validated_commit }}
+          path: candidate
+          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
+          persist-credentials: false
+          lfs: false
+          submodules: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
+          aws-region: ${{ steps.inputs.outputs.region }}
+          allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
+          inline-session-policy: ${{ steps.inputs.outputs.policy }}
+          role-session-name: msp-restore-verify-${{ github.run_id }}
+
+      - name: Verify restored resources with fresh full plan
+        env:
+          MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-verify

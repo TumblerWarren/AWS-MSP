@@ -153,6 +153,8 @@ def _serialize_finding(
         "region": f.region,
         "repo": f.repo,
         "root_dir": f.root_dir,
+        "workspace": f.workspace,
+        "target_id": f.target_id,
         "commit_sha": f.commit_sha,
         "state_serial": f.state_serial,
         "state_lineage": f.state_lineage,
@@ -349,8 +351,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/config")
     def platform_config() -> dict[str, Any]:
         preferences = store.get_model_preferences()
-        investigation = preferences.investigation if preferences.investigation in BEDROCK_MODELS else None
-        patcher = preferences.patcher if preferences.patcher in PATCHER_MODELS else None
+        bedrock_catalog = cfg.available_bedrock_models()
+        patcher_catalog = cfg.available_patcher_models()
+        investigation = preferences.investigation if preferences.investigation in bedrock_catalog else None
+        patcher = preferences.patcher if preferences.patcher in patcher_catalog else None
         investigation_id, _ = cfg.resolve_bedrock_model(investigation)
         patcher_id, _ = cfg.resolve_patcher_model(patcher)
         return {
@@ -366,15 +370,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "aws_mcp_enabled": cfg.aws_mcp_enabled,
             "auth_required": bool(cfg.api_token.strip()),
             "model_preferences": {"investigation": investigation, "patcher": patcher},
-            "bedrock_models": [{"id": model_id, "label": label} for model_id, (label, _) in BEDROCK_MODELS.items()],
-            "patcher_models": [{"id": model_id, "label": label} for model_id, (label, _) in PATCHER_MODELS.items()],
+            "bedrock_models": [{"id": model_id, "label": label} for model_id, (label, _) in bedrock_catalog.items()],
+            "patcher_models": [{"id": model_id, "label": label} for model_id, (label, _) in patcher_catalog.items()],
         }
 
     @app.put("/api/config/models", dependencies=[Depends(require_api_token)])
     def update_models(body: UpdateModelsRequest) -> dict[str, Any]:
-        if body.investigation is not None and body.investigation not in BEDROCK_MODELS:
+        if body.investigation is not None and body.investigation not in cfg.available_bedrock_models():
             raise HTTPException(status_code=422, detail="Choose a supported investigation model.")
-        if body.patcher is not None and body.patcher not in PATCHER_MODELS:
+        if body.patcher is not None and body.patcher not in cfg.available_patcher_models():
             raise HTTPException(status_code=422, detail="Choose a supported Bedrock patching model or use the deployment default.")
         store.save_model_preferences(body.investigation, body.patcher)
         return platform_config()
@@ -412,7 +416,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/scans/trigger", dependencies=[Depends(require_api_token)])
     async def trigger_scan(body: TriggerScanRequest, o: Orchestrator = Depends(get_orch)) -> dict[str, Any]:
-        return await o.trigger_scan(ref=body.ref)
+        return await o.trigger_scan(ref=body.ref, repo=body.repo, target_id=body.target_id)
 
     @app.get("/api/scans", dependencies=[Depends(require_api_token)])
     def list_scans(o: Orchestrator = Depends(get_orch)) -> list[dict[str, Any]]:
@@ -435,9 +439,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         from .services.pr_sync import sync_pr_statuses
 
         pr_notices = await sync_pr_statuses(cfg, s, o.verify_finding)
-        repos = cfg.registered_repositories
+        repos = list(dict.fromkeys([
+            *cfg.registered_repositories.keys(),
+            *(t["repo"].strip().lower() for t in s.list_verified_targets() if t.get("repo")),
+        ]))
         if len(repos) <= 1:
-            res = await o.sync_latest_drift_run(next(iter(repos), None))
+            res = await o.sync_latest_drift_run(repos[0] if repos else None)
         else:
             results, messages = [], []
             for repo in repos:

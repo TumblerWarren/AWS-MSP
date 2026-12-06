@@ -28,7 +28,11 @@ class Store:
         if not self.engine.url.drivername.startswith("sqlite"):
             return
         expected_cols = {
-            "finding": {"aws_identity_key": "TEXT NOT NULL DEFAULT ''"},
+            "finding": {
+                "aws_identity_key": "TEXT NOT NULL DEFAULT ''",
+                "workspace": "TEXT NOT NULL DEFAULT 'default'",
+                "target_id": "TEXT",
+            },
             "investigation": {"bound_fingerprint": "TEXT NOT NULL DEFAULT ''"},
             "remediation": {
                 "head_sha": "TEXT",
@@ -80,6 +84,7 @@ class Store:
                 Finding.region == candidate.region,
                 func.lower(Finding.repo) == candidate.repo,
                 Finding.root_dir == candidate.root_dir,
+                Finding.workspace == candidate.workspace,
                 Finding.state_lineage == candidate.state_lineage,
                 Finding.status != "resolved",
             )
@@ -252,14 +257,67 @@ class Store:
             stmt = stmt.order_by(ModelTrace.created_at.desc()).limit(limit)  # type: ignore[union-attr]
             return list(s.exec(stmt).all())
     def list_targets(self) -> list[dict[str, Any]]:
-        with Session(self.engine) as session:
-            rows = session.exec(select(OnboardingRecord).order_by(OnboardingRecord.id)).all()
-            return [json.loads(row.payload) for row in rows]
+        try:
+            with Session(self.engine) as session:
+                rows = session.exec(select(OnboardingRecord).order_by(OnboardingRecord.id)).all()
+                return [json.loads(row.payload) for row in rows]
+        except OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise
+
+    def list_verified_targets(self) -> list[dict[str, Any]]:
+        return [target for target in self.list_targets() if target.get("status") == "verified"]
+
+    def find_verified_target(
+        self,
+        *,
+        target_id: str | None = None,
+        repo: str | None = None,
+        root_dir: str | None = None,
+        workspace: str = "default",
+        account_id: str | None = None,
+        region: str | None = None,
+    ) -> dict[str, Any] | None:
+        repo_norm = repo.strip().lower() if repo else None
+        ws_norm = (workspace or "default").strip() or "default"
+        if target_id:
+            target = self.get_target(target_id)
+            if target and target.get("status") == "verified":
+                if (
+                    (not repo_norm or (target.get("repo") or "").strip().lower() == repo_norm)
+                    and (root_dir is None or target.get("root_dir") == root_dir)
+                    and (target.get("workspace") or "default").strip() == ws_norm
+                    and (not account_id or target.get("account_id") == account_id)
+                    and (not region or target.get("region") == region)
+                ):
+                    return target
+                return None
+        if not repo_norm or root_dir is None:
+            return None
+        for target in self.list_verified_targets():
+            if (target.get("repo") or "").strip().lower() != repo_norm:
+                continue
+            if target.get("root_dir") != root_dir:
+                continue
+            if (target.get("workspace") or "default").strip() != ws_norm:
+                continue
+            if account_id and target.get("account_id") != account_id:
+                continue
+            if region and target.get("region") != region:
+                continue
+            return target
+        return None
 
     def get_target(self, target_id: str) -> dict[str, Any] | None:
-        with Session(self.engine) as session:
-            row = session.get(OnboardingRecord, target_id)
-            return json.loads(row.payload) if row else None
+        try:
+            with Session(self.engine) as session:
+                row = session.get(OnboardingRecord, target_id)
+                return json.loads(row.payload) if row else None
+        except OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise
 
     def insert_targets(self, targets: list[dict[str, Any]]) -> None:
         with Session(self.engine) as session:

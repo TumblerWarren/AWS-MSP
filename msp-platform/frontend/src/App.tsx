@@ -1,5 +1,5 @@
 import { ConsoleSelect } from "./components/ConsoleSelect";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Shield, X } from "lucide-react";
 import { api, type SessionStatus } from "./api";
 import { HistoryPage } from "./components/HistoryPage";
@@ -9,7 +9,7 @@ import { FindingDetailView } from "./components/FindingDetail";
 import { ScanProgressBar } from "./components/ScanProgressBar";
 import { ConsoleShell, type ConsolePage } from "./components/ConsoleShell";
 import { Breadcrumbs, EmptyState, PageHeader } from "./components/ConsoleUI";
-import { FindingsPage } from "./components/FindingsPage";
+import { FindingsPage, filterAndSortFindings, type InboxFilters } from "./components/FindingsPage";
 import type {
   FindingDetail,
   FindingSummary,
@@ -24,8 +24,34 @@ const modelFields = [
   { key: "patcher", label: "Terraform patch model" },
 ] as const;
 
+const CONSOLE_PAGES: readonly ConsolePage[] = ["inbox", "activity", "repositories", "history", "models", "credentials"];
+
+function parseLocationHash(): { page: ConsolePage; findingId: string | null } {
+  const raw = (typeof window !== "undefined" ? window.location.hash : "").replace(/^#\/?/, "");
+  if (raw.startsWith("findings/")) {
+    try {
+      const id = decodeURIComponent(raw.slice("findings/".length));
+      if (id) return { page: "inbox", findingId: id };
+    } catch {
+      return { page: "inbox", findingId: null };
+    }
+  }
+  const candidate = raw as ConsolePage;
+  if (CONSOLE_PAGES.includes(candidate)) {
+    return { page: candidate, findingId: null };
+  }
+  return { page: "inbox", findingId: null };
+}
+
+function buildLocationHash(page: ConsolePage, findingId: string | null): string {
+  if (page === "inbox" && findingId) {
+    return `#/findings/${encodeURIComponent(findingId)}`;
+  }
+  return `#/${page}`;
+}
+
 function workspaceKey(finding: FindingSummary) {
-  return JSON.stringify([finding.repo, finding.root_dir, finding.account_id, finding.region, finding.state_lineage]);
+  return JSON.stringify([finding.repo, finding.root_dir, finding.workspace || "default", finding.account_id, finding.region, finding.state_lineage]);
 }
 
 export function App() {
@@ -125,9 +151,10 @@ export function App() {
 }
 
 function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
+  const initialRoute = useMemo(() => parseLocationHash(), []);
   const [config, setConfig] = useState<PlatformConfig | null>(null);
   const [findings, setFindings] = useState<FindingSummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialRoute.findingId);
   const [detail, setDetail] = useState<FindingDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -139,7 +166,15 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     fingerprints: Record<string, string>;
     targeted: boolean;
   } | null>(null);
-  const [activePage, setActivePage] = useState<ConsolePage>("inbox");
+  const [activePage, setActivePage] = useState<ConsolePage>(initialRoute.page);
+  const [inboxFilters, setInboxFilters] = useState<InboxFilters>({
+    query: "",
+    repo: "all",
+    severity: "all",
+    status: "all",
+    workspace: "all",
+    ascending: true,
+  });
   const [activeScan, setActiveScan] = useState<ScanProgress | null>(null);
   const [scanDismissed, setScanDismissed] = useState(false);
   const [allScans, setAllScans] = useState<ScanProgress[]>([]);
@@ -155,10 +190,39 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     github_token: "",
   });
 
+  // Sync URL hash with current page & open finding for fluid Back/Forward navigation
+  useEffect(() => {
+    const nextHash = buildLocationHash(activePage, selectedId);
+    if (window.location.hash !== nextHash) {
+      window.location.hash = nextHash;
+    }
+  }, [activePage, selectedId]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const parsed = parseLocationHash();
+      setActivePage(parsed.page);
+      setSelectedId(parsed.findingId);
+      setRestoreReview(null);
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  // Auto-dismiss transient info banners while keeping errors visible
+  useEffect(() => {
+    if (!banner || banner.kind !== "info") return;
+    const timer = window.setTimeout(() => setBanner(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [banner]);
+
   async function refreshList(preserveSelection = true) {
     const [cfg, list] = await Promise.all([api.config(), api.listFindings()]);
     setConfig(cfg);
     setFindings(list);
+    if (cfg.model_preferences) {
+      setModelForm(prev => prev ?? cfg.model_preferences);
+    }
     if (!preserveSelection || (selectedId && !list.some(f => f.id === selectedId))) setSelectedId(null);
   }
 
@@ -177,7 +241,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
   }
 
   useEffect(() => {
-    refreshList(false).catch((err) => setBanner({ kind: "error", text: String(err) })).finally(() => setLoading(false));
+    refreshList(true).catch((err) => setBanner({ kind: "error", text: String(err) })).finally(() => setLoading(false));
     refreshActivity().catch(() => {});
   }, []);
 
@@ -195,6 +259,9 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
         if (syncedNow > prevSyncedCount.current || updated.status !== "running") {
           prevSyncedCount.current = syncedNow;
           await refreshList();
+          if (selectedId) {
+            await loadDetail(selectedId).catch(() => {});
+          }
         }
       } catch {
         // transient poll error; next interval will retry
@@ -207,17 +274,40 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeScan?.correlation_id, activeScan?.status]);
+  }, [activeScan?.correlation_id, activeScan?.status, selectedId]);
 
   // Refresh AI model traces automatically while on the Activity page or when an AI action is busy
+  const aiBusy = busyAction === "investigate" || busyAction === "update" || busyAction === "reconcile";
   useEffect(() => {
-    if (activePage !== "activity" && busyAction !== "investigate" && busyAction !== "update") return;
-    void refreshActivity().catch(() => {});
+    if (activePage !== "activity" && !aiBusy) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const [scans, traces] = await Promise.all([api.listScans(), api.listTraces()]);
+        if (cancelled) return;
+        setAllScans(scans);
+        setModelTraces(traces);
+        if (scans.length > 0) {
+          const latest = scans[0];
+          const wasRunning = activeScan?.correlation_id === latest.correlation_id && activeScan.status === "running";
+          setActiveScan(latest);
+          if (wasRunning && latest.status !== "running") {
+            await refreshList();
+          }
+        }
+      } catch {
+        // ignore transient polling failures
+      }
+    };
+    void poll();
     const timer = window.setInterval(() => {
-      void refreshActivity().catch(() => {});
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [activePage, busyAction]);
+      void poll();
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activePage, aiBusy]);
 
   useEffect(() => {
     if (selectedId) {
@@ -231,7 +321,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     } else {
       setDetail(null);
     }
-  }, [selectedId, findings]);
+  }, [selectedId]);
 
   // Auto-poll active workspace restore status every 6 seconds
   const activeRestoreId = detail?.remediations.find((remediation) =>
@@ -292,9 +382,9 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     if (page === "credentials") setCredForm(previous => ({ ...previous, aws_region: config?.aws_region || previous.aws_region, investigator_role_arn: config?.investigator_role_arn || previous.investigator_role_arn }));
   }
 
-  async function triggerScan() {
+  async function triggerScan(options?: { repo?: string; target_id?: string }) {
     await runAction("scan", async () => {
-      const result = await api.triggerScan();
+      const result = await api.triggerScan(options);
       prevSyncedCount.current = 0;
       if (result.scan) {
         setActiveScan(result.scan);
@@ -305,6 +395,13 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
       setBanner({ kind: "info", text: result.message });
     });
   }
+
+  const orderedVisibleFindings = useMemo(() => filterAndSortFindings(findings, inboxFilters), [findings, inboxFilters]);
+  const selectedIndex = selectedId ? orderedVisibleFindings.findIndex(f => f.id === selectedId) : -1;
+  const prevFindingId = selectedIndex > 0 ? orderedVisibleFindings[selectedIndex - 1].id : null;
+  const nextFindingId = selectedIndex >= 0 && selectedIndex + 1 < orderedVisibleFindings.length ? orderedVisibleFindings[selectedIndex + 1].id : null;
+  const positionLabel = selectedIndex >= 0 && orderedVisibleFindings.length > 1 ? `${selectedIndex + 1} / ${orderedVisibleFindings.length}` : null;
+  const activeTrace = selectedId ? (modelTraces.find(t => t.finding_id === selectedId) ?? null) : null;
 
   const modelsChanged = config && modelForm && modelFields.some(
     ({ key }) => modelForm[key] !== config.model_preferences[key],
@@ -522,10 +619,10 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
           </div>
         </main>
       )}
-      {activeScan && !scanDismissed && activePage === "inbox" && <ScanProgressBar scan={activeScan}
+      {activeScan && !scanDismissed && <ScanProgressBar scan={activeScan} compact={activePage !== "inbox"}
         onOpenActivity={() => navigate("activity")} onDismiss={() => setScanDismissed(true)} />}
       {activePage === "history" && <HistoryPage onOpen={id => { setSelectedId(id); setActivePage("inbox"); }} />}
-      {activePage === "repositories" && <RepositoryPage config={config} />}
+      {activePage === "repositories" && <RepositoryPage config={config} scanBusy={busyAction !== null || activeScan?.status === "running"} onScanTarget={targetId => void triggerScan({ target_id: targetId })} />}
       {activePage === "activity" && (
         <ActivityPage
           scans={allScans}
@@ -535,22 +632,13 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
           onRefresh={() => {
             void refreshActivity().catch(() => {});
           }}
-          onTriggerScan={() =>
-            runAction("scan", async () => {
-              const res = await api.triggerScan();
-              prevSyncedCount.current = 0;
-              if (res.scan) {
-                setActiveScan(res.scan);
-                setScanDismissed(false);
-                setAllScans((prev) => [res.scan!, ...prev.filter((s) => s.correlation_id !== res.scan!.correlation_id)]);
-              }
-            })
-          }
+          onTriggerScan={() => void triggerScan()}
         />
 
       )}
       {activePage === "inbox" && (!selectedId ? <FindingsPage findings={findings} loading={loading} scan={activeScan}
-        busy={busyAction !== null} onOpen={setSelectedId} onScan={() => void triggerScan()}
+        busy={busyAction !== null} filters={inboxFilters} onFiltersChange={setInboxFilters} onOpen={setSelectedId}
+        onScan={(repo) => void triggerScan(repo ? { repo } : undefined)}
         onSync={() => void runAction("sync", async () => { const result = await api.syncGitHub(); await refreshList(); await refreshActivity(); setBanner({ kind: "info", text: result.message }); })}
         onRefresh={() => void runAction("refresh", () => refreshList())} /> :
         <main className="console-finding-page">
@@ -657,9 +745,15 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
             )}
 
           {!reviewing && <>
-            <FindingDetailView key={detail.id + detail.fingerprint}
+            <FindingDetailView key={detail.id}
               finding={detail}
               busyAction={busyAction}
+              activeTrace={activeTrace}
+              prevFindingId={prevFindingId}
+              nextFindingId={nextFindingId}
+              positionLabel={positionLabel}
+              onNavigateFinding={(id) => { setSelectedId(id); setRestoreReview(null); }}
+              onPrStatusChanged={async () => { await api.syncGitHub().catch(() => {}); await loadDetail(detail.id); await refreshList(); await refreshActivity().catch(() => {}); }}
               githubConfigured={config?.github_configured ?? false}
               onInvestigate={() =>
                 runAction("investigate", async () => {
