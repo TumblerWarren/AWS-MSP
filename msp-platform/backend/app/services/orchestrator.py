@@ -49,6 +49,7 @@ from ..models import (
     Remediation,
     RestoreSelection,
     SelectedItemDecision,
+    normalize_terraform_addresses,
 )
 from ..services.a2ui_compiler import compile_decision_surface
 from ..services.github_client import GitHubClient, GitHubError
@@ -1741,6 +1742,8 @@ class Orchestrator:
         allow_create: bool = False,
         approval_meta: dict[str, Any] | None = None,
         adoption_paths: list[str] | None = None,
+        approved_companions: list[str] | None = None,
+        acknowledged_high_risk: list[str] | None = None,
         request_id: str | None = None,
     ) -> Finding:
         if os.environ.get("AWS_EXECUTION_ENV", "").startswith("AWS_ECS") and not self.settings.operation_table:
@@ -1753,6 +1756,21 @@ class Orchestrator:
         self._assert_fresh_fingerprint(finding, expected_fingerprint)
 
         meta = dict(approval_meta or {})
+        try:
+            clean_companions = normalize_terraform_addresses(
+                list(meta.get("approved_companions") or []) + list(approved_companions or []),
+                field_name="approved_companions",
+            )
+            clean_high_risk = normalize_terraform_addresses(
+                list(meta.get("acknowledged_high_risk") or []) + list(acknowledged_high_risk or []),
+                field_name="acknowledged_high_risk",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if clean_high_risk and not rationale.strip():
+            raise HTTPException(status_code=422, detail="acknowledged_high_risk requires a non-empty rationale.")
+        meta["approved_companions"] = clean_companions
+        meta["acknowledged_high_risk"] = clean_high_risk
         dedicated_approval = allow_create or any(
             meta.get(key) for key in ("allowed_imports", "approved_creates", "approved_replaces", "expected_values")
         )
@@ -1839,6 +1857,8 @@ class Orchestrator:
                 "rationale": rationale,
                 "engineer_prompt": engineer_prompt.strip(),
                 "scoped_addresses": scoped_addresses or [],
+                "approved_companions": clean_companions,
+                "acknowledged_high_risk": clean_high_risk,
             },
         )
 
@@ -1973,6 +1993,8 @@ class Orchestrator:
                         "head_sha": rem.head_sha,
                         "base_sha": rem.base_sha,
                         "scoped_addresses": scoped_addresses or [],
+                        "approved_companions": clean_companions,
+                        "acknowledged_high_risk": clean_high_risk,
                     },
                 )
                 return finding
@@ -2184,6 +2206,8 @@ class Orchestrator:
             "approved_creates": meta.get("approved_creates") or [],
             "approved_replaces": meta.get("approved_replaces") or [],
             "expected_values": meta.get("expected_values") or [],
+            "approved_companions": meta.get("approved_companions") or [],
+            "acknowledged_high_risk": meta.get("acknowledged_high_risk") or [],
             "allow_scoped_changes": bool(allow_scoped_changes),
             "allow_create": bool(allow_create),
             "created_at": _utcnow().isoformat(),
@@ -2236,6 +2260,16 @@ class Orchestrator:
             f"- **Base / Head Revision:** `{base_sha[:8]}` → `{commit_head_sha[:8]}`\n"
             f"- **Approved Scope:** `{scope_summary}`\n"
             + (f"- **Approved Import IDs:** `{', '.join(imp_ids)}`\n" if imp_ids else "")
+            + (
+                f"- **Approved Companion Resources:** `{', '.join(approval_record['approved_companions'])}`\n"
+                if approval_record["approved_companions"]
+                else ""
+            )
+            + (
+                f"- **Acknowledged High-Risk Resources:** `{', '.join(approval_record['acknowledged_high_risk'])}`\n"
+                if approval_record["acknowledged_high_risk"]
+                else ""
+            )
             + f"- **Engineer Rationale:** {rationale or '_none provided_'}\n\n"
             f"### Patch Summary\n{patch_summary}\n\n"
             f"> `pr-plan.yml` validates this PR against trusted `origin` policy and the immutable approval record.\n"
@@ -2636,6 +2670,8 @@ class Orchestrator:
             "approved_creates": base_record.get("approved_creates") or [],
             "approved_replaces": base_record.get("approved_replaces") or [],
             "expected_values": base_record.get("expected_values") or [],
+            "approved_companions": base_record.get("approved_companions") or [],
+            "acknowledged_high_risk": base_record.get("acknowledged_high_risk") or [],
             "allow_scoped_changes": bool(base_record.get("allow_scoped_changes", False)),
             "allow_create": bool(base_record.get("allow_create", False)),
             "reapproved_by": decided_by,
@@ -3126,6 +3162,8 @@ class Orchestrator:
                 allow_scoped_changes=allow_scoped_changes,
                 allow_create=allow_create,
                 adoption_paths=adoption_paths,
+                approved_companions=req.approved_companions,
+                acknowledged_high_risk=req.acknowledged_high_risk,
                 request_id=req.request_id,
                 approval_meta={
                     "decision_version": surface["decisionVersion"],
