@@ -1,0 +1,81 @@
+"""Hardened Docker container execution helper shared across engine adapters."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+_DEFAULT_TF_TIMEOUT_SECONDS = 1800
+
+
+def tf_timeout_seconds() -> float:
+    raw = os.environ.get("MSP_TF_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return _DEFAULT_TF_TIMEOUT_SECONDS
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid MSP_TF_TIMEOUT_SECONDS: {raw!r}") from exc
+    if val <= 0:
+        raise ValueError(f"MSP_TF_TIMEOUT_SECONDS must be positive: {raw!r}")
+    return val
+
+
+def run_container(
+    image: str,
+    workdir: str,
+    projection: Path,
+    *args: str,
+    env_vars: dict[str, str] | None = None,
+    pass_aws_creds: bool = True,
+    aws_region: str | None = None,
+    timeout_seconds: float | None = None,
+    check: bool = True,
+    network_none: bool = False,
+    error_prefix: str = "Terraform",
+) -> subprocess.CompletedProcess[bytes]:
+    """Run an engine CLI command inside a hardened, read-only-rootfs Docker container."""
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--read-only",
+        "--tmpfs",
+        "/tmp",
+    ]
+    if network_none:
+        cmd.append("--network=none")
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"])
+    cmd.extend([
+        "-v",
+        f"{projection.resolve()}:/source",
+        "-w",
+        workdir,
+    ])
+    if pass_aws_creds:
+        cmd.extend([
+            "-e", "AWS_ACCESS_KEY_ID",
+            "-e", "AWS_SECRET_ACCESS_KEY",
+            "-e", "AWS_SESSION_TOKEN",
+        ])
+        if aws_region:
+            cmd.extend(["-e", f"AWS_REGION={aws_region}"])
+    cmd.extend(["-e", "AWS_EC2_METADATA_DISABLED=true"])
+    for k, v in (env_vars or {}).items():
+        cmd.extend(["-e", f"{k}={v}"])
+    cmd.extend([image, *args])
+
+    timeout_s = timeout_seconds if timeout_seconds is not None else tf_timeout_seconds()
+    action_label = args[0] if args else "command"
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{error_prefix} {action_label} timed out after {timeout_s}s") from exc
+    if check and res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"{error_prefix} {action_label} failed: {err[:1500]}")
+    return res

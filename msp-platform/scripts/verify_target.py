@@ -1,4 +1,7 @@
 """Trusted entry point for central onboarding verification (never executed from a target checkout)."""
+
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -8,18 +11,23 @@ import sys
 from pathlib import Path
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+_CANDIDATE_PACKAGE_DIRS = (
+    _SCRIPTS_DIR.parent / "packages" / "msp_policy",
+    _SCRIPTS_DIR.parent / "packages" / "msp_adapters",
+)
+for _p in (str(_SCRIPTS_DIR), *(str(d) for d in _CANDIDATE_PACKAGE_DIRS if d.is_dir())):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from central_runner import (
-    _init_and_check_state,
+from central_runner import (  # noqa: E402
+    _resolve_engine,
     check_approved_role,
-    copy_config,
     parse_target,
-    plan_session_policy,
     require,
     run_tf_docker,
+    target_to_bound_unit,
 )
+from msp_adapters import ExecutionContext, RevisionSpec, get_adapter  # noqa: E402
 
 
 def inputs():
@@ -33,29 +41,33 @@ def verify(target, projection, result_dir):
     account = subprocess.check_output(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"], text=True).strip()
     require(account == target["account_id"], "STS identity does not match the approved account")
     args_file = projection.parent / "region-vars.json"
-    var_args = [f"-var-file={name}" for name in target["var_files"]]
-    var_args.extend(f"-var={v}={target['region']}" for v in json.loads(args_file.read_text()))
-
-    def tf(*args):
-        return run_tf_docker(projection, target, *args).stdout
-
-    lineage, _ = _init_and_check_state(projection, target)
-    state = json.loads(tf("state", "pull"))
-    require(isinstance(lineage, str) and re.fullmatch(r"[a-zA-Z0-9-]+", lineage)
-            and any(x.get("mode") == "managed" and x.get("instances") for x in state.get("resources", [])),
-            "Expected existing managed resources in target state")
-    tf("plan", "-input=false", "-lock=false", "-no-color", *var_args, "-out=.msp-verify.tfplan")
-    planned = json.loads(tf("show", "-json", ".msp-verify.tfplan"))
-    actions = [x["change"]["actions"] for x in planned.get("resource_changes", []) if x.get("mode") == "managed"]
-    require(any(a != ["create"] for a in actions), "Plan contains no existing managed resource; review the target identity")
+    region_vars = json.loads(args_file.read_text()) if args_file.is_file() else []
+    engine = _resolve_engine(target)
+    adapter = get_adapter(engine)
+    unit = target_to_bound_unit(target, engine=engine)
+    ctx = ExecutionContext(
+        repo_dir=Path("candidate").resolve() if Path("candidate").exists() else projection.parent,
+        work_dir=projection.parent,
+        out_dir=result_dir,
+        aws_credentials_active=True,
+        metadata={
+            "projection": str(projection),
+            "region_vars": region_vars,
+            "tf_runner": run_tf_docker,
+        },
+    )
+    snap = adapter.verify_onboarding(unit, ctx)
     raw_target = json.loads(os.environ["MSP_TARGET"])
     result_dir.mkdir(parents=True, exist_ok=True)
-    (result_dir / "verification.json").write_text(json.dumps({
+    receipt_payload = {
         "target": raw_target,
         "verification_id": os.environ["MSP_VERIFICATION_ID"],
         "actual_account_id": account,
-        "state_lineage": lineage,
-    }))
+        "state_lineage": snap.lineage,
+    }
+    if snap.state_digest is not None:
+        receipt_payload["state_digest"] = snap.state_digest
+    (result_dir / "verification.json").write_text(json.dumps(receipt_payload))
 
 
 def main():
@@ -63,18 +75,35 @@ def main():
     parser.add_argument("phase", choices=["inputs", "prepare", "verify"])
     args = parser.parse_args()
     target = inputs()
+    engine = _resolve_engine(target)
+    adapter = get_adapter(engine)
+    unit = target_to_bound_unit(target, engine=engine)
     projection = Path(os.environ["RUNNER_TEMP"]) / "msp-projection"
     if args.phase == "inputs":
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
             for key in ("repo", "revision", "region", "account_id", "plan_role_arn"):
                 print(f"{key}={target[key]}", file=stream)
-            print("policy=" + json.dumps(plan_session_policy(target), separators=(",", ":")), file=stream)
+            print("policy=" + json.dumps(adapter.session_policy(unit, "verify"), separators=(",", ":")), file=stream)
     elif args.phase == "prepare":
         source = Path("candidate").resolve()
-        require(subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip() == target["revision"],
-                "Target checkout revision mismatch")
-        region_vars = copy_config(source, projection, target)
-        (projection.parent / "region-vars.json").write_text(json.dumps(region_vars))
+        require(
+            subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip() == target["revision"],
+            "Target checkout revision mismatch",
+        )
+        ctx = ExecutionContext(
+            repo_dir=source,
+            work_dir=projection.parent,
+            out_dir=projection.parent,
+            aws_credentials_active=False,
+        )
+        prep = adapter.prepare(unit, RevisionSpec(commit_sha=target["revision"], mode="update"), ctx)
+        proj_path = Path(prep["projection"])
+        if proj_path != projection:
+            if projection.exists():
+                import shutil
+                shutil.rmtree(projection)
+            proj_path.rename(projection)
+        (projection.parent / "region-vars.json").write_text(json.dumps(prep.get("region_vars") or []))
     else:
         verify(target, projection, Path(os.environ["RUNNER_TEMP"]) / "msp-verification-result")
 

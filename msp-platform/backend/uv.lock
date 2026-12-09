@@ -617,6 +617,17 @@ wheels = [
 ]
 
 [[package]]
+name = "msp-adapters"
+version = "0.1.0"
+source = { editable = "../packages/msp_adapters" }
+dependencies = [
+    { name = "msp-policy" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "msp-policy" }]
+
+[[package]]
 name = "msp-backend"
 version = "0.1.0"
 source = { virtual = "." }
@@ -626,6 +637,7 @@ dependencies = [
     { name = "httpx" },
     { name = "httpx2" },
     { name = "mcp" },
+    { name = "msp-adapters" },
     { name = "msp-policy" },
     { name = "openai" },
     { name = "openai-agents", extra = ["docker"] },
@@ -650,6 +662,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "httpx2", specifier = ">=2.16.2" },
     { name = "mcp", specifier = ">=1.6.0" },
+    { name = "msp-adapters", editable = "../packages/msp_adapters" },
     { name = "msp-policy", editable = "../packages/msp_policy" },
     { name = "openai", specifier = ">=3.60.0,<4" },
     { name = "openai-agents", extras = ["docker"], specifier = "==0.26.0" },
