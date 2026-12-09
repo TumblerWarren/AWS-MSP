@@ -185,9 +185,20 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     aws_access_key_id: "",
     aws_secret_access_key: "",
     aws_session_token: "",
-    aws_region: "ap-south-1",
+    aws_region: "",
     investigator_role_arn: "",
     github_token: "",
+  });
+  const [credClear, setCredClear] = useState<{
+    aws_keys: boolean;
+    aws_session_token: boolean;
+    investigator_role_arn: boolean;
+    github_token: boolean;
+  }>({
+    aws_keys: false,
+    aws_session_token: false,
+    investigator_role_arn: false,
+    github_token: false,
   });
 
   // Sync URL hash with current page & open finding for fluid Back/Forward navigation
@@ -220,6 +231,11 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     const [cfg, list] = await Promise.all([api.config(), api.listFindings()]);
     setConfig(cfg);
     setFindings(list);
+    setCredForm(prev => ({
+      ...prev,
+      aws_region: prev.aws_region || cfg.aws_region,
+      investigator_role_arn: prev.investigator_role_arn || cfg.investigator_role_arn || "",
+    }));
     if (cfg.model_preferences) {
       setModelForm(prev => prev ?? cfg.model_preferences);
     }
@@ -326,7 +342,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
   // Auto-poll active workspace restore status every 6 seconds
   const activeRestoreId = detail?.remediations.find((remediation) =>
     remediation.direction === "restore" && remediation.correlation_id.startsWith("restore-") &&
-    ["running", "awaiting_approval"].includes(remediation.status),
+    ["dispatching", "running", "awaiting_approval"].includes(remediation.status),
   )?.id;
 
   useEffect(() => {
@@ -341,8 +357,8 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
         setDetail(current => current?.id === fid ? {
           ...current, remediations: current.remediations.map(r => r.id === updatedRem.id ? updatedRem : r),
         } : current);
-        if (!["running", "awaiting_approval"].includes(updatedRem.status)) {
-          const failed = ["blocked", "failed"].includes(updatedRem.status);
+        if (!["dispatching", "running", "awaiting_approval"].includes(updatedRem.status)) {
+          const failed = ["blocked", "failed", "lost"].includes(updatedRem.status);
           setBanner({ kind: failed ? "error" : "info", text: updatedRem.error ||
             (updatedRem.status === "succeeded" ? "Restore applied and verified." : "Restore plan ready.") });
           await loadDetail(fid);
@@ -379,7 +395,14 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     if (page === "inbox") { setSelectedId(null); setRestoreReview(null); }
     if (page === "activity") { setTraceFindingFilter(null); void refreshActivity().catch(() => {}); }
     if (page === "models") setModelForm(config?.model_preferences ?? null);
-    if (page === "credentials") setCredForm(previous => ({ ...previous, aws_region: config?.aws_region || previous.aws_region, investigator_role_arn: config?.investigator_role_arn || previous.investigator_role_arn }));
+    if (page === "credentials") {
+      setCredClear({ aws_keys: false, aws_session_token: false, investigator_role_arn: false, github_token: false });
+      setCredForm(previous => ({
+        ...previous,
+        aws_region: config?.aws_region ?? previous.aws_region,
+        investigator_role_arn: config?.investigator_role_arn ?? previous.investigator_role_arn,
+      }));
+    }
   }
 
   async function triggerScan(options?: { repo?: string; target_id?: string }) {
@@ -558,7 +581,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                 </div>
               </div>
 
-              <div>
+              <div className="space-y-2">
                 <label className="block mb-1 font-semibold" htmlFor="credential-investigator_role_arn">
                   Investigator role ARN <span className="text-console-secondary">(optional)</span>
                 </label>
@@ -569,6 +592,37 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                   placeholder="arn:aws:iam::<account>:role/msp-investigator-readonly"
                   className="w-full rounded border border-console-border bg-console-inset px-3 py-1.5 font-mono text-console-text"
                 />
+              </div>
+
+              <div className="flex flex-wrap gap-4 pt-1 text-xs text-console-secondary">
+                {config?.aws_credentials_detected && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" className="accent-console-accent" checked={credClear.aws_keys}
+                      onChange={(e) => setCredClear({ ...credClear, aws_keys: e.target.checked })} />
+                    <span>Clear saved AWS keys</span>
+                  </label>
+                )}
+                {config?.aws_credential_mode === "temporary_session" && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" className="accent-console-accent" checked={credClear.aws_session_token}
+                      onChange={(e) => setCredClear({ ...credClear, aws_session_token: e.target.checked })} />
+                    <span>Clear session token</span>
+                  </label>
+                )}
+                {config?.investigator_role_configured && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" className="accent-console-accent" checked={credClear.investigator_role_arn}
+                      onChange={(e) => setCredClear({ ...credClear, investigator_role_arn: e.target.checked })} />
+                    <span>Clear investigator role</span>
+                  </label>
+                )}
+                {config?.github_configured && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" className="accent-console-accent" checked={credClear.github_token}
+                      onChange={(e) => setCredClear({ ...credClear, github_token: e.target.checked })} />
+                    <span>Clear GitHub token</span>
+                  </label>
+                )}
               </div>
 
             </div>
@@ -583,29 +637,59 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
               <button disabled={busyAction !== null}
                 onClick={() =>
                   runAction("creds", async () => {
-                    const hasCloudFields = Boolean(
-                      credForm.aws_access_key_id.trim() ||
-                        credForm.aws_secret_access_key.trim() ||
-                        credForm.aws_session_token.trim() ||
-                        credForm.github_token.trim() ||
-                        credForm.investigator_role_arn.trim()
-                    );
-                    const updated = hasCloudFields
-                      ? await api.updateCredentials({
-                          aws_access_key_id: credForm.aws_access_key_id,
-                          aws_secret_access_key: credForm.aws_secret_access_key,
-                          aws_session_token: credForm.aws_session_token,
-                          aws_region: credForm.aws_region,
-                          investigator_role_arn: credForm.investigator_role_arn,
-                          github_token: credForm.github_token,
-                        })
+                    const payload: Parameters<typeof api.updateCredentials>[0] = {};
+                    const ak = credForm.aws_access_key_id.trim();
+                    const sk = credForm.aws_secret_access_key.trim();
+                    const st = credForm.aws_session_token.trim();
+                    const gt = credForm.github_token.trim();
+                    const roleArn = credForm.investigator_role_arn.trim();
+                    const region = credForm.aws_region.trim();
+
+                    if (ak) payload.aws_access_key_id = ak;
+                    if (sk) payload.aws_secret_access_key = sk;
+                    if (st) payload.aws_session_token = st;
+                    if (gt) payload.github_token = gt;
+                    if (roleArn && roleArn !== (config?.investigator_role_arn ?? "")) {
+                      payload.investigator_role_arn = roleArn;
+                    }
+                    if (region && region !== (config?.aws_region ?? "")) {
+                      payload.aws_region = region;
+                    }
+
+                    const clearList: string[] = [];
+                    if (credClear.aws_keys && !ak && !sk) {
+                      clearList.push("aws_access_key_id", "aws_secret_access_key", "aws_session_token");
+                    } else if (credClear.aws_session_token && !st) {
+                      clearList.push("aws_session_token");
+                    }
+                    if ((credClear.investigator_role_arn || (config?.investigator_role_arn && !roleArn)) && !payload.investigator_role_arn) {
+                      clearList.push("investigator_role_arn");
+                    }
+                    if (credClear.github_token && !gt) {
+                      clearList.push("github_token");
+                    }
+                    if (clearList.length > 0) {
+                      payload.clear = [...new Set(clearList)];
+                    }
+
+                    const hasChanges = Object.keys(payload).length > 0;
+                    const updated = hasChanges
+                      ? await api.updateCredentials(payload)
                       : await api.config();
                     setConfig(updated);
-                    setCredForm(previous => ({ ...previous, aws_access_key_id: "", aws_secret_access_key: "", aws_session_token: "", github_token: "" }));
+                    setCredClear({ aws_keys: false, aws_session_token: false, investigator_role_arn: false, github_token: false });
+                    setCredForm({
+                      aws_access_key_id: "",
+                      aws_secret_access_key: "",
+                      aws_session_token: "",
+                      aws_region: updated.aws_region,
+                      investigator_role_arn: updated.investigator_role_arn ?? "",
+                      github_token: "",
+                    });
                     setActivePage("inbox");
                     setBanner({
                       kind: "info",
-                      text: hasCloudFields
+                      text: hasChanges
                         ? `Updated AWS credentials (mode=${updated.aws_credential_mode ?? "configured"}, region=${updated.aws_region}).`
                         : "AWS credentials refreshed.",
                     });
@@ -723,8 +807,8 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
               const ci = rem.policy_result?.restore_ci;
               const phase = ci?.phase || rem.status;
               const labels: Record<string, string> = {
-                queued: "Restore queued", running: "Restore in progress", awaiting_approval: "Restore awaiting approval",
-                succeeded: "Restore applied and verified", failed: "Restore failed", blocked: "Restore blocked",
+                dispatching: "Dispatching restore", queued: "Restore queued", running: "Restore in progress", awaiting_approval: "Restore awaiting approval",
+                succeeded: "Restore applied and verified", failed: "Restore failed", blocked: "Restore blocked", lost: "Restore lost",
                 plan_ready: "Restore plan ready",
               };
               return <section key={rem.id} aria-live="polite" className="mx-4 mt-4 rounded-md border border-console-border p-3 text-sm">
@@ -755,6 +839,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
               onNavigateFinding={(id) => { setSelectedId(id); setRestoreReview(null); }}
               onPrStatusChanged={async () => { await api.syncGitHub().catch(() => {}); await loadDetail(detail.id); await refreshList(); await refreshActivity().catch(() => {}); }}
               githubConfigured={config?.github_configured ?? false}
+              demoMode={config?.demo_mode ?? false}
               onInvestigate={() =>
                 runAction("investigate", async () => {
                   const updated = await api.investigate(detail.id);
@@ -800,7 +885,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                   setBanner({ kind: res.submission_error ? "error" : "info", text: message });
                 })
               }
-              onRevisionSaved={async () => { await refreshList(); }}
+              onRevisionSaved={async () => { await loadDetail(detail.id); await refreshList(); }}
               onReapproveRemediation={(remId, headSha, baseSha, note) =>
                 runAction("reapprove", async () => {
                   const res = await api.reapproveRemediation(remId, {
@@ -822,8 +907,18 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                 runAction("verify", async () => {
                   const updated = await api.verify(detail.id, simulateClean);
                   setDetail(updated);
-                  if (!simulateClean) await refreshActivity();
+                  if (!simulateClean) {
+                    await refreshActivity();
+                  }
                   await refreshList();
+                  setBanner({
+                    kind: "info",
+                    text: simulateClean
+                      ? (updated.status === "resolved"
+                        ? "Local preview verified clean (demo mode)."
+                        : "Local preview verification still sees drift.")
+                      : "Verification run dispatched to GitHub Actions.",
+                  });
                 })
               }
               onInspectTrace={() => {

@@ -22,6 +22,52 @@ function requestId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
 }
 
+export class ApiError extends Error {
+  status: number;
+  fieldErrors: Record<string, string>;
+
+  constructor(message: string, status: number, fieldErrors: Record<string, string> = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.fieldErrors = fieldErrors;
+  }
+}
+
+function parseDetailError(rawDetail: unknown, fallback: string): { message: string; fieldErrors: Record<string, string> } {
+  const fieldErrors: Record<string, string> = {};
+  if (typeof rawDetail === "string" && rawDetail.trim()) {
+    return { message: rawDetail, fieldErrors };
+  }
+  if (Array.isArray(rawDetail)) {
+    const messages: string[] = [];
+    for (const item of rawDetail) {
+      if (!item || typeof item !== "object") continue;
+      const entry = item as { loc?: unknown; msg?: unknown };
+      const rawLoc = Array.isArray(entry.loc) ? entry.loc : [];
+      const locParts = rawLoc
+        .filter((part, index) => !(index === 0 && ["body", "query", "path"].includes(String(part))))
+        .map(part => String(part));
+      const fieldKey = locParts[0] || "_form";
+      const fieldLabel = locParts.join(".");
+      const cleanMsg = String(entry.msg ?? "Invalid value").replace(/^Value error,\s*/i, "");
+      fieldErrors[fieldKey] = fieldErrors[fieldKey] ? `${fieldErrors[fieldKey]}; ${cleanMsg}` : cleanMsg;
+      messages.push(fieldLabel ? `${fieldLabel}: ${cleanMsg}` : cleanMsg);
+    }
+    if (messages.length > 0) {
+      return { message: messages.join("; "), fieldErrors };
+    }
+  }
+  if (rawDetail && typeof rawDetail === "object") {
+    const maybeMessage = (rawDetail as { message?: unknown }).message;
+    if (typeof maybeMessage === "string" && maybeMessage.trim()) {
+      return { message: maybeMessage, fieldErrors };
+    }
+    return { message: JSON.stringify(rawDetail), fieldErrors };
+  }
+  return { message: fallback, fieldErrors };
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -31,14 +77,20 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     if (res.status === 401 && !path.startsWith("/api/auth/")) {
       window.dispatchEvent(new Event("msp-session-expired"));
     }
-    let detail = `${res.status} ${res.statusText}`;
+    const fallback = `${res.status} ${res.statusText}`;
+    let message = fallback;
+    let fieldErrors: Record<string, string> = {};
     try {
       const body = await res.json();
-      if (body?.detail) detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+      if (body?.detail !== undefined) {
+        const parsed = parseDetailError(body.detail, fallback);
+        message = parsed.message;
+        fieldErrors = parsed.fieldErrors;
+      }
     } catch {
       // ignore non-json
     }
-    throw new Error(detail);
+    throw new ApiError(message, res.status, fieldErrors);
   }
   return res.json() as Promise<T>;
 }
@@ -79,6 +131,7 @@ export const api = {
     investigator_role_arn?: string;
     github_repo?: string;
     github_token?: string;
+    clear?: string[];
   }) =>
     req<PlatformConfig>("/api/config/credentials", {
       method: "POST",
@@ -101,7 +154,7 @@ export const api = {
   }),
   investigate: (id: string) =>
     req<FindingDetail>(`/api/findings/${id}/investigate`, { method: "POST" }),
-  restoreWorkspace: (payload: { rationale: string; selections: { finding_id: string; fingerprint: string }[]; targeted?: boolean }) =>
+  restoreWorkspace: (payload: { rationale: string; selections: { finding_id: string; fingerprint: string }[]; targeted?: boolean; decided_by?: string }) =>
     req<{ remediation: Remediation }>("/api/remediations/restore-workspace", {
       method: "POST",
       body: JSON.stringify(payload),
