@@ -34,6 +34,13 @@ export class ApiError extends Error {
   }
 }
 
+/** Extract a clean human-readable error message without a redundant "Error:" prefix. */
+export function errorMessage(err: unknown, fallback = "An unexpected error occurred."): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
+  const cleaned = raw.replace(/^(?:ApiError|Error):\s*/i, "").trim();
+  return cleaned || fallback;
+}
+
 function parseDetailError(rawDetail: unknown, fallback: string): { message: string; fieldErrors: Record<string, string> } {
   const fieldErrors: Record<string, string> = {};
   if (typeof rawDetail === "string" && rawDetail.trim()) {
@@ -169,6 +176,8 @@ export const api = {
       decision_version?: string;
       confirm_full_resource_restore?: boolean;
       approved_full_fields?: string[];
+      approved_companions?: string[];
+      acknowledged_high_risk?: string[];
       selections: SelectedItemDecision[];
       request_id?: string;
     }
@@ -202,7 +211,17 @@ export const api = {
     ),
   remediateUpdateTerraform: (
     id: string,
-    payload: { decided_by: string; rationale: string; expected_fingerprint: string; engineer_prompt?: string; extra_instructions?: string; adoption_paths?: string[]; request_id?: string }
+    payload: {
+      decided_by: string;
+      rationale: string;
+      expected_fingerprint: string;
+      engineer_prompt?: string;
+      extra_instructions?: string;
+      adoption_paths?: string[];
+      approved_companions?: string[];
+      acknowledged_high_risk?: string[];
+      request_id?: string;
+    }
   ) =>
     req<FindingDetail>(`/api/findings/${id}/remediate/update-terraform`, {
       method: "POST",

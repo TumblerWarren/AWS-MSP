@@ -243,13 +243,24 @@
 .console-select-option[aria-disabled="true"] { color: var(--console-secondary); opacity: .5; cursor: default; }
 .aws-shell :is(input:not([type="checkbox"]):not([type="radio"]), textarea, select, .console-select-trigger):focus,
 .console-login input:focus {
-  outline: none;
-  box-shadow: none;
   border-color: var(--console-text);
 }
+.aws-shell :is(input:not([type="checkbox"]):not([type="radio"]), textarea, select, .console-select-trigger):focus-visible,
+.console-login input:focus-visible {
+  outline: 2px solid var(--console-accent);
+  outline-offset: 2px;
+  border-color: var(--console-accent);
+}
 .console-search:focus-within {
-  outline: none;
   border-color: var(--console-text);
+}
+.console-search:has(:focus-visible) {
+  outline: 2px solid var(--console-accent);
+  outline-offset: 2px;
+  border-color: var(--console-accent);
+}
+.console-search input:focus-visible {
+  outline: none;
 }
 .console-filter-bar>.console-select { max-width: 260px; flex: 0 1 auto; }
 .console-preferences-panel .console-select, .console-form-grid .console-select, .repository-console form .console-select { width: 100%; }
@@ -288,4 +299,27 @@
 .console-split-lane-strip {
   display: flex; flex-wrap: wrap; gap: 12px; padding: 8px 12px;
   border: 1px solid var(--console-border); border-radius: 2px; background: var(--console-surface);
+}
+.console-copyable {
+  display: inline-flex; align-items: flex-start; gap: 6px; max-width: 100%; min-width: 0;
+}
+.console-copyable > code {
+  min-width: 0; word-break: break-all; overflow-wrap: anywhere;
+}
+.aws-shell .console-copy-button {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; min-height: 24px; padding: 0; flex-shrink: 0;
+  border: 1px solid transparent; border-radius: 4px;
+  background: transparent; color: var(--console-secondary);
+}
+.aws-shell .console-copy-button:hover {
+  background: var(--console-inset); border-color: var(--console-border); color: var(--console-text);
+}
+.console-step-item.is-current {
+  border-width: 2px;
+}
+.console-high-risk-box {
+  border: 1px solid var(--console-error); border-left-width: 3px; border-radius: 2px;
+  background: var(--console-error-bg); color: var(--console-error);
+  padding: 12px 14px;
 }
