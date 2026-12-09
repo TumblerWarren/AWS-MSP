@@ -128,7 +128,7 @@ jobs:
           BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
           HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
           PR_BRANCH: ${{ steps.resolve.outputs.branch }}
-          MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
+          MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
@@ -151,7 +151,7 @@ jobs:
           HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
           BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
           MSP_OPERATION_REGION: ${{ env.AWS_REGION }}
-          MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
+          MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
         run: |

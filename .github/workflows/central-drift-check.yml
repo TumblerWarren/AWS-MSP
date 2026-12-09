@@ -53,7 +53,7 @@ jobs:
       - id: inputs
         name: Validate target binding and session policy
         env:
-          MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
+          MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
