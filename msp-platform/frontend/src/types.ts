@@ -336,6 +336,7 @@ export interface OnboardingBinding {
   plan_role_arn: string;
   apply_role_arn?: string;
   terraform_version?: string;
+  workspace_key_prefix?: string;
   variable_files: string[];
   runner: "existing" | "central";
 }

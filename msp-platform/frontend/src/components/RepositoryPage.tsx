@@ -25,6 +25,7 @@ function ApprovalForm({ target, region, busy, onApprove, onCancel }: {
       account_id: value("account_id"), state_locator: value("state_locator"), plan_role_arn: value("plan_role_arn"),
       apply_role_arn: value("apply_role_arn") || undefined,
       terraform_version: value("terraform_version") || "1.10.5",
+      workspace_key_prefix: value("workspace_key_prefix") || "env:",
       variable_files: value("variable_files").split(/\r?\n/).map(path => path.trim()).filter(Boolean),
       runner: value("runner") as OnboardingBinding["runner"],
     });
@@ -40,6 +41,7 @@ function ApprovalForm({ target, region, busy, onApprove, onCancel }: {
       <Field label="Read-only plan role ARN"><input name="plan_role_arn" defaultValue={target.plan_role_arn} required className={input} /></Field>
       <Field label="Restore apply role ARN (optional, required for central Restore AWS)"><input name="apply_role_arn" defaultValue={target.apply_role_arn} placeholder="arn:aws:iam::123456789012:role/..." className={input} /></Field>
       <Field label="Terraform version"><input name="terraform_version" defaultValue={target.terraform_version || "1.10.5"} required pattern="[0-9]+\.[0-9]+\.[0-9]+" className={input} /></Field>
+      <Field label="Workspace key prefix (backend workspace_key_prefix; default env:)"><input name="workspace_key_prefix" defaultValue={target.workspace_key_prefix || "env:"} pattern="[A-Za-z0-9_./:\-]+" className={input} /></Field>
       <Field label="Variable files relative to Terraform root (optional, one per line)"><textarea name="variable_files" defaultValue={target.variable_files?.join("\n")} rows={2} className={input} /></Field>
       <Field label="Plan runner"><ConsoleSelect name="runner" required defaultValue={target.runner || ""} className={input}>
         <option disabled value="">Select runner</option><option value="existing">Existing CI workflow</option><option value="central">MSP worker</option>
