@@ -380,6 +380,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 engineer_prompt=decision.engineer_prompt,
                 extra_instructions=decision.extra_instructions,
                 adoption_paths=decision.adoption_paths,
+                approved_companions=decision.approved_companions,
+                acknowledged_high_risk=decision.acknowledged_high_risk,
             )
             return _serialize_finding(s, f, full=True, orch=o)
 
@@ -635,6 +637,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             engineer_prompt=body.engineer_prompt,
             extra_instructions=body.extra_instructions,
             adoption_paths=body.adoption_paths,
+            approved_companions=body.approved_companions,
+            acknowledged_high_risk=body.acknowledged_high_risk,
             request_id=body.request_id,
         )
         return _serialize_finding(s, f, full=True, orch=o)

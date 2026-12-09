@@ -3,11 +3,36 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field as PydanticField
+from pydantic import BaseModel, Field as PydanticField, field_validator, model_validator
 from sqlmodel import Field, SQLModel
+
+_TF_INDEX_RE = r'(?:\[(?:\d+|"(?:[^"\\]|\\.)*")\])?'
+_TF_RESOURCE_ADDRESS_RE = re.compile(
+    rf"^(?:module\.[A-Za-z_][A-Za-z0-9_-]*{_TF_INDEX_RE}\.)*"
+    rf"(?!module\.)[A-Za-z][A-Za-z0-9_-]*\.[A-Za-z_][A-Za-z0-9_-]*{_TF_INDEX_RE}\Z"
+)
+
+
+def normalize_terraform_addresses(values: list[str] | None, *, field_name: str = "addresses") -> list[str]:
+    """Validate and deduplicate Terraform managed resource addresses."""
+    if not values:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str):
+            raise ValueError(f"Invalid Terraform resource address in {field_name}: {raw!r}")
+        addr = raw.strip()
+        if not addr or not _TF_RESOURCE_ADDRESS_RE.match(addr):
+            raise ValueError(f"Invalid Terraform resource address in {field_name}: {raw!r}")
+        if addr not in seen:
+            seen.add(addr)
+            out.append(addr)
+    return out
 
 
 def _utcnow() -> datetime:
@@ -293,6 +318,24 @@ class DecisionRequest(BaseModel):
     # Optional custom instruction for the Terraform patcher agent
     extra_instructions: str = PydanticField(default="", max_length=8000)
     adoption_paths: list[str] | None = None
+    approved_companions: list[str] = PydanticField(default_factory=list, max_length=50)
+    acknowledged_high_risk: list[str] = PydanticField(default_factory=list, max_length=50)
+
+    @field_validator("approved_companions")
+    @classmethod
+    def _validate_approved_companions(cls, value: list[str]) -> list[str]:
+        return normalize_terraform_addresses(value, field_name="approved_companions")
+
+    @field_validator("acknowledged_high_risk")
+    @classmethod
+    def _validate_acknowledged_high_risk(cls, value: list[str]) -> list[str]:
+        return normalize_terraform_addresses(value, field_name="acknowledged_high_risk")
+
+    @model_validator(mode="after")
+    def _require_rationale_for_high_risk(self) -> DecisionRequest:
+        if self.acknowledged_high_risk and not self.rationale.strip():
+            raise ValueError("acknowledged_high_risk requires a non-empty rationale.")
+        return self
 
 
 class RestoreSelection(BaseModel):
@@ -323,7 +366,25 @@ class ExecuteDecisionSurfaceRequest(BaseModel):
     decision_version: str | None = None
     confirm_full_resource_restore: bool = False
     approved_full_fields: list[str] = PydanticField(default_factory=list, max_length=50)
+    approved_companions: list[str] = PydanticField(default_factory=list, max_length=50)
+    acknowledged_high_risk: list[str] = PydanticField(default_factory=list, max_length=50)
     selections: list[SelectedItemDecision] = PydanticField(min_length=1, max_length=50)
+
+    @field_validator("approved_companions")
+    @classmethod
+    def _validate_approved_companions(cls, value: list[str]) -> list[str]:
+        return normalize_terraform_addresses(value, field_name="approved_companions")
+
+    @field_validator("acknowledged_high_risk")
+    @classmethod
+    def _validate_acknowledged_high_risk(cls, value: list[str]) -> list[str]:
+        return normalize_terraform_addresses(value, field_name="acknowledged_high_risk")
+
+    @model_validator(mode="after")
+    def _require_rationale_for_high_risk(self) -> ExecuteDecisionSurfaceRequest:
+        if self.acknowledged_high_risk and not self.rationale.strip():
+            raise ValueError("acknowledged_high_risk requires a non-empty rationale.")
+        return self
 
 
 class RevisionRequest(BaseModel):
