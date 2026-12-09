@@ -302,6 +302,7 @@ class RestoreSelection(BaseModel):
 
 class RestoreBatchRequest(BaseModel):
     selections: list[RestoreSelection] = PydanticField(min_length=1, max_length=100)
+    decided_by: str = PydanticField(default="engineer", max_length=128)
     rationale: str = ""
     targeted: bool = False
 
@@ -346,6 +347,15 @@ class VerifyRequest(BaseModel):
     meta: dict[str, Any] = PydanticField(default_factory=dict)
 
 
+ClearableCredentialField = Literal[
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "investigator_role_arn",
+    "github_token",
+]
+
+
 class UpdateCredentialsRequest(BaseModel):
     aws_access_key_id: str | None = None
     aws_secret_access_key: str | None = None
@@ -354,6 +364,7 @@ class UpdateCredentialsRequest(BaseModel):
     investigator_role_arn: str | None = None
     github_repo: str | None = None
     github_token: str | None = None
+    clear: list[ClearableCredentialField] = PydanticField(default_factory=list)
 
 
 class OnboardingRecord(SQLModel, table=True):

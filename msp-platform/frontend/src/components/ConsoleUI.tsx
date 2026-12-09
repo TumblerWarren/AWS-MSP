@@ -12,11 +12,11 @@ export function Breadcrumbs({ current, onInbox, parent }: { current: string; onI
 export function Status({ value, severity = false }: { value: string; severity?: boolean }) {
   const text = value.replaceAll("_", " ");
   const kind = ["resolved", "verified", "succeeded", "completed", "synced", "investigated", "allow", "pass"].includes(value) ? "success"
-    : ["critical", "high", "blocked", "failed", "verification_failed", "deny", "fail"].includes(value) ? "error"
+    : ["critical", "high", "blocked", "failed", "lost", "verification_failed", "deny", "fail"].includes(value) ? "error"
     : ["medium", "needs_input", "awaiting_approval", "partial_failure"].includes(value) ? "warning"
-    : ["running", "remediating", "in_progress", "syncing", "verifying", "pr_open", "pr_merged"].includes(value) ? "info" : "neutral";
-  const active = ["running", "remediating", "in_progress", "syncing", "verifying"].includes(value);
-  const Icon = kind === "success" ? CheckCircle2 : kind === "error" || kind === "warning" ? CircleAlert : kind === "info" ? Loader2 : severity ? Info : Clock3;
+    : ["dispatching", "running", "remediating", "investigating", "in_progress", "syncing", "verifying", "pr_open", "pr_merged"].includes(value) ? "info" : "neutral";
+  const active = ["dispatching", "running", "remediating", "investigating", "in_progress", "syncing", "verifying"].includes(value);
+  const Icon = kind === "success" ? CheckCircle2 : kind === "error" || kind === "warning" ? CircleAlert : active ? Loader2 : kind === "info" ? Clock3 : severity ? Info : Clock3;
   return <span className={`console-status ${kind}`}><Icon size={16} className={active ? "animate-spin" : undefined} />{text}</span>;
 }
 

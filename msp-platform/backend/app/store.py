@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy import func, text, update
+from sqlalchemy import event, func, text, update
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -20,8 +20,15 @@ def _utcnow() -> datetime:
 
 class Store:
     def __init__(self, database_url: str) -> None:
-        connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
+        connect_args = {"check_same_thread": False, "timeout": 30} if database_url.startswith("sqlite") else {}
         self.engine = create_engine(database_url, connect_args=connect_args)
+        if database_url.startswith("sqlite"):
+            @event.listens_for(self.engine, "connect")
+            def _configure_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=5000")
+                cursor.close()
 
     def init_db(self) -> None:
         SQLModel.metadata.create_all(self.engine)
@@ -92,9 +99,21 @@ class Store:
 
     def save_restore_batch(self, findings: list[Finding], remediations: list[Remediation]) -> None:
         with Session(self.engine, expire_on_commit=False) as session:
+            now = _utcnow()
             for finding in findings:
-                finding.updated_at = _utcnow()
-                session.add(finding)
+                if finding.status == "resolved":
+                    session.execute(
+                        update(Finding)
+                        .where(
+                            Finding.id == finding.id,
+                            Finding.fingerprint == finding.fingerprint,
+                            Finding.status == "remediating",
+                        )
+                        .values(status="resolved", updated_at=now)
+                    )
+                else:
+                    finding.updated_at = now
+                    session.add(finding)
             session.add_all(remediations)
             session.commit()
 
@@ -183,7 +202,7 @@ class Store:
             statement = select(Remediation.id).where(
                 Remediation.finding_id == finding_id,
                 Remediation.direction == "restore",
-                Remediation.status.in_(("running", "awaiting_approval")),
+                Remediation.status.in_(("dispatching", "running", "awaiting_approval")),
             ).limit(1)
             return session.exec(statement).first() is not None
 

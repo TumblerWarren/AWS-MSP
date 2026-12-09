@@ -57,6 +57,9 @@ from .operations import Operations, digest, revision, scope
 
 logger = logging.getLogger(__name__)
 
+RESTORE_RUN_LOOKUP_MAX_PAGES = 5
+RESTORE_RUN_LOOKUP_DEADLINE_SECONDS = 900
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -551,7 +554,12 @@ class Orchestrator:
                     "error": None,
                 })
             except (HTTPException, GitHubError, httpx.RequestError) as exc:
-                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                if isinstance(exc, HTTPException):
+                    detail = str(exc.detail)
+                elif isinstance(exc, GitHubError):
+                    detail = f"GitHub dispatch failed (HTTP {exc.status_code})." if exc.status_code else "GitHub dispatch failed."
+                else:
+                    detail = "Could not reach GitHub."
                 if len(specs) == 1:
                     if isinstance(exc, HTTPException):
                         raise
@@ -1258,9 +1266,9 @@ class Orchestrator:
                 rem.github_run_url = f"https://github.com/{self.settings.github_repo}/actions/workflows/restore.yml"
             except GitHubError as exc:
                 rem.status = "failed"
-                rem.error = str(exc)
+                rem.error = f"GitHub dispatch failed (HTTP {exc.status_code})." if exc.status_code else "GitHub dispatch failed."
                 self.store.save_remediation(rem)
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
+                raise HTTPException(status_code=502, detail=rem.error) from exc
         else:
             rem.status = "awaiting_approval"
             rem.patch_summary = (
@@ -1405,27 +1413,51 @@ class Orchestrator:
             }
             if targeted:
                 workflow_inputs["targeted"] = "true"
-        try:
-            run = await gh.dispatch_workflow(workflow_name, inputs=workflow_inputs)
-        except (GitHubError, httpx.RequestError) as exc:
-            raise HTTPException(status_code=502, detail="GitHub could not start the workspace restore plan.") from exc
-
         policy["restore_ci"] = {
-            "phase": "queued",
+            "phase": "dispatching",
             "approved_commit": first.commit_sha,
             **({"runner": "central"} if use_central else {}),
         }
+        default_run_url = f"https://github.com/{gh.repo}/actions/workflows/{workflow_name}"
         remediations = []
         for finding in findings:
             finding.status = "remediating"
             remediations.append(Remediation(
-                finding_id=finding.id, direction="restore", status="running", decided_by=decided_by,
+                finding_id=finding.id, direction="restore", status="dispatching", decided_by=decided_by,
                 rationale=rationale, bound_fingerprint=finding.fingerprint, bound_drift_hash=bound_hash,
-                correlation_id=correlation_id, github_run_id=(run or {}).get("workflow_run_id"),
-                github_run_url=(run or {}).get("html_url") or f"https://github.com/{gh.repo}/actions/workflows/{workflow_name}",
+                correlation_id=correlation_id,
+                github_run_url=default_run_url,
                 policy_result_json=json.dumps(policy),
             ))
         self.store.save_restore_batch(findings, remediations)
+
+        try:
+            run = await gh.dispatch_workflow(workflow_name, inputs=workflow_inputs)
+        except GitHubError as exc:
+            err_msg = "GitHub could not start the workspace restore plan."
+            policy["restore_ci"]["phase"] = "failed"
+            for finding in findings:
+                finding.status = "open"
+            for rem in remediations:
+                rem.status = "failed"
+                rem.error = err_msg
+                rem.policy_result_json = json.dumps(policy)
+                rem.updated_at = _utcnow()
+            self.store.save_restore_batch(findings, remediations)
+            raise HTTPException(status_code=502, detail=err_msg) from exc
+        except httpx.RequestError as exc:
+            raise HTTPException(status_code=502, detail="GitHub could not start the workspace restore plan.") from exc
+
+        policy["restore_ci"]["phase"] = "queued"
+        run_id = (run or {}).get("workflow_run_id")
+        run_url = (run or {}).get("html_url") or (run or {}).get("run_url") or default_run_url
+        for rem in remediations:
+            rem.status = "running"
+            rem.github_run_id = run_id
+            rem.github_run_url = run_url
+            rem.policy_result_json = json.dumps(policy)
+            rem.updated_at = _utcnow()
+        self.store.save_restore_batch([], remediations)
         for finding in findings:
             self.store.record_audit(
                 finding.id,
@@ -1440,7 +1472,7 @@ class Orchestrator:
         rem = self.store.get_remediation(remediation_id)
         if not rem or rem.direction != "restore" or not rem.correlation_id.startswith("restore-"):
             raise HTTPException(status_code=404, detail="Workspace restore not found.")
-        if rem.status not in {"running", "awaiting_approval"}:
+        if rem.status not in {"dispatching", "running", "awaiting_approval"}:
             return rem
         first = self.store.get_finding(rem.finding_id)
         if not first:
@@ -1450,13 +1482,50 @@ class Orchestrator:
         gh = self._central_gh() if use_central else self._gh(first.repo)
         wf_file = "central-restore.yml" if use_central else "restore.yml"
         expected_title = f"Central Restore {rem.correlation_id}" if use_central else f"Restore {rem.correlation_id}"
+        missing_run_404 = False
+        run = None
         try:
-            run = await gh.get_workflow_run(rem.github_run_id) if rem.github_run_id else next((
-                candidate for candidate in await gh.list_workflow_runs(wf_file, per_page=100)
-                if candidate.get("display_title") == expected_title
-            ), None)
+            if rem.github_run_id:
+                try:
+                    run = await gh.get_workflow_run(rem.github_run_id)
+                except GitHubError as exc:
+                    if exc.status_code == 404:
+                        missing_run_404 = True
+                    else:
+                        raise
+            else:
+                for page in range(1, RESTORE_RUN_LOOKUP_MAX_PAGES + 1):
+                    candidates = await gh.list_workflow_runs(wf_file, per_page=100, page=page)
+                    run = next(
+                        (candidate for candidate in candidates if candidate.get("display_title") == expected_title),
+                        None,
+                    )
+                    if run is not None or len(candidates) < 100:
+                        break
             if run is None:
-                return rem
+                created_at = rem.created_at if rem.created_at.tzinfo else rem.created_at.replace(tzinfo=timezone.utc)
+                expired = (_utcnow() - created_at).total_seconds() > RESTORE_RUN_LOOKUP_DEADLINE_SECONDS
+                if not expired and not missing_run_404:
+                    return rem
+                records = self.store.list_restore_batch(rem.correlation_id)
+                findings = []
+                lost_error = "Restore workflow run could not be found on GitHub before the deadline."
+                for record in records:
+                    if record.status not in {"dispatching", "running", "awaiting_approval"}:
+                        continue
+                    policy = json.loads(record.policy_result_json or "{}")
+                    ci = policy.setdefault("restore_ci", {})
+                    ci.update(phase="lost", step=None)
+                    record.policy_result_json = json.dumps(policy)
+                    record.status = "lost"
+                    record.error = lost_error
+                    record.updated_at = _utcnow()
+                    finding = self.store.get_finding(record.finding_id)
+                    if finding and finding.status == "remediating":
+                        finding.status = "open"
+                        findings.append(finding)
+                self.store.save_restore_batch(findings, records)
+                return next(record for record in records if record.id == remediation_id)
             jobs = {job["name"]: job for job in await gh.list_run_jobs(run["id"])}
         except (GitHubError, httpx.RequestError) as exc:
             raise HTTPException(status_code=502, detail="Could not read the workspace restore status from GitHub.") from exc
@@ -1488,8 +1557,9 @@ class Orchestrator:
         records = self.store.list_restore_batch(rem.correlation_id)
         findings = []
         for record in records:
-            record.github_run_id, record.github_run_url = run["id"], run.get("html_url")
-            if record.status not in {"running", "awaiting_approval"}:
+            record.github_run_id = run["id"]
+            record.github_run_url = run.get("html_url") or record.github_run_url
+            if record.status not in {"dispatching", "running", "awaiting_approval"}:
                 continue
             policy = json.loads(record.policy_result_json or "{}")
             ci = policy.setdefault("restore_ci", {})
@@ -1938,8 +2008,8 @@ class Orchestrator:
         heartbeat = asyncio.create_task(self._operation_heartbeat(key, op)) if op else None
         try:
             yield key, op
-        except Exception:
-            if op:
+        except BaseException:
+            if op and op.get("phase") == "revising":
                 with suppress(HTTPException):
                     self.operations.save(key, op, phase="revision_review_required")
             raise
@@ -2463,6 +2533,11 @@ class Orchestrator:
                     with suppress(HTTPException):
                         self.operations.save(revision_key, revision_operation, phase="revision_review_required")
                 raise HTTPException(502, f"Could not publish PR revision: {exc}") from exc
+            except BaseException:
+                if revision_operation and revision_operation.get("phase") == "revising":
+                    with suppress(HTTPException):
+                        self.operations.save(revision_key, revision_operation, phase="revision_review_required")
+                raise
             finally:
                 if heartbeat:
                     heartbeat.cancel()
@@ -2623,9 +2698,10 @@ class Orchestrator:
                         },
                     )
             except (GitHubError, httpx.RequestError) as exc:
+                suffix = f" (HTTP {exc.status_code})." if isinstance(exc, GitHubError) and exc.status_code else "."
                 raise HTTPException(
                     status_code=502,
-                    detail=f"Approval saved, but retriggering {wf_disp} failed: {exc}",
+                    detail=f"Approval saved, but retriggering {wf_disp} failed{suffix}",
                 ) from exc
 
             self.store.record_audit(
@@ -3240,15 +3316,23 @@ class Orchestrator:
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found")
 
-        if self.settings.github_configured and plan is not None:
-            raise HTTPException(status_code=400, detail="Use CI results to verify a live workspace.")
+        if plan is not None:
+            if self.settings.github_configured:
+                raise HTTPException(status_code=400, detail="Use CI results to verify a live workspace.")
+            if not self.settings.demo_mode:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Client-supplied verification plans require MSP_DEMO_MODE=true.",
+                )
 
         if plan is None:
             if not self.settings.github_configured:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Provide a verification plan payload in local mode, or configure GitHub to dispatch drift-check.yml.",
+                detail = (
+                    "Provide a verification plan payload in demo mode, or configure GitHub to dispatch drift-check.yml."
+                    if self.settings.demo_mode
+                    else "Configure GitHub to dispatch drift-check.yml for verification."
                 )
+                raise HTTPException(status_code=400, detail=detail)
             correlation_id = f"verify-{finding.id}-{uuid4().hex[:6]}"
             if not finding.root_dir.strip():
                 raise HTTPException(status_code=409, detail="Sync the finding to establish its Terraform root.")

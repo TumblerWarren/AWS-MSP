@@ -126,9 +126,12 @@ class Operations:
             doc["scan"] = {"timestamp": observed, "lineage": finding.state_lineage, "serial": serial}
             doc.update(revision=revision(finding), resolved=finding.status == "resolved")
             op = doc.get("operation")
-            if op and op["phase"] == "pr_open" and (op["revision"] != doc["revision"] or doc["resolved"]):
-                op["phase"] = "stale"
-                op["terminal_at"] = time.time()
+            if op and (op["revision"] != doc["revision"] or doc["resolved"]):
+                if op["phase"] in ("pr_open", "revising", "revision_review_required", "publication_review_required") or (
+                    op["phase"] == "publishing" and op.get("lease", 0) <= time.time()
+                ):
+                    op["phase"] = "stale"
+                    op["terminal_at"] = time.time()
         self.mutate(scope(finding), change)
 
     def claim(self, finding, request, remediation, *, request_id=None):
@@ -246,7 +249,14 @@ class Operations:
         key = scope(finding)
         def change(doc):
             op = doc.get("operation")
-            if op and op["id"] == remediation.id and op["phase"] in ("pr_open", "stale", "publication_review_required", "revision_review_required"):
+            if op and op["id"] == remediation.id and op["phase"] in (
+                "pr_open",
+                "stale",
+                "revising",
+                "publishing",
+                "publication_review_required",
+                "revision_review_required",
+            ):
                 op["phase"] = status
                 op["terminal_at"] = time.time()
                 op["remediation"]["status"] = status
@@ -265,7 +275,13 @@ class Operations:
                     raise HTTPException(409, "Legacy proposal needs a fresh coordinated approval before revision.")
                 return None  # Offline/legacy tests retain the existing SHA and evidence guards.
             permitted = ("pr_open", "revision_review_required") if review else ("pr_open",)
-            if doc.get("revision") != revision(finding) or doc.get("resolved") or doc.get("conflicted") or op["phase"] not in permitted:
+            revising_expired = op["phase"] == "revising" and op.get("lease", 0) <= time.time()
+            if (
+                doc.get("revision") != revision(finding)
+                or doc.get("resolved")
+                or doc.get("conflicted")
+                or (op["phase"] not in permitted and not revising_expired)
+            ):
                 raise HTTPException(409, "This proposal is stale or another operation is active.")
             op.update(owner=owner, lease=time.time() + LEASE_SECONDS, phase="revising")
             return copy.deepcopy(op)

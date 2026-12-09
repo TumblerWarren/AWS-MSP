@@ -42,23 +42,33 @@ class GitHubClient:
             resp = await client.post(
                 url,
                 headers=self._headers(),
-                json={"ref": ref or self.default_branch, "inputs": inputs},
+                json={
+                    "ref": ref or self.default_branch,
+                    "inputs": inputs,
+                    "return_run_details": True,
+                },
             )
             if resp.status_code not in (200, 201, 204):
                 raise GitHubError(
-                    f"dispatch {workflow_file} failed ({resp.status_code}): {resp.text}",
+                    f"dispatch {workflow_file} failed (HTTP {resp.status_code})",
                     status_code=resp.status_code,
                 )
             if resp.status_code == 200 and resp.content:
                 return resp.json()
             return None
 
-    async def list_workflow_runs(self, workflow_file: str, per_page: int = 10) -> list[dict[str, Any]]:
+    async def list_workflow_runs(
+        self,
+        workflow_file: str,
+        per_page: int = 10,
+        page: int = 1,
+    ) -> list[dict[str, Any]]:
         url = f"{self.base_url}/actions/workflows/{workflow_file}/runs"
+        params = {"per_page": per_page} if page <= 1 else {"per_page": per_page, "page": page}
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(url, headers=self._headers(), params={"per_page": per_page})
+            resp = await client.get(url, headers=self._headers(), params=params)
             if resp.status_code != 200:
-                raise GitHubError(f"list runs failed ({resp.status_code}): {resp.text}")
+                raise GitHubError(f"list runs failed (HTTP {resp.status_code})", status_code=resp.status_code)
             return resp.json().get("workflow_runs", [])
 
     async def get_workflow_run(self, run_id: int) -> dict[str, Any]:
@@ -66,7 +76,7 @@ class GitHubClient:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(url, headers=self._headers())
             if resp.status_code != 200:
-                raise GitHubError(f"get run {run_id} failed ({resp.status_code}): {resp.text}")
+                raise GitHubError(f"get run {run_id} failed (HTTP {resp.status_code})", status_code=resp.status_code)
             return resp.json()
 
     async def list_run_jobs(self, run_id: int) -> list[dict[str, Any]]:
@@ -81,7 +91,7 @@ class GitHubClient:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(url, headers=self._headers())
             if resp.status_code != 200:
-                raise GitHubError(f"list artifacts failed ({resp.status_code}): {resp.text}")
+                raise GitHubError(f"list artifacts failed (HTTP {resp.status_code})", status_code=resp.status_code)
             return resp.json().get("artifacts", [])
 
     async def download_artifact_files(self, artifact_id: int) -> dict[str, Any]:
@@ -90,7 +100,7 @@ class GitHubClient:
         async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
             resp = await client.get(url, headers=self._headers())
             if resp.status_code != 200:
-                raise GitHubError(f"download artifact {artifact_id} failed ({resp.status_code}): {resp.text}")
+                raise GitHubError(f"download artifact {artifact_id} failed (HTTP {resp.status_code})", status_code=resp.status_code)
             out: dict[str, Any] = {}
             with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
                 for name in zf.namelist():
@@ -119,7 +129,7 @@ class GitHubClient:
                 },
             )
             if resp.status_code not in (200, 201):
-                raise GitHubError(f"create PR failed ({resp.status_code}): {resp.text}")
+                raise GitHubError(f"create PR failed (HTTP {resp.status_code})", status_code=resp.status_code)
             return resp.json()
 
     async def get_pull_request(self, pr_number: int) -> dict[str, Any]:
@@ -127,7 +137,7 @@ class GitHubClient:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(url, headers=self._headers())
             if resp.status_code != 200:
-                raise GitHubError(f"get PR #{pr_number} failed ({resp.status_code}): {resp.text}")
+                raise GitHubError(f"get PR #{pr_number} failed (HTTP {resp.status_code})", status_code=resp.status_code)
             return resp.json()
 
     async def find_branch_pull_request(self, branch: str) -> dict[str, Any] | None:
@@ -171,7 +181,7 @@ class GitHubClient:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(url, headers=self._headers(), params={"per_page": 100})
             if resp.status_code != 200:
-                raise GitHubError(f"list PR #{pr_number} files failed ({resp.status_code}): {resp.text}")
+                raise GitHubError(f"list PR #{pr_number} files failed (HTTP {resp.status_code})", status_code=resp.status_code)
             return resp.json()
 
     async def create_commit_status(
@@ -197,7 +207,7 @@ class GitHubClient:
                 json=payload,
             )
             if resp.status_code not in (200, 201):
-                raise GitHubError(f"create status failed ({resp.status_code}): {resp.text}", status_code=resp.status_code)
+                raise GitHubError(f"create status failed (HTTP {resp.status_code})", status_code=resp.status_code)
             return resp.json()
 
     async def create_issue_comment(self, issue_number: int, body: str) -> dict[str, Any]:
@@ -208,7 +218,7 @@ class GitHubClient:
                 json={"body": body},
             )
             if resp.status_code not in (200, 201):
-                raise GitHubError(f"create comment failed ({resp.status_code}): {resp.text}", status_code=resp.status_code)
+                raise GitHubError(f"create comment failed (HTTP {resp.status_code})", status_code=resp.status_code)
             return resp.json()
 
     async def read_tf_files(
@@ -229,7 +239,7 @@ class GitHubClient:
             )
             if resp.status_code != 200:
                 raise GitHubError(
-                    f"list {clean_root} contents failed ({resp.status_code}): {resp.text}",
+                    f"list {clean_root} contents failed (HTTP {resp.status_code})",
                     status_code=resp.status_code,
                 )
             entries = resp.json()

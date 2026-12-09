@@ -60,6 +60,7 @@ interface Props {
   onVerify: (simulateClean: boolean) => void;
   onInspectTrace?: () => void;
   githubConfigured: boolean;
+  demoMode?: boolean;
 }
 
 function PolicyGateBox({ policy }: { policy: PolicyResult }) {
@@ -357,6 +358,7 @@ export function FindingDetailView({
   onVerify,
   onInspectTrace,
   githubConfigured,
+  demoMode = false,
 }: Props) {
   const [rationale, setRationale] = useState("");
   const [fieldPrompt, setFieldPrompt] = useState("");
@@ -468,8 +470,8 @@ export function FindingDetailView({
   const latestRem = finding.remediations[0] ?? null;
   const invDone = inv?.status === "completed" || !!report;
   const remSucceededOrMerged = finding.remediations.some(r => ["succeeded", "pr_merged"].includes(r.status));
-  const remInProgress = Boolean(activePr?.status === "pr_open" || finding.remediations.some(r => ["running", "awaiting_approval"].includes(r.status)));
-  const remFailed = latestRem && ["blocked", "failed"].includes(latestRem.status) && !remSucceededOrMerged && !remInProgress;
+  const remInProgress = Boolean(activePr?.status === "pr_open" || finding.remediations.some(r => ["dispatching", "running", "awaiting_approval"].includes(r.status)));
+  const remFailed = latestRem && ["blocked", "failed", "lost"].includes(latestRem.status) && !remSucceededOrMerged && !remInProgress;
   const lifecycleStages = [
     {
       id: "detected",
@@ -563,7 +565,7 @@ export function FindingDetailView({
             )}
             {inv ? "Re-run Investigation" : "Investigate with AI"}
           </button>
-          {finding.status !== "resolved" && (!activePr || activePr.status !== "pr_merged") && (
+          {finding.status !== "resolved" && (!activePr || activePr.status !== "pr_merged") && (githubConfigured || demoMode) && (
             <button
               onClick={() => onVerify(!githubConfigured)}
               disabled={busyAction !== null}
@@ -575,7 +577,7 @@ export function FindingDetailView({
               ) : (
                 <CheckCircle2 className="w-3.5 h-3.5 text-console-success" />
               )}
-              Verify
+              {githubConfigured ? "Verify" : "Local preview"}
             </button>
           )}
         </div>
@@ -721,11 +723,11 @@ export function FindingDetailView({
             </div>
           )}
           <div className="flex flex-wrap items-center gap-4 text-sm">
-            {activePr.status === "pr_merged" && <button
+            {activePr.status === "pr_merged" && (githubConfigured || demoMode) && <button
               onClick={() => onVerify(!githubConfigured)}
               disabled={busyAction !== null}
               className="rounded bg-console-primary px-3 py-2 font-medium text-console-on-primary disabled:opacity-50">
-              Verify drift resolution
+              {githubConfigured ? "Verify drift resolution" : "Local preview"}
             </button>}
             <a href={activePr.pr_url!} target="_blank" rel="noreferrer" className={activePr.status === "pr_open" ? "rounded bg-console-primary px-3 py-2 font-medium text-console-on-primary" : "text-console-accent underline"}>{activePr.status === "pr_open" ? "Review" : "View"} PR #{activePr.pr_number}</a>
             {livePr && livePr.needs_reapproval && activePr.status === "pr_open" && livePr.state === "open" && (

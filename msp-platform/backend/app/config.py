@@ -71,6 +71,8 @@ class Settings(BaseSettings):
     drift_report_bucket: str = ""
     api_token: str = ""  # Operator password and automation bearer secret (MSP_API_TOKEN)
     login_username: str = "admin"
+    allow_insecure_local: bool = False  # Must be explicitly enabled to run without MSP_API_TOKEN
+    demo_mode: bool = False  # Explicit opt-in for client-supplied verification plans (MSP_DEMO_MODE)
 
     # AWS credentials (supports static IAM key+secret OR temporary key+secret+session_token)
     aws_region: str = Field(

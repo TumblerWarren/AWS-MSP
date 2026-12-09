@@ -38,13 +38,15 @@ def publication_reads_are_offline(monkeypatch):
     monkeypatch.setattr("app.services.github_client.GitHubClient.get_branch_head", AsyncMock(return_value=None))
 
 
-def _make_client(tmp_path: Path) -> TestClient:
+def _make_client(tmp_path: Path, *, demo_mode: bool = False) -> TestClient:
     db_path = tmp_path / "test.db"
     settings = Settings(
         database_url=f"sqlite:///{db_path}",
         github_repo="",
         github_token="",
         dry_run_github=True,
+        allow_insecure_local=True,
+        demo_mode=demo_mode,
     )
     app = create_app(settings)
     return TestClient(app)
@@ -94,6 +96,7 @@ def test_trigger_scan_reports_github_dispatch_result(tmp_path: Path, github_stat
         github_repo="example/infrastructure",
         github_token="example-token",
         dry_run_github=False,
+        allow_insecure_local=True,
     )
     upstream_body = "Upstream response body"
     upstream_response = httpx.Response(github_status, text=upstream_body if github_status == 403 else "")
@@ -123,6 +126,7 @@ def test_sync_drift_report_reads_s3_and_legacy_artifacts(tmp_path: Path, s3_erro
         github_token="example-token",
         dry_run_github=False,
         drift_report_bucket="msp-drift-reports-test",
+        allow_insecure_local=True,
     )
     run = {"id": 42, "run_attempt": 2, "run_number": 7, "status": "completed", "conclusion": "success"}
     report = {"plan.redacted.json": combined_demo_plan(), "meta.json": {"account_id": "111122223333"}}
@@ -204,11 +208,20 @@ def test_full_restore_and_verify_lifecycle(tmp_path: Path):
         assert rem["policy_result"]["decision"] == "allow"
         assert rem["status"] == "awaiting_approval"
 
-        # 5. Independent verification with clean plan -> Finding resolved
-        ver_r = client.post(f"/api/findings/{sg['id']}/verify", json={"plan": clean_plan()})
+        # 5. Client-supplied clean plan is rejected unless demo_mode=True
+        rejected_ver = client.post(f"/api/findings/{sg['id']}/verify", json={"plan": clean_plan()})
+        assert rejected_ver.status_code == 403
+
+    with _make_client(tmp_path, demo_mode=True) as demo_client:
+        ing_demo = demo_client.post(
+            "/api/scans/ingest",
+            json={"plan": combined_demo_plan(), "meta": {"account_id": "111122223333"}},
+        ).json()["findings"]
+        sg_demo = next(f for f in ing_demo if f["address"] == "aws_security_group.app")
+        ver_r = demo_client.post(f"/api/findings/{sg_demo['id']}/verify", json={"plan": clean_plan()})
         assert ver_r.status_code == 200
         assert ver_r.json()["status"] == "resolved"
-        assert len(ver_r.json()["audit_events"]) >= 4
+        assert len(ver_r.json()["audit_events"]) >= 2
 
 
 def test_model_preferences_persist_and_apply_to_investigations(tmp_path: Path):
@@ -276,7 +289,8 @@ def test_workspace_restores_group_five_findings_into_two_plans(tmp_path: Path):
     primary = "example/networking"
     secondary = "example/compute"
     settings = Settings(database_url=f"sqlite:///{tmp_path / 'test.db'}", github_repo=primary,
-                        github_token="example-token", dry_run_github=False, terraform_repositories={secondary: "main"})
+                        github_token="example-token", dry_run_github=False, terraform_repositories={secondary: "main"},
+                        allow_insecure_local=True)
     baseline = {"root_dir": "infra", "commit_sha": "1" * 40, "state_serial": 4, "account_id": "111122223333"}
     full = combined_demo_plan()
     short = {**full, "resource_drift": full["resource_drift"][:2], "resource_changes": full["resource_changes"][:2]}
@@ -396,6 +410,7 @@ def test_update_terraform_flow_opens_patch(tmp_path: Path):
         github_token="",
         dry_run_github=True,
         local_infra_repo_path=str(origin),
+        allow_insecure_local=True,
     )
     with TestClient(create_app(settings)) as client:
         plan = combined_demo_plan()
@@ -558,6 +573,7 @@ def test_multi_folder_scan_sync_and_restore_in_single_repo(tmp_path: Path):
         dry_run_github=False,
         drift_report_bucket="msp-drift-reports-test",
         terraform_roots=roots,
+        allow_insecure_local=True,
     )
     full = combined_demo_plan()
     sg_plan = {**full, "resource_drift": [full["resource_drift"][0]], "resource_changes": [full["resource_changes"][0]]}
@@ -636,6 +652,7 @@ def test_auto_poll_scan_progress_and_model_traces(tmp_path: Path):
         dry_run_github=False,
         drift_report_bucket="msp-drift-reports-test",
         terraform_roots=roots,
+        allow_insecure_local=True,
     )
     full = combined_demo_plan()
     sg_plan = {**full, "resource_drift": [full["resource_drift"][0]], "resource_changes": [full["resource_changes"][0]]}
@@ -877,6 +894,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
         drift_report_bucket="msp-drift-reports-135443845882-ap-south-1",
         dry_run_github=False,
         local_infra_repo_path=str(repo_origin),
+        allow_insecure_local=True,
     )
     fake_s3 = Mock()
     fake_s3.put_object.return_value = {}
@@ -1085,6 +1103,7 @@ def test_ecs_github_tf_context_fallback_during_investigation(tmp_path: Path):
         github_token="example-token",
         dry_run_github=False,
         local_infra_repo_path=str(tmp_path / "does-not-exist-in-ecs"),
+        allow_insecure_local=True,
     )
     fake_hcl = '### File: msp-sandbox-infra/stacks/networking/main.tf\n```hcl\nresource "aws_security_group" "app" {}\n```\n'
     with (
@@ -1314,9 +1333,10 @@ def test_api_token_bearer_auth(tmp_path: Path):
         api_token="top-secret-token",
     )
     with TestClient(create_app(settings)) as client:
-        cfg = client.get("/api/config")
-        assert cfg.status_code == 200
-        assert cfg.json()["auth_required"] is True
+        assert client.get("/api/config").status_code == 401
+        sess = client.get("/api/auth/session")
+        assert sess.status_code == 200
+        assert sess.json() == {"required": True, "authenticated": False}
 
         assert client.post("/api/scans/ingest", json={"plan": rds_retention_drift_plan(), "meta": {}}).status_code == 401
         assert client.post("/api/config/credentials", json={"aws_region": "ap-south-1"}).status_code == 401
@@ -1327,6 +1347,9 @@ def test_api_token_bearer_auth(tmp_path: Path):
         assert client.get("/api/scans/active").status_code == 401
 
         auth_hdr = {"Authorization": "Bearer top-secret-token"}
+        cfg = client.get("/api/config", headers=auth_hdr)
+        assert cfg.status_code == 200
+        assert cfg.json()["auth_required"] is True
         ing_res = client.post("/api/scans/ingest", json={"plan": rds_retention_drift_plan(), "meta": {}}, headers=auth_hdr)
         assert ing_res.status_code == 200
         fid = ing_res.json()["findings"][0]["id"]
@@ -1398,6 +1421,7 @@ def test_s3_approval_record_conditional_write_and_reapprove(tmp_path: Path):
         drift_report_bucket="msp-drift-reports-135443845882-ap-south-1",
         dry_run_github=False,
         local_infra_repo_path=str(repo_origin),
+        allow_insecure_local=True,
     )
 
     fake_s3 = Mock()
@@ -1615,6 +1639,7 @@ def test_unmanaged_missing_import_id_and_fail_closed_s3_bucket(tmp_path: Path):
         drift_report_bucket="",
         dry_run_github=False,
         local_infra_repo_path=str(repo_origin),
+        allow_insecure_local=True,
     )
     open_pr = AsyncMock(return_value={"number": 99, "html_url": "https://example.invalid/99"})
 
@@ -1688,3 +1713,280 @@ def test_collection_decision_is_resource_independent():
     assert items[0]["attribute_path"] == "containers"
     assert json.loads(items[0]["before_preview"]) == previous
     assert json.loads(items[0]["after_preview"]) == current
+
+
+def test_credentials_blank_secrets_unchanged_and_explicit_clear(tmp_path: Path, monkeypatch):
+    for var in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+        monkeypatch.delenv(var, raising=False)
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'creds.db'}",
+        _env_file=None,
+        allow_insecure_local=True,
+    )
+    with TestClient(create_app(settings)) as client:
+        r1 = client.post(
+            "/api/config/credentials",
+            json={
+                "aws_access_key_id": "ASIAIOSFODNN7EXAMPLE",
+                "aws_secret_access_key": "secret-key",
+                "aws_session_token": "session-tok",
+                "aws_region": "ap-south-1",
+                "investigator_role_arn": "arn:aws:iam::111122223333:role/inv",
+                "github_token": "ghp_secret",
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json()["github_configured"] is True
+        assert r1.json()["aws_credential_mode"] == "temporary_session"
+        assert r1.json()["investigator_role_configured"] is True
+
+        # Saving blank strings must NOT wipe existing secrets; region-only change takes effect
+        r2 = client.post(
+            "/api/config/credentials",
+            json={
+                "aws_access_key_id": "",
+                "aws_secret_access_key": "",
+                "aws_session_token": "",
+                "aws_region": "us-west-2",
+                "investigator_role_arn": "",
+                "github_token": "",
+            },
+        )
+        assert r2.status_code == 200
+        assert r2.json()["aws_region"] == "us-west-2"
+        assert r2.json()["github_configured"] is True
+        assert r2.json()["aws_credential_mode"] == "temporary_session"
+        assert r2.json()["investigator_role_arn"] == "arn:aws:iam::111122223333:role/inv"
+
+        # Explicit clear clears only the requested fields
+        r3 = client.post(
+            "/api/config/credentials",
+            json={"clear": ["aws_session_token", "investigator_role_arn", "github_token"]},
+        )
+        assert r3.status_code == 200
+        assert r3.json()["aws_credential_mode"] == "access_key"
+        assert r3.json()["investigator_role_configured"] is False
+        assert r3.json()["github_configured"] is False
+
+        r4 = client.post(
+            "/api/config/credentials",
+            json={"clear": ["aws_access_key_id", "aws_secret_access_key"]},
+        )
+        assert r4.status_code == 200
+        assert "AWS_ACCESS_KEY_ID" not in os.environ
+        assert "AWS_SECRET_ACCESS_KEY" not in os.environ
+
+
+def test_startup_requires_api_token_or_allow_insecure_local(tmp_path: Path):
+    settings = Settings(database_url=f"sqlite:///{tmp_path / 'noauth.db'}", _env_file=None)
+    app = create_app(settings)
+    with pytest.raises(RuntimeError, match="MSP_API_TOKEN"):
+        with TestClient(app):
+            pass
+    # Even without lifespan, protected routes fail closed
+    client = TestClient(app)
+    assert client.get("/api/config").status_code == 503
+    assert client.post("/api/scans/ingest", json={"plan": {}, "meta": {}}).status_code == 503
+
+
+def test_credentials_blocks_github_repo_change_without_central_runner_repo(tmp_path: Path):
+    s_unset = Settings(
+        database_url=f"sqlite:///{tmp_path / 'repo_guard.db'}",
+        _env_file=None,
+        github_repo="org/original",
+        central_runner_repo="",
+        allow_insecure_local=True,
+    )
+    with TestClient(create_app(s_unset)) as client:
+        denied = client.post("/api/config/credentials", json={"github_repo": "attacker/evil"})
+        assert denied.status_code == 403
+        assert client.get("/api/config").json()["github_repo"] == "org/original"
+
+    s_central = Settings(
+        database_url=f"sqlite:///{tmp_path / 'repo_ok.db'}",
+        _env_file=None,
+        github_repo="org/original",
+        central_runner_repo="org/central",
+        allow_insecure_local=True,
+    )
+    with TestClient(create_app(s_central)) as client:
+        ok = client.post("/api/config/credentials", json={"github_repo": "org/target"})
+        assert ok.status_code == 200
+        assert ok.json()["github_repo"] == "org/target"
+
+
+def test_restore_persists_dispatching_before_dispatch_paginates_and_expires_to_lost(tmp_path: Path):
+    from datetime import timedelta
+    from app.services import orchestrator as orch_mod
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'restore.db'}",
+        github_repo="example/infra",
+        github_token="tok",
+        dry_run_github=False,
+        allow_insecure_local=True,
+        _env_file=None,
+    )
+    app = create_app(settings)
+    baseline = {
+        "repo": "example/infra", "root_dir": "infra", "commit_sha": "1" * 40,
+        "state_serial": 1, "state_lineage": "lin-1", "account_id": "111122223333",
+    }
+    plan = combined_demo_plan()
+    short = {**plan, "resource_drift": plan["resource_drift"][:1], "resource_changes": plan["resource_changes"][:1]}
+
+    with TestClient(app) as client:
+        f = client.post("/api/scans/ingest", json={"plan": short, "meta": baseline}).json()["findings"][0]
+        store = Store(settings.database_url)
+
+        async def fake_dispatch(self, workflow_file, inputs, ref=None):
+            # Dispatching row must already exist in DB before HTTP dispatch runs
+            rems = store.list_remediations(f["id"])
+            assert len(rems) == 1
+            assert rems[0].status == "dispatching"
+            assert store.has_active_restore(f["id"]) is True
+            raise httpx.ConnectTimeout("network dropped")
+
+        with patch("app.services.github_client.GitHubClient.dispatch_workflow", new=fake_dispatch):
+            res = client.post(
+                "/api/remediations/restore-workspace",
+                json={"selections": [{"finding_id": f["id"], "fingerprint": f["fingerprint"]}]},
+            )
+            assert res.status_code == 502
+
+        rem = store.list_remediations(f["id"])[0]
+        assert rem.status == "dispatching"
+        assert store.has_active_restore(f["id"]) is True
+
+        # Paginated fallback finds run on page 2
+        page1 = [{"id": 1000 + i, "display_title": "other"} for i in range(100)]
+        page2 = [{"id": 9999, "display_title": f"Restore {rem.correlation_id}", "status": "in_progress", "html_url": "https://gh/9999"}]
+
+        async def list_runs(self, wf, per_page=10, page=1):
+            return page1 if page == 1 else page2
+
+        with (
+            patch("app.services.github_client.GitHubClient.list_workflow_runs", new=list_runs),
+            patch("app.services.github_client.GitHubClient.list_run_jobs", new=AsyncMock(return_value=[])),
+        ):
+            refreshed = client.get(f"/api/remediations/{rem.id}/refresh")
+            assert refreshed.status_code == 200
+            assert refreshed.json()["github_run_id"] == 9999
+            assert refreshed.json()["status"] == "running"
+
+        # Test lost transition past deadline when no run exists
+        f2 = client.post("/api/scans/ingest", json={
+            "plan": short,
+            "meta": {**baseline, "root_dir": "infra2", "state_lineage": "lin-2"},
+        }).json()["findings"][0]
+        with patch("app.services.github_client.GitHubClient.dispatch_workflow", new=AsyncMock(return_value=None)):
+            r2 = client.post(
+                "/api/remediations/restore-workspace",
+                json={"selections": [{"finding_id": f2["id"], "fingerprint": f2["fingerprint"]}]},
+            ).json()["remediation"]
+        rem2 = store.get_remediation(r2["id"])
+        rem2.created_at = rem2.created_at - timedelta(seconds=orch_mod.RESTORE_RUN_LOOKUP_DEADLINE_SECONDS + 60)
+        store.save_remediation(rem2)
+        with patch("app.services.github_client.GitHubClient.list_workflow_runs", new=AsyncMock(return_value=[])):
+            lost = client.get(f"/api/remediations/{rem2.id}/refresh").json()
+        assert lost["status"] == "lost"
+        assert store.has_active_restore(f2["id"]) is False
+        assert client.get(f"/api/findings/{f2['id']}").json()["status"] == "open"
+
+
+def test_dispatch_workflow_sends_return_run_details_and_error_handler_sanitizes(tmp_path: Path):
+    from app.services.github_client import GitHubClient
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'err.db'}",
+        github_repo="example/infra",
+        github_token="ghp_topsecret",
+        dry_run_github=False,
+        allow_insecure_local=True,
+        _env_file=None,
+    )
+    store = Store(settings.database_url)
+    store.init_db()
+    finding = store.save_finding(Finding(
+        address="aws_instance.app", resource_type="aws_instance",
+        repo="example/infra", fingerprint="fp", drift_hash="dh",
+    ))
+    from app.models import Remediation
+    rem = store.save_remediation(Remediation(
+        finding_id=finding.id, direction="update_terraform", status="pr_open",
+        pr_number=5, bound_fingerprint="fp", bound_drift_hash="dh",
+    ))
+
+    with TestClient(create_app(settings)) as client:
+        # App-level GitHubError handler sanitizes upstream resp.text
+        upstream = httpx.Response(500, text="SECRET_GITHUB_BODY_LEAK")
+        with patch.object(httpx.AsyncClient, "get", new=AsyncMock(return_value=upstream)):
+            res = client.get(f"/api/remediations/{rem.id}/pr-status")
+        assert res.status_code == 502
+        assert res.json()["code"] == "github_http_500"
+        assert "SECRET_GITHUB_BODY_LEAK" not in res.text
+        assert "ghp_topsecret" not in res.text
+
+        # App-level httpx.RequestError handler sanitizes upstream URL/connection details
+        with patch.object(httpx.AsyncClient, "get", new=AsyncMock(side_effect=httpx.ConnectError("secret-internal-url"))):
+            res2 = client.get(f"/api/remediations/{rem.id}/pr-status")
+        assert res2.status_code == 502
+        assert res2.json()["code"] == "upstream_unreachable"
+        assert "secret-internal-url" not in res2.text
+
+        # dispatch_workflow sends return_run_details=True
+        ok_resp = httpx.Response(200, json={"workflow_run_id": 321, "html_url": "https://github.com/r/321"})
+        with patch.object(httpx.AsyncClient, "post", new=AsyncMock(return_value=ok_resp)) as post:
+            import asyncio
+            out = asyncio.run(GitHubClient("example/infra", "ghp_topsecret").dispatch_workflow("restore.yml", {"k": "v"}))
+        assert out["workflow_run_id"] == 321
+        assert post.await_args.kwargs["json"]["return_run_details"] is True
+
+
+def test_restore_workspace_records_actor_from_session_or_token(tmp_path: Path):
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'actor.db'}",
+        github_repo="example/infra",
+        github_token="tok",
+        dry_run_github=False,
+        api_token="operator-secret",
+        login_username="operator-jane",
+        _env_file=None,
+    )
+    baseline = {
+        "repo": "example/infra", "root_dir": "infra", "commit_sha": "1" * 40,
+        "state_serial": 1, "state_lineage": "lin-1", "account_id": "111122223333",
+    }
+    plan = combined_demo_plan()
+    short = {**plan, "resource_drift": plan["resource_drift"][:1], "resource_changes": plan["resource_changes"][:1]}
+    base_url = "https://msp.example"
+    headers = {"Origin": base_url}
+
+    with (
+        TestClient(create_app(settings), base_url=base_url) as client,
+        patch("app.services.github_client.GitHubClient.dispatch_workflow", new=AsyncMock(return_value={"workflow_run_id": 77})),
+    ):
+        assert client.post("/api/auth/login", json={"username": "operator-jane", "password": "operator-secret"}, headers=headers).status_code == 200
+        f = client.post("/api/scans/ingest", json={"plan": short, "meta": baseline}, headers=headers).json()["findings"][0]
+        res = client.post(
+            "/api/remediations/restore-workspace",
+            json={"selections": [{"finding_id": f["id"], "fingerprint": f["fingerprint"]}], "decided_by": "spoofed"},
+            headers=headers,
+        )
+        assert res.status_code == 200
+        assert res.json()["remediation"]["decided_by"] == "operator-jane"
+        audits = client.get(f"/api/findings/{f['id']}/audit").json()
+        assert audits[0]["actor"] == "operator-jane"
+
+        # Bearer token caller with explicit decided_by uses explicit decided_by
+        f2 = client.post("/api/scans/ingest", json={
+            "plan": short,
+            "meta": {**baseline, "root_dir": "infra2", "state_lineage": "lin-2"},
+        }, headers={"Authorization": "Bearer operator-secret"}).json()["findings"][0]
+        res2 = client.post(
+            "/api/remediations/restore-workspace",
+            json={"selections": [{"finding_id": f2["id"], "fingerprint": f2["fingerprint"]}], "decided_by": "alice"},
+            headers={"Authorization": "Bearer operator-secret"},
+        )
+        assert res2.status_code == 200
+        assert res2.json()["remediation"]["decided_by"] == "alice"

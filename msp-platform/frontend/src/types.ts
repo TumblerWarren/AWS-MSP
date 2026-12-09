@@ -325,6 +325,7 @@ export interface PlatformConfig {
   patcher_models: { id: string; label: string }[];
   aws_mcp_enabled: boolean;
   auth_required?: boolean;
+  demo_mode?: boolean;
 }
 
 export interface OnboardingBinding {

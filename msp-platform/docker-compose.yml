@@ -12,6 +12,9 @@ services:
     environment:
       # Persist SQLite DB in the mounted /data volume
       MSP_DATABASE_URL: sqlite:////data/msp.db
+      MSP_API_TOKEN: ${MSP_API_TOKEN:-}
+      MSP_ALLOW_INSECURE_LOCAL: ${MSP_ALLOW_INSECURE_LOCAL:-false}
+      MSP_DEMO_MODE: ${MSP_DEMO_MODE:-false}
       MSP_AWS_REGION: ${MSP_AWS_REGION:-ap-south-1}
       MSP_INVESTIGATOR_ROLE_ARN: ${MSP_INVESTIGATOR_ROLE_ARN:-}
       MSP_GITHUB_REPO: ${MSP_GITHUB_REPO:-TumblerWarren/AWS-MSP}
