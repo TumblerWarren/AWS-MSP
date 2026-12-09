@@ -426,3 +426,31 @@ def test_update_terraform_endpoint_persists_companions_and_high_risk(tmp_path: P
         assert s3_records[0]["approved_companions"] == ["aws_security_group_rule.extra"]
         assert s3_records[0]["acknowledged_high_risk"] == ["aws_security_group.app"]
 
+
+
+def test_agent_invocation_cannot_self_approve_companion_or_high_risk(tmp_path: Path):
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'agent.db'}",
+        github_repo="",
+        github_token="",
+        dry_run_github=True,
+        allow_insecure_local=True,
+    )
+    with TestClient(create_app(settings)) as client:
+        ingested = client.post(
+            "/api/scans/ingest",
+            json={"plan": sg_ssh_drift_plan(), "meta": {"account_id": "111122223333"}},
+        )
+        finding = ingested.json()["findings"][0]
+        for field in ("acknowledged_high_risk", "approved_companions"):
+            resp = client.post(
+                "/invocations",
+                json={
+                    "action": "update_terraform",
+                    "finding_id": finding["id"],
+                    "rationale": "agent decided",
+                    "expected_fingerprint": finding["fingerprint"],
+                    field: [finding["address"]],
+                },
+            )
+            assert resp.status_code == 403, resp.text

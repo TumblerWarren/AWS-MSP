@@ -372,6 +372,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 decision = DecisionRequest.model_validate({"decided_by": "agentcore", **payload})
             except ValidationError as exc:
                 raise HTTPException(status_code=422, detail="Invalid Terraform adoption request.") from exc
+            if decision.approved_companions or decision.acknowledged_high_risk:
+                # Agents prepare; only an engineer may approve companion or high-risk changes.
+                raise HTTPException(
+                    status_code=403,
+                    detail="Companion and high-risk approvals must come from an engineer in the MSP console.",
+                )
             f = await o.decide_update_terraform(
                 finding_id,
                 decided_by=decision.decided_by,
@@ -380,8 +386,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 engineer_prompt=decision.engineer_prompt,
                 extra_instructions=decision.extra_instructions,
                 adoption_paths=decision.adoption_paths,
-                approved_companions=decision.approved_companions,
-                acknowledged_high_risk=decision.acknowledged_high_risk,
             )
             return _serialize_finding(s, f, full=True, orch=o)
 
