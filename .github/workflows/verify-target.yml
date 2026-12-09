@@ -25,6 +25,10 @@ jobs:
     env:
       MSP_VERIFICATION_ID: ${{ inputs.verification_id }}
       MSP_TARGET: ${{ inputs.target }}
+      MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
+      MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
+      MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+      MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
     steps:
       - name: Require the trusted default branch
         env:
@@ -50,11 +54,6 @@ jobs:
 
       - id: inputs
         name: Validate target binding and restrict session permissions
-        env:
-          MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
-          MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
-          MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
-          MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
         run: python -I trusted/msp-platform/scripts/verify_target.py inputs
 
       - uses: actions/checkout@v4

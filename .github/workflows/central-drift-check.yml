@@ -27,6 +27,7 @@ jobs:
       MSP_TARGET: ${{ inputs.target }}
       AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
       HAS_CENTRAL_AWS_AUTH: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN != '' || secrets.AWS_CI_ROLE_ARN != '' || secrets.AWS_ACCESS_KEY_ID != '') && 'true' || 'false' }}
+      MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
     steps:
       - name: Require the trusted default branch
         env:
@@ -56,7 +57,6 @@ jobs:
           MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
-          MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
         run: python -I trusted/msp-platform/scripts/central_runner.py drift-inputs
 
       - uses: actions/checkout@v4

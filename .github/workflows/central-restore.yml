@@ -242,6 +242,7 @@ jobs:
         env:
           REVIEWED_PLAN_PATH: ${{ runner.temp }}/reviewed.tfplan
           REVIEWED_SHA: ${{ needs.plan-and-gate.outputs.sha }}
+          MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-apply
 
   verify:
