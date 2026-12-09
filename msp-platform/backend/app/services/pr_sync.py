@@ -21,7 +21,7 @@ async def sync_pr_statuses(settings: Settings, store: Store,
     with Session(store.engine) as session:
         pending = session.exec(select(Remediation, Finding.repo).join(
             Finding, Finding.id == Remediation.finding_id
-        ).where(Remediation.direction == "update_terraform", Remediation.status.in_(("pr_open", "blocked")),
+        ).where(Remediation.direction.in_(("update_terraform", "update_iac")), Remediation.status.in_(("pr_open", "blocked")),
                 Remediation.pr_number.is_not(None))).all()
     notices = []
     repos = {

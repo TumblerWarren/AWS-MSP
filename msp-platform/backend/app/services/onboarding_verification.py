@@ -68,8 +68,15 @@ def router(settings: Settings, store: Store) -> APIRouter:
                                  "verification_started": time.time(), "verification_url": "",
                                  "verification_message": "Waiting for the central verification workflow."})
         try:
-            await gh.dispatch_workflow(WORKFLOW, {"verification_id": nonce,
-                                                  "target": json.dumps(inputs)}, gh.default_branch)
+            await gh.dispatch_workflow(
+                WORKFLOW,
+                {
+                    "verification_id": nonce,
+                    "target": json.dumps(inputs),
+                    "engine": str(target.get("engine") or "terraform"),
+                },
+                gh.default_branch,
+            )
         except GitHubError as exc:
             return update(target, {"status": "verification_failed",
                                   "verification_message": f"GitHub rejected the verification dispatch (HTTP {exc.status_code})."})

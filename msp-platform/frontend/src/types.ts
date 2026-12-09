@@ -123,7 +123,7 @@ export interface InvestigationReport {
   event_name: string | null;
   blast_radius_summary: string;
   impacted_resources: ImpactedResource[];
-  recommended_action: "restore" | "update_terraform" | "needs_review";
+  recommended_action: "restore" | "update_terraform" | "update_iac" | "needs_review";
   recommendation_rationale: string;
   confidence: number;
   evidence_timeline: EvidenceItem[];
@@ -164,7 +164,7 @@ export interface PolicyResult {
 export interface Remediation {
   id: string;
   finding_id: string;
-  direction: "restore" | "update_terraform" | "defer" | "manual_handoff";
+  direction: "restore" | "update_terraform" | "update_iac" | "defer" | "manual_handoff";
   status: string;
   decided_by: string;
   rationale: string;
@@ -222,6 +222,7 @@ export interface FindingSummary {
   status: string;
   account_id: string;
   region: string;
+  engine?: string;
   repo: string;
   root_dir: string;
   workspace?: string;
@@ -229,6 +230,7 @@ export interface FindingSummary {
   commit_sha: string | null;
   state_serial: number | null;
   state_lineage: string | null;
+  state_digest?: string | null;
   drift_hash: string;
   fingerprint: string;
   changes: AttrChange[];
@@ -241,6 +243,7 @@ export interface FindingSummary {
 
 export interface FindingDetail extends FindingSummary {
   redacted_plan: Record<string, unknown>;
+  changeset?: Record<string, unknown>;
   investigations: Investigation[];
   remediations: Remediation[];
   audit_events: AuditEvent[];

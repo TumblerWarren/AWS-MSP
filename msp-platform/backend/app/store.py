@@ -37,8 +37,11 @@ class Store:
         expected_cols = {
             "finding": {
                 "aws_identity_key": "TEXT NOT NULL DEFAULT ''",
+                "engine": "TEXT NOT NULL DEFAULT 'terraform'",
                 "workspace": "TEXT NOT NULL DEFAULT 'default'",
                 "target_id": "TEXT",
+                "state_digest": "TEXT",
+                "changeset_json": "TEXT NOT NULL DEFAULT '{}'",
             },
             "investigation": {"bound_fingerprint": "TEXT NOT NULL DEFAULT ''"},
             "remediation": {
@@ -89,6 +92,7 @@ class Store:
                 Finding.address == candidate.address,
                 Finding.account_id == candidate.account_id,
                 Finding.region == candidate.region,
+                Finding.engine == candidate.engine,
                 func.lower(Finding.repo) == candidate.repo,
                 Finding.root_dir == candidate.root_dir,
                 Finding.workspace == candidate.workspace,
