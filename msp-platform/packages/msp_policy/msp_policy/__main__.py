@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .drift import drift_entries
-from .gate import MODES, evaluate, to_markdown
+from .gate import MODES, evaluate, resolve_approved_adoptions, to_markdown
 from .plan import load_plan
 from .redact import redact_plan
 from .stacks import CANONICAL_ROOTS
@@ -47,6 +47,8 @@ def _cmd_gate(a: argparse.Namespace) -> int:
     expected_values = json.loads(a.expected_values) if a.expected_values else []
     scoped_custom = json.loads(a.scoped_custom_addresses) if a.scoped_custom_addresses else []
     approved_replaces = json.loads(a.approved_replaces) if a.approved_replaces else []
+    approved_companions = json.loads(a.approved_companions) if a.approved_companions else []
+    acknowledged_high_risk = json.loads(a.acknowledged_high_risk) if a.acknowledged_high_risk else []
     allow_create = bool(a.allow_create)
     allow_scoped = bool(a.allow_scoped_changes)
     expected_drift_hash = a.expected_drift_hash or ""
@@ -68,17 +70,23 @@ def _cmd_gate(a: argparse.Namespace) -> int:
             scoped_custom = list(intent["scoped_custom_addresses"])
         if not approved_replaces and intent.get("approved_replaces"):
             approved_replaces = list(intent["approved_replaces"])
+        if not approved_companions and intent.get("approved_companions"):
+            approved_companions = list(intent["approved_companions"])
+        if not acknowledged_high_risk and intent.get("acknowledged_high_risk"):
+            acknowledged_high_risk = list(intent["acknowledged_high_risk"])
         if not expected_drift_hash and intent.get("expected_drift_hash"):
             expected_drift_hash = str(intent["expected_drift_hash"])
         allow_create = allow_create or (intent.get("allow_create") is True)
         allow_scoped = allow_scoped or (intent.get("allow_scoped_changes") is True)
-        if "approved_adoptions" in intent:
-            approved_adoptions = intent["approved_adoptions"] or []
-        elif a.mode == "update" and not (
-            allowed_imports or approved_creates or approved_replaces or expected_values or allow_create
-        ):
-            # Older address-only approvals cannot authorize attribute adoption.
-            approved_adoptions = []
+        approved_adoptions = resolve_approved_adoptions(
+            intent,
+            mode=a.mode,
+            allowed_imports=allowed_imports,
+            approved_creates=approved_creates,
+            approved_replaces=approved_replaces,
+            expected_values=expected_values,
+            allow_create=allow_create,
+        )
 
     baseline = load_plan(a.baseline_plan) if a.baseline_plan else None
     result = evaluate(
@@ -98,6 +106,8 @@ def _cmd_gate(a: argparse.Namespace) -> int:
         expected_values=expected_values,
         approved_adoptions=approved_adoptions,
         compare_unchanged=a.compare_unchanged,
+        approved_companions=approved_companions,
+        acknowledged_high_risk=acknowledged_high_risk,
     )
     _write(a.out, result)
     md = to_markdown(result)
@@ -179,6 +189,8 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--approved-creates", default="")
     g.add_argument("--approved-replaces", default="")
     g.add_argument("--expected-values", default="")
+    g.add_argument("--approved-companions", default="")
+    g.add_argument("--acknowledged-high-risk", default="")
     g.add_argument("--intent-file", default="")
     g.add_argument("--out")
     g.add_argument("--markdown", help="append markdown summary to this file (e.g. $GITHUB_STEP_SUMMARY)")

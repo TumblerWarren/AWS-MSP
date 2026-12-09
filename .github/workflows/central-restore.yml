@@ -65,6 +65,7 @@ jobs:
     name: Plan & Deterministic Policy Gate
     environment: msp-onboarding
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     outputs:
       validated_commit: ${{ steps.plan.outputs.validated_commit }}
       key: ${{ steps.save.outputs.key }}
@@ -167,6 +168,7 @@ jobs:
     needs: plan-and-gate
     if: vars.MSP_ENABLE_RESTORE != 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     environment: sandbox
     steps:
       - name: Require the trusted default branch
@@ -249,6 +251,7 @@ jobs:
     name: Verify Restored Resources
     needs: [apply, plan-and-gate]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: msp-onboarding
     steps:
       - name: Require the trusted default branch

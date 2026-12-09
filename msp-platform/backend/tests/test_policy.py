@@ -824,32 +824,71 @@ def test_baseline_aware_scoped_update_gate():
     assert any(c["id"] == "SCOPED_RECONCILED" and c["status"] == "pass" for c in res_ok["checks"])
     assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "pass" for c in res_ok["checks"])
 
-    # 2. Companion in-place update on an unselected non-protected resource -> allow with COMPANION_UPDATES warn
+    # 2. Companion in-place update on an unselected non-protected resource -> fail unless approved_companions
     pr_companion = copy.deepcopy(pr_clean_scope)
     sg_rc = next(rc for rc in pr_companion["resource_changes"] if rc["address"] == "aws_security_group.app")
     sg_rc["change"]["before"]["description"] = "mutated-unselected"
+    res_comp_blk = evaluate(
+        pr_companion,
+        mode="update",
+        allowed=["aws_instance.app"],
+        baseline_plan=baseline,
+    )
+    assert res_comp_blk["decision"] == "block"
+    comp_blk = next(c for c in res_comp_blk["checks"] if c["id"] == "COMPANION_UPDATES")
+    assert comp_blk["status"] == "fail"
+    assert any("aws_security_group.app" in addr for addr in comp_blk["addresses"])
+    assert "approved_companions" in comp_blk["message"]
+
     res_comp = evaluate(
         pr_companion,
         mode="update",
         allowed=["aws_instance.app"],
         baseline_plan=baseline,
+        approved_companions=["aws_security_group.app"],
     )
     assert res_comp["decision"] == "allow"
     comp_chk = next(c for c in res_comp["checks"] if c["id"] == "COMPANION_UPDATES")
     assert comp_chk["status"] == "warn"
     assert any("aws_security_group.app" in addr for addr in comp_chk["addresses"])
 
-    # 3. High-risk companion change (0.0.0.0/0 ingress) -> allow with HIGH_RISK_CHANGE warn
+    # 3. High-risk companion change (0.0.0.0/0 ingress) -> fail unless companion & high-risk both approved
     pr_high_risk = copy.deepcopy(pr_clean_scope)
     sg_hr = next(rc for rc in pr_high_risk["resource_changes"] if rc["address"] == "aws_security_group.app")
     sg_hr["change"]["after"]["ingress"].append(
         {"from_port": 3389, "to_port": 3389, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}
     )
+    res_hr_blk = evaluate(
+        pr_high_risk,
+        mode="update",
+        allowed=["aws_instance.app"],
+        baseline_plan=baseline,
+    )
+    assert res_hr_blk["decision"] == "block"
+    assert any(c["id"] == "COMPANION_UPDATES" and c["status"] == "fail" for c in res_hr_blk["checks"])
+    hr_blk = next(c for c in res_hr_blk["checks"] if c["id"] == "HIGH_RISK_CHANGE")
+    assert hr_blk["status"] == "fail"
+    assert "aws_security_group.app" in hr_blk["addresses"]
+    assert "acknowledged_high_risk" in hr_blk["message"]
+
+    # Companion approved alone still fails HIGH_RISK_CHANGE until acknowledged
+    res_hr_partial = evaluate(
+        pr_high_risk,
+        mode="update",
+        allowed=["aws_instance.app"],
+        baseline_plan=baseline,
+        approved_companions=["aws_security_group.app"],
+    )
+    assert res_hr_partial["decision"] == "block"
+    assert any(c["id"] == "HIGH_RISK_CHANGE" and c["status"] == "fail" for c in res_hr_partial["checks"])
+
     res_hr = evaluate(
         pr_high_risk,
         mode="update",
         allowed=["aws_instance.app"],
         baseline_plan=baseline,
+        approved_companions=["aws_security_group.app"],
+        acknowledged_high_risk=["aws_security_group.app"],
     )
     assert res_hr["decision"] == "allow"
     hr_chk = next(c for c in res_hr["checks"] if c["id"] == "HIGH_RISK_CHANGE")
@@ -950,11 +989,21 @@ def test_ecs_immutable_revision_replace_and_companion_update():
         "before": {"task_definition": "web:1"},
         "after": {"task_definition": "web:2"},
     }
+    res_blk = evaluate(
+        pr,
+        mode="update",
+        allowed=["aws_ecs_task_definition.web"],
+        baseline_plan=baseline,
+    )
+    assert res_blk["decision"] == "block"
+    assert any(c["id"] == "COMPANION_UPDATES" and c["status"] == "fail" for c in res_blk["checks"])
+
     res = evaluate(
         pr,
         mode="update",
         allowed=["aws_ecs_task_definition.web"],
         baseline_plan=baseline,
+        approved_companions=["aws_ecs_service.web"],
     )
     assert res["decision"] == "allow"
     assert any(c["id"] == "IMMUTABLE_REVISION" and c["status"] == "warn" for c in res["checks"])
@@ -1347,15 +1396,21 @@ def test_round1_policy_hardening_regressions(tmp_path: Path):
     assert res_secret["decision"] == "block"
     assert "MY_TOP_SECRET_STR_999" not in json.dumps(res_secret)
 
-    # 3. Restore expected_drift_hash matches redacted hash even when gate evaluates RAW plan
+    # 3. Restore expected_drift_hash matches redacted hash when raw sensitive values are unchanged,
+    #    and invalidates evidence when sensitive/masked attributes mutate.
     raw_ec2 = ec2_tag_drift_plan()
     red_ec2 = redact_plan(raw_ec2)
-    raw_ec2["resource_changes"][0]["change"]["before"]["user_data"] = "raw-secret-bootstrap"
-    raw_ec2["resource_drift"][0]["change"]["before"]["user_data"] = "raw-secret-bootstrap"
     dh_red = drift_hash(red_ec2, ["aws_instance.app"])
     res_rest = evaluate(raw_ec2, mode="restore", allowed=["aws_instance.app"], expected_drift_hash=dh_red)
     assert res_rest["decision"] == "allow"
     assert any(c["id"] == "STALE_EVIDENCE" and c["status"] == "pass" for c in res_rest["checks"])
+
+    mutated_secret = copy.deepcopy(raw_ec2)
+    mutated_secret["resource_changes"][0]["change"]["before"]["user_data"] = "raw-secret-bootstrap"
+    mutated_secret["resource_drift"][0]["change"]["before"]["user_data"] = "raw-secret-bootstrap"
+    res_stale_secret = evaluate(mutated_secret, mode="restore", allowed=["aws_instance.app"], expected_drift_hash=dh_red)
+    assert res_stale_secret["decision"] == "block"
+    assert any(c["id"] == "STALE_EVIDENCE" and c["status"] == "fail" for c in res_stale_secret["checks"])
 
     # Restore output_changes warn
     raw_out = copy.deepcopy(raw_ec2)
@@ -1745,3 +1800,365 @@ def test_static_check_blocks_inline_comment_and_json_array_module_and_untouched_
     head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     errs = run_git_static_check(base_sha, head_sha, allowed_roots=["."], repo_dir=repo, protect_adoption=True)["errors"]
     assert any("ignore_changes" in e for e in errs)
+
+
+def test_phase0a_resolve_approved_adoptions_and_cli_parity(tmp_path: Path):
+    from msp_policy import resolve_approved_adoptions
+
+    # Address-only approval in update mode fails closed with []
+    assert resolve_approved_adoptions({"approved_addresses": ["aws_instance.app"]}, mode="update") == []
+    assert resolve_approved_adoptions({"approved_adoptions": None}, mode="update") == []
+    assert resolve_approved_adoptions({"approved_adoptions": []}, mode="update") == []
+    assert resolve_approved_adoptions({"approved_addresses": ["aws_instance.app"]}, mode="restore") is None
+    assert resolve_approved_adoptions(
+        {"approved_addresses": ["aws_instance.app"], "approved_replaces": ["aws_instance.app"]}, mode="update"
+    ) is None
+    sample_adopt = [{"address": "aws_instance.app", "path": ["tags", "Owner"], "intended": "a", "live": "b"}]
+    assert resolve_approved_adoptions({"approved_adoptions": sample_adopt}, mode="update") == sample_adopt
+
+    # CLI gate with address-only intent file must fail ADOPTION_INTENT
+    plan_file = tmp_path / "plan.json"
+    intent_file = tmp_path / "intent.json"
+    pol_file = tmp_path / "pol.json"
+    plan_file.write_text(json.dumps(redact_plan(ec2_tag_drift_plan())), encoding="utf-8")
+    intent_file.write_text(json.dumps({"approved_addresses": ["aws_instance.app"]}), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "msp_policy", "gate",
+            "--plan", str(plan_file),
+            "--mode", "update",
+            "--intent-file", str(intent_file),
+            "--out", str(pol_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    pol = json.loads(pol_file.read_text(encoding="utf-8"))
+    assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "fail" for c in pol["checks"])
+
+
+def test_phase0a_high_risk_and_companion_cli_approvals(tmp_path: Path):
+    baseline = redact_plan(clean_plan())
+    baseline["resource_changes"] = [
+        {
+            "address": "aws_security_group.app",
+            "mode": "managed",
+            "type": "aws_security_group",
+            "name": "app",
+            "change": {
+                "actions": ["no-op"],
+                "before": {"ingress": []},
+                "after": {"ingress": []},
+            },
+        },
+        {
+            "address": "aws_instance.companion",
+            "mode": "managed",
+            "type": "aws_instance",
+            "name": "companion",
+            "change": {
+                "actions": ["no-op"],
+                "before": {"tags": {"Env": "dev"}},
+                "after": {"tags": {"Env": "dev"}},
+            },
+        },
+    ]
+    pr = copy.deepcopy(baseline)
+    pr["resource_changes"][0]["change"] = {
+        "actions": ["update"],
+        "before": {"ingress": []},
+        "after": {"ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}]},
+    }
+    pr["resource_changes"][1]["change"] = {
+        "actions": ["update"],
+        "before": {"tags": {"Env": "dev"}},
+        "after": {"tags": {"Env": "prod"}},
+    }
+
+    # Unapproved in-scope high-risk + unapproved companion -> fails both
+    res_fail = evaluate(
+        pr,
+        mode="update",
+        allowed=["aws_security_group.app"],
+        scoped_custom_addresses=["aws_security_group.app"],
+        expected_values=[{"address": "aws_security_group.app", "attribute_path": "ingress", "desired_value": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}]}],
+        baseline_plan=baseline,
+    )
+    assert res_fail["decision"] == "block"
+    failed_ids = {c["id"] for c in res_fail["checks"] if c["status"] == "fail"}
+    assert failed_ids == {"COMPANION_UPDATES", "HIGH_RISK_CHANGE"}
+
+    # CLI with intent carrying approved_companions and acknowledged_high_risk -> allows with warnings
+    base_f = tmp_path / "base.json"
+    pr_f = tmp_path / "pr.json"
+    intent_f = tmp_path / "intent.json"
+    pol_f = tmp_path / "pol.json"
+    base_f.write_text(json.dumps(baseline), encoding="utf-8")
+    pr_f.write_text(json.dumps(pr), encoding="utf-8")
+    intent_f.write_text(
+        json.dumps(
+            {
+                "approved_addresses": ["aws_security_group.app"],
+                "scoped_custom_addresses": ["aws_security_group.app"],
+                "expected_values": [
+                    {
+                        "address": "aws_security_group.app",
+                        "attribute_path": "ingress",
+                        "desired_value": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}],
+                    }
+                ],
+                "approved_companions": ["aws_instance.companion"],
+                "acknowledged_high_risk": ["aws_security_group.app"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "msp_policy", "gate",
+            "--plan", str(pr_f),
+            "--baseline-plan", str(base_f),
+            "--mode", "update",
+            "--intent-file", str(intent_f),
+            "--out", str(pol_f),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    pol = json.loads(pol_f.read_text(encoding="utf-8"))
+    assert pol["decision"] == "allow"
+    assert any(c["id"] == "COMPANION_UPDATES" and c["status"] == "warn" for c in pol["checks"])
+    assert any(c["id"] == "HIGH_RISK_CHANGE" and c["status"] == "warn" for c in pol["checks"])
+
+
+def test_phase0a_ast_ignore_changes_and_prevent_destroy(tmp_path: Path):
+    from msp_policy.static_check import lifecycle_diff_errors, run_git_static_check
+
+    repo = tmp_path / "ast_repo"
+    repo.mkdir()
+    base_tf = (
+        'resource "aws_instance" "existing" {\n'
+        '  ami = "ami-1"\n'
+        '  # ignore_changes = [tags]\n'
+        '  lifecycle {\n'
+        '    ignore_changes = [tags, instance_type]\n'
+        '    prevent_destroy = true\n'
+        '  }\n'
+        '}\n'
+        'resource "aws_instance" "plain" {\n'
+        '  ami = "ami-1"\n'
+        '}\n'
+    )
+    (repo / "main.tf").write_text(base_tf, encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@local"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+    base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    def commit_and_check(new_files: dict[str, str]):
+        for name, content in new_files.items():
+            p = repo / name
+            if content is None:
+                if p.exists():
+                    p.unlink()
+            else:
+                p.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "edit"], check=True)
+        head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        return run_git_static_check(base_sha, head_sha, allowed_roots=["."], repo_dir=repo, protect_adoption=False)
+
+    # 1. Editing unrelated attribute + adding comment mentioning ignore_changes + narrowing ignore_changes -> allowed
+    ok_tf = base_tf.replace('ami = "ami-1"', 'ami = "ami-2"', 1).replace(
+        "ignore_changes = [tags, instance_type]",
+        'ignore_changes = [tags["Owner"]] # ignore_changes = all',
+    ).replace(
+        'resource "aws_instance" "plain" {\n  ami = "ami-2"\n}',
+        'resource "aws_instance" "plain" {\n  ami = "ami-2"\n  tags = { Note = "ignore_changes" }\n}',
+    )
+    res_ok = commit_and_check({"main.tf": ok_tf})
+    assert res_ok["errors"] == []
+
+    # Comments mentioning ignore_changes must also not trigger adoption_suppression_errors
+    assert adoption_suppression_errors('# lifecycle { ignore_changes = all }\nresource "aws_instance" "x" { ami = "1" }', "main.tf") == []
+
+    # 2. Newly adding ignore_changes on plain resource -> blocked
+    added_ic = base_tf.replace(
+        'resource "aws_instance" "plain" {\n  ami = "ami-1"\n}',
+        'resource "aws_instance" "plain" {\n  ami = "ami-1"\n  lifecycle { ignore_changes = [ami] }\n}',
+    )
+    res_add = commit_and_check({"main.tf": added_ic})
+    assert any("ignore_changes" in e for e in res_add["errors"])
+
+    # 3. Widening ignore_changes -> blocked
+    widened_ic = base_tf.replace("ignore_changes = [tags, instance_type]", "ignore_changes = [tags, instance_type, ami]")
+    res_wide = commit_and_check({"main.tf": widened_ic})
+    assert any("ignore_changes" in e for e in res_wide["errors"])
+
+    widened_all = base_tf.replace("ignore_changes = [tags, instance_type]", "ignore_changes = all")
+    res_all = commit_and_check({"main.tf": widened_all})
+    assert any("ignore_changes" in e for e in res_all["errors"])
+
+    # 4. Removing or disabling prevent_destroy -> blocked
+    no_pd = base_tf.replace("    prevent_destroy = true\n", "")
+    res_pd1 = commit_and_check({"main.tf": no_pd})
+    assert any("prevent_destroy" in e for e in res_pd1["errors"])
+
+    false_pd = base_tf.replace("prevent_destroy = true", "prevent_destroy = false")
+    res_pd2 = commit_and_check({"main.tf": false_pd})
+    assert any("prevent_destroy" in e for e in res_pd2["errors"])
+
+    # 5. Override file added in bot PR with protect_adoption=False -> blocked
+    res_ov = commit_and_check({"main.tf": base_tf, "override.tf": 'resource "aws_instance" "plain" {}'})
+    assert any("override file" in e for e in res_ov["errors"])
+
+    # 6. Deleting file containing prevent_destroy = true -> blocked
+    assert any("prevent_destroy" in e for e in lifecycle_diff_errors(base_tf, "", "main.tf"))
+
+
+def test_phase0a_typed_creates_and_expanded_protected_types():
+    from msp_policy import PROTECTED_TYPE_PREFIXES, PROTECTED_TYPES, is_protected_type
+
+    baseline = redact_plan(clean_plan())
+    p_create = copy.deepcopy(baseline)
+    p_create["resource_changes"].append(
+        {
+            "address": "aws_volume_attachment.extra",
+            "mode": "managed",
+            "type": "aws_volume_attachment",
+            "name": "extra",
+            "change": {"actions": ["create"], "before": None, "after": {"device_name": "/dev/sdf"}},
+        }
+    )
+
+    # allow_create=True without approved_creates specs must fail even on clean plan or create plan
+    res_no_spec_create = evaluate(p_create, mode="update", allow_create=True, baseline_plan=baseline)
+    assert res_no_spec_create["decision"] == "block"
+    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "fail" for c in res_no_spec_create["checks"])
+
+    res_no_spec_clean = evaluate(baseline, mode="update", allow_create=True)
+    assert res_no_spec_clean["decision"] == "block"
+    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "fail" for c in res_no_spec_clean["checks"])
+
+    # Untyped dict in approved_creates (missing resource_type) also fails closed
+    res_untyped = evaluate(
+        p_create,
+        mode="update",
+        allow_create=True,
+        approved_creates=[{"address": "aws_volume_attachment.extra"}],
+        baseline_plan=baseline,
+    )
+    assert res_untyped["decision"] == "block"
+    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "fail" for c in res_untyped["checks"])
+
+    # Typed approved_creates allows the matching creation
+    res_typed = evaluate(
+        p_create,
+        mode="update",
+        allow_create=True,
+        approved_creates=[{"resource_type": "aws_volume_attachment", "address": "aws_volume_attachment.extra"}],
+        baseline_plan=baseline,
+    )
+    assert res_typed["decision"] == "allow"
+    assert any(c["id"] == "NEW_RESOURCES_CREATED" and c["status"] == "warn" for c in res_typed["checks"])
+
+    # Expanded PROTECTED_TYPES + prefix patterns + awscc_ equivalents
+    expected_protected = [
+        "aws_rds_cluster_instance",
+        "aws_elasticache_cluster",
+        "aws_elasticache_replication_group",
+        "aws_docdb_cluster",
+        "aws_neptune_cluster",
+        "aws_redshift_cluster",
+        "aws_opensearch_domain",
+        "aws_msk_cluster",
+        "aws_fsx_lustre_file_system",
+        "aws_fsx_ontap_file_system",
+        "aws_backup_vault",
+        "aws_secretsmanager_secret",
+        "aws_route53_zone",
+        "aws_ecr_repository",
+        "aws_eks_cluster",
+        "awscc_rds_db_instance",
+        "awscc_elasticache_replication_group",
+        "awscc_fsx_file_system",
+        "awscc_secretsmanager_secret",
+        "awscc_eks_cluster",
+        "awscc_s3_bucket",
+        "awscc_kms_key",
+    ]
+    assert "aws_elasticache_" in PROTECTED_TYPE_PREFIXES
+    assert "aws_fsx_" in PROTECTED_TYPE_PREFIXES
+    assert "awscc_elasticache_" in PROTECTED_TYPE_PREFIXES
+    assert "awscc_fsx_" in PROTECTED_TYPE_PREFIXES
+    assert "aws_eks_cluster" in PROTECTED_TYPES
+    for rtype in expected_protected:
+        assert is_protected_type(rtype), f"{rtype} should be protected"
+        p_rep = {
+            "complete": True,
+            "resource_changes": [
+                {
+                    "address": f"{rtype}.critical",
+                    "mode": "managed",
+                    "type": rtype,
+                    "name": "critical",
+                    "change": {"actions": ["delete", "create"], "before": {"id": "x"}, "after": {"id": "y"}},
+                }
+            ],
+        }
+        gate = evaluate(p_rep, mode="restore", allowed=[f"{rtype}.critical"])
+        assert gate["decision"] == "block"
+        assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "fail" for c in gate["checks"])
+    assert not is_protected_type("aws_instance")
+    assert not is_protected_type("aws_vpc_security_group_ingress_rule")
+
+
+def test_phase0a_sensitive_digest_invalidates_drift_hash_without_leaking():
+    # Even when a resource only differs on a sensitive/masked field (hidden in redacted diff),
+    # changing the sensitive value changes msp_sensitive_digest and drift_hash without leaking secrets.
+    raw1 = {
+        "complete": True,
+        "resource_drift": [
+            {
+                "address": "aws_secretsmanager_secret_version.db",
+                "mode": "managed",
+                "type": "aws_secretsmanager_secret_version",
+                "name": "db",
+                "change": {
+                    "actions": ["update"],
+                    "before": {"secret_string": "TOP_SECRET_OLD_111"},
+                    "after": {"secret_string": "TOP_SECRET_NEW_222"},
+                    "before_sensitive": {"secret_string": True},
+                    "after_sensitive": {"secret_string": True},
+                },
+            }
+        ],
+        "resource_changes": [],
+    }
+    raw2 = copy.deepcopy(raw1)
+    raw2["resource_drift"][0]["change"]["after"]["secret_string"] = "TOP_SECRET_ROTATED_333"
+
+    red1 = redact_plan(raw1)
+    red2 = redact_plan(raw2)
+    assert not contains_unredacted_secret(red1, ["TOP_SECRET_OLD_111", "TOP_SECRET_NEW_222"])
+    assert not contains_unredacted_secret(red2, ["TOP_SECRET_OLD_111", "TOP_SECRET_ROTATED_333"])
+    assert red1["resource_drift"][0]["change"]["msp_sensitive_digest"] != red2["resource_drift"][0]["change"]["msp_sensitive_digest"]
+    assert drift_hash(raw1, ["aws_secretsmanager_secret_version.db"]) == drift_hash(red1, ["aws_secretsmanager_secret_version.db"])
+    assert drift_hash(red1, ["aws_secretsmanager_secret_version.db"]) != drift_hash(red2, ["aws_secretsmanager_secret_version.db"])
+
+    res_stale = evaluate(
+        raw2,
+        mode="restore",
+        allowed=["aws_secretsmanager_secret_version.db"],
+        expected_drift_hash=drift_hash(red1, ["aws_secretsmanager_secret_version.db"]),
+    )
+    assert res_stale["decision"] == "block"
+    assert any(c["id"] == "STALE_EVIDENCE" and c["status"] == "fail" for c in res_stale["checks"])
+    assert not contains_unredacted_secret(res_stale, ["TOP_SECRET_OLD_111", "TOP_SECRET_NEW_222", "TOP_SECRET_ROTATED_333"])
+

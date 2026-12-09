@@ -19,20 +19,92 @@ from .redact import redact_plan
 MODES = ("restore", "update", "apply", "verify")
 
 # Never destroy or replace these in automated reconciliation.
+# Exact AWS and AWSCC (Cloud Control API) stateful/critical resource types.
 PROTECTED_TYPES = frozenset(
     {
+        # Relational, document, graph, analytical, and in-memory databases
         "aws_db_instance",
         "aws_rds_cluster",
+        "aws_rds_cluster_instance",
+        "aws_rds_global_cluster",
         "aws_db_subnet_group",
-        "aws_vpc",
-        "aws_subnet",
+        "aws_docdb_cluster",
+        "aws_docdb_cluster_instance",
+        "aws_docdb_subnet_group",
+        "aws_neptune_cluster",
+        "aws_neptune_cluster_instance",
+        "aws_neptune_subnet_group",
+        "aws_redshift_cluster",
+        "aws_redshiftserverless_namespace",
+        "aws_redshiftserverless_workgroup",
+        "aws_dynamodb_table",
+        "aws_memorydb_cluster",
+        # Search, streaming, containers, and Kubernetes control planes
+        "aws_opensearch_domain",
+        "aws_opensearchserverless_collection",
+        "aws_elasticsearch_domain",
+        "aws_msk_cluster",
+        "aws_msk_serverless_cluster",
+        "aws_ecr_repository",
+        "aws_eks_cluster",
+        # Storage, backup, encryption keys, secrets, DNS zones, and core VPC
         "aws_s3_bucket",
-        "aws_kms_key",
+        "aws_s3_directory_bucket",
+        "aws_glacier_vault",
         "aws_ebs_volume",
         "aws_efs_file_system",
-        "aws_dynamodb_table",
+        "aws_backup_vault",
+        "aws_kms_key",
+        "aws_secretsmanager_secret",
+        "aws_route53_zone",
+        "aws_vpc",
+        "aws_subnet",
+        # AWSCC (Cloud Control API) equivalents
+        "awscc_rds_db_instance",
+        "awscc_rds_db_cluster",
+        "awscc_rds_db_subnet_group",
+        "awscc_rds_global_cluster",
+        "awscc_docdb_db_cluster",
+        "awscc_docdb_db_instance",
+        "awscc_neptune_db_cluster",
+        "awscc_neptune_db_instance",
+        "awscc_redshift_cluster",
+        "awscc_redshiftserverless_namespace",
+        "awscc_redshiftserverless_workgroup",
+        "awscc_dynamodb_table",
+        "awscc_dynamodb_global_table",
+        "awscc_memorydb_cluster",
+        "awscc_opensearchservice_domain",
+        "awscc_opensearchserverless_collection",
+        "awscc_msk_cluster",
+        "awscc_msk_serverless_cluster",
+        "awscc_ecr_repository",
+        "awscc_eks_cluster",
+        "awscc_s3_bucket",
+        "awscc_s3express_directory_bucket",
+        "awscc_ec2_volume",
+        "awscc_efs_file_system",
+        "awscc_backup_backup_vault",
+        "awscc_kms_key",
+        "awscc_secretsmanager_secret",
+        "awscc_route53_hosted_zone",
+        "awscc_ec2_vpc",
+        "awscc_ec2_subnet",
     }
 )
+
+# Resource type prefixes covering stateful cache and filesystem families.
+PROTECTED_TYPE_PREFIXES: tuple[str, ...] = (
+    "aws_elasticache_",
+    "aws_fsx_",
+    "awscc_elasticache_",
+    "awscc_fsx_",
+)
+
+
+def is_protected_type(resource_type: str) -> bool:
+    """Return True if resource_type matches a protected exact type or prefix."""
+    return resource_type in PROTECTED_TYPES or resource_type.startswith(PROTECTED_TYPE_PREFIXES)
 
 # AWS resource types that legitimately force replacement revisions when updated in scope.
 IMMUTABLE_REVISION_TYPES = frozenset(
@@ -247,6 +319,31 @@ def _values_match(actual: Any, desired: Any, *, match_mode: str = "exact") -> bo
     return str(actual) == str(desired)
 
 
+def resolve_approved_adoptions(
+    intent: dict[str, Any],
+    *,
+    mode: str = "update",
+    allowed_imports: Iterable[Any] | None = None,
+    approved_creates: Iterable[Any] | None = None,
+    approved_replaces: Iterable[Any] | None = None,
+    expected_values: Iterable[Any] | None = None,
+    allow_create: bool | None = None,
+) -> list[dict[str, Any]] | None:
+    """Resolve approved_adoptions from an approval intent, failing closed on address-only update approvals."""
+    if "approved_adoptions" in intent:
+        raw = intent["approved_adoptions"]
+        return [] if raw is None else (list(raw) if isinstance(raw, list) else raw)
+    imports = list(allowed_imports) if allowed_imports is not None else list(intent.get("allowed_imports") or [])
+    creates = list(approved_creates) if approved_creates is not None else list(intent.get("approved_creates") or [])
+    replaces = list(approved_replaces) if approved_replaces is not None else list(intent.get("approved_replaces") or [])
+    values = list(expected_values) if expected_values is not None else list(intent.get("expected_values") or [])
+    can_create = allow_create if allow_create is not None else (intent.get("allow_create") is True)
+    if mode == "update" and not (imports or creates or replaces or values or can_create):
+        # Older address-only approvals cannot authorize attribute adoption.
+        return []
+    return None
+
+
 def evaluate(
     plan: dict[str, Any],
     mode: str,
@@ -265,12 +362,17 @@ def evaluate(
     expected_values: Iterable[dict[str, Any]] = (),
     approved_adoptions: list[dict[str, Any]] | None = None,
     compare_unchanged: bool = False,
+    approved_companions: Iterable[str] = (),
+    acknowledged_high_risk: Iterable[str] = (),
+    commit_revalidated: bool = False,
 ) -> dict[str, Any]:
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; expected one of {MODES}")
     allowed_set = set(allowed)
     custom_addr_set = set(scoped_custom_addresses)
     approved_replace_set = set(approved_replaces)
+    approved_companion_set = {str(a).strip() for a in approved_companions if str(a).strip()}
+    acknowledged_high_risk_set = {str(a).strip() for a in acknowledged_high_risk if str(a).strip()}
     import_specs = _normalize_import_specs(allowed_imports)
     create_specs = _normalize_create_specs(approved_creates)
     checks: list[Check] = []
@@ -299,7 +401,7 @@ def evaluate(
 
     # 2. Global protected-resource guard (skipped here in baseline-aware scoped mode so unchanged baseline items are attributed cleanly)
     if not is_scoped_update:
-        destructive = [c.address for c in changes if (c.is_delete or c.is_replace) and c.type in PROTECTED_TYPES]
+        destructive = [c.address for c in changes if (c.is_delete or c.is_replace) and is_protected_type(c.type)]
         if destructive:
             checks.append(
                 Check("PROTECTED_RESOURCES", "fail", "Plan would delete or replace protected resources.", destructive)
@@ -416,7 +518,7 @@ def evaluate(
             pr_s = pr_sigs.get(key)
             base_s = base_sigs.get(key)
             if pr_s == base_s:
-                if key in pr_by_key and (pr_by_key[key].is_delete or pr_by_key[key].is_replace) and pr_by_key[key].type in PROTECTED_TYPES:
+                if key in pr_by_key and (pr_by_key[key].is_delete or pr_by_key[key].is_replace) and is_protected_type(pr_by_key[key].type):
                     baseline_protected_residual.append(key[0])
                 continue
             if key in pr_by_key:
@@ -452,16 +554,30 @@ def evaluate(
         stateful_replaces: list[str] = []
         dirty_scoped: list[str] = []
         scoped_custom: list[str] = []
-        companion_updates: list[str] = []
-        high_risks: list[str] = []
-        high_risk_addrs: list[str] = []
+        approved_companion_updates: list[str] = []
+        unapproved_companion_updates: list[str] = []
+        acked_high_risks: list[str] = []
+        acked_high_risk_addrs: list[str] = []
+        unacked_high_risks: list[str] = []
+        unacked_high_risk_addrs: list[str] = []
+
+        def _record_high_risk(rc: ResourceChange) -> None:
+            risk_msgs = _high_risk_reasons(rc)
+            if not risk_msgs:
+                return
+            if rc.address in acknowledged_high_risk_set:
+                acked_high_risks.extend(risk_msgs)
+                acked_high_risk_addrs.append(rc.address)
+            else:
+                unacked_high_risks.extend(risk_msgs)
+                unacked_high_risk_addrs.append(rc.address)
 
         for c in pr_introduced:
             if _is_self_tamper_resource(c):
                 tamper_bad.append(c.address)
 
             if c.is_import:
-                if (c.is_delete or c.is_replace) and c.type in PROTECTED_TYPES:
+                if (c.is_delete or c.is_replace) and is_protected_type(c.type):
                     protected_bad.append(c.address)
                 if c.importing_unknown or c.is_create or c.is_delete or c.is_replace:
                     import_bad.append(f"{c.address} (actions={list(c.actions)}, unknown={c.importing_unknown})")
@@ -472,13 +588,14 @@ def evaluate(
                     continue
                 matched_import_indices.add(m_idx)
                 if c.is_update:
+                    _record_high_risk(c)
                     paths = ", ".join(d.path for d in attribute_changes(c.type, c.before, c.after))
                     import_updates.append(f"{c.address} ({paths or 'update'})")
                 else:
                     clean_imports.append(c.address)
                 continue
 
-            if (c.is_delete or c.is_replace) and c.type in PROTECTED_TYPES:
+            if (c.is_delete or c.is_replace) and is_protected_type(c.type):
                 protected_bad.append(c.address)
                 continue
 
@@ -495,14 +612,9 @@ def evaluate(
                 if c_idx is not None:
                     used_create_indices.add(c_idx)
                     approved_created.append(f"{c.address} ({c.type})")
-                elif allow_create and not create_specs and c.type not in PROTECTED_TYPES:
-                    approved_created.append(f"{c.address} ({c.type})")
                 else:
                     unapproved_creates.append(f"{c.address} ({c.type})")
-                risk_msgs = _high_risk_reasons(c)
-                if risk_msgs:
-                    high_risks.extend(risk_msgs)
-                    high_risk_addrs.append(c.address)
+                _record_high_risk(c)
                 continue
 
             if c.is_delete:
@@ -520,10 +632,7 @@ def evaluate(
                 continue
 
             if c.is_update:
-                risk_msgs = _high_risk_reasons(c)
-                if risk_msgs:
-                    high_risks.extend(risk_msgs)
-                    high_risk_addrs.append(c.address)
+                _record_high_risk(c)
                 if c.address in allowed_set:
                     if c.address in custom_addr_set or (allow_scoped_changes and not custom_addr_set):
                         scoped_custom.append(c.address)
@@ -531,7 +640,11 @@ def evaluate(
                         dirty_scoped.append(c.address)
                 else:
                     paths = ", ".join(d.path for d in attribute_changes(c.type, c.before, c.after))
-                    companion_updates.append(f"{c.address} ({paths or 'update'})")
+                    label = f"{c.address} ({paths or 'update'})"
+                    if c.address in approved_companion_set:
+                        approved_companion_updates.append(label)
+                    else:
+                        unapproved_companion_updates.append(label)
 
         # Require every adopted (non-custom) scoped address to reconcile to no-op even if baseline == PR
         handled_special = set(protected_bad) | {a.split(" (")[0] for a in immutable_replaces + approved_replaced + stateful_replaces} | set(unapproved_deletes)
@@ -644,18 +757,42 @@ def evaluate(
                     scoped_custom,
                 )
             )
-        if companion_updates:
+        if unapproved_companion_updates:
             checks.append(
                 Check(
                     "COMPANION_UPDATES",
-                    "warn",
-                    "PR introduces non-destructive companion update(s) on related resources.",
-                    companion_updates,
+                    "fail",
+                    "PR updates unapproved companion resource(s) outside approved scope; add their addresses to approved_companions or revert those edits.",
+                    unapproved_companion_updates,
                 )
             )
-        if high_risks:
+        if approved_companion_updates:
             checks.append(
-                Check("HIGH_RISK_CHANGE", "warn", "; ".join(high_risks), sorted(set(high_risk_addrs)))
+                Check(
+                    "COMPANION_UPDATES" if not unapproved_companion_updates else "APPROVED_COMPANION_UPDATES",
+                    "warn",
+                    "PR introduces engineer-approved companion update(s) on related resources.",
+                    approved_companion_updates,
+                )
+            )
+        if unacked_high_risks:
+            checks.append(
+                Check(
+                    "HIGH_RISK_CHANGE",
+                    "fail",
+                    "; ".join(unacked_high_risks)
+                    + " — acknowledge address(es) in acknowledged_high_risk or remove the high-risk change.",
+                    sorted(set(unacked_high_risk_addrs)),
+                )
+            )
+        if acked_high_risks:
+            checks.append(
+                Check(
+                    "HIGH_RISK_CHANGE" if not unacked_high_risks else "ACKNOWLEDGED_HIGH_RISK_CHANGE",
+                    "warn",
+                    "Acknowledged high-risk change(s): " + "; ".join(acked_high_risks),
+                    sorted(set(acked_high_risk_addrs)),
+                )
             )
 
         # Verify requested imports and desired custom values were actually honored in the PR plan.
@@ -739,16 +876,34 @@ def evaluate(
         if risky:
             checks.append(Check("DESTRUCTIVE_CHANGES", "warn", "Plan deletes or replaces resources.", risky))
 
+    if mode == "update" and allow_create and not create_specs and not any(c.id == "UNAPPROVED_CREATE" for c in checks):
+        checks.append(
+            Check(
+                "UNAPPROVED_CREATE",
+                "fail",
+                "allow_create in update mode requires explicit typed approved_creates specifications.",
+            )
+        )
+
     # 4. Stale evidence
     if expected_commit:
         if actual_commit and actual_commit != expected_commit:
-            checks.append(
-                Check(
-                    "STALE_COMMIT",
-                    "fail",
-                    f"Terraform commit changed since the decision ({expected_commit[:8]} -> {actual_commit[:8]}).",
+            if commit_revalidated:
+                checks.append(
+                    Check(
+                        "STALE_COMMIT",
+                        "pass",
+                        f"Terraform commit advanced cleanly ({expected_commit[:8]} -> {actual_commit[:8]}) with identical plan and configuration.",
+                    )
                 )
-            )
+            else:
+                checks.append(
+                    Check(
+                        "STALE_COMMIT",
+                        "fail",
+                        f"Terraform commit changed since the decision ({expected_commit[:8]} -> {actual_commit[:8]}).",
+                    )
+                )
         else:
             checks.append(Check("STALE_COMMIT", "pass", "Terraform commit matches the approved evidence."))
     actual_hash = None
