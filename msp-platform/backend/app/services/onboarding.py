@@ -86,13 +86,20 @@ async def github_json(client: httpx.AsyncClient, route: str, params: dict | None
 async def inventory(settings: Settings, repo: str, branch: str) -> tuple[int, str, set[str]]:
     if not settings.github_token.strip() or settings.dry_run_github:
         raise HTTPException(409, "Configure GitHub repository read access before discovery.")
-    async with httpx.AsyncClient(base_url=f"https://api.github.com/repos/{repo}/", timeout=30,
-                                 headers={"Authorization": f"Bearer {settings.github_token.strip()}"}) as client:
-        metadata = await github_json(client, "")
-        reference = await github_json(client, "branches/" + quote(branch, safe=""))
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com",
+        timeout=30,
+        headers={
+            "Authorization": f"Bearer {settings.github_token.strip()}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    ) as client:
+        metadata = await github_json(client, f"/repos/{repo}")
+        reference = await github_json(client, f"/repos/{repo}/branches/" + quote(branch, safe=""))
         revision = reference["commit"]["sha"]
         tree_sha = reference["commit"]["commit"]["tree"]["sha"]
-        tree = await github_json(client, "git/trees/" + tree_sha, {"recursive": "1"})
+        tree = await github_json(client, f"/repos/{repo}/git/trees/" + tree_sha, {"recursive": "1"})
     if tree.get("truncated"):
         raise HTTPException(422, "GitHub truncated this inventory. Discovery cannot verify full coverage.")
     paths = {entry["path"] for entry in tree["tree"] if entry["mode"] in {"100644", "100755"}}
