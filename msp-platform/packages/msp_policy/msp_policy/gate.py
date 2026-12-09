@@ -12,9 +12,19 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from .adoption import adoption_findings, known
+from .changeset import ChangeSet, ResourceChange, terraform_plan_to_changeset
 from .drift import drift_hash
-from .plan import ResourceChange, attribute_changes, canonical_ordered, resource_changes
-from .redact import redact_plan
+from .plan import canonical_ordered
+from .redact import redact_changeset
+from .resource_types import (
+    IMMUTABLE_REVISION_CANONICAL_TYPES,
+    PROTECTED_CANONICAL_TYPE_PREFIXES,
+    PROTECTED_CANONICAL_TYPES,
+    canonical_or_native_match,
+    is_protected_canonical_type,
+    to_canonical_type,
+)
+from .risk import high_risk_reasons, is_self_tamper_resource
 
 MODES = ("restore", "update", "apply", "verify")
 
@@ -103,8 +113,22 @@ PROTECTED_TYPE_PREFIXES: tuple[str, ...] = (
 
 
 def is_protected_type(resource_type: str) -> bool:
-    """Return True if resource_type matches a protected exact type or prefix."""
+    """Return True if resource_type (engine-native or canonical) maps to a protected type."""
+    if resource_type.startswith("AWS::"):
+        return is_protected_canonical_type(resource_type)
+    canonical = to_canonical_type(resource_type, "terraform")
+    if is_protected_canonical_type(canonical):
+        return True
     return resource_type in PROTECTED_TYPES or resource_type.startswith(PROTECTED_TYPE_PREFIXES)
+
+
+def _is_protected_rc(rc: ResourceChange) -> bool:
+    return is_protected_canonical_type(rc.canonical_type) or is_protected_type(rc.resource_type)
+
+
+def _is_immutable_revision_rc(rc: ResourceChange) -> bool:
+    return rc.canonical_type in IMMUTABLE_REVISION_CANONICAL_TYPES or rc.resource_type in IMMUTABLE_REVISION_TYPES
+
 
 # AWS resource types that legitimately force replacement revisions when updated in scope.
 IMMUTABLE_REVISION_TYPES = frozenset(
@@ -116,13 +140,6 @@ IMMUTABLE_REVISION_TYPES = frozenset(
     }
 )
 
-_RECONCILE_SELF_PROTECTED_NAMES = (
-    "msp-ci-",
-    "msp-investigator-",
-    "msp-platform-task",
-    "msp-drift-reports",
-)
-
 
 @dataclass
 class Check:
@@ -132,48 +149,46 @@ class Check:
     addresses: list[str] = field(default_factory=list)
 
 
-def _format_replace_paths(paths: tuple[tuple[Any, ...], ...]) -> str:
-    if not paths:
-        return ""
-    formatted = [".".join(str(seg) for seg in p) for p in paths]
-    return " (replace_paths: " + ", ".join(formatted) + ")"
+def _format_replace_paths(paths: tuple[tuple[Any, ...], ...], reasons: tuple[str, ...] = ()) -> str:
+    if paths:
+        formatted = [".".join(str(seg) for seg in p) for p in paths]
+        return " (replace_paths: " + ", ".join(formatted) + ")"
+    if reasons:
+        return " (replace_paths: " + ", ".join(reasons) + ")"
+    return ""
 
 
-def _change_signature_map(plan: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+def _change_signature_map(cs: ChangeSet) -> dict[tuple[str, str], dict[str, Any]]:
     """Build a lossless, instance-keyed canonical signature map of managed operations."""
-    after_unknown_by_key: dict[tuple[str, str], Any] = {}
-    for entry in plan.get("resource_changes") or []:
-        if entry.get("mode", "managed") == "managed" and "address" in entry:
-            key = (str(entry["address"]), str(entry.get("deposed") or ""))
-            after_unknown_by_key[key] = canonical_ordered((entry.get("change") or {}).get("after_unknown"))
-
     out: dict[tuple[str, str], dict[str, Any]] = {}
-    for c in resource_changes(plan):
+    for c in cs.resource_changes:
         if not c.has_effective_operation:
             continue
         diffs = []
-        for diff in attribute_changes(c.type, c.before, c.after):
-            leaf = diff.path.split(".")[-1]
+        for diff in c.attr_diffs:
+            leaf = diff.path_segments[-1] if diff.path_segments else ""
             diffs.append(
                 {
-                    "path": diff.path,
+                    "path_segments": list(diff.path_segments),
                     "before": canonical_ordered(diff.before, leaf),
                     "after": canonical_ordered(diff.after, leaf),
                 }
             )
-        diffs.sort(key=lambda d: d["path"])
+        diffs.sort(key=lambda d: d["path_segments"])
         out[c.instance_key] = {
             "address": c.address,
-            "deposed": c.deposed or "",
-            "type": c.type,
+            "deposed": c.instance_disambiguator,
+            "type": c.resource_type,
+            "canonical_type": c.canonical_type,
             "actions": list(c.actions),
             "action_reason": c.action_reason,
             "importing_id": c.importing_id,
             "importing_unknown": c.importing_unknown,
             "previous_address": c.previous_address,
             "replace_paths": [list(p) for p in c.replace_paths],
+            "replacement_certainty": c.replacement_certainty,
             "changes": diffs,
-            "after_unknown": after_unknown_by_key.get(c.instance_key),
+            "after_unknown_paths": sorted(list(p) for p in c.after_unknown_paths),
         }
     return out
 
@@ -215,7 +230,9 @@ def _match_import_spec(c: ResourceChange, specs: list[dict[str, Any]]) -> int | 
     for idx, spec in enumerate(specs):
         if c.importing_id != spec["import_id"]:
             continue
-        if spec["resource_type"] and c.type != spec["resource_type"]:
+        if spec["resource_type"] and not canonical_or_native_match(
+            (spec["resource_type"],), resource_type=c.resource_type, canonical_type=c.canonical_type
+        ):
             continue
         if spec["address"] and c.address != spec["address"]:
             continue
@@ -228,40 +245,26 @@ def _match_create_spec(c: ResourceChange, specs: list[dict[str, Any]], used: set
     for idx, spec in enumerate(specs):
         if idx in used:
             continue
-        if spec["address"] and c.address == spec["address"] and c.type == spec["resource_type"]:
+        if spec["address"] and c.address == spec["address"] and canonical_or_native_match(
+            (spec["resource_type"],), resource_type=c.resource_type, canonical_type=c.canonical_type
+        ):
             return idx
     for idx, spec in enumerate(specs):
         if idx in used or spec["address"]:
             continue
-        if c.type == spec["resource_type"]:
+        if canonical_or_native_match(
+            (spec["resource_type"],), resource_type=c.resource_type, canonical_type=c.canonical_type
+        ):
             return idx
     return None
 
 
 def _is_self_tamper_resource(c: ResourceChange) -> bool:
-    if not (c.type.startswith("aws_iam_") or c.type.startswith("aws_s3_bucket")):
-        return False
-    blob = json.dumps({"address": c.address, "before": c.before, "after": c.after}, default=str).lower()
-    return any(marker in blob for marker in _RECONCILE_SELF_PROTECTED_NAMES)
+    return is_self_tamper_resource(c)
 
 
 def _high_risk_reasons(c: ResourceChange) -> list[str]:
-    reasons: list[str] = []
-    diffs = attribute_changes(c.type, c.before, c.after)
-    for d in diffs:
-        p = d.path
-        if p in ("ingress", "cidr_ipv4", "cidr_ipv6", "cidr_blocks", "ipv6_cidr_blocks"):
-            after_blob = json.dumps(d.added if d.added else d.after, default=str)
-            if "0.0.0.0/0" in after_blob or "::/0" in after_blob:
-                reasons.append(f"{c.address}: introduces open public CIDR on {p}")
-        elif c.type.startswith("aws_iam_") and p in ("assume_role_policy", "policy", "policy_arn", "managed_policy_arns"):
-            reasons.append(f"{c.address}: modifies IAM permissions/trust ({p})")
-        elif p == "backup_retention_period" and isinstance(d.before, (int, float)) and isinstance(d.after, (int, float)):
-            if d.after < d.before:
-                reasons.append(f"{c.address}: lowers backup_retention_period ({d.before} -> {d.after})")
-        elif p in ("deletion_protection", "disable_api_termination") and d.before is True and d.after is False:
-            reasons.append(f"{c.address}: disables {p}")
-    return reasons
+    return high_risk_reasons(c)
 
 
 def _extract_attr_path(obj: Any, path: str) -> Any:
@@ -345,7 +348,7 @@ def resolve_approved_adoptions(
 
 
 def evaluate(
-    plan: dict[str, Any],
+    plan: ChangeSet | dict[str, Any],
     mode: str,
     allowed: Iterable[str] = (),
     *,
@@ -353,7 +356,7 @@ def evaluate(
     expected_commit: str | None = None,
     actual_commit: str | None = None,
     allow_create: bool = False,
-    baseline_plan: dict[str, Any] | None = None,
+    baseline_plan: ChangeSet | dict[str, Any] | None = None,
     allow_scoped_changes: bool = False,
     scoped_custom_addresses: Iterable[str] = (),
     allowed_imports: Iterable[Any] = (),
@@ -368,6 +371,14 @@ def evaluate(
 ) -> dict[str, Any]:
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; expected one of {MODES}")
+    cs_mode = "restore_plan" if mode == "restore" else ("verify" if mode == "verify" else "preview")
+    cs: ChangeSet = plan if isinstance(plan, ChangeSet) else terraform_plan_to_changeset(plan, mode=cs_mode)
+    baseline_cs: ChangeSet | None = (
+        None
+        if baseline_plan is None
+        else (baseline_plan if isinstance(baseline_plan, ChangeSet) else terraform_plan_to_changeset(baseline_plan))
+    )
+
     allowed_set = set(allowed)
     custom_addr_set = set(scoped_custom_addresses)
     approved_replace_set = set(approved_replaces)
@@ -377,17 +388,38 @@ def evaluate(
     create_specs = _normalize_create_specs(approved_creates)
     checks: list[Check] = []
 
+    all_changes = list(cs.resource_changes)
+    changes = [c for c in all_changes if not c.is_noop]
+    effective_ops = [c for c in all_changes if c.has_effective_operation]
+
     # 1. Plan integrity
-    if plan.get("errored") or (mode != "restore" and plan.get("complete") is False):
+    unapplyable_with_ops = mode in ("restore", "apply") and not cs.completeness.applyable and bool(effective_ops)
+    if cs.completeness.errored or (mode != "restore" and not cs.completeness.complete) or unapplyable_with_ops:
         checks.append(Check("PLAN_VALID", "fail", "Terraform reported an errored or incomplete plan."))
     else:
         checks.append(Check("PLAN_VALID", "pass", "Plan completed without errors."))
-    if not plan.get("msp_redacted"):
+    if cs.completeness.unchecked_resources:
+        unchecked_hit = sorted(set(cs.completeness.unchecked_resources) & allowed_set) if allowed_set else sorted(cs.completeness.unchecked_resources)
+        if mode == "verify" or (mode == "restore" and unchecked_hit):
+            checks.append(
+                Check(
+                    "UNCHECKED_RESOURCES",
+                    "fail",
+                    "Plan contains unchecked resources whose drift or restore state cannot be verified.",
+                    unchecked_hit or sorted(cs.completeness.unchecked_resources),
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    "UNCHECKED_RESOURCES",
+                    "warn",
+                    "Plan contains resources not checked by engine drift detection.",
+                    sorted(cs.completeness.unchecked_resources),
+                )
+            )
+    if not cs.redacted:
         checks.append(Check("PLAN_REDACTED", "warn", "Plan was evaluated before redaction projection."))
-
-    all_changes = resource_changes(plan)
-    changes = [c for c in all_changes if not c.is_noop]
-    effective_ops = [c for c in all_changes if c.has_effective_operation]
 
     unrecognized = [c.address for c in all_changes if not c.is_recognized_action]
     if unrecognized:
@@ -396,12 +428,12 @@ def evaluate(
         )
 
     is_scoped_update = mode == "update" and (
-        bool(allowed_set) or bool(import_specs) or bool(create_specs) or baseline_plan is not None
+        bool(allowed_set) or bool(import_specs) or bool(create_specs) or baseline_cs is not None
     )
 
     # 2. Global protected-resource guard (skipped here in baseline-aware scoped mode so unchanged baseline items are attributed cleanly)
     if not is_scoped_update:
-        destructive = [c.address for c in changes if (c.is_delete or c.is_replace) and is_protected_type(c.type)]
+        destructive = [c.address for c in changes if (c.is_delete or c.is_replace) and _is_protected_rc(c)]
         if destructive:
             checks.append(
                 Check("PROTECTED_RESOURCES", "fail", "Plan would delete or replace protected resources.", destructive)
@@ -434,9 +466,9 @@ def evaluate(
             paths.add(key)
         if (compare_unchanged and approved_adoptions is not None) or not (compare_unchanged or valid):
             checks.append(Check("ADOPTION_INTENT", "fail", "A valid attribute-level adoption approval is required."))
-        elif not baseline_plan or baseline_plan.get("errored") or baseline_plan.get("complete") is False:
+        elif not baseline_cs or baseline_cs.completeness.errored or not baseline_cs.completeness.complete:
             checks.append(Check("BASELINE_VALID", "fail", "A complete baseline plan is required for this comparison."))
-        elif plan.get("msp_redacted") or baseline_plan.get("msp_redacted"):
+        elif cs.redacted or baseline_cs.redacted:
             checks.append(Check("ADOPTION_EVIDENCE", "fail", "Compare the original plans inside the trusted policy job."))
         else:
             messages = {
@@ -444,7 +476,7 @@ def evaluate(
                 "ADOPTION_OUTCOME": "Candidate must plan the approved live value at these paths.",
                 "ADOPTION_SCOPE": "Unapproved plan changes. Preserve the baseline at these paths.",
             }
-            deviations = adoption_findings(plan, baseline_plan, [] if compare_unchanged else approved_adoptions)
+            deviations = adoption_findings(cs, baseline_cs, [] if compare_unchanged else approved_adoptions)
             for code, paths_with_issues in deviations.items():
                 if paths_with_issues:
                     checks.append(Check(code, "fail", messages[code], sorted(set(paths_with_issues))))
@@ -457,6 +489,20 @@ def evaluate(
         if state_ops:
             checks.append(
                 Check("RESTORE_STATE_OPS_BLOCKED", "fail", "Restore cannot execute import, move, or forget operations.", state_ops)
+            )
+        ignored_drift = [
+            d.address
+            for d in cs.drift_entries
+            if d.address in allowed_set and d.ignored_properties
+        ]
+        if ignored_drift:
+            checks.append(
+                Check(
+                    "RESTORE_IGNORED_PROPERTIES",
+                    "fail",
+                    "Restore cannot revert drifted properties ignored by the engine.",
+                    sorted(set(ignored_drift)),
+                )
             )
         out_of_scope = [c.address for c in changes if c.address not in allowed_set]
         checks.append(
@@ -492,22 +538,18 @@ def evaluate(
             checks.append(
                 Check("RESTORE_EFFECTIVE", "warn", "No change planned for some approved addresses (already restored?).", nothing)
             )
-        changed_outputs = sorted(
-            name
-            for name, ch in (plan.get("output_changes") or {}).items()
-            if set((ch or {}).get("actions") or ("no-op",)) - {"no-op", "read"}
-        )
+        changed_outputs = sorted(o.name for o in cs.output_changes if not o.is_noop)
         if changed_outputs:
             checks.append(
                 Check("RESTORE_OUTPUT_CHANGES", "warn", "Restore plan also modifies Terraform output value(s).", changed_outputs)
             )
 
     elif is_scoped_update:
-        if baseline_plan is not None and baseline_plan.get("errored"):
+        if baseline_cs is not None and baseline_cs.completeness.errored:
             checks.append(Check("BASELINE_VALID", "fail", "Baseline plan errored; cannot validate unintended diff."))
 
-        pr_sigs = _change_signature_map(plan)
-        base_sigs = _change_signature_map(baseline_plan) if baseline_plan is not None else {}
+        pr_sigs = _change_signature_map(cs)
+        base_sigs = _change_signature_map(baseline_cs) if baseline_cs is not None else {}
         pr_by_key = {c.instance_key: c for c in effective_ops}
 
         pr_introduced: list[ResourceChange] = []
@@ -518,7 +560,7 @@ def evaluate(
             pr_s = pr_sigs.get(key)
             base_s = base_sigs.get(key)
             if pr_s == base_s:
-                if key in pr_by_key and (pr_by_key[key].is_delete or pr_by_key[key].is_replace) and is_protected_type(pr_by_key[key].type):
+                if key in pr_by_key and (pr_by_key[key].is_delete or pr_by_key[key].is_replace) and _is_protected_rc(pr_by_key[key]):
                     baseline_protected_residual.append(key[0])
                 continue
             if key in pr_by_key:
@@ -577,7 +619,7 @@ def evaluate(
                 tamper_bad.append(c.address)
 
             if c.is_import:
-                if (c.is_delete or c.is_replace) and is_protected_type(c.type):
+                if (c.is_delete or c.is_replace) and _is_protected_rc(c):
                     protected_bad.append(c.address)
                 if c.importing_unknown or c.is_create or c.is_delete or c.is_replace:
                     import_bad.append(f"{c.address} (actions={list(c.actions)}, unknown={c.importing_unknown})")
@@ -589,13 +631,13 @@ def evaluate(
                 matched_import_indices.add(m_idx)
                 if c.is_update:
                     _record_high_risk(c)
-                    paths = ", ".join(d.path for d in attribute_changes(c.type, c.before, c.after))
+                    paths = ", ".join(d.path for d in c.attr_diffs)
                     import_updates.append(f"{c.address} ({paths or 'update'})")
                 else:
                     clean_imports.append(c.address)
                 continue
 
-            if (c.is_delete or c.is_replace) and is_protected_type(c.type):
+            if (c.is_delete or c.is_replace) and _is_protected_rc(c):
                 protected_bad.append(c.address)
                 continue
 
@@ -603,7 +645,7 @@ def evaluate(
                 forget_addrs.append(c.address)
                 continue
 
-            if c.is_move and c.is_noop:
+            if c.is_move and (c.is_noop or c.actions == ("move",)):
                 moved_addrs.append(f"{c.previous_address} -> {c.address}")
                 continue
 
@@ -622,8 +664,8 @@ def evaluate(
                 continue
 
             if c.is_replace:
-                rp_note = _format_replace_paths(c.replace_paths)
-                if c.type in IMMUTABLE_REVISION_TYPES and c.address in allowed_set:
+                rp_note = _format_replace_paths(c.replace_paths, c.replacement_reasons)
+                if _is_immutable_revision_rc(c) and c.address in allowed_set:
                     immutable_replaces.append(f"{c.address}{rp_note}")
                 elif c.address in approved_replace_set:
                     approved_replaced.append(f"{c.address}{rp_note}")
@@ -639,7 +681,7 @@ def evaluate(
                     else:
                         dirty_scoped.append(c.address)
                 else:
-                    paths = ", ".join(d.path for d in attribute_changes(c.type, c.before, c.after))
+                    paths = ", ".join(d.path for d in c.attr_diffs)
                     label = f"{c.address} ({paths or 'update'})"
                     if c.address in approved_companion_set:
                         approved_companion_updates.append(label)
@@ -803,7 +845,12 @@ def evaluate(
             already_bound = any(
                 c.resource_id == spec["import_id"]
                 and (not spec["address"] or c.address == spec["address"])
-                and (not spec["resource_type"] or c.type == spec["resource_type"])
+                and (
+                    not spec["resource_type"]
+                    or canonical_or_native_match(
+                        (spec["resource_type"],), resource_type=c.resource_type, canonical_type=c.canonical_type
+                    )
+                )
                 for c in all_changes
             )
             if not already_bound:
@@ -857,6 +904,8 @@ def evaluate(
 
     elif mode in ("update", "verify"):
         addrs = [c.address for c in changes]
+        if mode == "verify":
+            addrs = sorted(set(addrs) | {d.address for d in cs.drift_entries})
         checks.append(
             Check("NO_CHANGES", "fail", "Terraform still plans changes; code does not match live AWS.", addrs)
             if addrs
@@ -869,7 +918,7 @@ def evaluate(
                 Check("NO_UNAPPROVED_FORGET", "fail", "Apply plan cannot execute unapproved `removed` forget operations.", apply_forgets)
             )
         risky = [
-            f"{c.address}{_format_replace_paths(c.replace_paths)}" if c.is_replace else c.address
+            f"{c.address}{_format_replace_paths(c.replace_paths, c.replacement_reasons)}" if c.is_replace else c.address
             for c in changes
             if c.is_delete or c.is_replace
         ]
@@ -886,14 +935,15 @@ def evaluate(
         )
 
     # 4. Stale evidence
+    resolved_actual_commit = actual_commit or cs.state.commit_sha
     if expected_commit:
-        if actual_commit and actual_commit != expected_commit:
+        if resolved_actual_commit and resolved_actual_commit != expected_commit:
             if commit_revalidated:
                 checks.append(
                     Check(
                         "STALE_COMMIT",
                         "pass",
-                        f"Terraform commit advanced cleanly ({expected_commit[:8]} -> {actual_commit[:8]}) with identical plan and configuration.",
+                        f"Terraform commit advanced cleanly ({expected_commit[:8]} -> {resolved_actual_commit[:8]}) with identical plan and configuration.",
                     )
                 )
             else:
@@ -901,16 +951,16 @@ def evaluate(
                     Check(
                         "STALE_COMMIT",
                         "fail",
-                        f"Terraform commit changed since the decision ({expected_commit[:8]} -> {actual_commit[:8]}).",
+                        f"Terraform commit changed since the decision ({expected_commit[:8]} -> {resolved_actual_commit[:8]}).",
                     )
                 )
         else:
             checks.append(Check("STALE_COMMIT", "pass", "Terraform commit matches the approved evidence."))
     actual_hash = None
     if expected_drift_hash:
-        evidence_plan = baseline_plan if approved_adoptions is not None and baseline_plan is not None else plan
-        hash_plan = evidence_plan if evidence_plan.get("msp_redacted") else redact_plan(evidence_plan)
-        actual_hash = drift_hash(hash_plan, allowed_set)
+        evidence_cs = baseline_cs if approved_adoptions is not None and baseline_cs is not None else cs
+        hash_cs = evidence_cs if evidence_cs.redacted else redact_changeset(evidence_cs)
+        actual_hash = drift_hash(hash_cs, allowed_set)
         if actual_hash != expected_drift_hash:
             checks.append(
                 Check(
@@ -937,7 +987,7 @@ def evaluate(
         "changes": [
             {
                 "address": c.address,
-                "type": c.type,
+                "type": c.resource_type,
                 "actions": list(c.actions),
                 "importing_id": c.importing_id,
                 "replace_paths": [list(p) for p in c.replace_paths],
@@ -945,7 +995,7 @@ def evaluate(
             for c in effective_ops
         ],
         "drift_hash": actual_hash,
-        "terraform_version": plan.get("terraform_version"),
+        "terraform_version": cs.unit.engine_version or (cs.engine_metadata or {}).get("terraform_version"),
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
     }
 
