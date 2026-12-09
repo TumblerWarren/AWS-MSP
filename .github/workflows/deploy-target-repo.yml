@@ -1,0 +1,233 @@
+name: Deploy Target Terraform Repository
+run-name: ${{ inputs.action }} ${{ inputs.target }}${{ inputs.target == 'custom' && format(' ({0}/{1})', inputs.custom_repo, inputs.custom_root) || '' }}
+
+# Central deploy of onboarded IaC repos (plan / apply / destroy) from AWS-MSP.
+# Runs in this repository so it reuses the existing GitHub OIDC provider and the
+# msp-ci-terraform (or msp-ci-apply) role, whose trust policy only allows AWS-MSP.
+#
+# Required:
+#   secrets.AWS_CI_ROLE_ARN (or AWS_CI_APPLY_ROLE_ARN)  - role assumed via OIDC
+#   secrets.MSP_GITHUB_PAT (or MSP_ONBOARDING_READ_TOKEN) - PAT with Contents:read on target repos
+#   vars.TF_STATE_BUCKET                                 - e.g. msp-sandbox-tfstate-<account_id>
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Target stack to deploy
+        required: true
+        type: choice
+        options:
+          - compute-security-prod
+          - edge-platform-staging
+          - edge-platform-prod
+          - microservices-orders
+          - microservices-payments
+          - custom
+      action:
+        description: Terraform action
+        required: true
+        default: plan
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+      ref:
+        description: Optional branch/tag/SHA override (defaults to the preset branch)
+        required: false
+        default: ""
+        type: string
+      custom_repo:
+        description: "custom only: owner/repo"
+        required: false
+        default: ""
+        type: string
+      custom_root:
+        description: "custom only: Terraform root dir (e.g. . or envs/prod)"
+        required: false
+        default: ""
+        type: string
+      custom_var_file:
+        description: "custom only: var file relative to root (optional)"
+        required: false
+        default: ""
+        type: string
+      custom_workspace:
+        description: "custom only: Terraform workspace"
+        required: false
+        default: default
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-target-${{ inputs.target }}-${{ inputs.custom_repo }}-${{ inputs.custom_root }}-${{ inputs.custom_workspace }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  terraform:
+    name: ${{ inputs.action }} ${{ inputs.target }}
+    runs-on: ubuntu-latest
+    environment: sandbox
+    timeout-minutes: 60
+    steps:
+      - name: Resolve target
+        id: t
+        env:
+          TARGET: ${{ inputs.target }}
+          REF_OVERRIDE: ${{ inputs.ref }}
+          C_REPO: ${{ inputs.custom_repo }}
+          C_ROOT: ${{ inputs.custom_root }}
+          C_VARS: ${{ inputs.custom_var_file }}
+          C_WS: ${{ inputs.custom_workspace }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            compute-security-prod)  repo=TumblerWarren/msp-iac-compute-security;       ref=main;    root=envs/prod;       vars=prod.tfvars;    ws=default ;;
+            edge-platform-staging)  repo=TumblerWarren/msp-iac-edge-platform;          ref=main;    root=.;               vars=staging.tfvars; ws=staging ;;
+            edge-platform-prod)     repo=TumblerWarren/msp-iac-edge-platform;          ref=main;    root=.;               vars=prod.tfvars;    ws=prod ;;
+            microservices-orders)   repo=TumblerWarren/msp-iac-microservices-monorepo; ref=release; root=stacks/orders;   vars=prod.tfvars;    ws=default ;;
+            microservices-payments) repo=TumblerWarren/msp-iac-microservices-monorepo; ref=release; root=stacks/payments; vars=prod.tfvars;    ws=default ;;
+            custom)                 repo="$C_REPO"; ref=main; root="${C_ROOT:-.}"; vars="$C_VARS"; ws="${C_WS:-default}" ;;
+            *) echo "Unknown target" >&2; exit 1 ;;
+          esac
+          [ -n "$REF_OVERRIDE" ] && ref="$REF_OVERRIDE"
+
+          # Validate everything that reaches the shell / filesystem.
+          [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$ ]] || { echo "Invalid repo" >&2; exit 1; }
+          [[ "$ref"  =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ && "$ref" != *..* ]] || { echo "Invalid ref" >&2; exit 1; }
+          [[ "$root" == "." || ( "$root" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ && "$root" != *..* ) ]] || { echo "Invalid root" >&2; exit 1; }
+          [[ -z "$vars" || ( "$vars" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*\.tfvars(\.json)?$ && "$vars" != *..* ) ]] || { echo "Invalid var file" >&2; exit 1; }
+          [[ "$ws"   =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,89}$ ]] || { echo "Invalid workspace" >&2; exit 1; }
+          [ -n "$TF_STATE_BUCKET" ] || { echo "Set repository variable TF_STATE_BUCKET" >&2; exit 1; }
+
+          {
+            echo "repo=$repo"; echo "ref=$ref"; echo "root=$root"; echo "vars=$vars"; echo "ws=$ws"
+            echo "dir=target/$root"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### ${{ inputs.action }}: \`$repo\` @ \`$ref\`"
+            echo "- Root: \`$root\`  |  Workspace: \`$ws\`  |  Var file: \`${vars:-none}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.t.outputs.repo }}
+          ref: ${{ steps.t.outputs.ref }}
+          path: target
+          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT }}
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CI_APPLY_ROLE_ARN != '' && secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
+          role-session-name: msp-deploy-target-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Terraform init
+        working-directory: ${{ steps.t.outputs.dir }}
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="region=$AWS_REGION"
+
+      - name: Select workspace
+        working-directory: ${{ steps.t.outputs.dir }}
+        env:
+          WS: ${{ steps.t.outputs.ws }}
+        run: terraform workspace select -or-create "$WS"
+
+      - name: Terraform validate
+        working-directory: ${{ steps.t.outputs.dir }}
+        run: terraform validate -no-color
+
+      - name: Disable EC2 termination protection before destroy
+        if: ${{ inputs.action == 'destroy' }}
+        env:
+          REPO_NAME: ${{ steps.t.outputs.repo }}
+        run: |
+          set -euo pipefail
+          name="${REPO_NAME#*/}"
+          ids=$(aws ec2 describe-instances \
+            --filters "Name=tag:Repository,Values=$name" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+            --query 'Reservations[].Instances[].InstanceId' --output text)
+          for id in $ids; do
+            echo "Disabling termination protection on $id"
+            aws ec2 modify-instance-attribute --instance-id "$id" --no-disable-api-termination
+          done
+
+      - name: Terraform plan
+        working-directory: ${{ steps.t.outputs.dir }}
+        env:
+          VARS: ${{ steps.t.outputs.vars }}
+          ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          args=(-input=false -lock-timeout=300s -no-color -out=tfplan)
+          [ -n "$VARS" ] && args+=("-var-file=$VARS")
+          [ "$ACTION" = "destroy" ] && args+=(-destroy)
+          set +e
+          terraform plan -detailed-exitcode "${args[@]}" | tee plan.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          [ "$code" = "1" ] && exit 1
+          {
+            echo "<details><summary>Plan output</summary>"; echo; echo '```'
+            tail -c 60000 plan.txt; echo '```'; echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Terraform apply
+        if: ${{ inputs.action == 'apply' || inputs.action == 'destroy' }}
+        working-directory: ${{ steps.t.outputs.dir }}
+        run: terraform apply -input=false -lock-timeout=300s -no-color tfplan
+
+      - name: Outputs and MSP onboarding values
+        if: ${{ inputs.action == 'apply' }}
+        working-directory: ${{ steps.t.outputs.dir }}
+        env:
+          ROOT: ${{ steps.t.outputs.root }}
+          WS: ${{ steps.t.outputs.ws }}
+          VARS: ${{ steps.t.outputs.vars }}
+          REPO: ${{ steps.t.outputs.repo }}
+          REF: ${{ steps.t.outputs.ref }}
+        run: |
+          set -euo pipefail
+          account=$(aws sts get-caller-identity --query Account --output text)
+          key=$(grep -hoE '^\s*key\s*=\s*"[^"]+"' *.tf | head -1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+          prefix=$(grep -hoE '^\s*workspace_key_prefix\s*=\s*"[^"]+"' *.tf | head -1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+          {
+            echo "### MSP onboarding values"
+            echo "| Field | Value |"; echo "|---|---|"
+            echo "| Repository / Branch | \`$REPO\` / \`$REF\` |"
+            echo "| Terraform root | \`$ROOT\` |"
+            echo "| Workspace | \`$WS\` |"
+            echo "| AWS account ID | \`$account\` |"
+            echo "| AWS region | \`$AWS_REGION\` |"
+            echo "| S3 state location | \`s3://$TF_STATE_BUCKET/$key\` |"
+            echo "| Workspace key prefix | \`${prefix:-env:}\` |"
+            echo "| Variable files | \`${VARS:-}\` |"
+            echo "| Terraform version | \`1.10.5\` |"
+            echo
+            echo "<details><summary>terraform output</summary>"; echo; echo '```'
+            terraform output -no-color || true
+            echo '```'; echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
