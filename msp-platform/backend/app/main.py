@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
@@ -190,10 +192,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if not cfg.api_token.strip() and not cfg.allow_insecure_local:
+            raise RuntimeError(
+                "MSP_API_TOKEN must be configured before starting MSP "
+                "(or set MSP_ALLOW_INSECURE_LOCAL=true for local development)."
+            )
         store.init_db()
         yield
 
     app = FastAPI(title="MSP Drift Investigation & Reconciliation API", version="0.1.0", lifespan=lifespan)
+
+    @app.exception_handler(GitHubError)
+    async def github_error_handler(_request: Request, exc: GitHubError) -> JSONResponse:
+        code = f"github_http_{exc.status_code}" if exc.status_code else "github_api_error"
+        detail = f"GitHub request failed (HTTP {exc.status_code})." if exc.status_code else "GitHub request failed."
+        return JSONResponse(status_code=502, content={"detail": detail, "code": code})
+
+    @app.exception_handler(httpx.RequestError)
+    async def httpx_request_error_handler(_request: Request, exc: httpx.RequestError) -> JSONResponse:
+        code = "github_timeout" if isinstance(exc, httpx.TimeoutException) else "upstream_unreachable"
+        detail = "Upstream request timed out." if isinstance(exc, httpx.TimeoutException) else "Could not reach upstream service."
+        return JSONResponse(status_code=502, content={"detail": detail, "code": code})
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -217,7 +236,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def has_session(request: Request) -> bool:
         if not cfg.api_token.strip():
-            return True
+            return cfg.allow_insecure_local
         cookie = request.cookies.get(session_cookie, "")
         payload, _, signature = cookie.rpartition(".")
         expiry, _, nonce = payload.partition(".")
@@ -239,22 +258,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         authorization: str | None = Header(default=None),
         x_msp_token: str | None = Header(default=None),
-    ) -> None:
+    ) -> str | None:
         expected = cfg.api_token.strip()
         if not expected:
-            return
+            if cfg.allow_insecure_local:
+                return None
+            raise HTTPException(
+                status_code=503,
+                detail="Configure MSP_API_TOKEN or set MSP_ALLOW_INSECURE_LOCAL=true.",
+            )
         supplied = ""
         if authorization and authorization.lower().startswith("bearer "):
             supplied = authorization[7:].strip()
         elif x_msp_token:
             supplied = x_msp_token.strip()
         if hmac.compare_digest(supplied.encode(), expected.encode()):
-            return
+            return "api-token"
         if has_session(request):
             if request.method not in ("GET", "HEAD", "OPTIONS"):
                 check_browser_origin(request)
-            return
+            return cfg.login_username
         raise HTTPException(status_code=401, detail="Sign in to MSP to continue.")
+
+    def _resolve_actor(auth_actor: str | None, supplied: str | None = None) -> str:
+        if auth_actor and auth_actor != "api-token":
+            return auth_actor
+        cleaned = (supplied or "").strip()
+        if cleaned and cleaned != "engineer":
+            return cleaned
+        return auth_actor or cleaned or "engineer"
 
     from .services import onboarding, onboarding_verification
 
@@ -268,7 +300,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/auth/session")
     def session_status(request: Request, response: Response) -> dict[str, bool]:
         response.headers["Cache-Control"] = "no-store"
-        return {"required": bool(cfg.api_token.strip()), "authenticated": has_session(request)}
+        return {
+            "required": bool(cfg.api_token.strip()) or not cfg.allow_insecure_local,
+            "authenticated": has_session(request),
+        }
 
     @app.post("/api/auth/login")
     def login(body: LoginRequest, request: Request, response: Response) -> dict[str, bool]:
@@ -292,7 +327,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         check_browser_origin(request)
         response.delete_cookie(session_cookie, httponly=True, samesite="strict", secure=request.url.scheme == "https")
         response.headers["Cache-Control"] = "no-store"
-        return {"required": bool(cfg.api_token.strip()), "authenticated": not cfg.api_token.strip()}
+        return {
+            "required": bool(cfg.api_token.strip()) or not cfg.allow_insecure_local,
+            "authenticated": not cfg.api_token.strip() and cfg.allow_insecure_local,
+        }
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -348,7 +386,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         f = await o.run_investigation(finding_id)
         return _serialize_finding(s, f, full=True, orch=o)
 
-    @app.get("/api/config")
+    @app.get("/api/config", dependencies=[Depends(require_api_token)])
     def platform_config() -> dict[str, Any]:
         preferences = store.get_model_preferences()
         bedrock_catalog = cfg.available_bedrock_models()
@@ -368,7 +406,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "strands_model_id": investigation_id,
             "patcher_model_id": patcher_id,
             "aws_mcp_enabled": cfg.aws_mcp_enabled,
-            "auth_required": bool(cfg.api_token.strip()),
+            "auth_required": bool(cfg.api_token.strip()) or not cfg.allow_insecure_local,
+            "demo_mode": cfg.demo_mode,
             "model_preferences": {"investigation": investigation, "patcher": patcher},
             "bedrock_models": [{"id": model_id, "label": label} for model_id, (label, _) in bedrock_catalog.items()],
             "patcher_models": [{"id": model_id, "label": label} for model_id, (label, _) in patcher_catalog.items()],
@@ -386,20 +425,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/config/credentials", dependencies=[Depends(require_api_token)])
     def update_credentials(body: UpdateCredentialsRequest) -> dict[str, Any]:
         """Update AWS Access Key / Secret Key / optional Session Token & GitHub credentials at runtime."""
-        if body.aws_region is not None and body.aws_region.strip():
-            cfg.aws_region = body.aws_region.strip()
-        if body.aws_access_key_id is not None:
-            cfg.aws_access_key_id = body.aws_access_key_id.strip()
-        if body.aws_secret_access_key is not None:
-            cfg.aws_secret_access_key = body.aws_secret_access_key.strip()
-        if body.aws_session_token is not None:
-            cfg.aws_session_token = body.aws_session_token.strip()
-        if body.investigator_role_arn is not None:
-            cfg.investigator_role_arn = body.investigator_role_arn.strip()
         if body.github_repo is not None and body.github_repo.strip():
+            if not cfg.central_runner_repo.strip():
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cannot change github_repo when MSP_CENTRAL_RUNNER_REPO is unset.",
+                )
             cfg.github_repo = body.github_repo.strip()
-        if body.github_token is not None:
-            cfg.github_token = body.github_token.strip()
+
+        for field in body.clear:
+            setattr(cfg, field, "")
+            if field == "aws_access_key_id":
+                os.environ.pop("AWS_ACCESS_KEY_ID", None)
+            elif field == "aws_secret_access_key":
+                os.environ.pop("AWS_SECRET_ACCESS_KEY", None)
+            elif field == "aws_session_token":
+                os.environ.pop("AWS_SESSION_TOKEN", None)
+
+        for field in (
+            "aws_region",
+            "aws_access_key_id",
+            "aws_secret_access_key",
+            "aws_session_token",
+            "investigator_role_arn",
+            "github_token",
+        ):
+            val = getattr(body, field)
+            if val is not None and val.strip():
+                setattr(cfg, field, val.strip())
+
         cfg.sync_aws_env()
         return platform_config()
 
@@ -488,16 +542,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         f = await o.run_investigation(finding_id)
         return _serialize_finding(s, f, full=True, orch=o)
 
-    @app.post("/api/findings/{finding_id}/remediate/restore", dependencies=[Depends(require_api_token)])
+    @app.post("/api/findings/{finding_id}/remediate/restore")
     async def remediate_restore(
         finding_id: str,
         body: DecisionRequest,
+        auth_actor: str | None = Depends(require_api_token),
         o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
         f = await o.decide_restore(
             finding_id,
-            decided_by=body.decided_by,
+            decided_by=_resolve_actor(auth_actor, body.decided_by),
             rationale=body.rationale,
             expected_fingerprint=body.expected_fingerprint,
         )
@@ -507,10 +562,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def remediation_history(s: Store = Depends(get_store)):
         return s.remediation_history()
 
-    @app.post("/api/remediations/restore-workspace", dependencies=[Depends(require_api_token)])
-    async def restore_workspace(body: RestoreBatchRequest, o: Orchestrator = Depends(get_orch)) -> dict[str, Any]:
+    @app.post("/api/remediations/restore-workspace")
+    async def restore_workspace(
+        body: RestoreBatchRequest,
+        auth_actor: str | None = Depends(require_api_token),
+        o: Orchestrator = Depends(get_orch),
+    ) -> dict[str, Any]:
         findings, remediation = await o.restore_workspace(
-            body.selections, body.rationale, targeted=body.targeted
+            body.selections,
+            body.rationale,
+            decided_by=_resolve_actor(auth_actor, body.decided_by),
+            targeted=body.targeted,
         )
         return {"finding_ids": [finding.id for finding in findings], "remediation": _serialize_remediation(remediation)}
 
@@ -522,24 +584,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def remediation_pr_status(remediation_id: str, o: Orchestrator = Depends(get_orch)) -> dict[str, Any]:
         return await o.get_remediation_pr_status(remediation_id)
 
-    @app.post("/api/remediations/{remediation_id}/revise", dependencies=[Depends(require_api_token)])
+    @app.post("/api/remediations/{remediation_id}/revise")
     async def revise_remediation(
-        remediation_id: str, body: RevisionRequest, o: Orchestrator = Depends(get_orch),
+        remediation_id: str,
+        body: RevisionRequest,
+        auth_actor: str | None = Depends(require_api_token),
+        o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
-        result = await o.revise_pr(remediation_id, **body.model_dump())
+        payload = body.model_dump()
+        payload["decided_by"] = _resolve_actor(auth_actor, body.decided_by)
+        result = await o.revise_pr(remediation_id, **payload)
         return {**result, "finding": _serialize_finding(s, result["finding"], full=True, orch=o)}
 
-    @app.post("/api/remediations/{remediation_id}/reapprove", dependencies=[Depends(require_api_token)])
+    @app.post("/api/remediations/{remediation_id}/reapprove")
     async def reapprove_remediation(
         remediation_id: str,
         body: ReapproveRequest,
+        auth_actor: str | None = Depends(require_api_token),
         o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
         result = await o.reapprove_pr_revision(
             remediation_id,
-            decided_by=body.decided_by,
+            decided_by=_resolve_actor(auth_actor, body.decided_by),
             rationale=body.rationale,
             expected_head_sha=body.expected_head_sha,
             expected_base_sha=body.expected_base_sha,
@@ -551,16 +619,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "message": result["message"],
         }
 
-    @app.post("/api/findings/{finding_id}/remediate/update-terraform", dependencies=[Depends(require_api_token)])
+    @app.post("/api/findings/{finding_id}/remediate/update-terraform")
     async def remediate_update_terraform(
         finding_id: str,
         body: DecisionRequest,
+        auth_actor: str | None = Depends(require_api_token),
         o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
         f = await o.decide_update_terraform(
             finding_id,
-            decided_by=body.decided_by,
+            decided_by=_resolve_actor(auth_actor, body.decided_by),
             rationale=body.rationale,
             expected_fingerprint=body.expected_fingerprint,
             engineer_prompt=body.engineer_prompt,
@@ -586,14 +655,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "branch": operation["remediation"].get("branch_name"), "pr": operation.get("receipt"),
                 "error": operation.get("error")}
 
-    @app.post("/api/findings/{finding_id}/reconcile", dependencies=[Depends(require_api_token)])
+    @app.post("/api/findings/{finding_id}/reconcile")
     async def reconcile_finding(
         finding_id: str,
         body: ExecuteDecisionSurfaceRequest,
+        auth_actor: str | None = Depends(require_api_token),
         o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
-        result = await o.execute_decision_plan(finding_id, body)
+        actor = _resolve_actor(auth_actor, body.decided_by)
+        result = await o.execute_decision_plan(finding_id, body.model_copy(update={"decided_by": actor}))
         return {**result, "finding": _serialize_finding(s, result["finding"], full=True, orch=o)}
 
     @app.post("/api/findings/{finding_id}/verify", dependencies=[Depends(require_api_token)])

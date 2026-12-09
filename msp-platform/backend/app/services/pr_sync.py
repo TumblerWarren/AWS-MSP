@@ -21,7 +21,7 @@ async def sync_pr_statuses(settings: Settings, store: Store,
     with Session(store.engine) as session:
         pending = session.exec(select(Remediation, Finding.repo).join(
             Finding, Finding.id == Remediation.finding_id
-        ).where(Remediation.direction == "update_terraform", Remediation.status == "pr_open",
+        ).where(Remediation.direction == "update_terraform", Remediation.status.in_(("pr_open", "blocked")),
                 Remediation.pr_number.is_not(None))).all()
     notices = []
     repos = {
@@ -36,36 +36,50 @@ async def sync_pr_statuses(settings: Settings, store: Store,
         repo = repo.lower()
         if repo not in repos:
             continue
+        changed_rowcount = 0
+        status = ""
+        finding: Finding | None = None
         try:
-            pr = await GitHubClient(repo, settings.github_token, repos[repo]).get_pull_request(rem.pr_number)
-        except (GitHubError, httpx.RequestError):
-            notices.append(f"Could not refresh {repo} PR #{rem.pr_number}.")
-            continue
-        if pr.get("state") != "closed":
-            continue
-        base_repo = (pr.get("base", {}).get("repo") or {}).get("full_name", "")
-        head = pr.get("head", {})
-        if (pr.get("number") != rem.pr_number or base_repo.lower() != repo
-                or not rem.branch_name or head.get("ref") != rem.branch_name):
-            notices.append(f"PR #{rem.pr_number} did not match the recorded remediation.")
-            continue
-        status = "pr_merged" if pr.get("merged") is True else "pr_closed"
-        with Session(store.engine) as session:
-            changed = session.execute(update(Remediation).where(
-                Remediation.id == rem.id, Remediation.status == "pr_open",
-                Remediation.pr_number == rem.pr_number, Remediation.branch_name == rem.branch_name
-            ).values(status=status, updated_at=datetime.now(timezone.utc)))
-            session.commit()
-        if changed.rowcount and status == "pr_merged" and verify:
-            finding = store.get_finding(rem.finding_id)
-            if finding and finding.status != "resolved":
-                try:
-                    await verify(finding.id)
-                    notices.append(f"PR #{rem.pr_number} merged. Verifying {finding.root_dir}.")
-                except HTTPException as exc:
-                    notices.append(f"PR #{rem.pr_number} merged. Verification requires a retry: {exc.detail}")
-        if changed.rowcount:
-            finding = store.get_finding(rem.finding_id)
-            if finding:
-                Operations(store, settings).closed(finding, rem, status)
+            try:
+                pr = await GitHubClient(repo, settings.github_token, repos[repo]).get_pull_request(rem.pr_number)
+            except (GitHubError, httpx.RequestError):
+                notices.append(f"Could not refresh {repo} PR #{rem.pr_number}.")
+                continue
+            if pr.get("state") != "closed":
+                continue
+            base_repo = (pr.get("base", {}).get("repo") or {}).get("full_name", "")
+            head = pr.get("head", {})
+            if (pr.get("number") != rem.pr_number or base_repo.lower() != repo
+                    or not rem.branch_name or head.get("ref") != rem.branch_name):
+                notices.append(f"PR #{rem.pr_number} did not match the recorded remediation.")
+                continue
+            status = "pr_merged" if pr.get("merged") is True else "pr_closed"
+            with Session(store.engine) as session:
+                changed = session.execute(update(Remediation).where(
+                    Remediation.id == rem.id, Remediation.status.in_(("pr_open", "blocked")),
+                    Remediation.pr_number == rem.pr_number, Remediation.branch_name == rem.branch_name
+                ).values(status=status, updated_at=datetime.now(timezone.utc)))
+                session.commit()
+                changed_rowcount = changed.rowcount or 0
+            if changed_rowcount and status == "pr_merged" and verify:
+                finding = store.get_finding(rem.finding_id)
+                if finding and finding.status != "resolved":
+                    try:
+                        await verify(finding.id)
+                        notices.append(f"PR #{rem.pr_number} merged. Verifying {finding.root_dir}.")
+                    except HTTPException as exc:
+                        notices.append(f"PR #{rem.pr_number} merged. Verification requires a retry: {exc.detail}")
+                    except (GitHubError, httpx.RequestError):
+                        notices.append(f"PR #{rem.pr_number} merged. Verification dispatch failed; retry verification.")
+        except (GitHubError, httpx.RequestError, HTTPException) as exc:
+            detail = exc.detail if isinstance(exc, HTTPException) else "GitHub request failed"
+            notices.append(f"Could not finish syncing {repo} PR #{rem.pr_number}: {detail}.")
+        finally:
+            if changed_rowcount and status in ("pr_closed", "pr_merged"):
+                finding = finding or store.get_finding(rem.finding_id)
+                if finding:
+                    try:
+                        Operations(store, settings).closed(finding, rem, status)
+                    except HTTPException:
+                        pass
     return notices

@@ -386,7 +386,11 @@ def test_unsupported_model_settings_use_supported_defaults(tmp_path, monkeypatch
     monkeypatch.setenv("MSP_PATCHER_MODEL_ID", unsupported_model)
     monkeypatch.setenv("MSP_PATCHER_BEDROCK_REGION", "ap-southeast-2")
     settings = Settings(
-        database_url=f"sqlite:///{tmp_path / 'settings.db'}", _env_file=None, github_token="", api_token=""
+        database_url=f"sqlite:///{tmp_path / 'settings.db'}",
+        _env_file=None,
+        github_token="",
+        api_token="",
+        allow_insecure_local=True,
     )
     assert settings.resolve_bedrock_model(unsupported_model) == (DEFAULT_INVESTIGATION_MODEL_ID, "ap-south-1")
     assert settings.resolve_patcher_model() == (DEFAULT_PATCHER_MODEL_ID, "ap-south-1")

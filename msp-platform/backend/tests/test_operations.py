@@ -396,3 +396,92 @@ def test_scope_supports_repo_root_dot_and_named_workspaces():
     assert len(scope(f_default)) == 64
     assert scope(f_default) != scope(f_prod)
     assert scope(f_default) != scope(f_subdir)
+
+
+@pytest.mark.asyncio
+async def test_revising_cancellation_observe_closed_and_lease_takeover(registry):
+    store, finding, settings, operations = registry
+    rem = store.save_remediation(remediation(finding))
+    key, op, _ = operations.claim(finding, "request", rem)
+    operations.save(key, op, phase="pr_open", head_sha="approved-head")
+    orchestrator = Orchestrator(store, settings)
+
+    # 1. CancelledError inside _approval_owner moves revising -> revision_review_required
+    with pytest.raises(asyncio.CancelledError):
+        async with orchestrator._approval_owner(finding, rem):
+            assert operations.read(key)[1]["operation"]["phase"] == "revising"
+            raise asyncio.CancelledError()
+    assert operations.read(key)[1]["operation"]["phase"] == "revision_review_required"
+
+    # 2. Expired revising lease can be taken over by acquire_revision
+    _, rev_op = operations.acquire_revision(finding, rem.id, review=True)
+    assert rev_op["phase"] == "revising"
+    operations.mutate(key, lambda doc: doc["operation"].update(lease=time.time() - 1))
+    _, taken_over = operations.acquire_revision(finding, rem.id)
+    assert taken_over["owner"] != rev_op["owner"] and taken_over["phase"] == "revising"
+
+    # 3. closed() moves revising and publishing ops to pr_closed/pr_merged
+    operations.closed(finding, rem, "pr_merged")
+    assert operations.read(key)[1]["operation"]["phase"] == "pr_merged"
+
+    # 4. observe() moves revising (and expired publishing) ops to stale on revision change
+    f2 = store.save_finding(Finding(
+        address="aws_db_instance.other", resource_type="aws_db_instance",
+        repo="example/infra", root_dir="infra", account_id="123456789012", region="ap-south-1",
+        fingerprint="fp1", drift_hash="dh1", commit_sha="a" * 40, state_lineage="lineage", state_serial=1,
+    ))
+    rem2 = store.save_remediation(remediation(f2))
+    k2, op2, _ = operations.claim(f2, "req2", rem2)
+    operations.save(k2, op2, phase="revising")
+    f2_newer = f2.model_copy(update={"fingerprint": "fp2", "state_serial": 2})
+    operations.observe(f2_newer)
+    assert operations.read(k2)[1]["operation"]["phase"] == "stale"
+
+    f3 = store.save_finding(Finding(
+        address="aws_db_instance.pub", resource_type="aws_db_instance",
+        repo="example/infra", root_dir="infra", account_id="123456789012", region="ap-south-1",
+        fingerprint="fp1", drift_hash="dh1", commit_sha="a" * 40, state_lineage="lineage", state_serial=1,
+    ))
+    rem3 = store.save_remediation(remediation(f3))
+    k3, op3, _ = operations.claim(f3, "req3", rem3)
+    operations.save(k3, op3, phase="publishing")
+    operations.mutate(k3, lambda doc: doc["operation"].update(lease=time.time() - 1))
+    operations.observe(f3.model_copy(update={"fingerprint": "fp2", "state_serial": 2}))
+    assert operations.read(k3)[1]["operation"]["phase"] == "stale"
+
+
+def test_store_wal_busy_timeout_and_conditional_restore_resolve(tmp_path):
+    from sqlalchemy import text
+
+    store = Store(f"sqlite:///{tmp_path / 'wal.db'}")
+    store.init_db()
+    with store.engine.connect() as conn:
+        journal = conn.execute(text("PRAGMA journal_mode")).scalar_one()
+        busy_timeout = conn.execute(text("PRAGMA busy_timeout")).scalar_one()
+    assert str(journal).lower() == "wal"
+    assert int(busy_timeout) == 5000
+
+    f_match = store.save_finding(Finding(
+        address="aws_instance.match", resource_type="aws_instance",
+        fingerprint="fp-match", drift_hash="dh", status="remediating",
+    ))
+    f_stale = store.save_finding(Finding(
+        address="aws_instance.stale", resource_type="aws_instance",
+        fingerprint="fp-new", drift_hash="dh", status="remediating",
+    ))
+    f_not_remediating = store.save_finding(Finding(
+        address="aws_instance.open", resource_type="aws_instance",
+        fingerprint="fp-open", drift_hash="dh", status="open",
+    ))
+    r1 = Remediation(finding_id=f_match.id, direction="restore", status="succeeded", bound_fingerprint="fp-match", bound_drift_hash="dh")
+    r2 = Remediation(finding_id=f_stale.id, direction="restore", status="succeeded", bound_fingerprint="fp-old", bound_drift_hash="dh")
+    r3 = Remediation(finding_id=f_not_remediating.id, direction="restore", status="succeeded", bound_fingerprint="fp-open", bound_drift_hash="dh")
+
+    f_match.status = "resolved"
+    f_stale_copy = f_stale.model_copy(update={"fingerprint": "fp-old", "status": "resolved"})
+    f_not_remediating.status = "resolved"
+
+    store.save_restore_batch([f_match, f_stale_copy, f_not_remediating], [r1, r2, r3])
+    assert store.get_finding(f_match.id).status == "resolved"
+    assert store.get_finding(f_stale.id).status == "remediating"
+    assert store.get_finding(f_not_remediating.id).status == "open"
