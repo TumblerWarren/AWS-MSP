@@ -202,11 +202,6 @@ def plan_session_policy(target: dict[str, Any]) -> dict[str, Any]:
         "Statement": [
             {
                 "Effect": "Allow",
-                "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
-                "Resource": bucket_arn,
-            },
-            {
-                "Effect": "Allow",
                 "Action": "s3:GetObject",
                 "Resource": state_arn,
             },
@@ -227,6 +222,8 @@ def plan_session_policy(target: dict[str, Any]) -> dict[str, Any]:
                     "logs:ListTags*",
                     "dynamodb:Describe*",
                     "dynamodb:List*",
+                    "events:Describe*",
+                    "events:List*",
                     "cloudcontrol:GetResource",
                     "cloudcontrol:ListResources",
                     "sns:Get*",
@@ -256,6 +253,7 @@ def plan_session_policy(target: dict[str, Any]) -> dict[str, Any]:
                     "s3:GetLifecycleConfiguration",
                     "s3:GetAccelerateConfiguration",
                     "s3:GetReplicationConfiguration",
+                    "s3:ListBucket",
                     "s3:ListAllMyBuckets",
                     "sts:GetCallerIdentity",
                 ],
