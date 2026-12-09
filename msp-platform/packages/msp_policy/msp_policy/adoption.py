@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any, Iterator
 
-from .plan import canonical_ordered
+from .plan import _normalize_empty_tags, canonical_ordered
 from .redact import REDACTED
 
 Path = tuple[str, ...]
@@ -29,8 +29,8 @@ def equivalent(left: Any, right: Any, path: Path = ()) -> bool:
         return left is right
     if isinstance(left, (dict, list)) or isinstance(right, (dict, list)):
         key = path[-1] if path else ""
-        return json.dumps(canonical_ordered(left, key), sort_keys=True) == json.dumps(
-            canonical_ordered(right, key), sort_keys=True
+        return json.dumps(canonical_ordered(_normalize_empty_tags(left), key), sort_keys=True) == json.dumps(
+            canonical_ordered(_normalize_empty_tags(right), key), sort_keys=True
         )
     return type(left) is type(right) and left == right
 

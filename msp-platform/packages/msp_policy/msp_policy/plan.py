@@ -150,15 +150,26 @@ def diff_values(before: Any, after: Any, path: str = "", attr_name: str = "") ->
     return [AttrChange(path, before, after)]
 
 
+def _normalize_empty_tags(value: Any) -> Any:
+    """Normalize null AWS tag maps (tags/tags_all) to {} at any nesting depth."""
+    if isinstance(value, dict):
+        return {
+            key: ({} if key in ("tags", "tags_all") and item is None else _normalize_empty_tags(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_normalize_empty_tags(item) for item in value]
+    return value
+
+
 def attribute_changes(resource_type: str, before: Any, after: Any) -> list[AttrChange]:
     """Diff two resource objects, dropping volatile attributes and tags_all duplicates."""
     ignored = VOLATILE_ATTRIBUTES["*"] | VOLATILE_ATTRIBUTES.get(resource_type, frozenset())
     if isinstance(before, dict) and isinstance(after, dict):
-        # AWS represents an empty tag map as either null or an empty map.
+        # AWS represents an empty tag map as either null or an empty map (at top level or inside nested blocks).
         # Preserve literal key-level changes when adding the first tag or removing the last one.
-        tags = ("tags", "tags_all")
-        before = {**before, **{key: {} for key in tags if before.get(key) is None}}
-        after = {**after, **{key: {} for key in tags if after.get(key) is None}}
+        before = _normalize_empty_tags(before)
+        after = _normalize_empty_tags(after)
     changes = [
         c for c in diff_values(before or {}, after or {})
         if c.path.split(".", 1)[0] not in ignored

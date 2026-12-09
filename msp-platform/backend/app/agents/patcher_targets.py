@@ -91,6 +91,42 @@ def _conversion_requires_plan(candidate: Any, target: Any) -> bool:
     return False
 
 
+def _nested_block_matches(
+    candidate: Any, target: Any, intended: Any, path: tuple[str, ...],
+) -> bool:
+    """Allow HCL nested blocks to omit unchanged provider-computed fields (e.g. volume_id, tags_all)."""
+    if not (
+        isinstance(candidate, list)
+        and isinstance(target, list)
+        and candidate
+        and len(candidate) == len(target)
+        and all(isinstance(block, dict) for block in candidate)
+        and all(isinstance(block, dict) for block in target)
+    ):
+        return False
+    intended_blocks = (
+        intended
+        if isinstance(intended, list) and len(intended) == len(target) and all(isinstance(b, dict) for b in intended)
+        else [None] * len(target)
+    )
+    for c_block, t_block, i_block in zip(candidate, target, intended_blocks):
+        for key, value in c_block.items():
+            if key not in t_block:
+                return False
+            if value is None:
+                continue
+            if not evidence_equivalent(value, t_block[key], (*path, key)) and not _conversion_requires_plan(
+                value, t_block[key]
+            ):
+                return False
+        if isinstance(i_block, dict):
+            for key in t_block.keys() | i_block.keys():
+                if not evidence_equivalent(i_block.get(key, MISSING), t_block.get(key, MISSING), (*path, key)):
+                    if key not in c_block:
+                        return False
+    return True
+
+
 def literal_adoption_errors(
     files: Mapping[str, bytes], root: str, approvals: list[dict[str, Any]],
 ) -> list[str]:
@@ -137,6 +173,10 @@ def literal_adoption_errors(
         # Omitted/null attributes can inherit provider defaults or inherited tags.
         if candidate is MISSING or candidate is None or not _literal(candidate):
             continue
-        if not evidence_equivalent(candidate, item["live"], path) and not _conversion_requires_plan(candidate, item["live"]):
+        if (
+            not evidence_equivalent(candidate, item["live"], path)
+            and not _conversion_requires_plan(candidate, item["live"])
+            and not _nested_block_matches(candidate, item["live"], item.get("intended"), path)
+        ):
             errors.append(f"Configured literal does not match approved_target_value: {label}")
     return errors

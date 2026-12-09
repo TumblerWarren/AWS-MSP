@@ -192,3 +192,40 @@ def test_nested_sensitive_plan_context_does_not_expose_credentials():
     finding = Finding(address=APPROVAL["address"], root_dir="infra", redacted_plan_json=json.dumps(plan))
     prompt = build_patch_prompt(finding, approved_adoptions=[APPROVAL])
     assert "nested-secret-fixture" not in prompt and "masked-secret-fixture" not in prompt
+
+
+def test_nested_block_allows_omitted_computed_fields_but_requires_drifted_keys():
+    intended_block = {
+        "delete_on_termination": True, "device_name": "/dev/xvda", "encrypted": True,
+        "iops": 3000, "kms_key_id": "arn:aws:kms:ap-south-1:123456789012:key/abc",
+        "tags": None, "tags_all": {"Env": "prod"}, "throughput": 125,
+        "volume_id": "vol-12345", "volume_size": 8, "volume_type": "gp3",
+    }
+    live_block = {**intended_block, "tags": {}}
+    approval = {
+        "address": "aws_instance.app", "path": ["root_block_device"],
+        "intended": [intended_block], "live": [live_block],
+    }
+    with_drifted_key = (
+        b'resource "aws_instance" "app" {\n'
+        b'  root_block_device {\n'
+        b'    volume_type = "gp3"\n'
+        b'    volume_size = 8\n'
+        b'    encrypted   = true\n'
+        b'    tags        = {}\n'
+        b'  }\n'
+        b'}\n'
+    )
+    missing_drifted_key = (
+        b'resource "aws_instance" "app" {\n'
+        b'  root_block_device {\n'
+        b'    volume_type = "gp3"\n'
+        b'    volume_size = 8\n'
+        b'    encrypted   = true\n'
+        b'  }\n'
+        b'}\n'
+    )
+    wrong_value = with_drifted_key.replace(b"volume_size = 8", b"volume_size = 16")
+    assert literal_adoption_errors({"envs/prod/compute.tf": with_drifted_key}, "envs/prod", [approval]) == []
+    assert literal_adoption_errors({"envs/prod/compute.tf": missing_drifted_key}, "envs/prod", [approval])
+    assert literal_adoption_errors({"envs/prod/compute.tf": wrong_value}, "envs/prod", [approval])

@@ -50,6 +50,9 @@ An engineer has reviewed an out-of-band AWS change and explicitly chosen
 Guidelines:
 - For approved live-value adoption, approved_target_value is the exact destination for each
   address/path. Set the configuration to that value; never substitute an old Terraform value.
+  For nested HCL block lists (such as `root_block_device`, `ebs_block_device`, or `metadata_options`),
+  configure only the editable/drifted block arguments; never write read-only computed attributes
+  (such as `volume_id`, `device_name`, or `tags_all`) into HCL.
   Change only listed paths. Restore, deferred, skipped and unlisted fields must retain their
   Terraform configuration; restoring AWS is a separate guarded action.
 - Treat the engineer's prompt and later review feedback as instructions about how to implement the
