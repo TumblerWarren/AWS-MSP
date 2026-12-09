@@ -459,3 +459,316 @@ async def test_multi_repo_scan_correlation_and_sync_isolation(tmp_path: Path):
     with patch("app.services.github_client.GitHubClient.list_workflow_runs", AsyncMock(return_value=[other_run])):
         polled = await orch.poll_scan_status(res["correlation_id"])
         assert all(t["run_id"] != 999 for t in polled["targets"])
+
+
+def test_central_runner_timeouts_and_workflow_timeouts(monkeypatch, tmp_path: Path):
+    import subprocess
+    import yaml
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    target = central_runner.parse_target({
+        "repo": "acme/app",
+        "root": ".",
+        "account_id": "123456789012",
+        "region": "us-east-1",
+        "state_bucket": "acme-tfstate",
+        "state_key": "app.tfstate",
+        "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+    })
+
+    seen_timeouts: list[float] = []
+
+    def fake_run(cmd, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.delenv("MSP_TF_TIMEOUT_SECONDS", raising=False)
+    with patch.object(central_runner.subprocess, "run", side_effect=fake_run):
+        central_runner.run_tf_docker(proj, target, "version")
+    assert seen_timeouts[-1] == 1800
+
+    monkeypatch.setenv("MSP_TF_TIMEOUT_SECONDS", "45")
+    with patch.object(central_runner.subprocess, "run", side_effect=fake_run):
+        central_runner.run_tf_docker(proj, target, "version")
+    assert seen_timeouts[-1] == 45.0
+
+    monkeypatch.setenv("MSP_TF_TIMEOUT_SECONDS", "0")
+    with pytest.raises(ValueError, match="MSP_TF_TIMEOUT_SECONDS"):
+        central_runner.run_tf_docker(proj, target, "version")
+
+    monkeypatch.setenv("MSP_TF_TIMEOUT_SECONDS", "12")
+    with patch.object(
+        central_runner.subprocess,
+        "run",
+        side_effect=subprocess.TimeoutExpired(cmd=["docker"], timeout=12),
+    ):
+        with pytest.raises(RuntimeError, match="timed out after 12.0s"):
+            central_runner.run_tf_docker(proj, target, "plan")
+
+    repo_root = Path(__file__).resolve().parents[3]
+    for wf_name in ("central-restore.yml", "central-pr-plan.yml", "central-drift-check.yml"):
+        wf = yaml.safe_load((repo_root / ".github" / "workflows" / wf_name).read_text(encoding="utf-8"))
+        assert wf["jobs"], f"{wf_name} has no jobs"
+        for job_id, job in wf["jobs"].items():
+            assert isinstance(job.get("timeout-minutes"), int) and job["timeout-minutes"] > 0, (
+                f"{wf_name} job {job_id} missing positive timeout-minutes"
+            )
+
+
+def test_central_runner_revision_ancestry_and_restore_plan_no_self_compare(monkeypatch, tmp_path: Path):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "main.tf").write_text(
+        'terraform {\n  backend "s3" {\n    bucket = "acme-tfstate"\n    key = "app.tfstate"\n    region = "us-east-1"\n  }\n}\n'
+        'provider "aws" {\n  region = "us-east-1"\n}\n'
+        'resource "aws_instance" "web" {}\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@local"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "c1"], check=True)
+    c1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    (repo / "README.md").write_text("docs\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "c2"], check=True)
+    c2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    # Create an unrelated branch commit c_unrelated
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "--orphan", "other"], check=True)
+    (repo / "other.txt").write_text("unrelated\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "other"], check=True)
+    c_unrelated = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", c2], check=True)
+
+    target_ok = central_runner.parse_target(
+        {
+            "repo": "acme/app",
+            "root": ".",
+            "revision": c1,
+            "account_id": "123456789012",
+            "region": "us-east-1",
+            "state_bucket": "acme-tfstate",
+            "state_key": "app.tfstate",
+            "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+        },
+        require_revision=True,
+    )
+    assert central_runner._verify_checkout_revision(repo, target_ok, expected_commit=c2) == c2
+
+    target_bad = {**target_ok, "revision": c_unrelated}
+    with pytest.raises(ValueError, match="does not descend from target revision"):
+        central_runner._verify_checkout_revision(repo, target_bad, expected_commit=c2)
+
+    # cmd_restore_plan passes real expected_commit & actual_commit (never self-comparing validated_commit)
+    temp_dir = tmp_path / "runner_temp"
+    temp_dir.mkdir()
+    out_dir = tmp_path / "work"
+    out_dir.mkdir()
+    monkeypatch.chdir(out_dir)
+    candidate_link = out_dir / "candidate"
+    import shutil
+    shutil.copytree(repo, candidate_link)
+
+    sample_plan = {
+        "format_version": "1.2",
+        "terraform_version": "1.10.5",
+        "applyable": True,
+        "complete": True,
+        "errored": False,
+        "configuration": {"root_module": {}},
+        "variables": {},
+        "resource_drift": [
+            {
+                "address": "aws_instance.web",
+                "mode": "managed",
+                "type": "aws_instance",
+                "name": "web",
+                "change": {"actions": ["update"], "before": {"tags": {"A": "1"}}, "after": {"tags": {"A": "2"}}},
+            }
+        ],
+        "resource_changes": [
+            {
+                "address": "aws_instance.web",
+                "mode": "managed",
+                "type": "aws_instance",
+                "name": "web",
+                "change": {"actions": ["update"], "before": {"tags": {"A": "2"}}, "after": {"tags": {"A": "1"}}},
+            }
+        ],
+    }
+    from msp_policy import drift_hash, redact_plan
+    expected_dh = drift_hash(redact_plan(sample_plan), ["aws_instance.web"])
+    gh_out = temp_dir / "gh_output.txt"
+    monkeypatch.setenv("RUNNER_TEMP", str(temp_dir))
+    monkeypatch.setenv("EXPECTED_COMMIT", c1)
+    monkeypatch.setenv("EXPECTED_LINEAGE", "lin-1")
+    monkeypatch.setenv("EXPECTED_SERIAL", "1")
+    monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps(["aws_instance.web"]))
+    monkeypatch.setenv("EXPECTED_DRIFT_HASH", expected_dh)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+    def fake_tf(proj, tgt, *args, **kwargs):
+        if args[:2] == ("state", "pull"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"lineage": "lin-1", "serial": 1}).encode(), stderr=b"")
+        if args[:2] == ("workspace", "show"):
+            return SimpleNamespace(returncode=0, stdout=b"default\n", stderr=b"")
+        if args[0] == "plan":
+            out_flag = next(a for a in args if a.startswith("-out=")).split("=", 1)[1]
+            (proj / out_flag).write_bytes(b"tfplan")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        if args[:2] == ("show", "-json"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(sample_plan).encode(), stderr=b"")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    eval_calls: list[dict] = []
+    real_evaluate = central_runner.evaluate
+
+    def spy_evaluate(*args, **kwargs):
+        eval_calls.append(kwargs)
+        return real_evaluate(*args, **kwargs)
+
+    real_check_output = central_runner.subprocess.check_output
+
+    def fake_check_output(cmd, *args, **kwargs):
+        if cmd[:3] == ["aws", "sts", "get-caller-identity"]:
+            return "123456789012\n"
+        return real_check_output(cmd, *args, **kwargs)
+
+    with (
+        patch.object(central_runner.subprocess, "check_output", side_effect=fake_check_output),
+        patch.object(central_runner, "run_tf_docker", side_effect=fake_tf),
+        patch.object(central_runner, "evaluate", side_effect=spy_evaluate),
+    ):
+        central_runner.cmd_restore_plan(target_ok)
+
+    assert eval_calls[0]["expected_commit"] == c1
+    assert eval_calls[0]["actual_commit"] == c2
+    assert eval_calls[0]["commit_revalidated"] is True
+    assert f"validated_commit={c2}" in gh_out.read_text(encoding="utf-8")
+
+
+def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Path):
+    import shutil
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "main.tf").write_text(
+        'terraform {\n  backend "s3" {\n    bucket = "acme-tfstate"\n    key = "app.tfstate"\n    region = "us-east-1"\n  }\n}\n'
+        'provider "aws" {\n  region = "us-east-1"\n}\n'
+        'resource "aws_instance" "web" {\n  ami = "ami-1"\n}\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@local"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+    base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    # PR branch adds lifecycle { ignore_changes = [ami] } -> cmd_pr_prepare must block even with protect_adoption=False
+    (repo / "main.tf").write_text(
+        (repo / "main.tf").read_text(encoding="utf-8").replace(
+            'ami = "ami-1"',
+            'ami = "ami-1"\n  lifecycle { ignore_changes = [ami] }',
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "bad-ic"], check=True)
+    head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    work = tmp_path / "work_pr"
+    work.mkdir()
+    shutil.copytree(repo, work / "candidate")
+    temp_dir = tmp_path / "pr_temp"
+    temp_dir.mkdir()
+    target = central_runner.parse_target({
+        "repo": "acme/app",
+        "root": ".",
+        "revision": base_sha,
+        "account_id": "123456789012",
+        "region": "us-east-1",
+        "state_bucket": "acme-tfstate",
+        "state_key": "app.tfstate",
+        "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+    })
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("RUNNER_TEMP", str(temp_dir))
+    monkeypatch.setenv("MSP_APPROVED_ROLES", "*")
+    monkeypatch.setenv("BASE_SHA", base_sha)
+    monkeypatch.setenv("HEAD_SHA", head_sha)
+    monkeypatch.setenv("PR_BRANCH", "msp/drift-fix-1")
+    with pytest.raises(ValueError, match="ignore_changes"):
+        central_runner.cmd_pr_prepare(target)
+
+    # cmd_pr_gate must force approved_adoptions=[] on address-only intent (parity with CLI)
+    intent = {
+        "repo": "acme/app",
+        "branch": "msp/drift-fix-1",
+        "head_sha": head_sha,
+        "base_sha": base_sha,
+        "account_id": "123456789012",
+        "region": "us-east-1",
+        "root_dir": ".",
+        "approved_addresses": ["aws_instance.web"],
+        "approved_companions": ["aws_security_group.helper"],
+        "acknowledged_high_risk": ["aws_security_group.helper"],
+    }
+    (temp_dir / "msp-intent.json").write_text(json.dumps(intent), encoding="utf-8")
+    (temp_dir / "msp-op-checked.json").write_text(json.dumps(intent, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    (temp_dir / "pr-meta.json").write_text(
+        json.dumps({"private_edits": True, "head_region_vars": [], "base_region_vars": []}),
+        encoding="utf-8",
+    )
+    (temp_dir / "msp-head-projection").mkdir()
+    (temp_dir / "msp-base-projection").mkdir()
+
+    clean_tfplan = {
+        "format_version": "1.2",
+        "terraform_version": "1.10.5",
+        "complete": True,
+        "errored": False,
+        "resource_drift": [],
+        "resource_changes": [],
+    }
+
+    def fake_tf_pr(proj, tgt, *args, **kwargs):
+        if args[:2] == ("state", "pull"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"lineage": "lin-1", "serial": 1}).encode(), stderr=b"")
+        if args[:2] == ("workspace", "show"):
+            return SimpleNamespace(returncode=0, stdout=b"default\n", stderr=b"")
+        if args[:2] == ("show", "-json"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(clean_tfplan).encode(), stderr=b"")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    gate_kwargs: list[dict] = []
+    real_eval = central_runner.evaluate
+
+    def spy_eval(*args, **kwargs):
+        gate_kwargs.append(kwargs)
+        return real_eval(*args, **kwargs)
+
+    with (
+        patch.object(central_runner.subprocess, "check_output", return_value="123456789012\n"),
+        patch.object(central_runner, "run_tf_docker", side_effect=fake_tf_pr),
+        patch.object(central_runner, "evaluate", side_effect=spy_eval),
+    ):
+        with pytest.raises(SystemExit) as exit_exc:
+            central_runner.cmd_pr_gate(target)
+        assert exit_exc.value.code == 2
+
+    assert gate_kwargs[0]["approved_adoptions"] == []
+    assert gate_kwargs[0]["approved_companions"] == ["aws_security_group.helper"]
+    assert gate_kwargs[0]["acknowledged_high_risk"] == ["aws_security_group.helper"]
+    policy_out = json.loads((work / "out" / "policy.json").read_text(encoding="utf-8"))
+    assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "fail" for c in policy_out["checks"])
+

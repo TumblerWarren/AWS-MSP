@@ -28,7 +28,7 @@ for _p in (str(_SCRIPTS_DIR), *(str(d) for d in _CANDIDATE_POLICY_DIRS if d.is_d
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from msp_policy import drift_entries, evaluate, redact_plan, to_markdown
+from msp_policy import drift_entries, evaluate, redact_plan, resolve_approved_adoptions, to_markdown
 from msp_policy.coverage import adoption_coverage, is_pinned_registry_module
 from msp_policy.operation import validate_current_operation
 from msp_policy.static_check import run_git_static_check
@@ -61,6 +61,51 @@ _SAFE_BACKEND_KEYS = frozenset(
     {"bucket", "key", "region", "encrypt", "use_lockfile", "dynamodb_table", "kms_key_id", "workspace_key_prefix"}
 )
 _ARN_RE = re.compile(r"^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+$")
+_DEFAULT_TF_TIMEOUT_SECONDS = 1800
+
+
+def _tf_timeout_seconds() -> float:
+    raw = os.environ.get("MSP_TF_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return _DEFAULT_TF_TIMEOUT_SECONDS
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid MSP_TF_TIMEOUT_SECONDS: {raw!r}") from exc
+    if val <= 0:
+        raise ValueError(f"MSP_TF_TIMEOUT_SECONDS must be positive: {raw!r}")
+    return val
+
+
+def _is_git_ancestor(repo_dir: Path, ancestor: str, descendant: str) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", ancestor, descendant],
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _verify_checkout_revision(
+    repo_dir: Path,
+    target: dict[str, Any],
+    *,
+    head_sha: str | None = None,
+    expected_commit: str | None = None,
+) -> str:
+    actual_head = head_sha or subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
+    target_rev = str(target.get("revision") or "").strip()
+    if target_rev:
+        require(
+            _is_git_ancestor(repo_dir, target_rev, actual_head),
+            f"Checked-out HEAD {actual_head[:8]} does not descend from target revision {target_rev[:8]}.",
+        )
+        if expected_commit:
+            require(
+                _is_git_ancestor(repo_dir, target_rev, expected_commit),
+                f"Expected commit {expected_commit[:8]} does not descend from target revision {target_rev[:8]}.",
+            )
+    return actual_head
 
 
 def require(ok: Any, message: str) -> None:
@@ -607,7 +652,11 @@ def run_tf_docker(
         f"hashicorp/terraform:{target['terraform_version']}",
         *args,
     ])
-    res = subprocess.run(cmd, capture_output=True)
+    timeout_s = _tf_timeout_seconds()
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Terraform {args[0]} timed out after {timeout_s}s") from exc
     if check and res.returncode != 0:
         err = res.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"Terraform {args[0]} failed: {err[:1500]}")
@@ -693,7 +742,7 @@ def cmd_drift_inputs(target: dict[str, Any]) -> None:
 
 def cmd_drift_prepare(target: dict[str, Any]) -> None:
     source = Path("candidate").resolve()
-    commit_sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+    commit_sha = _verify_checkout_revision(source, target)
     projection = Path(os.environ["RUNNER_TEMP"]) / "msp-projection"
     region_vars = copy_config(source, projection, target)
     (Path(os.environ["RUNNER_TEMP"]) / "region-vars.json").write_text(json.dumps(region_vars), encoding="utf-8")
@@ -766,6 +815,7 @@ def cmd_pr_prepare(target: dict[str, Any]) -> None:
     base_sha = os.environ["BASE_SHA"]
     head_sha = os.environ["HEAD_SHA"]
     branch = os.environ["PR_BRANCH"]
+    _verify_checkout_revision(repo_dir, target, head_sha=base_sha)
     temp = Path(os.environ["RUNNER_TEMP"])
     merge_wt = temp / "msp-merge-wt"
     base_wt = temp / "msp-base-wt"
@@ -912,7 +962,7 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
     redacted = redact_plan(head_plan)
     (out_dir / "plan.redacted.json").write_text(json.dumps(redacted, indent=2, default=str), encoding="utf-8")
 
-    approved_adoptions = intent["approved_adoptions"] if "approved_adoptions" in intent else None
+    approved_adoptions = resolve_approved_adoptions(intent, mode="update")
     result = evaluate(
         head_plan,
         "update",
@@ -927,6 +977,8 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         approved_replaces=intent.get("approved_replaces") or [],
         expected_values=intent.get("expected_values") or [],
         approved_adoptions=approved_adoptions,
+        approved_companions=intent.get("approved_companions") or [],
+        acknowledged_high_risk=intent.get("acknowledged_high_risk") or [],
     )
     (out_dir / "policy.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
     summary = f"## Stack: `{target['root']}` (`{os.environ['HEAD_SHA'][:8]}` ← `{os.environ['BASE_SHA'][:8]}`)\n" + to_markdown(result)
@@ -967,8 +1019,9 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
     account = subprocess.check_output(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"], text=True).strip()
     require(account == target["account_id"], "STS identity does not match target account.")
     repo_dir = Path("candidate").resolve()
-    head_sha = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
     expected_commit = os.environ["EXPECTED_COMMIT"]
+    require(bool(re.fullmatch(r"[0-9a-f]{40}", expected_commit)), "Invalid expected_commit")
+    head_sha = _verify_checkout_revision(repo_dir, target, expected_commit=expected_commit)
     temp = Path(os.environ["RUNNER_TEMP"])
     proj = temp / "msp-restore-projection"
     rvars = copy_config(repo_dir, proj, target)
@@ -984,9 +1037,12 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
     plan_file.write_text(json.dumps(plan_raw), encoding="utf-8")
 
     validated_commit = expected_commit
+    commit_revalidated = False
     if expected_commit != head_sha:
-        require(bool(re.fullmatch(r"[0-9a-f]{40}", expected_commit)), "Invalid expected_commit")
-        subprocess.run(["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", expected_commit, head_sha], check=True)
+        require(
+            _is_git_ancestor(repo_dir, expected_commit, head_sha),
+            f"Checked-out HEAD {head_sha[:8]} does not descend from expected commit {expected_commit[:8]}.",
+        )
         approved_wt = temp / "approved-wt"
         if approved_wt.exists():
             subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(approved_wt)], check=False)
@@ -999,6 +1055,7 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         app_json.write_bytes(run_tf_docker(app_proj, target, "show", "-json", "approved.tfplan").stdout)
         _compare_revisions(str(app_json), str(plan_file))
         validated_commit = head_sha
+        commit_revalidated = True
 
     out_dir = Path("out")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1009,8 +1066,9 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         mode="restore",
         allowed=json.loads(os.environ["ALLOWED_ADDRESSES"]),
         expected_drift_hash=os.environ["EXPECTED_DRIFT_HASH"],
-        expected_commit=validated_commit,
+        expected_commit=expected_commit,
         actual_commit=head_sha,
+        commit_revalidated=commit_revalidated,
     )
     (out_dir / "policy.json").write_text(json.dumps(gate_res, indent=2, default=str), encoding="utf-8")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -1045,6 +1103,7 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
     require(account == target["account_id"], "STS apply identity does not match target account.")
     temp = Path(os.environ["RUNNER_TEMP"])
     repo_dir = Path("candidate").resolve()
+    _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
     proj = temp / "msp-restore-apply-projection"
     rvars = copy_config(repo_dir, proj, target)
     plan_dst = _tf_root_in(proj, target) / "restore.tfplan"
@@ -1068,6 +1127,7 @@ def cmd_restore_verify(target: dict[str, Any]) -> None:
     require(account == target["account_id"], "STS identity does not match target account.")
     temp = Path(os.environ["RUNNER_TEMP"])
     repo_dir = Path("candidate").resolve()
+    _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
     proj = temp / "msp-restore-verify-projection"
     rvars = copy_config(repo_dir, proj, target)
     lineage, _ = _init_and_check_state(proj, target)
