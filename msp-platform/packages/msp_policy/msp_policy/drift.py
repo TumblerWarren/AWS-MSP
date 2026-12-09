@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from .plan import AttrChange, ResourceChange, attribute_changes, resource_changes, resource_drift
+from .redact import change_sensitive_digest, redact_plan
 
 
 @dataclass
@@ -63,23 +64,46 @@ def drift_entries(plan: dict[str, Any]) -> list[DriftEntry]:
     return out
 
 
+def _sensitive_digests_by_address(plan: dict[str, Any]) -> dict[str, list[str]]:
+    already_redacted = bool(plan.get("msp_redacted"))
+    by_addr: dict[str, list[str]] = {}
+    for entry in plan.get("resource_drift") or []:
+        if entry.get("mode", "managed") != "managed" or "address" not in entry:
+            continue
+        change = entry.get("change") or {}
+        digest = change.get("msp_sensitive_digest") if already_redacted else change_sensitive_digest(change)
+        if isinstance(digest, str) and digest:
+            by_addr.setdefault(str(entry["address"]), []).append(digest)
+    return {addr: sorted(set(digests)) for addr, digests in by_addr.items()}
+
+
 def drift_hash(plan: dict[str, Any], addresses: Iterable[str]) -> str:
     """Stable hash of the drift observed for the given addresses.
 
     Used to bind an engineer's decision to the exact evidence they reviewed: the
     CI gate recomputes this from a fresh plan and blocks when it differs.
+
+    Hash compatibility note:
+        When any addressed resource carries sensitive or masked attributes,
+        ``drift_hash`` includes ``msp_sensitive_digest`` (a SHA-256 digest
+        computed in the trusted redaction step over canonical sensitive values,
+        never emitted in clear) so changes to masked attributes invalidate
+        evidence. Plans with no sensitive attributes remain hash-compatible.
     """
-    by_addr = {e.address: e for e in drift_entries(plan)}
+    redacted = plan if plan.get("msp_redacted") else redact_plan(plan)
+    by_addr = {e.address: e for e in drift_entries(redacted)}
+    sens_by_addr = _sensitive_digests_by_address(redacted)
     payload = []
     for address in sorted(set(addresses)):
         entry = by_addr.get(address)
-        payload.append(
-            {
-                "address": address,
-                "kind": entry.kind if entry else None,
-                "changes": sorted((c.hash_dict() for c in entry.changes), key=lambda c: c["path"]) if entry else [],
-            }
-        )
+        item: dict[str, Any] = {
+            "address": address,
+            "kind": entry.kind if entry else None,
+            "changes": sorted((c.hash_dict() for c in entry.changes), key=lambda c: c["path"]) if entry else [],
+        }
+        if address in sens_by_addr:
+            item["sensitive_digests"] = sens_by_addr[address]
+        payload.append(item)
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 

@@ -1,7 +1,16 @@
 """MSP deterministic policy core: plan parsing, redaction, drift hashing, gate."""
 
 from .drift import DriftEntry, drift_entries, drift_hash, fingerprint
-from .gate import IMMUTABLE_REVISION_TYPES, MODES, PROTECTED_TYPES, evaluate, to_markdown
+from .gate import (
+    IMMUTABLE_REVISION_TYPES,
+    MODES,
+    PROTECTED_TYPE_PREFIXES,
+    PROTECTED_TYPES,
+    evaluate,
+    is_protected_type,
+    resolve_approved_adoptions,
+    to_markdown,
+)
 from .plan import (
     AttrChange,
     ResourceChange,
@@ -23,6 +32,7 @@ __all__ = [
     "IMMUTABLE_REVISION_TYPES",
     "MODES",
     "PROTECTED_TYPES",
+    "PROTECTED_TYPE_PREFIXES",
     "REDACTED",
     "ResourceChange",
     "attribute_changes",
@@ -31,8 +41,10 @@ __all__ = [
     "drift_hash",
     "evaluate",
     "fingerprint",
+    "is_protected_type",
     "load_plan",
     "redact_plan",
+    "resolve_approved_adoptions",
     "resource_changes",
     "resource_drift",
     "to_markdown",

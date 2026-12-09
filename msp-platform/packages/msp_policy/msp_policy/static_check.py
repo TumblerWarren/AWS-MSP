@@ -27,17 +27,204 @@ def _strip_hcl_comment(line: str) -> str:
     return line
 
 
-def adoption_suppression_errors(content: str, rel_path: str) -> list[str]:
-    """Block bot PR edits to overrides or Terraform files with drift suppression."""
+def _override_file_errors(rel_path: str) -> list[str]:
     filename = PurePosixPath(rel_path).name
     if filename in ("override.tf", "override.tf.json") or filename.endswith(("_override.tf", "_override.tf.json")):
         return [f"Reconciliation cannot change a Terraform override file: {rel_path}"]
-    if filename.endswith(".tf.json") and content:
+    return []
+
+
+def _parse_tf_ast(content: str, rel_path: str) -> dict[str, Any] | None:
+    if not content.strip():
+        return {}
+    if rel_path.endswith(".tf.json"):
         try:
-            content = json.dumps(json.loads(content))
-        except ValueError:
-            return [f"Invalid JSON Terraform configuration: {rel_path}"]
-    if filename.endswith((".tf", ".tf.json")) and re.search(r"\bignore_changes\b", content):
+            data = json.loads(content)
+        except Exception as exc:
+            raise ValueError(f"Invalid JSON Terraform configuration: {rel_path}") from exc
+    elif rel_path.endswith(".tf"):
+        try:
+            import hcl2
+        except ImportError:
+            return None
+        try:
+            data = hcl2.loads(content)
+        except Exception as exc:
+            raise ValueError(f"Invalid HCL Terraform configuration: {rel_path}") from exc
+    else:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid Terraform configuration structure: {rel_path}")
+    return data
+
+
+def _strip_hcl_interp(raw: str) -> str:
+    s = raw.strip()
+    if s.startswith("${") and s.endswith("}"):
+        return s[2:-1].strip()
+    return s
+
+
+def _normalize_ignore_changes(raw: Any) -> Any:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        norm = _strip_hcl_interp(raw)
+        if norm == "all":
+            return "ALL"
+        return ("OPAQUE", norm)
+    if isinstance(raw, list):
+        items: set[str] = set()
+        for item in raw:
+            if isinstance(item, str):
+                norm = _strip_hcl_interp(item)
+                if norm == "all":
+                    return "ALL"
+                if norm:
+                    items.add(norm)
+            else:
+                items.add(json.dumps(item, sort_keys=True, default=str))
+        return frozenset(items)
+    return ("OPAQUE", json.dumps(raw, sort_keys=True, default=str))
+
+
+def _merge_ignore_changes(left: Any, right: Any) -> Any:
+    if left is None:
+        return right
+    if right is None:
+        return left
+    if left == "ALL" or right == "ALL":
+        return "ALL"
+    if isinstance(left, frozenset) and isinstance(right, frozenset):
+        return left | right
+    return ("OPAQUE", json.dumps([left, right], sort_keys=True, default=str))
+
+
+def _record_lifecycle_blocks(
+    specs: dict[str, dict[str, Any]], key: str, raw_lifecycle: Any
+) -> None:
+    blocks = raw_lifecycle if isinstance(raw_lifecycle, list) else [raw_lifecycle]
+    entry = specs.setdefault(key, {"ignore_changes": None, "prevent_destroy": False})
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        if "ignore_changes" in block:
+            ic = _normalize_ignore_changes(block["ignore_changes"])
+            entry["ignore_changes"] = _merge_ignore_changes(entry["ignore_changes"], ic)
+        if block.get("prevent_destroy") is True:
+            entry["prevent_destroy"] = True
+
+
+def _extract_lifecycle_specs(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    specs: dict[str, dict[str, Any]] = {}
+    resources = data.get("resource")
+    if resources is not None:
+        res_blocks = resources if isinstance(resources, list) else [resources]
+        for rblock in res_blocks:
+            if not isinstance(rblock, dict):
+                continue
+            for rtype, instances in rblock.items():
+                if not isinstance(instances, dict):
+                    continue
+                for rname, raw_body in instances.items():
+                    bodies = raw_body if isinstance(raw_body, list) else [raw_body]
+                    for body in bodies:
+                        if isinstance(body, dict) and "lifecycle" in body:
+                            _record_lifecycle_blocks(specs, f"resource.{rtype}.{rname}", body["lifecycle"])
+
+    def _walk_non_resource(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "resource":
+                    continue
+                if k == "lifecycle":
+                    _record_lifecycle_blocks(specs, f"{path}.lifecycle" if path else "lifecycle", v)
+                else:
+                    _walk_non_resource(v, f"{path}.{k}" if path else str(k))
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk_non_resource(item, f"{path}[{idx}]")
+
+    _walk_non_resource(data, "")
+    return specs
+
+
+def _ignore_changes_widened(base_ic: Any, head_ic: Any) -> bool:
+    if head_ic is None:
+        return False
+    if isinstance(head_ic, frozenset) and not head_ic:
+        return False
+    if base_ic is None:
+        return True
+    if head_ic == "ALL":
+        return base_ic != "ALL"
+    if base_ic == "ALL":
+        return False
+    if isinstance(base_ic, frozenset) and isinstance(head_ic, frozenset):
+        for item in head_ic:
+            if item in base_ic:
+                continue
+            if any(item.startswith((b + ".", b + "[")) for b in base_ic):
+                continue
+            return True
+        return False
+    return head_ic != base_ic
+
+
+def lifecycle_diff_errors(base_content: str, head_content: str, rel_path: str) -> list[str]:
+    """Compare base vs head AST to block newly added/widened ignore_changes, overrides, and removed prevent_destroy."""
+    override_errs = _override_file_errors(rel_path)
+    if override_errs:
+        return override_errs
+    filename = PurePosixPath(rel_path).name
+    if not filename.endswith((".tf", ".tf.json")):
+        return []
+    try:
+        base_ast = _parse_tf_ast(base_content, rel_path) if base_content.strip() else {}
+        head_ast = _parse_tf_ast(head_content, rel_path) if head_content.strip() else {}
+    except ValueError as exc:
+        return [str(exc)]
+    if base_ast is None or head_ast is None:
+        return adoption_suppression_errors(head_content, rel_path)
+
+    base_specs = _extract_lifecycle_specs(base_ast)
+    head_specs = _extract_lifecycle_specs(head_ast)
+    errors: list[str] = []
+    for key, head_spec in sorted(head_specs.items()):
+        base_spec = base_specs.get(key, {"ignore_changes": None, "prevent_destroy": False})
+        if _ignore_changes_widened(base_spec["ignore_changes"], head_spec["ignore_changes"]):
+            errors.append(f"Bot PR cannot add or widen lifecycle.ignore_changes in {rel_path} ({key})")
+    for key, base_spec in sorted(base_specs.items()):
+        if base_spec["prevent_destroy"]:
+            head_spec = head_specs.get(key, {"ignore_changes": None, "prevent_destroy": False})
+            if not head_spec["prevent_destroy"]:
+                errors.append(f"Bot PR cannot remove or disable lifecycle.prevent_destroy in {rel_path} ({key})")
+    return errors
+
+
+def adoption_suppression_errors(content: str, rel_path: str) -> list[str]:
+    """Block bot PR edits to overrides or Terraform files with drift suppression."""
+    override_errs = _override_file_errors(rel_path)
+    if override_errs:
+        return override_errs
+    filename = PurePosixPath(rel_path).name
+    if not filename.endswith((".tf", ".tf.json")) or not content.strip():
+        return []
+    try:
+        ast_doc = _parse_tf_ast(content, rel_path)
+    except ValueError:
+        return [
+            f"Invalid JSON Terraform configuration: {rel_path}"
+            if filename.endswith(".tf.json")
+            else f"Invalid HCL Terraform configuration: {rel_path}"
+        ]
+    if ast_doc is not None:
+        specs = _extract_lifecycle_specs(ast_doc)
+        if any(spec["ignore_changes"] is not None for spec in specs.values()):
+            return [f"Reconciliation cannot change a Terraform file containing ignore_changes: {rel_path}"]
+        return []
+    cleaned = "\n".join(_strip_hcl_comment(line) for line in _strip_hcl_block_comments(content).splitlines())
+    if re.search(r"\bignore_changes\b", cleaned):
         return [f"Reconciliation cannot change a Terraform file containing ignore_changes: {rel_path}"]
     return []
 
@@ -71,24 +258,11 @@ def _path_in_dirs(rel: str, dirs: list[PurePosixPath]) -> bool:
 
 
 def _extract_trust_boundary_blocks(content: str, rel_path: str) -> tuple[list[Any], list[Any], list[tuple[str, str, str]]] | None:
-    if not content.strip():
+    data = _parse_tf_ast(content, rel_path)
+    if data is None:
+        return None
+    if not data:
         return [], [], []
-    if rel_path.endswith(".tf.json"):
-        try:
-            data = json.loads(content)
-        except Exception as exc:
-            raise ValueError(f"Invalid JSON Terraform configuration: {rel_path}") from exc
-    else:
-        try:
-            import hcl2
-        except ImportError:
-            return None
-        try:
-            data = hcl2.loads(content)
-        except Exception as exc:
-            raise ValueError(f"Invalid HCL Terraform configuration: {rel_path}") from exc
-    if not isinstance(data, dict):
-        raise ValueError(f"Invalid Terraform configuration structure: {rel_path}")
 
     backend_blocks: list[Any] = []
     provider_blocks: list[Any] = []
@@ -488,11 +662,14 @@ def run_git_static_check(
 
     for rel in changed_paths:
         content = _read_git_blob_at(head_sha, rel, repo_dir=repo_dir)
+        base_content = _read_git_blob_at(base_sha, rel, repo_dir=repo_dir)
+        errors.extend(
+            err for err in lifecycle_diff_errors(base_content, content, rel) if err not in errors
+        )
         if protect_adoption:
-            base_content = _read_git_blob_at(base_sha, rel, repo_dir=repo_dir)
-            errors.extend(dict.fromkeys(
-                adoption_suppression_errors(base_content, rel) + adoption_suppression_errors(content, rel)
-            ))
+            for err in adoption_suppression_errors(base_content, rel) + adoption_suppression_errors(content, rel):
+                if err not in errors:
+                    errors.append(err)
         if rel in deleted_paths:
             continue
         norm = rel.replace("\\", "/")
