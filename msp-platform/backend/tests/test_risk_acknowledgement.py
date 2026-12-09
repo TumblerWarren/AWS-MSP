@@ -454,3 +454,26 @@ def test_agent_invocation_cannot_self_approve_companion_or_high_risk(tmp_path: P
                 },
             )
             assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.asyncio
+async def test_update_iac_alias_forwards_engineer_risk_approvals(tmp_path: Path):
+    from app.services.orchestrator import Orchestrator
+    from app.store import Store
+
+    settings = Settings(database_url=f"sqlite:///{tmp_path / 'alias.db'}", allow_insecure_local=True)
+    store = Store(settings.database_url)
+    store.init_db()
+    orch = Orchestrator(store, settings)
+    with patch.object(orch, "decide_update_terraform", new=AsyncMock(return_value="ok")) as inner:
+        await orch.decide_update_iac(
+            "fnd_x",
+            decided_by="admin",
+            rationale="intentional",
+            approved_companions=["aws_instance.a"],
+            acknowledged_high_risk=["aws_security_group.b"],
+        )
+    kwargs = inner.await_args.kwargs
+    assert kwargs["approved_companions"] == ["aws_instance.a"]
+    assert kwargs["acknowledged_high_risk"] == ["aws_security_group.b"]
+    assert kwargs["direction"] == "update_iac"

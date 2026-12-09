@@ -7,8 +7,9 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from .changeset import ChangeSet, terraform_plan_to_changeset
 from .plan import AttrChange, ResourceChange, attribute_changes, resource_changes, resource_drift
-from .redact import change_sensitive_digest, redact_plan
+from .redact import change_sensitive_digest, redact_changeset, redact_plan
 
 
 @dataclass
@@ -37,7 +38,31 @@ class DriftEntry:
         }
 
 
-def drift_entries(plan: dict[str, Any]) -> list[DriftEntry]:
+def drift_entries(plan: ChangeSet | dict[str, Any]) -> list[DriftEntry]:
+    if isinstance(plan, ChangeSet):
+        return [
+            DriftEntry(
+                address=e.address,
+                type=e.resource_type,
+                name=e.name,
+                module_address=e.scope_path,
+                kind=e.kind,
+                resource_id=e.provider_native_id,
+                changes=[
+                    AttrChange(
+                        path=c.path,
+                        before=c.before,
+                        after=c.after,
+                        added=list(c.added),
+                        removed=list(c.removed),
+                    )
+                    for c in e.changes
+                ],
+                restore_actions=e.restore_actions,
+                restore_reason=e.restore_reason,
+            )
+            for e in plan.drift_entries
+        ]
     pending: dict[str, ResourceChange] = {c.address: c for c in resource_changes(plan)}
     out: list[DriftEntry] = []
     for d in resource_drift(plan):
@@ -77,7 +102,7 @@ def _sensitive_digests_by_address(plan: dict[str, Any]) -> dict[str, list[str]]:
     return {addr: sorted(set(digests)) for addr, digests in by_addr.items()}
 
 
-def drift_hash(plan: dict[str, Any], addresses: Iterable[str]) -> str:
+def drift_hash(plan: ChangeSet | dict[str, Any], addresses: Iterable[str]) -> str:
     """Stable hash of the drift observed for the given addresses.
 
     Used to bind an engineer's decision to the exact evidence they reviewed: the
@@ -90,35 +115,34 @@ def drift_hash(plan: dict[str, Any], addresses: Iterable[str]) -> str:
         never emitted in clear) so changes to masked attributes invalidate
         evidence. Plans with no sensitive attributes remain hash-compatible.
     """
+    if isinstance(plan, ChangeSet):
+        cs = plan if plan.redacted else redact_changeset(plan)
+        return cs.drift_hash(addresses)
     redacted = plan if plan.get("msp_redacted") else redact_plan(plan)
-    by_addr = {e.address: e for e in drift_entries(redacted)}
-    sens_by_addr = _sensitive_digests_by_address(redacted)
-    payload = []
-    for address in sorted(set(addresses)):
-        entry = by_addr.get(address)
-        item: dict[str, Any] = {
-            "address": address,
-            "kind": entry.kind if entry else None,
-            "changes": sorted((c.hash_dict() for c in entry.changes), key=lambda c: c["path"]) if entry else [],
-        }
-        if address in sens_by_addr:
-            item["sensitive_digests"] = sens_by_addr[address]
-        payload.append(item)
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    cs = terraform_plan_to_changeset(redacted)
+    return cs.drift_hash(addresses)
 
 
-def fingerprint(*, commit_sha: str | None, state_serial: Any, state_lineage: str | None,
-                address: str, drift_digest: str) -> str:
-    blob = json.dumps(
-        {
-            "commit": commit_sha,
-            "serial": state_serial,
-            "lineage": state_lineage,
-            "address": address,
-            "drift": drift_digest,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+def fingerprint(
+    *,
+    commit_sha: str | None,
+    state_serial: Any,
+    state_lineage: str | None,
+    address: str,
+    drift_digest: str,
+    engine: str = "terraform",
+    state_digest: str | None = None,
+) -> str:
+    payload: dict[str, Any] = {
+        "commit": commit_sha,
+        "serial": state_serial,
+        "lineage": state_lineage,
+        "address": address,
+        "drift": drift_digest,
+    }
+    if engine != "terraform":
+        payload["engine"] = engine
+    if state_digest is not None:
+        payload["state_digest"] = state_digest
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()

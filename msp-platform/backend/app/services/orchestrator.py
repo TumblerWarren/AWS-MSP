@@ -23,7 +23,18 @@ import boto3
 import httpx
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
-from msp_policy import drift_entries, drift_hash, evaluate, fingerprint, redact_plan
+from msp_policy import (
+    ChangeSet,
+    StateSnapshot,
+    UnitIdentity,
+    drift_entries,
+    drift_hash,
+    evaluate,
+    fingerprint,
+    redact_changeset,
+    redact_plan,
+    terraform_plan_to_changeset,
+)
 from msp_policy.adoption import evidence_value, json_collection, known, leaves, unknown_at
 from msp_policy.stacks import CANONICAL_ROOTS, validate_root_dir
 from msp_policy.static_check import adoption_suppression_errors, scan_hcl_content, validate_changed_paths
@@ -255,10 +266,10 @@ class Orchestrator:
     def ingest_plan(
         self, raw_plan: dict[str, Any], meta: dict[str, Any] | None = None, *, clean_addresses: Collection[str] = ()
     ) -> list[Finding]:
-        """Redact a Terraform plan JSON, extract drift entries, and upsert Findings."""
+        """Redact a plan/ChangeSet, extract drift entries, and upsert Findings."""
         meta = meta or {}
-        plan = raw_plan if raw_plan.get("msp_redacted") else redact_plan(raw_plan)
-        entries = drift_entries(plan)
+        engine = str(meta.get("engine") or "terraform").strip().lower() or "terraform"
+        state_digest = str(meta["state_digest"]).strip() if meta.get("state_digest") else None
         account_id = str(meta.get("account_id") or "sandbox-account")
         region = str(meta.get("region") or self.settings.aws_region)
         repo = str(meta.get("repo") or self.settings.github_repo or "msp-sandbox-infra").strip().lower()
@@ -269,31 +280,65 @@ class Orchestrator:
         state_serial = meta.get("state_serial")
         state_lineage = meta.get("state_lineage")
 
+        if "unit" in raw_plan and "completeness" in raw_plan:
+            cs_obj = ChangeSet.from_dict(raw_plan)
+            cs_redacted = cs_obj if cs_obj.redacted else redact_changeset(cs_obj)
+            plan = raw_plan
+            entries = drift_entries(cs_redacted)
+        else:
+            plan = raw_plan if raw_plan.get("msp_redacted") else redact_plan(raw_plan)
+            entries = drift_entries(plan)
+            cs_unit = UnitIdentity(
+                engine=engine,  # type: ignore[arg-type]
+                repo=repo,
+                path=root_dir,
+                workspace=workspace,
+                environment=workspace,
+                account_id=account_id,
+                region=region,
+                state_id=f"{repo}:{root_dir}:{workspace}",
+                engine_version=plan.get("terraform_version"),
+                target_id=target_id,
+            )
+            cs_state = StateSnapshot(
+                commit_sha=commit_sha,
+                lineage=state_lineage,
+                serial=state_serial,
+                state_digest=state_digest,
+            )
+            cs_redacted = redact_changeset(
+                terraform_plan_to_changeset(plan, unit=cs_unit, state=cs_state, mode="drift")
+            )
+        changeset_json_str = json.dumps(cs_redacted.to_dict(), default=str)
+
         saved: list[Finding] = []
         for entry in entries:
             if entry.address in clean_addresses:
                 continue
             changes_list = [c.to_dict() for c in entry.changes]
-            d_hash = drift_hash(plan, [entry.address])
+            d_hash = drift_hash(cs_redacted if ("unit" in raw_plan and "completeness" in raw_plan) else plan, [entry.address])
             fp = fingerprint(
                 commit_sha=commit_sha,
                 state_serial=state_serial,
                 state_lineage=state_lineage,
                 address=entry.address,
                 drift_digest=d_hash,
+                engine=engine,
+                state_digest=state_digest,
             )
             severity = _infer_severity(entry.type, changes_list, entry.kind)
 
             candidate = Finding(
                 address=entry.address, resource_type=entry.type, resource_name=entry.name,
-                account_id=account_id, region=region, repo=repo, root_dir=root_dir,
+                account_id=account_id, region=region, engine=engine, repo=repo, root_dir=root_dir,
                 workspace=workspace, target_id=target_id,
-                state_lineage=state_lineage, drift_hash=d_hash, fingerprint=fp,
+                state_lineage=state_lineage, state_digest=state_digest, drift_hash=d_hash, fingerprint=fp,
             )
             identity_key = f"{account_id}:{region}:{entry.resource_id}" if entry.resource_id else ""
             existing = self.store.find_open_by_address(candidate)
             if existing:
                 changed_evidence = existing.fingerprint != fp
+                existing.engine = engine
                 existing.repo = repo
                 existing.workspace = workspace
                 if target_id:
@@ -306,11 +351,13 @@ class Orchestrator:
                 existing.commit_sha = commit_sha
                 existing.state_serial = state_serial
                 existing.state_lineage = state_lineage
+                existing.state_digest = state_digest
                 existing.drift_hash = d_hash
                 existing.fingerprint = fp
                 existing.changes_json = json.dumps(changes_list, default=str)
                 existing.restore_actions_json = json.dumps(list(entry.restore_actions or []))
                 existing.redacted_plan_json = json.dumps(plan, default=str)
+                existing.changeset_json = changeset_json_str
                 if changed_evidence and existing.status == "investigated":
                     existing.status = "open"
                 finding = self.store.save_finding(existing)
@@ -333,6 +380,7 @@ class Orchestrator:
                         status="open",
                         account_id=account_id,
                         region=region,
+                        engine=engine,
                         repo=repo,
                         root_dir=root_dir,
                         workspace=workspace,
@@ -340,11 +388,13 @@ class Orchestrator:
                         commit_sha=commit_sha,
                         state_serial=state_serial,
                         state_lineage=state_lineage,
+                        state_digest=state_digest,
                         drift_hash=d_hash,
                         fingerprint=fp,
                         changes_json=json.dumps(changes_list, default=str),
                         restore_actions_json=json.dumps(list(entry.restore_actions or [])),
                         redacted_plan_json=json.dumps(plan, default=str),
+                        changeset_json=changeset_json_str,
                     )
                 )
                 self.store.record_audit(
@@ -462,7 +512,10 @@ class Orchestrator:
                         "runner_repo": central_repo,
                         "workflow_file": "central-drift-check.yml",
                         "ref": None,
-                        "inputs": {"target": json.dumps(self._target_payload(t))},
+                        "inputs": {
+                            "target": json.dumps(self._target_payload(t)),
+                            "engine": str(t.get("engine") or "terraform"),
+                        },
                         "target_id": t["id"],
                     })
                 else:
@@ -737,6 +790,8 @@ class Orchestrator:
                             self._log_scan_step(scan, f"{target['label']}: drift report missing for run #{run.get('run_number')}.")
                             continue
                         plan = files.get("plan.redacted.json")
+                        if not isinstance(plan, dict) or not plan:
+                            plan = files.get("changeset.redacted.json")
                         meta = files.get("meta.json") or {}
                         if not isinstance(plan, dict) or not plan or not isinstance(meta, dict):
                             target["status"] = "failed"
@@ -919,6 +974,8 @@ class Orchestrator:
                 if files is None:
                     continue
                 plan = files.get("plan.redacted.json")
+                if not isinstance(plan, dict) or not plan:
+                    plan = files.get("changeset.redacted.json")
                 meta = files.get("meta.json") or {}
                 if not isinstance(plan, dict) or not plan or not isinstance(meta, dict):
                     continue
@@ -1390,6 +1447,7 @@ class Orchestrator:
             workflow_inputs = {
                 "finding_id": first.id,
                 "correlation_id": correlation_id,
+                "engine": str(central_target.get("engine") or first.engine or "terraform"),
                 "target": json.dumps(self._target_payload(central_target)),
                 "allowed_addresses": json.dumps(addresses),
                 "expected_drift_hash": bound_hash,
@@ -1728,6 +1786,43 @@ class Orchestrator:
         except BotoCoreError as exc:
             raise HTTPException(status_code=502, detail=f"Could not write S3 approval record: {exc}") from exc
 
+    async def decide_update_iac(
+        self,
+        finding_id: str,
+        *,
+        decided_by: str,
+        rationale: str,
+        expected_fingerprint: str | None = None,
+        extra_instructions: str = "",
+        engineer_prompt: str = "",
+        scoped_addresses: list[str] | None = None,
+        allow_scoped_changes: bool = False,
+        allow_create: bool = False,
+        approval_meta: dict[str, Any] | None = None,
+        adoption_paths: list[str] | None = None,
+        approved_companions: list[str] | None = None,
+        acknowledged_high_risk: list[str] | None = None,
+        request_id: str | None = None,
+        direction: str = "update_iac",
+    ) -> Finding:
+        return await self.decide_update_terraform(
+            finding_id,
+            decided_by=decided_by,
+            rationale=rationale,
+            expected_fingerprint=expected_fingerprint,
+            extra_instructions=extra_instructions,
+            engineer_prompt=engineer_prompt,
+            scoped_addresses=scoped_addresses,
+            allow_scoped_changes=allow_scoped_changes,
+            allow_create=allow_create,
+            approval_meta=approval_meta,
+            adoption_paths=adoption_paths,
+            approved_companions=approved_companions,
+            acknowledged_high_risk=acknowledged_high_risk,
+            request_id=request_id,
+            direction=direction,
+        )
+
     async def decide_update_terraform(
         self,
         finding_id: str,
@@ -1745,6 +1840,7 @@ class Orchestrator:
         approved_companions: list[str] | None = None,
         acknowledged_high_risk: list[str] | None = None,
         request_id: str | None = None,
+        direction: str = "update_terraform",
     ) -> Finding:
         if os.environ.get("AWS_EXECUTION_ENV", "").startswith("AWS_ECS") and not self.settings.operation_table:
             raise HTTPException(503, "Configure the shared operation registry before enabling patches on ECS.")
@@ -1805,7 +1901,7 @@ class Orchestrator:
 
         rem = Remediation(
             finding_id=finding.id,
-            direction="update_terraform",
+            direction=direction if direction in ("update_iac", "update_terraform") else "update_iac",
             status="running",
             decided_by=decided_by,
             rationale=rationale,
@@ -2291,6 +2387,7 @@ class Orchestrator:
         await self._central_gh().dispatch_workflow(
             "central-pr-plan.yml",
             inputs={
+                "engine": str(target.get("engine") or finding.engine or "terraform"),
                 "target": json.dumps(self._target_payload(target)),
                 "pr_number": str(pr_number),
                 "head_sha": head_sha,
@@ -2387,7 +2484,7 @@ class Orchestrator:
     async def get_remediation_pr_status(self, remediation_id: str) -> dict[str, Any]:
         """Inspect live PR head/base SHAs and changed files so engineer can review before reapproval."""
         rem = self.store.get_remediation(remediation_id)
-        if not rem or rem.direction != "update_terraform" or not rem.pr_number:
+        if not rem or rem.direction not in ("update_terraform", "update_iac") or not rem.pr_number:
             raise HTTPException(status_code=404, detail="Pull Request remediation not found.")
         finding = self.store.get_finding(rem.finding_id)
         if not finding:
@@ -2430,7 +2527,7 @@ class Orchestrator:
     ) -> dict[str, Any]:
         """Prepare another commit on the reviewed branch. Approval remains bound to the old SHA."""
         rem = self.store.get_remediation(remediation_id)
-        if not rem or rem.direction != "update_terraform" or not rem.pr_number:
+        if not rem or rem.direction not in ("update_terraform", "update_iac") or not rem.pr_number:
             raise HTTPException(404, "Patch PR not found.")
         finding = self.store.get_finding(rem.finding_id)
         if not finding or finding.status == "resolved" or rem.status != "pr_open":
@@ -2473,7 +2570,7 @@ class Orchestrator:
             details = json.loads(event.details_json or "{}")
             if details.get("remediation_id") != rem.id:
                 continue
-            if event.event_type == "update_terraform_started":
+            if event.event_type in ("update_terraform_started", "update_iac_started"):
                 original_prompt = str(details.get("engineer_prompt") or "")[:8000]
             if event.event_type == "patch_revision_requested" and len(previous_feedback) < 5:
                 previous_feedback.append(event.summary[:2000])
@@ -2595,7 +2692,7 @@ class Orchestrator:
     ) -> dict[str, Any]:
         """Bind a new immutable S3 approval record to an engineer-reviewed open head/base SHA tuple and retrigger CI."""
         rem = self.store.get_remediation(remediation_id)
-        if not rem or rem.direction != "update_terraform" or not rem.pr_number:
+        if not rem or rem.direction not in ("update_terraform", "update_iac") or not rem.pr_number:
             raise HTTPException(status_code=404, detail="Pull Request remediation not found.")
         finding = self.store.get_finding(rem.finding_id)
         if not finding:
@@ -2716,6 +2813,7 @@ class Orchestrator:
                     await self._central_gh().dispatch_workflow(
                         "central-pr-plan.yml",
                         inputs={
+                            "engine": str(target_obj.get("engine") or finding.engine or "terraform"),
                             "target": json.dumps(self._target_payload(target_obj)),
                             "pr_number": str(rem.pr_number),
                             "head_sha": head_sha,
@@ -3385,7 +3483,10 @@ class Orchestrator:
                             "runner_repo": self.settings.resolved_central_runner_repo,
                             "workflow_file": "central-drift-check.yml",
                             "ref": None,
-                            "inputs": {"target": json.dumps(self._target_payload(target_obj))},
+                            "inputs": {
+                                "target": json.dumps(self._target_payload(target_obj)),
+                                "engine": str(target_obj.get("engine") or finding.engine or "terraform"),
+                            },
                             "target_id": target_obj["id"],
                         }
                     ],

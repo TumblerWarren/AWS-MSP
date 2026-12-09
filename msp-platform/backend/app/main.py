@@ -153,6 +153,7 @@ def _serialize_finding(
         "status": f.status,
         "account_id": f.account_id,
         "region": f.region,
+        "engine": f.engine,
         "repo": f.repo,
         "root_dir": f.root_dir,
         "workspace": f.workspace,
@@ -160,6 +161,7 @@ def _serialize_finding(
         "commit_sha": f.commit_sha,
         "state_serial": f.state_serial,
         "state_lineage": f.state_lineage,
+        "state_digest": f.state_digest,
         "drift_hash": f.drift_hash,
         "fingerprint": f.fingerprint,
         "changes": json.loads(f.changes_json or "[]"),
@@ -173,6 +175,7 @@ def _serialize_finding(
         latest_report = _serialize_investigation(fresh_inv)
         report_payload = latest_report["report"] if latest_report else None
         base["redacted_plan"] = json.loads(f.redacted_plan_json or "{}")
+        base["changeset"] = json.loads(f.changeset_json or "{}")
         base["investigations"] = [_serialize_investigation(i) for i in invs]
         base["remediations"] = [_serialize_remediation(r) for r in rems]
         base["audit_events"] = [_serialize_audit(a) for a in store.list_audit(f.id)]
@@ -367,18 +370,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not finding_id:
             raise HTTPException(status_code=400, detail="finding_id is required")
 
-        if action == "update_terraform":
+        if action in ("update_terraform", "update_iac"):
             try:
                 decision = DecisionRequest.model_validate({"decided_by": "agentcore", **payload})
             except ValidationError as exc:
-                raise HTTPException(status_code=422, detail="Invalid Terraform adoption request.") from exc
+                raise HTTPException(status_code=422, detail="Invalid IaC adoption request.") from exc
             if decision.approved_companions or decision.acknowledged_high_risk:
                 # Agents prepare; only an engineer may approve companion or high-risk changes.
                 raise HTTPException(
                     status_code=403,
                     detail="Companion and high-risk approvals must come from an engineer in the MSP console.",
                 )
-            f = await o.decide_update_terraform(
+            fn = o.decide_update_iac if action == "update_iac" else o.decide_update_terraform
+            f = await fn(
                 finding_id,
                 decided_by=decision.decided_by,
                 rationale=decision.rationale,
@@ -624,6 +628,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "finding": _serialize_finding(s, finding, full=True, orch=o) if finding else None,
             "message": result["message"],
         }
+
+    @app.post("/api/findings/{finding_id}/remediate/update-iac")
+    async def remediate_update_iac(
+        finding_id: str,
+        body: DecisionRequest,
+        auth_actor: str | None = Depends(require_api_token),
+        o: Orchestrator = Depends(get_orch),
+        s: Store = Depends(get_store),
+    ) -> dict[str, Any]:
+        f = await o.decide_update_iac(
+            finding_id,
+            decided_by=_resolve_actor(auth_actor, body.decided_by),
+            rationale=body.rationale,
+            expected_fingerprint=body.expected_fingerprint,
+            engineer_prompt=body.engineer_prompt,
+            extra_instructions=body.extra_instructions,
+            adoption_paths=body.adoption_paths,
+            approved_companions=body.approved_companions,
+            acknowledged_high_risk=body.acknowledged_high_risk,
+            request_id=body.request_id,
+        )
+        return _serialize_finding(s, f, full=True, orch=o)
 
     @app.post("/api/findings/{finding_id}/remediate/update-terraform")
     async def remediate_update_terraform(

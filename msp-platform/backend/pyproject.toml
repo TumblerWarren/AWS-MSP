@@ -9,6 +9,7 @@ dependencies = [
     "httpx>=0.28.0",
     "httpx2>=2.16.2",
     "mcp>=1.6.0",
+    "msp-adapters",
     "msp-policy",
     "openai>=3.60.0,<4",
     "openai-agents[docker]==0.26.0",
@@ -27,6 +28,7 @@ dev = [
 ]
 
 [tool.uv.sources]
+msp-adapters = { path = "../packages/msp_adapters", editable = true }
 msp-policy = { path = "../packages/msp_policy", editable = true }
 
 [tool.pytest.ini_options]

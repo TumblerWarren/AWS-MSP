@@ -12,6 +12,11 @@ on:
         description: Approved deployment target as JSON
         required: true
         type: string
+      engine:
+        description: IaC engine adapter (default terraform)
+        required: false
+        default: "terraform"
+        type: string
 
 permissions:
   contents: read
@@ -25,6 +30,7 @@ jobs:
     env:
       MSP_VERIFICATION_ID: ${{ inputs.verification_id }}
       MSP_TARGET: ${{ inputs.target }}
+      MSP_ENGINE: ${{ inputs.engine || 'terraform' }}
       MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
       MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
       MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
@@ -34,6 +40,13 @@ jobs:
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+
+      - name: Validate engine input against allow-list
+        run: |
+          case "$MSP_ENGINE" in
+            terraform|opentofu|terragrunt|cloudformation|sam|cdk|pulumi) ;;
+            *) echo "Unsupported engine: $MSP_ENGINE" >&2; exit 1 ;;
+          esac
 
       - uses: actions/checkout@v4
         with:

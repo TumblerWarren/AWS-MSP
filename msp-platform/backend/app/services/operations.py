@@ -39,11 +39,22 @@ def scope(finding):
             raise ValueError("Operation requires a valid relative Terraform root.")
         root_str = root.as_posix()
     workspace = (getattr(finding, "workspace", None) or "default").strip() or "default"
-    return digest([finding.repo.lower().strip(), finding.account_id, finding.region, root_str, workspace, finding.address])
+    engine = (getattr(finding, "engine", None) or "terraform").strip().lower() or "terraform"
+    parts = [finding.repo.lower().strip(), finding.account_id, finding.region, root_str, workspace, finding.address]
+    if engine != "terraform":
+        parts.append(engine)
+    return digest(parts)
 
 
 def revision(finding):
-    return digest([finding.fingerprint, finding.drift_hash, finding.commit_sha, finding.state_lineage, finding.state_serial])
+    engine = (getattr(finding, "engine", None) or "terraform").strip().lower() or "terraform"
+    state_digest = getattr(finding, "state_digest", None)
+    parts = [finding.fingerprint, finding.drift_hash, finding.commit_sha, finding.state_lineage, finding.state_serial]
+    if engine != "terraform":
+        parts.append(engine)
+    if state_digest is not None:
+        parts.append(state_digest)
+    return digest(parts)
 
 
 class Operations:

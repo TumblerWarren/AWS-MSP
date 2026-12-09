@@ -365,9 +365,14 @@ def test_verify_target_receipt_and_role_separation(monkeypatch, tmp_path: Path):
     compact_policy = json.dumps(central_runner.plan_session_policy(parsed), separators=(",", ":"))
     assert len(compact_policy) <= 2048
 
-    # Restore plan uses -lock=false, not -lock-timeout
-    src_text = _CENTRAL_PATH.read_text(encoding="utf-8")
-    assert 'run_tf_docker(proj, target, "plan", "-input=false", "-lock=false"' in src_text
+    # Restore plan uses -lock=false, not -lock-timeout. The plan now runs in the adapter's preview().
+    import inspect
+
+    from msp_adapters.hcl_base import HclPlanAdapter
+
+    preview_src = inspect.getsource(HclPlanAdapter.preview)
+    assert '"-lock=false"' in preview_src
+    assert "-lock-timeout" not in preview_src
 
     # Patcher workspace snapshot supports repo-root root="."
     from app.agents.patcher_workspace import snapshot_checkout

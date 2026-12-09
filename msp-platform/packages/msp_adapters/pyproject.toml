@@ -1,0 +1,15 @@
+[project]
+name = "msp-adapters"
+version = "0.1.0"
+description = "Multi-engine IaC adapters for MSP discovery, validation, and central execution."
+requires-python = ">=3.11"
+dependencies = [
+    "msp-policy",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["msp_adapters"]

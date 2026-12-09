@@ -145,8 +145,8 @@ class InvestigationReport(BaseModel):
     event_name: str | None = PydanticField(default=None, description="AWS API action name from CloudTrail if found.")
     blast_radius_summary: str = PydanticField(description="What else in the account/VPC could be affected by this drift or its remediation.")
     impacted_resources: list[ImpactedResource] = PydanticField(default_factory=list)
-    recommended_action: Literal["restore", "update_terraform", "needs_review"] = PydanticField(
-        description="Recommended engineer direction: restore AWS to Terraform, or update Terraform to adopt the AWS change."
+    recommended_action: Literal["restore", "update_terraform", "update_iac", "needs_review"] = PydanticField(
+        description="Recommended engineer direction: restore AWS to IaC, or update IaC to adopt the AWS change."
     )
     recommendation_rationale: str = PydanticField(description="Why this direction is recommended and what risks to watch for.")
     confidence: float = PydanticField(ge=0.0, le=1.0, description="Confidence score from 0.0 to 1.0 based on available evidence.")
@@ -177,6 +177,7 @@ class Finding(SQLModel, table=True):
 
     account_id: str = "sandbox"
     region: str = "us-east-1"
+    engine: str = Field(default="terraform", index=True)
     repo: str = "msp-sandbox-infra"
     root_dir: str = "infra"
     workspace: str = "default"
@@ -184,12 +185,14 @@ class Finding(SQLModel, table=True):
     commit_sha: str | None = None
     state_serial: int | None = None
     state_lineage: str | None = None
+    state_digest: str | None = None
 
     drift_hash: str
     fingerprint: str = Field(index=True)
     changes_json: str = "[]"
     restore_actions_json: str = "[]"
     redacted_plan_json: str = "{}"
+    changeset_json: str = "{}"
 
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)
@@ -212,7 +215,7 @@ class Investigation(SQLModel, table=True):
 class Remediation(SQLModel, table=True):
     id: str = Field(default_factory=lambda: _uid("rem"), primary_key=True)
     finding_id: str = Field(index=True)
-    direction: str  # restore | update_terraform | defer | manual_handoff
+    direction: str  # restore | update_iac | update_terraform | defer | manual_handoff
     status: str = "pending"
     # pending | running | awaiting_approval | pr_open | blocked | succeeded | failed | deferred | manual_required
     decided_by: str = "engineer"

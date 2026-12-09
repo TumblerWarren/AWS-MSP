@@ -304,8 +304,8 @@ def _default_managed_options(
     attr_path: str | None = None,
     after_val: Any = None,
 ) -> list[dict[str, Any]]:
-    restore_default = rec_action == "restore" or (rec_action != "update_terraform" and is_open_cidr)
-    adopt_default = not restore_default and rec_action == "update_terraform" and not is_open_cidr
+    restore_default = rec_action == "restore" or (rec_action not in ("update_terraform", "update_iac") and is_open_cidr)
+    adopt_default = not restore_default and rec_action in ("update_terraform", "update_iac") and not is_open_cidr
     if not restore_default and not adopt_default:
         restore_default = True
 

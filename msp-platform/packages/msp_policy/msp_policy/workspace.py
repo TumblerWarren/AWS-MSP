@@ -10,9 +10,10 @@ import sys
 
 from typing import Any
 
+from .changeset import ChangeSet
 from .drift import drift_entries
 from .plan import VOLATILE_ATTRIBUTES, attribute_changes, canonical_ordered, load_plan, resource_changes
-from .redact import redact_plan
+from .redact import redact_changeset, redact_plan
 
 _TF_ADDR_RE = re.compile(
     r'^(?:module\.[A-Za-z_][A-Za-z0-9_-]*(?:\[(?:\d+|"[A-Za-z0-9_.:/@*+=,-]+")\])?\.)*'
@@ -77,8 +78,29 @@ def _strip_volatile_resource(resource_type: str, obj: Any) -> Any:
     return {k: v for k, v in obj.items() if k not in ignored}
 
 
-def _plan_signature(plan: dict[str, Any], *, targeted: bool = False) -> dict[str, Any]:
+def changeset_signature(cs: ChangeSet, *, targeted: bool = False) -> str:
+    """Return canonical SHA-256 signature for an engine-neutral ChangeSet."""
+    has_eff = any(c.has_effective_operation for c in cs.resource_changes) or any(
+        not o.is_noop for o in cs.output_changes
+    )
+    if not cs.completeness.applyable and has_eff:
+        raise SystemExit("Plan is unapplyable.")
+    if cs.completeness.errored or (not targeted and not cs.completeness.targeted and not cs.completeness.complete):
+        raise SystemExit("Plan is errored or incomplete.")
+    return cs.signature()
+
+
+def _plan_signature(plan: ChangeSet | dict[str, Any], *, targeted: bool = False) -> dict[str, Any]:
     """Return a lossless canonical signature of managed plan operations, outputs, and drift."""
+    if isinstance(plan, ChangeSet):
+        has_eff = any(c.has_effective_operation for c in plan.resource_changes) or any(
+            not o.is_noop for o in plan.output_changes
+        )
+        if not plan.completeness.applyable and has_eff:
+            raise SystemExit("Terraform plan is unapplyable.")
+        if plan.completeness.errored or (not targeted and not plan.completeness.targeted and not plan.completeness.complete):
+            raise SystemExit("Terraform plan is errored or incomplete.")
+        return plan.signature_payload()
     all_rc = resource_changes(plan)
     has_eff = any(c.has_effective_operation for c in all_rc) or _has_output_changes(plan)
     if plan.get("applyable") is False and has_eff:
