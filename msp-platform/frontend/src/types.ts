@@ -343,6 +343,33 @@ export interface OnboardingBinding {
   workspace_key_prefix?: string;
   variable_files: string[];
   runner: "existing" | "central";
+  engine_config?: Record<string, unknown>;
+}
+
+export type OnboardingEngine = "terraform" | "opentofu" | "terragrunt" | "cloudformation" | "sam" | "cdk" | "pulumi";
+
+export interface CompatibilityReport {
+  schema_version: "1.0";
+  engine: OnboardingEngine;
+  unit_path: string;
+  revision: string;
+  evaluated_at: string;
+  overall_status: "compatible" | "compatible_with_warnings" | "blocked";
+  capabilities: Record<string, boolean>;
+  prefill: Record<string, unknown>;
+  rules: {
+    rule_id: string;
+    title: string;
+    status: "pass" | "fail" | "warn" | "skip";
+    message: string;
+    fix_hint: string;
+    locations?: { path: string; line?: number | null }[];
+  }[];
+}
+
+export interface OnboardingPrerequisites {
+  ready: boolean;
+  checks: { id: string; title: string; status: "pass" | "warn" | "fail"; message: string; fix_hint: string }[];
 }
 
 export interface OnboardingTarget extends Partial<OnboardingBinding> {
@@ -353,6 +380,13 @@ export interface OnboardingTarget extends Partial<OnboardingBinding> {
   revision: string;
   status: string;
   evidence: string[];
+  engine?: OnboardingEngine;
+  engine_supported?: boolean;
+  unit_name?: string;
+  compatibility?: CompatibilityReport;
+  branch_moved?: boolean;
+  latest_branch_revision?: string;
+  rebind_target_id?: string | null;
   ai_note?: string;
   verification_url?: string;
   verification_message?: string;

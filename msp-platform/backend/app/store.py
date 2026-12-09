@@ -349,6 +349,48 @@ class Store:
                 session.execute(statement.on_conflict_do_nothing(index_elements=["id"]))
             session.commit()
 
+    def approve_target(self, candidate: dict, target: dict) -> dict | None:
+        """Save the approval and consume its discovery candidate in one transaction."""
+        with Session(self.engine) as session:
+            candidate_row = session.get(OnboardingRecord, candidate["id"])
+            if not candidate_row or json.loads(candidate_row.payload) != candidate:
+                return None
+            consumed = {
+                **candidate, "status": "superseded",
+                "superseded_by": target["id"], "superseded_at": target["approved_at"],
+            }
+            result = session.execute(
+                update(OnboardingRecord).where(
+                    OnboardingRecord.id == candidate["id"],
+                    OnboardingRecord.payload == candidate_row.payload,
+                ).values(payload=json.dumps(consumed))
+            )
+            if result.rowcount != 1:
+                return None
+
+            row = session.get(OnboardingRecord, target["id"])
+            if row is None:
+                if candidate.get("rebind_target_id"):
+                    return None
+                statement = insert(OnboardingRecord).values(id=target["id"], payload=json.dumps(target))
+                saved = session.execute(statement.on_conflict_do_nothing(index_elements=["id"]))
+            else:
+                existing = json.loads(row.payload)
+                if existing["status"] in {"verifying", "archived"}:
+                    return None
+                if candidate.get("rebind_target_id") and existing["revision"] != candidate["rebind_from_revision"]:
+                    return None
+                saved = session.execute(
+                    update(OnboardingRecord).where(
+                        OnboardingRecord.id == target["id"],
+                        OnboardingRecord.payload == row.payload,
+                    ).values(payload=json.dumps(target))
+                )
+            if saved.rowcount != 1:
+                return None
+            session.commit()
+            return target
+
     def transition_target(self, target_id: str, expected: dict, changes: dict) -> dict | None:
         """Compare the complete stored snapshot before recording an approval or runner result."""
         with Session(self.engine) as session:

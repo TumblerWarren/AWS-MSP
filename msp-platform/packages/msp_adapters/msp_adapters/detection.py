@@ -18,9 +18,11 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-from dataclasses import dataclass
+import tomllib
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from msp_policy.changeset import EngineKind
 from msp_policy.compatibility import (
@@ -72,7 +74,8 @@ ENGINE_LABELS: dict[str, str] = {
 _AWS_REGION_RE = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-[0-9]+$")
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _CDK_STACK_RE = re.compile(r"\bnew\s+([A-Z][A-Za-z0-9_]*Stack)\s*\(\s*[^,]+,\s*['\"]([A-Za-z0-9_-]+)['\"]")
-_SAMCONFIG_ENV_RE = re.compile(r"^\[([A-Za-z0-9_.-]+)\.deploy\.parameters\]\s*$", re.MULTILINE)
+_CDK_STACK_NAME_RE = re.compile(r"""\bstackName\s*[:=]\s*['"]([A-Za-z][A-Za-z0-9-]*)['"]""")
+_CDK_CONTEXT_STACK_RE = re.compile(r"\bstackName=([A-Za-z][A-Za-z0-9-]*)")
 _PULUMI_STACK_RE = re.compile(r"^Pulumi\.([A-Za-z0-9_.-]+)\.ya?ml$")
 
 
@@ -95,7 +98,7 @@ def _safe_read(repo_tree: RepoTree, rel_path: str) -> str | None:
         return None
     try:
         return repo_tree.read_text(rel_path)
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
@@ -106,6 +109,42 @@ def _dir_of(rel_path: str) -> str:
 
 def _join_dir(dir_path: str, filename: str) -> str:
     return filename if dir_path == "." else f"{dir_path}/{filename}"
+
+
+def _parse_structured(raw: str) -> dict[str, Any]:
+    """Read YAML or JSON without evaluating CloudFormation intrinsics."""
+    import yaml
+
+    class DiscoveryLoader(yaml.SafeLoader):
+        pass
+
+    def ignore_intrinsic(loader, tag, node):
+        return None
+
+    DiscoveryLoader.add_multi_constructor("!", ignore_intrinsic)
+    try:
+        parsed = yaml.load(raw, Loader=DiscoveryLoader)
+    except (yaml.YAMLError, RecursionError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _hcl_blocks(value: Any) -> list[dict]:
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+def _read_hcl(raw: str, path: str) -> dict[str, Any]:
+    if not path.endswith(".tf.json"):
+        return _parse_hcl_safe(raw)
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _parse_hcl_safe(raw: str) -> dict[str, Any]:
@@ -135,38 +174,24 @@ def _extract_hcl_prefill(dir_path: str, files: list[str], repo_tree: RepoTree) -
             raw = _safe_read(repo_tree, rel)
             if raw is None:
                 continue
-            doc: dict[str, Any]
-            if rel.endswith(".tf.json"):
-                try:
-                    parsed = json.loads(raw)
-                    doc = parsed if isinstance(parsed, dict) else {}
-                except Exception:
-                    doc = {}
-            else:
-                doc = _parse_hcl_safe(raw)
-
-            for blk in doc.get("terraform") or []:
-                if not isinstance(blk, dict):
-                    continue
-                for be in blk.get("backend") or []:
-                    if isinstance(be, dict) and isinstance(be.get("s3"), dict):
-                        s3 = be["s3"]
-                        for src_k, dst_k in (
-                            ("bucket", "state_bucket"),
-                            ("key", "state_key"),
-                            ("region", "region"),
-                            ("workspace_key_prefix", "workspace_key_prefix"),
-                        ):
-                            val = s3.get(src_k)
-                            if _is_literal_str(val):
-                                prefill[dst_k] = val.strip()
+            doc = _read_hcl(raw, rel)
+            for blk in _hcl_blocks(doc.get("terraform")):
+                for backend in _hcl_blocks(blk.get("backend")):
+                    s3 = backend.get("s3")
+                    if not isinstance(s3, dict):
+                        continue
+                    for key, field in (
+                        ("bucket", "state_bucket"), ("key", "state_key"),
+                        ("region", "backend_region"), ("workspace_key_prefix", "workspace_key_prefix"),
+                    ):
+                        value = s3.get(key)
+                        if _is_literal_str(value):
+                            prefill[field] = value.strip()
                 req_ver = blk.get("required_version")
                 if _is_literal_str(req_ver):
                     prefill.setdefault("required_version", req_ver.strip())
 
-            for pblk in doc.get("provider") or []:
-                if not isinstance(pblk, dict):
-                    continue
+            for pblk in _hcl_blocks(doc.get("provider")):
                 for pname in ("aws", "awscc"):
                     raw_cfg = pblk.get(pname)
                     if raw_cfg is None:
@@ -186,8 +211,10 @@ def _extract_hcl_prefill(dir_path: str, files: list[str], repo_tree: RepoTree) -
                 if raw_v and _SEMVER_RE.fullmatch(raw_v.strip()):
                     prefill.setdefault("engine_version", raw_v.strip())
 
-    if "region" not in prefill and provider_region:
-        prefill["region"] = provider_region
+    if provider_region:
+        prefill["provider_region"] = provider_region
+    if prefill.get("backend_region") or provider_region:
+        prefill["region"] = prefill.get("backend_region") or provider_region
     if prefill.get("state_bucket") and prefill.get("state_key"):
         prefill["state_locator"] = f"s3://{prefill['state_bucket']}/{prefill['state_key']}"
 
@@ -212,14 +239,40 @@ def enrich_hcl_unit(unit: DetectedUnit, repo_tree: RepoTree) -> DetectedUnit:
         merged["state_locator"] = f"s3://{merged['state_bucket']}/{merged['state_key']}"
     if merged == unit.prefill:
         return unit
-    return DetectedUnit(
-        engine=unit.engine,
-        path=unit.path,
-        suggested_workspace=unit.suggested_workspace,
-        evidence_files=unit.evidence_files,
-        prefill=merged,
-        parent_unit_path=unit.parent_unit_path,
-    )
+    return replace(unit, prefill=merged)
+
+
+def _terragrunt_sources(repo_tree: RepoTree, path: str, visited: frozenset[str]) -> list[tuple[str, dict]]:
+    if path in visited or len(visited) >= 12:
+        return []
+    raw = _safe_read(repo_tree, path)
+    if raw is None:
+        return []
+    doc = _parse_hcl_safe(raw)
+    result = [(path, doc)]
+    directory = _dir_of(path)
+    for include in _hcl_blocks(doc.get("include")):
+        configs = [include] if "path" in include else _hcl_blocks(list(include.values()))
+        for cfg in configs:
+            expression = cfg.get("path")
+            if not isinstance(expression, str):
+                continue
+            parent_search = re.fullmatch(r'\$\{find_in_parent_folders\((?:"([^"/]+)")?\)\}', expression)
+            if parent_search:
+                name = parent_search[1] or "terragrunt.hcl"
+                candidates = (str(parent / name) for parent in PurePosixPath(directory).parents)
+                included = next((candidate for candidate in candidates if candidate in repo_tree.files), "")
+            else:
+                literal_path = expression
+                relative_path = re.fullmatch(r'\$\{get_terragrunt_dir\(\)\}/([^$`]+)', expression)
+                if relative_path:
+                    literal_path = relative_path[1]
+                if not _is_literal_str(literal_path) or literal_path.startswith("/"):
+                    continue
+                included = posixpath.normpath(posixpath.join(directory, literal_path))
+            if included in repo_tree.files and not _is_ignored(included):
+                result.extend(_terragrunt_sources(repo_tree, included, visited | {path}))
+    return result
 
 
 def detect_terragrunt(repo_tree: RepoTree) -> list[DetectedUnit]:
@@ -247,57 +300,39 @@ def detect_terragrunt(repo_tree: RepoTree) -> list[DetectedUnit]:
         prefill: dict[str, Any] = {}
         is_unit = is_stack or (d in tf_dirs)
 
-        if tg_hcl in repo_tree.files:
-            raw = _safe_read(repo_tree, tg_hcl)
-            if raw is None:
-                # Without readable content, treat root-level terragrunt.hcl without .tf as shared config
-                # if child terragrunt.hcl directories exist; otherwise treat as unit.
-                has_child_tg = any(
-                    other != d and (d == "." or other.startswith(f"{d}/"))
-                    for other in by_dir
-                )
-                is_unit = is_unit or not has_child_tg
-            else:
-                has_tf_source = bool(re.search(r"\bterraform\s*\{[^}]*\bsource\s*=", raw, re.DOTALL))
-                has_include = bool(re.search(r"\binclude\b", raw))
-                has_only_parent = (
-                    not has_tf_source
-                    and not has_include
-                    and d not in tf_dirs
-                    and bool(re.search(r"\b(?:remote_state|generate)\b", raw))
-                )
-                if has_tf_source or has_include or d in tf_dirs:
-                    is_unit = True
-                elif has_only_parent:
-                    is_unit = False
-
-                doc = _parse_hcl_safe(raw)
-                for rs in doc.get("remote_state") or []:
-                    if isinstance(rs, dict) and str(rs.get("backend") or "").lower() == "s3":
-                        cfg = rs.get("config")
-                        if isinstance(cfg, list) and cfg and isinstance(cfg[0], dict):
-                            cfg = cfg[0]
-                        if isinstance(cfg, dict):
-                            for src_k, dst_k in (("bucket", "state_bucket"), ("key", "state_key"), ("region", "region")):
-                                if _is_literal_str(cfg.get(src_k)):
-                                    prefill[dst_k] = cfg[src_k].strip()
-                if "tofu" in raw.lower():
-                    prefill["underlying_engine"] = "opentofu"
-                else:
-                    prefill["underlying_engine"] = "terraform"
-
+        inherited = _terragrunt_sources(repo_tree, tg_hcl, frozenset())
+        for _, doc in inherited:
+            if any(isinstance(config.get("source"), str) and config["source"].strip()
+                   for config in _hcl_blocks(doc.get("terraform"))):
+                is_unit = True
+            for remote_state in _hcl_blocks(doc.get("remote_state")):
+                if remote_state.get("backend") != "s3":
+                    continue
+                for config in _hcl_blocks(remote_state.get("config")):
+                    for key, field in (("bucket", "state_bucket"), ("key", "state_key"), ("region", "region")):
+                        value = config.get(key)
+                        if _is_literal_str(value):
+                            prefill.setdefault(field, value.strip())
+            if doc.get("terraform_binary") in ("tofu", "terraform"):
+                prefill.setdefault("underlying_engine", "opentofu" if doc["terraform_binary"] == "tofu" else "terraform")
         if not is_unit:
             continue
 
         tg_ver = _safe_read(repo_tree, _join_dir(d, ".terragrunt-version")) or _safe_read(repo_tree, ".terragrunt-version")
         if tg_ver and _SEMVER_RE.fullmatch(tg_ver.strip()):
             prefill["terragrunt_version"] = tg_ver.strip()
+        elif tool_versions := _safe_read(repo_tree, _join_dir(d, ".tool-versions")) or _safe_read(repo_tree, ".tool-versions"):
+            version = re.search(r"^terragrunt\s+(\d+\.\d+\.\d+)(?:\s|$)", tool_versions, re.MULTILINE)
+            if version:
+                prefill["terragrunt_version"] = version[1]
+        prefill.setdefault("underlying_engine", "terraform")
         if is_stack:
             prefill["stack_generated"] = True
 
         evidence = sorted(
             {
                 *marker_files,
+                *(path for path, _ in inherited),
                 *(f for f in repo_tree.files if not _is_ignored(f) and _dir_of(f) == d and f.endswith((".tf", ".tofu"))),
             }
         )
@@ -353,16 +388,14 @@ def detect_opentofu(repo_tree: RepoTree) -> list[DetectedUnit]:
                 raw = _safe_read(repo_tree, rel)
                 if raw is None:
                     continue
-                if re.search(r"\bencryption\s*\{", raw):
-                    is_opentofu_dir.add(d)
-                doc = _parse_hcl_safe(raw) if not rel.endswith(".tf.json") else {}
-                for blk in doc.get("terraform") or []:
+                doc = _read_hcl(raw, rel)
+                for blk in _hcl_blocks(doc.get("terraform")):
                     if isinstance(blk, dict):
                         if "backend" in blk or "cloud" in blk:
                             has_backend[d] = True
                         if "encryption" in blk:
                             is_opentofu_dir.add(d)
-                for mblk in doc.get("module") or []:
+                for mblk in _hcl_blocks(doc.get("module")):
                     if not isinstance(mblk, dict):
                         continue
                     for conf in mblk.values():
@@ -401,19 +434,19 @@ def detect_cdk(repo_tree: RepoTree) -> list[DetectedUnit]:
         for rel in sorted(repo_tree.files)
         if not _is_ignored(rel) and PurePosixPath(rel).name == "cdk.json"
     ]
+    app_dirs = {_dir_of(path) for path in cdk_files}
     units: list[DetectedUnit] = []
     for cdk_rel in cdk_files:
         d = _dir_of(cdk_rel)
         raw_cdk = _safe_read(repo_tree, cdk_rel)
-        cdk_doc: dict[str, Any] = {}
-        if raw_cdk is not None:
-            try:
-                parsed = json.loads(raw_cdk)
-                if not isinstance(parsed, dict) or "app" not in parsed:
-                    continue
-                cdk_doc = parsed
-            except Exception:
-                continue
+        if raw_cdk is None:
+            continue
+        try:
+            cdk_doc = json.loads(raw_cdk)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(cdk_doc, dict) or not isinstance(cdk_doc.get("app"), str) or not cdk_doc["app"].strip():
+            continue
 
         prefill: dict[str, Any] = {"cdk_app_dir": d}
         ctx = cdk_doc.get("context")
@@ -451,6 +484,7 @@ def detect_cdk(repo_tree: RepoTree) -> list[DetectedUnit]:
                             m_reg = re.search(r"region=([a-z]{2}(?:-[a-z]+)+-[0-9]+)", str(key))
                             if m_reg and "region" not in prefill:
                                 prefill["region"] = m_reg.group(1)
+                            stack_hints.extend(_CDK_CONTEXT_STACK_RE.findall(key))
                 except Exception:
                     pass
 
@@ -460,54 +494,51 @@ def detect_cdk(repo_tree: RepoTree) -> list[DetectedUnit]:
             for rel in sorted(repo_tree.files):
                 if _is_ignored(rel) or not rel.startswith(prefix):
                     continue
+                if any(str(parent) in app_dirs - {d, "."} for parent in PurePosixPath(rel).parents
+                       if str(parent).startswith(prefix)):
+                    continue
                 if rel.endswith((".ts", ".js", ".py")) and ("/bin/" in f"/{rel}" or PurePosixPath(rel).name in ("app.py", "app.ts")):
                     src = _safe_read(repo_tree, rel)
                     if src:
-                        for _, sid in _CDK_STACK_RE.findall(src):
-                            if sid not in stack_hints:
-                                stack_hints.append(sid)
+                        explicit = _CDK_STACK_NAME_RE.findall(src)
+                        stack_hints.extend(explicit or [stack for _, stack in _CDK_STACK_RE.findall(src)])
 
-        if stack_hints:
-            prefill["stack_hints"] = stack_hints
-            prefill["stack_name"] = stack_hints[0]
-
-        units.append(
-            DetectedUnit(
+        distinct_stacks = list(dict.fromkeys(stack_hints))
+        for stack in distinct_stacks or [None]:
+            units.append(DetectedUnit(
                 engine="cdk",
                 path=d,
-                suggested_workspace=stack_hints[0] if stack_hints else "default",
+                suggested_workspace=stack or "default",
                 evidence_files=tuple(sorted(evidence)),
-                prefill=prefill,
-            )
-        )
+                prefill={**prefill, **({"stack_name": stack, "stack_name_advisory": True} if stack else {})},
+            ))
     return units
 
 
 def _parse_samconfig_envs(raw: str) -> dict[str, dict[str, Any]]:
-    """Lightweight parser for samconfig.toml [<env>.deploy.parameters] sections."""
-    envs: dict[str, dict[str, Any]] = {}
-    matches = list(_SAMCONFIG_ENV_RE.finditer(raw))
-    for idx, m in enumerate(matches):
-        env_name = m.group(1)
-        start = m.end()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
-        section = raw[start:end]
-        params: dict[str, Any] = {}
-        for line in section.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or "=" not in stripped:
-                continue
-            k, _, v = stripped.partition("=")
-            key = k.strip()
-            val = v.strip().strip('"').strip("'")
-            if key in ("stack_name", "region", "capabilities", "parameter_overrides", "template_file"):
-                params[key] = val
-        envs[env_name] = params
-    return envs
+    try:
+        config = tomllib.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    return {
+        env: params
+        for env, entry in config.items()
+        if isinstance(entry, dict)
+        and isinstance(deploy := entry.get("deploy"), dict)
+        and isinstance(params := deploy.get("parameters"), dict)
+    }
 
 
 def _looks_like_sam_template(raw: str) -> bool:
-    return "AWS::Serverless-2016-10-31" in raw
+    if "AWS::Serverless-2016-10-31" not in raw:
+        return False
+    return _is_sam_document(_parse_structured(raw))
+
+
+def _is_sam_document(doc: dict[str, Any]) -> bool:
+    transform = doc.get("Transform")
+    transforms = transform if isinstance(transform, list) else [transform]
+    return "AWS::Serverless-2016-10-31" in transforms
 
 
 def detect_sam(repo_tree: RepoTree) -> list[DetectedUnit]:
@@ -561,11 +592,13 @@ def detect_sam(repo_tree: RepoTree) -> list[DetectedUnit]:
                 prefill["template_path"] = tpl_rel
             if sc_rel:
                 prefill["samconfig_path"] = sc_rel
-            for key in ("stack_name", "region", "capabilities", "parameter_overrides"):
-                if params.get(key):
-                    if key == "region" and not _AWS_REGION_RE.fullmatch(str(params[key])):
-                        continue
-                    prefill[key] = params[key]
+            for key in ("stack_name", "region", "capabilities"):
+                value = params.get(key)
+                if isinstance(value, str) and value.strip():
+                    if key != "region" or _AWS_REGION_RE.fullmatch(value):
+                        prefill[key] = value
+                elif key == "capabilities" and isinstance(value, list) and all(isinstance(item, str) for item in value):
+                    prefill[key] = value
             units.append(
                 DetectedUnit(
                     engine="sam",
@@ -578,25 +611,15 @@ def detect_sam(repo_tree: RepoTree) -> list[DetectedUnit]:
     return units
 
 
-def _is_non_cfn_manifest(raw: str) -> bool:
-    """Exclude K8s manifests, Docker Compose, OpenAPI/Swagger."""
-    if re.search(r"^\s*apiVersion\s*:", raw, re.MULTILINE) and re.search(r"^\s*kind\s*:", raw, re.MULTILINE):
-        return True
-    if re.search(r"^\s*(?:openapi|swagger)\s*:", raw, re.MULTILINE):
-        return True
-    if re.search(r"^\s*services\s*:", raw, re.MULTILINE) and not re.search(r"AWSTemplateFormatVersion|AWS::", raw):
-        return True
-    return False
-
-
-def _looks_like_cfn_template(raw: str) -> bool:
-    if _looks_like_sam_template(raw) or _is_non_cfn_manifest(raw):
-        return False
-    if "AWSTemplateFormatVersion" in raw and "2010-09-09" in raw:
-        return True
-    has_resources = bool(re.search(r'(?:^|\n)\s*"?Resources"?\s*:', raw))
-    has_aws_type = bool(re.search(r'"?Type"?\s*:\s*"?AWS::[A-Za-z0-9]+::[A-Za-z0-9]+', raw))
-    return has_resources and has_aws_type
+def _cfn_resources(doc: dict[str, Any]) -> list[str]:
+    resources = doc.get("Resources")
+    if not isinstance(resources, dict):
+        return []
+    return [
+        resource["Type"] for resource in resources.values()
+        if isinstance(resource, dict) and isinstance(resource.get("Type"), str)
+        and resource["Type"].startswith("AWS::")
+    ]
 
 
 def detect_cloudformation(repo_tree: RepoTree) -> list[DetectedUnit]:
@@ -629,35 +652,22 @@ def detect_cloudformation(repo_tree: RepoTree) -> list[DetectedUnit]:
         if name_lower in ("package.json", "package-lock.json", "tsconfig.json", "cdk.json", "cdk.context.json", "docker-compose.yml", "docker-compose.yaml"):
             continue
         raw = _safe_read(repo_tree, rel)
-        if not raw or not _looks_like_cfn_template(raw):
+        if not raw or ("AWSTemplateFormatVersion" not in raw and ("Resources" not in raw or "AWS::" not in raw)):
+            continue
+        doc = _parse_structured(raw)
+        if {"apiVersion", "kind"} <= doc.keys() or any(key in doc for key in ("openapi", "swagger", "services")):
+            continue
+        if _is_sam_document(doc):
+            continue
+        resources = _cfn_resources(doc)
+        if str(doc.get("AWSTemplateFormatVersion")) != "2010-09-09" and not resources:
             continue
 
         prefill: dict[str, Any] = {"template_path": rel}
-        if "AWS::IAM::" in raw:
+        if any(resource.startswith("AWS::IAM::") for resource in resources):
             prefill["capabilities"] = ["CAPABILITY_NAMED_IAM"]
-        # Extract parameter names if parseable as JSON or simple YAML
-        try:
-            import yaml
-
-            class _CfnSafeLoader(yaml.SafeLoader):
-                pass
-
-            def _unknown_tag(loader: yaml.Loader, tag_suffix: str, node: yaml.Node) -> Any:
-                if isinstance(node, yaml.ScalarNode):
-                    return loader.construct_scalar(node)
-                if isinstance(node, yaml.SequenceNode):
-                    return loader.construct_sequence(node)
-                if isinstance(node, yaml.MappingNode):
-                    return loader.construct_mapping(node)
-                return None
-
-            _CfnSafeLoader.add_multi_constructor("!", _unknown_tag)
-            doc = yaml.load(raw, Loader=_CfnSafeLoader)
-            if isinstance(doc, dict) and isinstance(doc.get("Parameters"), dict):
-                prefill["parameters"] = sorted(str(k) for k in doc["Parameters"])
-        except Exception:
-            pass
-
+        if isinstance(doc.get("Parameters"), dict):
+            prefill["parameters"] = sorted(str(key) for key in doc["Parameters"])
         units.append(
             DetectedUnit(
                 engine="cloudformation",
@@ -692,21 +702,20 @@ def detect_pulumi(repo_tree: RepoTree) -> list[DetectedUnit]:
         base_prefill: dict[str, Any] = {"project_path": d}
         raw_proj = _safe_read(repo_tree, proj_rel)
         if raw_proj:
-            try:
-                import yaml
-
-                proj_doc = yaml.safe_load(raw_proj)
-                if isinstance(proj_doc, dict):
-                    rt = proj_doc.get("runtime")
-                    if isinstance(rt, str):
-                        base_prefill["runtime"] = rt
-                    elif isinstance(rt, dict) and isinstance(rt.get("name"), str):
-                        base_prefill["runtime"] = rt["name"]
-                    be = proj_doc.get("backend")
-                    if isinstance(be, dict) and isinstance(be.get("url"), str):
-                        base_prefill["backend_url"] = be["url"]
-            except Exception:
-                pass
+            proj_doc = _parse_structured(raw_proj)
+            runtime = proj_doc.get("runtime")
+            if isinstance(runtime, dict):
+                runtime = runtime.get("name")
+            if isinstance(runtime, str):
+                base_prefill["runtime"] = runtime
+            backend = proj_doc.get("backend")
+            if isinstance(backend, dict) and isinstance(backend.get("url"), str):
+                try:
+                    url = urlsplit(backend["url"])
+                    if url.scheme and not url.username and not url.password:
+                        base_prefill["backend_url"] = url._replace(query="", fragment="").geturl()
+                except ValueError:
+                    pass
 
         stack_entries = sorted(stacks_by_dir.get(d, []))
         if not stack_entries:
@@ -725,20 +734,15 @@ def detect_pulumi(repo_tree: RepoTree) -> list[DetectedUnit]:
             prefill = {**base_prefill, "stack_name": stack_name}
             raw_stack = _safe_read(repo_tree, stack_rel)
             if raw_stack:
-                try:
-                    import yaml
-
-                    sdoc = yaml.safe_load(raw_stack)
-                    if isinstance(sdoc, dict):
-                        if isinstance(sdoc.get("secretsprovider"), str):
-                            prefill["secrets_provider"] = sdoc["secretsprovider"]
-                        cfg = sdoc.get("config")
-                        if isinstance(cfg, dict):
-                            reg = cfg.get("aws:region")
-                            if isinstance(reg, str) and _AWS_REGION_RE.fullmatch(reg.strip()):
-                                prefill["region"] = reg.strip()
-                except Exception:
-                    pass
+                doc = _parse_structured(raw_stack)
+                provider = doc.get("secretsprovider")
+                if isinstance(provider, str):
+                    prefill["secrets_provider"] = provider.partition("?")[0]
+                config = doc.get("config")
+                if isinstance(config, dict):
+                    region = config.get("aws:region")
+                    if isinstance(region, str) and _AWS_REGION_RE.fullmatch(region.strip()):
+                        prefill["region"] = region.strip()
             units.append(
                 DetectedUnit(
                     engine="pulumi",
@@ -777,8 +781,7 @@ def unsupported_engine_compatibility(unit: DetectedUnit, repo_tree: RepoTree) ->
         ),
         locations=locations,
         fix_hint=(
-            f"No changes are required in your repository right now. "
-            f"Once the {label} adapter is enabled in MSP, re-discover this repository to onboard this unit."
+            f"Re-discover this repository after MSP enables the {label} adapter."
         ),
         affects_capabilities=CAPABILITY_NAMES,
     )
@@ -803,6 +806,7 @@ def discover_repo(repo_tree: RepoTree) -> list[DiscoveredUnit]:
     """
     from .registry import get_adapter, registered_engines
 
+    repo_tree = replace(repo_tree, files=frozenset(path for path in repo_tree.files if not _is_ignored(path)))
     registered = set(registered_engines())
     results: list[DiscoveredUnit] = []
     terragrunt_dirs: set[str] = set()
@@ -839,7 +843,9 @@ def discover_repo(repo_tree: RepoTree) -> list[DiscoveredUnit]:
             elif engine == "opentofu":
                 opentofu_dirs.add(unit.path)
             elif engine == "sam":
-                sam_claimed_files.update(unit.evidence_files)
+                sam_claimed_files.update(
+                    file for file in unit.evidence_files if file.endswith((".yaml", ".yml", ".json", ".template"))
+                )
                 if isinstance(unit.prefill.get("template_path"), str):
                     sam_claimed_files.add(unit.prefill["template_path"])
 
@@ -848,17 +854,7 @@ def discover_repo(repo_tree: RepoTree) -> list[DiscoveredUnit]:
                 # Ensure enriched prefill is reflected in report.prefill as well
                 if unit.prefill and report.prefill != unit.prefill:
                     merged_prefill = {**unit.prefill, **report.prefill}
-                    report = CompatibilityReport(
-                        schema_version=report.schema_version,
-                        engine=report.engine,
-                        unit_path=report.unit_path,
-                        revision=report.revision,
-                        evaluated_at=report.evaluated_at,
-                        overall_status=report.overall_status,
-                        capabilities=dict(report.capabilities),
-                        prefill=merged_prefill,
-                        rules=report.rules,
-                    )
+                    report = replace(report, prefill=merged_prefill)
             else:
                 report = unsupported_engine_compatibility(unit, repo_tree)
 

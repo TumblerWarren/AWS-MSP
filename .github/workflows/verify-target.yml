@@ -69,7 +69,8 @@ jobs:
         name: Validate target binding and restrict session permissions
         run: python -I trusted/msp-platform/scripts/verify_target.py inputs
 
-      - uses: actions/checkout@v4
+      - id: candidate
+        uses: actions/checkout@v4
         with:
           repository: ${{ steps.inputs.outputs.repo }}
           ref: ${{ steps.inputs.outputs.revision }}
@@ -82,7 +83,8 @@ jobs:
       - name: Check exact source and build isolated Terraform workspace
         run: python -I trusted/msp-platform/scripts/verify_target.py prepare
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - id: aws-auth
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
           aws-region: ${{ steps.inputs.outputs.region }}
@@ -93,9 +95,17 @@ jobs:
       - name: Check AWS identity, existing state and read-only Terraform plan
         run: python -I trusted/msp-platform/scripts/verify_target.py verify
 
+      - name: Record failed verification step
+        if: failure()
+        env:
+          MSP_CHECKOUT_OUTCOME: ${{ steps.candidate.outcome }}
+          MSP_AWS_AUTH_OUTCOME: ${{ steps.aws-auth.outcome }}
+        run: python -I trusted/msp-platform/scripts/verify_target.py record-workflow-failure
+
       - uses: actions/upload-artifact@v4
+        if: success() || failure()
         with:
           name: target-verification-${{ inputs.verification_id }}
-          path: ${{ runner.temp }}/msp-verification-result/verification.json
+          path: ${{ runner.temp }}/msp-verification-result/*.json
           if-no-files-found: error
           retention-days: 3

@@ -5,6 +5,7 @@ description = "Multi-engine IaC adapters for MSP discovery, validation, and cent
 requires-python = ">=3.11"
 dependencies = [
     "msp-policy",
+    "PyYAML>=6,<7",
 ]
 
 [build-system]

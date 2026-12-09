@@ -6,7 +6,6 @@ import asyncio
 import base64
 import hashlib
 import json
-import os
 import re
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -15,9 +14,10 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from msp_adapters import (
+    DiscoveredUnit,
     ENGINE_LABELS,
     RepoTree,
     discover_repo,
@@ -28,13 +28,6 @@ from msp_adapters.detection import IGNORED_DISCOVERY_DIRS
 
 from ..config import Settings
 from ..store import Store
-
-REQUIRED_CENTRAL_WORKFLOWS: tuple[str, ...] = (
-    "verify-target.yml",
-    "central-drift-check.yml",
-    "central-pr-plan.yml",
-    "central-restore.yml",
-)
 
 _MAX_FETCH_FILES = 120
 _MAX_FETCH_BYTES = 524_288
@@ -78,8 +71,24 @@ def _field_error(field: str, message: str) -> HTTPException:
     )
 
 
+def _branch_changed(candidate: dict[str, Any], current: str) -> HTTPException:
+    previous = candidate["revision"]
+    return HTTPException(409, detail={
+        "code": "branch_revision_changed",
+        "message": (
+            f"Branch {candidate['branch']} moved from {previous[:8]} to {current[:8]}. "
+            "Rebind to the current revision to keep your form values."
+        ),
+        "current_revision": current,
+        "candidate_revision": previous,
+    })
+
+
 def _map_adapter_error_to_field(message: str) -> str:
     low = message.lower()
+    for field in ("encryption_kms_key_arn", "encryption_passphrase_secret_ref"):
+        if field in low:
+            return field
     if "terraform_version" in low or "version must be" in low or "engine_version" in low:
         return "terraform_version"
     if "state_bucket" in low or "state_key" in low or "state_locator" in low:
@@ -106,6 +115,8 @@ def _map_adapter_error_to_field(message: str) -> str:
         return "branch"
     if "repository-relative path" in low:
         return "state_locator"
+    if "engine_config" in low or "binding fields" in low:
+        return "engine_config"
     return "_form"
 
 
@@ -128,7 +139,7 @@ class _BaseBinding(BaseModel):
     workspace: str = Field(default="default", pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,89}$")
     account_id: str = Field(pattern=r"^[0-9]{12}$")
     region: str = Field(pattern=r"^[a-z]{2}(-[a-z]+)+-[0-9]+$")
-    state_locator: str = Field(min_length=5, max_length=1100)
+    state_locator: str = Field(pattern=r"^s3://", max_length=1100)
     plan_role_arn: str = Field(pattern=r"^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+$", max_length=512)
     apply_role_arn: str = Field(default="", max_length=512)
     terraform_version: str = Field(default="", max_length=32)
@@ -149,32 +160,26 @@ class _BaseBinding(BaseModel):
             raise ValueError("Unsupported runner. Use MSP worker (central).")
         return norm
 
-    @model_validator(mode="after")
-    def check_binding(self):
-        if self.plan_role_arn.split(":")[4] != self.account_id:
-            raise ValueError("The plan role must belong to the expected account.")
-        if self.apply_role_arn:
-            if not re.fullmatch(r"^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+$", self.apply_role_arn):
-                raise ValueError("Invalid restore apply role ARN.")
-            if self.apply_role_arn.split(":")[4] != self.account_id:
-                raise ValueError("The apply role must belong to the expected account.")
-        if self.terraform_version and not re.fullmatch(r"^\d+\.\d+\.\d+$", self.terraform_version):
-            raise ValueError("Invalid Terraform version (expected X.Y.Z).")
-        if self.workspace_key_prefix:
-            if (
-                ".." in self.workspace_key_prefix
-                or self.workspace_key_prefix.startswith("/")
-                or not re.fullmatch(r"^[A-Za-z0-9_./:-]+$", self.workspace_key_prefix)
-            ):
-                raise ValueError("Invalid workspace_key_prefix.")
-        if len(set(self.variable_files)) != len(self.variable_files):
+    @field_validator("apply_role_arn", "plan_role_arn")
+    @classmethod
+    def check_role_account(cls, value: str, info: ValidationInfo) -> str:
+        account = info.data.get("account_id")
+        if value and account and value.split(":")[4:5] != [account]:
+            role = "apply" if info.field_name == "apply_role_arn" else "plan"
+            raise ValueError(f"The {role} role must belong to the expected account.")
+        return value
+
+    @field_validator("variable_files")
+    @classmethod
+    def check_variable_files(cls, paths: list[str]) -> list[str]:
+        if len(set(paths)) != len(paths):
             raise ValueError("Variable files must be unique.")
-        for path in self.variable_files:
-            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.tfvars(?:\.json)?", path) or any(
-                p in {"", ".", ".."} for p in path.split("/")
+        for path in paths:
+            if not path.endswith((".tfvars", ".tfvars.json")) or any(
+                part in {"", ".", ".."} for part in path.split("/")
             ):
-                raise ValueError("Use a relative .tfvars or .tfvars.json file within the root.")
-        return self
+                raise ValueError("Use relative .tfvars or .tfvars.json files within the deployment unit.")
+        return paths
 
 
 class Approval(_BaseBinding):
@@ -182,12 +187,7 @@ class Approval(_BaseBinding):
 
 
 class BindingUpdate(_BaseBinding):
-    revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
-
-
-class RebindRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    draft: dict[str, Any] = Field(default_factory=dict)
+    revision: str = Field(pattern=r"^[0-9a-f]{40}$")
 
 
 def _github_headers(token: str) -> dict[str, str]:
@@ -233,6 +233,7 @@ def _should_fetch_for_discovery(rel_path: str) -> bool:
         "terragrunt.hcl",
         "terragrunt.stack.hcl",
         ".terragrunt-version",
+        ".tool-versions",
         ".terraform-version",
         ".opentofu-version",
         ".terraform.lock.hcl",
@@ -248,7 +249,7 @@ def _should_fetch_for_discovery(rel_path: str) -> bool:
         return True
     if name.startswith("Pulumi.") and name.endswith((".yaml", ".yml")):
         return True
-    if rel_path.endswith((".tf", ".tf.json", ".tofu", ".template")):
+    if rel_path.endswith((".tf", ".tf.json", ".tofu", ".hcl", ".template")):
         return True
     if "/bin/" in f"/{rel_path}" and rel_path.endswith((".ts", ".js", ".py")):
         return True
@@ -332,6 +333,7 @@ async def inventory_tree(
     branch: str,
     *,
     fetch_contents: bool = True,
+    pinned_revision: str | None = None,
 ) -> tuple[int, str, set[str], dict[str, str]]:
     if not settings.github_token.strip() or settings.dry_run_github:
         raise HTTPException(409, "Configure GitHub repository read access before discovery.")
@@ -341,9 +343,14 @@ async def inventory_tree(
         headers=_github_headers(settings.github_token),
     ) as client:
         metadata = await github_json(client, f"/repos/{repo}")
-        reference = await github_json(client, f"/repos/{repo}/branches/" + quote(branch, safe=""))
-        revision = reference["commit"]["sha"]
-        tree_sha = reference["commit"]["commit"]["tree"]["sha"]
+        if pinned_revision:
+            reference = await github_json(client, f"/repos/{repo}/git/commits/{pinned_revision}")
+            revision = reference["sha"]
+            tree_sha = reference["tree"]["sha"]
+        else:
+            reference = await github_json(client, f"/repos/{repo}/branches/" + quote(branch, safe=""))
+            revision = reference["commit"]["sha"]
+            tree_sha = reference["commit"]["commit"]["tree"]["sha"]
         tree = await github_json(client, f"/repos/{repo}/git/trees/" + tree_sha, {"recursive": "1"})
         if tree.get("truncated"):
             raise HTTPException(422, "GitHub truncated this inventory. Discovery cannot verify full coverage.")
@@ -368,7 +375,7 @@ def _build_repo_tree(
     file_contents: dict[str, str] | None,
 ) -> RepoTree:
     reader = None
-    if file_contents:
+    if file_contents is not None:
         def _read(rel: str) -> str:
             if rel not in file_contents:
                 raise FileNotFoundError(rel)
@@ -382,14 +389,6 @@ def identify(*parts: object) -> str:
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:32]
 
 
-def candidates(paths: set[str]) -> dict[str, list[str]]:
-    roots: dict[str, list[str]] = {}
-    for path in sorted(paths):
-        if path.endswith((".tf", ".tf.json")) and ".terraform" not in PurePosixPath(path).parts:
-            roots.setdefault(str(PurePosixPath(path).parent), []).append(path)
-    return roots
-
-
 def _status_for_discovered(supported: bool, overall_status: str) -> str:
     if not supported:
         return "detected_unsupported"
@@ -399,8 +398,9 @@ def _status_for_discovered(supported: bool, overall_status: str) -> str:
 
 
 def _find_carry_over_source(
-    store: Store,
-    repo: str,
+    previous: list[dict[str, Any]],
+    repo_id: int,
+    branch: str,
     root_dir: str,
     engine: str,
     workspace: str | None = None,
@@ -414,32 +414,23 @@ def _find_carry_over_source(
         "superseded": 4,
         "archived": 5,
     }
-    matches: list[tuple[int, str, dict[str, Any]]] = []
-    repo_low = repo.strip().lower()
-    for item in store.list_targets():
-        if (item.get("repo") or "").strip().lower() != repo_low:
-            continue
-        if (item.get("root_dir") or ".") != root_dir:
-            continue
-        if (item.get("engine") or "terraform") != engine:
-            continue
-        if workspace and item.get("workspace") and item.get("workspace") != workspace:
-            # Allow carrying over from default if workspace wasn't set yet, otherwise prefer matching workspace
-            pass
-        has_binding = any(item.get(k) for k in ("environment", "account_id", "state_locator", "plan_role_arn"))
-        if not has_binding:
-            continue
-        rank = priority.get(str(item.get("status") or ""), 9)
-        ts = str(item.get("approved_at") or item.get("updated_at") or item.get("discovered_at") or "")
-        matches.append((rank, ts, item))
-    if not matches:
-        return None
-    matches.sort(key=lambda tup: (tup[0], tup[1]))
-    # Within best rank, pick newest timestamp
-    best_rank = matches[0][0]
-    best_group = [m for m in matches if m[0] == best_rank]
-    best_group.sort(key=lambda tup: tup[1], reverse=True)
-    return best_group[0][2]
+    matches = [
+        item for item in previous
+        if item.get("repo_id") == repo_id
+        and item.get("branch") == branch
+        and (item.get("root_dir") or ".") == root_dir
+        and (item.get("engine") or "terraform") == engine
+        and item.get("status") in priority
+    ]
+    matches.sort(
+        key=lambda item: (
+            (item.get("unit_name") or "default") == workspace,
+            -priority[item["status"]],
+            item.get("updated_at") or item.get("approved_at") or item.get("discovered_at") or "",
+        ),
+        reverse=True,
+    )
+    return matches[0] if matches else None
 
 
 def _build_candidate_record(
@@ -448,10 +439,9 @@ def _build_candidate_record(
     repo: str,
     branch: str,
     revision: str,
-    discovered: Any,
+    discovered: DiscoveredUnit,
     ai_note: str,
     carry_over: dict[str, Any] | None,
-    draft_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     unit = discovered.unit
     report_dict = discovered.compatibility.to_dict()
@@ -479,6 +469,7 @@ def _build_candidate_record(
         "path": unit.path,
         "engine": unit.engine,
         "engine_supported": bool(discovered.supported),
+        "unit_name": unit.suggested_workspace or "default",
         "workspace": unit.suggested_workspace or "default",
         "status": status,
         "evidence": list(unit.evidence_files),
@@ -511,13 +502,13 @@ def _build_candidate_record(
                 record[field] = val
         record["carried_from"] = carry_over["id"]
 
-    # Optional in-progress draft overrides (from rebind after 409)
-    if discovered.supported and draft_override:
-        for field in _CARRY_OVER_FIELDS:
-            if field in draft_override and draft_override[field] not in (None, ""):
-                record[field] = draft_override[field]
-
     return record
+
+
+def _check_variable_files(files: list[str], root_dir: str, paths: set[str]) -> None:
+    for file in files:
+        if str(PurePosixPath(root_dir) / file) not in paths:
+            raise _field_error("variable_files", f"Variable file is missing from the pinned revision: {file}")
 
 
 def _validate_binding_with_adapter(
@@ -561,7 +552,18 @@ def _validate_binding_with_adapter(
     if binding.get("apply_role_arn"):
         raw["apply_role_arn"] = binding["apply_role_arn"]
     if binding.get("engine_config"):
-        raw["engine_config"] = dict(binding["engine_config"])
+        config = dict(binding["engine_config"])
+        if engine in {"terraform", "opentofu"}:
+            bucket, _, key = binding["state_locator"].removeprefix("s3://").partition("/")
+            canonical = {
+                "state_bucket": bucket, "state_key": key,
+                "var_files": raw["variable_files"], "engine_version": raw["terraform_version"],
+                "workspace": raw["workspace"], "workspace_key_prefix": raw["workspace_key_prefix"],
+            }
+            for field, value in canonical.items():
+                if field in config and config[field] != value:
+                    raise _field_error(_map_adapter_error_to_field(field), f"Conflicting binding value for {field}.")
+        raw["engine_config"] = config
 
     try:
         return adapter.validate_binding(raw)
@@ -572,34 +574,37 @@ def _validate_binding_with_adapter(
 
 def _supersede_stale_candidates(
     store: Store,
-    repo: str,
+    repo_id: int,
     branch: str,
     new_revision: str,
     new_records: list[dict[str, Any]],
 ) -> None:
-    repo_low = repo.strip().lower()
     new_by_key = {
-        (r["engine"], r["root_dir"], r.get("workspace") or "default"): r["id"]
+        (r["engine"], r["root_dir"], r["unit_name"]): r["id"]
         for r in new_records
     }
     now = _utcnow_iso()
     for existing in store.list_targets():
-        if (existing.get("repo") or "").strip().lower() != repo_low or existing.get("branch") != branch:
+        if existing.get("repo_id") != repo_id or existing.get("branch") != branch:
             continue
         status = existing.get("status")
-        if status in _CANDIDATE_STATUSES and existing.get("revision") != new_revision:
+        if status in _CANDIDATE_STATUSES:
             key = (
                 existing.get("engine") or "terraform",
                 existing.get("root_dir") or ".",
-                existing.get("workspace") or "default",
+                existing.get("unit_name") or "default",
             )
+            replacement = new_by_key.get(key)
+            if existing.get("revision") == new_revision and (replacement is None or replacement == existing["id"]):
+                continue
             store.transition_target(
                 existing["id"],
                 {"status": status, "revision": existing.get("revision")},
                 {
                     "status": "superseded",
                     "superseded_at": now,
-                    "superseded_by": new_by_key.get(key, "rediscovered"),
+                    "superseded_by": replacement,
+                    "superseded_on_revision": new_revision if existing.get("revision") != new_revision else None,
                 },
             )
         elif status in _ACTIVE_TARGET_STATUSES:
@@ -607,280 +612,9 @@ def _supersede_stale_candidates(
             if existing.get("latest_branch_revision") != new_revision or existing.get("branch_moved") != moved:
                 store.transition_target(
                     existing["id"],
-                    {"status": status},
+                    {"status": status, "revision": existing.get("revision")},
                     {"latest_branch_revision": new_revision, "branch_moved": moved},
                 )
-
-
-async def evaluate_prerequisites(settings: Settings) -> dict[str, Any]:
-    """Evaluate all onboarding prerequisites and return structured checks with fix hints."""
-    checks: list[dict[str, Any]] = []
-
-    # 1. Authentication enabled
-    auth_ok = bool(settings.api_token.strip())
-    checks.append(
-        {
-            "id": "auth_enabled",
-            "title": "MSP authentication enabled",
-            "status": "pass" if auth_ok else "fail",
-            "message": (
-                "Operator authentication (MSP_API_TOKEN) is active."
-                if auth_ok
-                else "MSP_API_TOKEN is not configured; onboarding routes are locked."
-            ),
-            "fix_hint": (
-                ""
-                if auth_ok
-                else "Set MSP_API_TOKEN in the backend environment and restart MSP before onboarding repositories."
-            ),
-        }
-    )
-
-    # 2. GitHub token present and DRY_RUN off
-    has_token = bool(settings.github_token.strip())
-    dry_run = bool(settings.dry_run_github)
-    gh_ok = has_token and not dry_run
-    if not has_token:
-        gh_msg = "GitHub access token is missing."
-        gh_hint = "Configure a GitHub token on the Credentials page (or set MSP_GITHUB_TOKEN)."
-    elif dry_run:
-        gh_msg = "GitHub DRY_RUN mode (MSP_DRY_RUN_GITHUB=true) is enabled."
-        gh_hint = "Disable MSP_DRY_RUN_GITHUB so MSP can inspect repositories and dispatch verification runs."
-    else:
-        gh_msg = "GitHub token is configured and live API access is enabled."
-        gh_hint = ""
-    checks.append(
-        {
-            "id": "github_access",
-            "title": "GitHub access configured (DRY_RUN off)",
-            "status": "pass" if gh_ok else "fail",
-            "message": gh_msg,
-            "fix_hint": gh_hint,
-        }
-    )
-
-    central_repo = settings.resolved_central_runner_repo
-    local_plan_roles = (
-        os.environ.get("MSP_APPROVED_PLAN_ROLES", "").strip()
-        or os.environ.get("MSP_APPROVED_ROLES", "").strip()
-        or os.environ.get("MSP_APPROVED_ROLE", "").strip()
-    )
-
-    # 3 & 4: Central runner repo/workflows + Plan role allow-list
-    if not central_repo:
-        checks.append(
-            {
-                "id": "central_runner_workflows",
-                "title": "Central runner repository & workflows",
-                "status": "fail",
-                "message": "Central runner repository is not configured.",
-                "fix_hint": "Set MSP_CENTRAL_RUNNER_REPO (or MSP_GITHUB_REPO) to the repository containing MSP's central workflows.",
-            }
-        )
-        checks.append(
-            {
-                "id": "plan_role_allowlist",
-                "title": "Plan role allow-list configured",
-                "status": "pass" if local_plan_roles else "fail",
-                "message": (
-                    "Plan role allow-list is configured in the local environment."
-                    if local_plan_roles
-                    else "Cannot verify MSP_APPROVED_PLAN_ROLES / MSP_APPROVED_ROLES without a central runner repo."
-                ),
-                "fix_hint": (
-                    ""
-                    if local_plan_roles
-                    else "Set MSP_APPROVED_PLAN_ROLES or MSP_APPROVED_ROLES as a GitHub Actions variable on the central runner repository."
-                ),
-            }
-        )
-        return {
-            "ready": all(c["status"] != "fail" for c in checks),
-            "central_runner_repo": central_repo,
-            "checks": checks,
-        }
-
-    if not gh_ok:
-        checks.append(
-            {
-                "id": "central_runner_workflows",
-                "title": "Central runner repository & workflows",
-                "status": "warn",
-                "message": f"Skipped remote workflow check for {central_repo} until GitHub access is configured.",
-                "fix_hint": "Configure GitHub access above to verify verify-target.yml and central runner workflows.",
-            }
-        )
-        checks.append(
-            {
-                "id": "plan_role_allowlist",
-                "title": "Plan role allow-list configured",
-                "status": "pass" if local_plan_roles else "warn",
-                "message": (
-                    "Plan role allow-list is configured in the local environment."
-                    if local_plan_roles
-                    else f"Skipped GitHub Actions variable check on {central_repo} until GitHub access is configured."
-                ),
-                "fix_hint": (
-                    ""
-                    if local_plan_roles
-                    else f"Ensure MSP_APPROVED_PLAN_ROLES or MSP_APPROVED_ROLES is configured on {central_repo}."
-                ),
-            }
-        )
-        return {
-            "ready": all(c["status"] != "fail" for c in checks),
-            "central_runner_repo": central_repo,
-            "checks": checks,
-        }
-
-    async with httpx.AsyncClient(
-        base_url="https://api.github.com",
-        timeout=10,
-        headers=_github_headers(settings.github_token),
-    ) as client:
-        # Check central runner workflows
-        wf_status = "fail"
-        wf_msg = ""
-        wf_hint = ""
-        try:
-            wf_resp = await client.get(f"/repos/{central_repo}/actions/workflows", params={"per_page": 100})
-            if wf_resp.status_code == 200:
-                wf_paths = {
-                    PurePosixPath(str(item.get("path") or "")).name
-                    for item in (wf_resp.json().get("workflows") or [])
-                    if isinstance(item, dict)
-                }
-                missing = [wf for wf in REQUIRED_CENTRAL_WORKFLOWS if wf not in wf_paths]
-                if not missing:
-                    wf_status = "pass"
-                    wf_msg = f"All {len(REQUIRED_CENTRAL_WORKFLOWS)} MSP worker workflows found in {central_repo}."
-                else:
-                    wf_status = "fail"
-                    wf_msg = f"Missing workflow(s) in {central_repo}: {', '.join(missing)}."
-                    wf_hint = (
-                        f"Commit {', '.join(missing)} under .github/workflows/ on the default branch of {central_repo}."
-                    )
-            else:
-                wf_status = "fail"
-                wf_msg = f"Could not inspect workflows in {central_repo} (GitHub HTTP {wf_resp.status_code})."
-                wf_hint = f"Verify MSP_CENTRAL_RUNNER_REPO ({central_repo}) exists and the GitHub token has Actions read permission."
-        except httpx.RequestError:
-            wf_status = "warn"
-            wf_msg = f"GitHub could not be reached while checking workflows in {central_repo}."
-            wf_hint = "Check network connectivity to api.github.com and retry."
-
-        checks.append(
-            {
-                "id": "central_runner_workflows",
-                "title": "Central runner repository & workflows",
-                "status": wf_status,
-                "message": wf_msg,
-                "fix_hint": wf_hint,
-            }
-        )
-
-        # Check plan role allow-list (local env OR GitHub Actions variables/secrets on central_repo)
-        if local_plan_roles:
-            checks.append(
-                {
-                    "id": "plan_role_allowlist",
-                    "title": "Plan role allow-list configured",
-                    "status": "pass",
-                    "message": "Plan role allow-list is configured via MSP_APPROVED_PLAN_ROLES / MSP_APPROVED_ROLES.",
-                    "fix_hint": "",
-                }
-            )
-        else:
-            role_status = "fail"
-            role_msg = ""
-            role_hint = ""
-            found_sources: list[str] = []
-            saw_forbidden = False
-            saw_ok = False
-            try:
-                var_endpoints = [
-                    f"/repos/{central_repo}/actions/variables",
-                    f"/repos/{central_repo}/environments/msp-onboarding/variables",
-                ]
-                sec_endpoints = [
-                    f"/repos/{central_repo}/actions/secrets",
-                    f"/repos/{central_repo}/environments/msp-onboarding/secrets",
-                ]
-                for ep in var_endpoints:
-                    r = await client.get(ep, params={"per_page": 100})
-                    if r.status_code == 200:
-                        saw_ok = True
-                        for item in r.json().get("variables") or []:
-                            name = str(item.get("name") or "")
-                            val = str(item.get("value") or "").strip()
-                            if name in ("MSP_APPROVED_PLAN_ROLES", "MSP_APPROVED_ROLES") and val:
-                                found_sources.append(name)
-                    elif r.status_code == 403:
-                        saw_forbidden = True
-                for ep in sec_endpoints:
-                    r = await client.get(ep, params={"per_page": 100})
-                    if r.status_code == 200:
-                        saw_ok = True
-                        for item in r.json().get("secrets") or []:
-                            name = str(item.get("name") or "")
-                            if name in ("AWS_CI_PLAN_ROLE_ARN", "AWS_CI_ROLE_ARN"):
-                                found_sources.append(f"secret:{name}")
-                    elif r.status_code == 403:
-                        saw_forbidden = True
-
-                if found_sources:
-                    unique = ", ".join(dict.fromkeys(found_sources))
-                    role_status = "pass"
-                    role_msg = f"Plan role allow-list configured on {central_repo} ({unique})."
-                elif saw_ok and not saw_forbidden:
-                    role_status = "fail"
-                    role_msg = (
-                        f"No plan role allow-list (MSP_APPROVED_PLAN_ROLES / MSP_APPROVED_ROLES) found on {central_repo}."
-                    )
-                    role_hint = (
-                        f"Add GitHub Actions variable MSP_APPROVED_PLAN_ROLES (or MSP_APPROVED_ROLES) on {central_repo} "
-                        "containing the allowed read-only IAM role ARNs."
-                    )
-                else:
-                    role_status = "warn"
-                    role_msg = (
-                        f"Could not inspect GitHub Actions variables on {central_repo} (insufficient token permissions)."
-                    )
-                    role_hint = (
-                        f"Grant Actions variables read access or confirm MSP_APPROVED_PLAN_ROLES / MSP_APPROVED_ROLES "
-                        f"is configured in {central_repo} Settings -> Secrets and variables -> Actions."
-                    )
-            except httpx.RequestError:
-                role_status = "warn"
-                role_msg = f"GitHub could not be reached while checking plan role allow-list on {central_repo}."
-                role_hint = "Check network connectivity and retry."
-
-            checks.append(
-                {
-                    "id": "plan_role_allowlist",
-                    "title": "Plan role allow-list configured",
-                    "status": role_status,
-                    "message": role_msg,
-                    "fix_hint": role_hint,
-                }
-            )
-
-    return {
-        "ready": all(c["status"] != "fail" for c in checks),
-        "central_runner_repo": central_repo,
-        "checks": checks,
-    }
-
-
-def prerequisites_router(settings: Settings) -> APIRouter:
-    """Mounted behind require_api_token (not require_onboarding_auth) so auth status is visible."""
-    routes = APIRouter(prefix="/api/onboarding")
-
-    @routes.get("/prerequisites")
-    async def get_prerequisites() -> dict[str, Any]:
-        return await evaluate_prerequisites(settings)
-
-    return routes
 
 
 def router(settings: Settings, store: Store) -> APIRouter:
@@ -889,7 +623,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
     @result.get("/targets")
     def list_targets(
         include_superseded: bool = False,
-        include_archived: bool = True,
+        include_archived: bool = False,
     ) -> list[dict[str, Any]]:
         items = store.list_targets()
         out: list[dict[str, Any]] = []
@@ -911,12 +645,6 @@ def router(settings: Settings, store: Store) -> APIRouter:
         repo_tree = _build_repo_tree(repo, body.branch, revision, paths, file_contents)
         discovered_units = discover_repo(repo_tree)
 
-        evidence_by_key = {
-            f"{d.unit.engine}:{d.unit.path}": list(d.unit.evidence_files)
-            for d in discovered_units
-            if d.supported
-        }
-        # Also key by path for backward compatibility with AI prompt responses
         evidence_by_path = {
             d.unit.path: list(d.unit.evidence_files)
             for d in discovered_units
@@ -924,10 +652,12 @@ def router(settings: Settings, store: Store) -> APIRouter:
         }
         notes = await interpret_inventory(settings, repo, revision, evidence_by_path) if evidence_by_path else {}
 
+        previous = store.list_targets()
+        by_id = {item["id"]: item for item in previous}
         records: list[dict[str, Any]] = []
         for item in discovered_units:
             carry = (
-                _find_carry_over_source(store, repo, item.unit.path, item.unit.engine, item.unit.suggested_workspace)
+                _find_carry_over_source(previous, repo_id, body.branch, item.unit.path, item.unit.engine, item.unit.suggested_workspace)
                 if item.supported
                 else None
             )
@@ -944,11 +674,19 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 )
             )
 
-        _ = evidence_by_key
-        if records:
-            store.insert_targets(records)
-        _supersede_stale_candidates(store, repo, body.branch, revision, records)
-        return [store.get_target(record["id"]) or record for record in records]
+        store.insert_targets([record for record in records if record["id"] not in by_id])
+        for record in records:
+            old = by_id.get(record["id"])
+            if old and old["status"] in _CANDIDATE_STATUSES:
+                changes = {key: record[key] for key in (
+                    "status", "evidence", "ai_note", "compatibility", "prefill", "engine_supported",
+                )}
+                store.transition_target(record["id"], old, changes)
+        _supersede_stale_candidates(store, repo_id, body.branch, revision, records)
+        return [
+            saved for record in records
+            if (saved := store.get_target(record["id"])) and saved["status"] in _CANDIDATE_STATUSES
+        ]
 
     @result.post("/check-revisions")
     async def check_revisions() -> list[dict[str, Any]]:
@@ -956,7 +694,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
         targets = store.list_targets()
         active_pinned = [t for t in targets if t.get("status") in _ACTIVE_TARGET_STATUSES and t.get("repo") and t.get("branch")]
         if not active_pinned or not settings.github_token.strip() or settings.dry_run_github:
-            return [t for t in targets if t.get("status") != "superseded"]
+            return list_targets(include_archived=True)
 
         pairs = sorted({(str(t["repo"]).lower(), str(t["branch"])) for t in active_pinned})
         heads: dict[tuple[str, str], str] = {}
@@ -984,11 +722,11 @@ def router(settings: Settings, store: Store) -> APIRouter:
             if t.get("latest_branch_revision") != latest or t.get("branch_moved") != moved:
                 store.transition_target(
                     t["id"],
-                    {"status": t["status"]},
+                    {"status": t["status"], "revision": t["revision"]},
                     {"latest_branch_revision": latest, "branch_moved": moved},
                 )
 
-        return [t for t in store.list_targets() if t.get("status") != "superseded"]
+        return list_targets(include_archived=True)
 
     @result.post("/targets/{target_id}/approve")
     async def approve(target_id: str, body: Approval) -> dict[str, Any]:
@@ -996,10 +734,19 @@ def router(settings: Settings, store: Store) -> APIRouter:
         if candidate is None:
             raise HTTPException(404, "Unknown discovery candidate.")
 
+        if (
+            candidate["status"] == "superseded"
+            and candidate.get("superseded_on_revision")
+            and candidate["revision"] == body.revision
+        ):
+            raise _branch_changed(candidate, candidate["superseded_on_revision"])
+
         engine = str(candidate.get("engine") or "terraform")
         if candidate["status"] == "detected_unsupported" or not is_registered(engine):
             label = ENGINE_LABELS.get(engine, engine)
             raise _field_error("engine", f"{label} engine is detected but not yet enabled for onboarding.")
+        if not candidate.get("compatibility"):
+            raise HTTPException(409, "Re-discover this repository to generate a compatibility report before approval.")
         if candidate["status"] == "discovered_blocked":
             raise HTTPException(
                 409,
@@ -1012,23 +759,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
         if repo_id != candidate["repo_id"]:
             raise HTTPException(409, "Repository identity changed. Run discovery again.")
         if current != body.revision:
-            raise HTTPException(
-                409,
-                detail={
-                    "code": "branch_revision_changed",
-                    "message": (
-                        f"Branch '{candidate['branch']}' moved from {body.revision[:8]} to {current[:8]}. "
-                        "Rebind to the current revision to keep your form values."
-                    ),
-                    "current_revision": current,
-                    "candidate_revision": body.revision,
-                },
-            )
-
-        for file in body.variable_files:
-            rel = file if candidate["root_dir"] == "." else str(PurePosixPath(candidate["root_dir"]) / file)
-            if rel not in paths:
-                raise _field_error("variable_files", f"Variable file is missing from this revision: {file}")
+            raise _branch_changed(candidate, current)
 
         binding = body.model_dump()
         if not binding.get("terraform_version"):
@@ -1044,10 +775,12 @@ def router(settings: Settings, store: Store) -> APIRouter:
             default_tf_version=settings.default_terraform_version,
         )
 
-        record_id = (
+        _check_variable_files(body.variable_files, candidate["root_dir"], paths)
+
+        record_id = candidate.get("rebind_target_id") or (
             identify("target", repo_id, candidate["branch"], candidate["root_dir"], body.environment)
             if engine == "terraform"
-            else identify("target", repo_id, candidate["branch"], engine, candidate["root_dir"], body.environment)
+            else identify("target", repo_id, candidate["branch"], engine, candidate["root_dir"], candidate["unit_name"], body.environment)
         )
         now = _utcnow_iso()
         new_fields: dict[str, Any] = {
@@ -1062,29 +795,15 @@ def router(settings: Settings, store: Store) -> APIRouter:
             "approved_at": now,
             "updated_at": now,
             "candidate_id": target_id,
+            "rebind_target_id": None,
+            "rebind_from_revision": None,
             "latest_branch_revision": current,
             "branch_moved": False,
         }
 
-        existing = store.get_target(record_id)
-        if existing is None:
-            store.insert_targets([new_fields])
-            saved = store.get_target(record_id) or new_fields
-        else:
-            if existing["status"] == "verifying":
-                raise HTTPException(409, "A verification is in progress for this target.")
-            updated = store.transition_target(record_id, existing, new_fields)
-            if updated is None:
-                raise HTTPException(409, "Target changed during approval. Refresh the target.")
-            saved = updated
-
-        # Mark the consumed discovery candidate as superseded so it does not linger in the active list
-        if target_id != record_id:
-            store.transition_target(
-                target_id,
-                {"status": "needs_input"},
-                {"status": "superseded", "superseded_by": record_id, "superseded_at": now},
-            )
+        saved = store.approve_target(candidate, new_fields)
+        if saved is None:
+            raise HTTPException(409, "The deployment target changed or verification is in progress. Refresh and try again.")
         return saved
 
     @result.put("/targets/{target_id}/binding")
@@ -1115,18 +834,14 @@ def router(settings: Settings, store: Store) -> APIRouter:
             default_tf_version=settings.default_terraform_version,
         )
 
-        # If variable_files changed and GitHub is configured, verify they exist at pinned revision
-        prev_vars = list(target.get("variable_files") or [])
-        if binding["variable_files"] and binding["variable_files"] != prev_vars and settings.github_configured:
-            try:
-                _, _, paths = await inventory(settings, target["repo"], target["branch"])
-                for vf in binding["variable_files"]:
-                    rel = vf if target["root_dir"] == "." else str(PurePosixPath(target["root_dir"]) / vf)
-                    if rel not in paths:
-                        raise _field_error("variable_files", f"Variable file is missing from repository: {vf}")
-            except HTTPException as exc:
-                if exc.status_code == 422:
-                    raise
+        if binding["variable_files"] and binding["variable_files"] != target.get("variable_files"):
+            repo_id, revision, paths, _ = await inventory_tree(
+                settings, target["repo"], target["branch"],
+                fetch_contents=False, pinned_revision=target["revision"],
+            )
+            if revision != target["revision"] or (target.get("repo_id") and repo_id != target["repo_id"]):
+                raise HTTPException(409, "Repository identity or pinned revision changed.")
+            _check_variable_files(binding["variable_files"], target["root_dir"], paths)
 
         now = _utcnow_iso()
         changes = {
@@ -1139,7 +854,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
         }
         updated = store.transition_target(
             target_id,
-            {"status": target["status"], "revision": target["revision"]},
+            target,
             changes,
         )
         if updated is None:
@@ -1160,7 +875,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
             raise HTTPException(409, "Superseded candidates cannot be archived.")
         updated = store.transition_target(
             target_id,
-            {"status": target["status"]},
+            target,
             {
                 "status": "archived",
                 "previous_status": target["status"],
@@ -1180,7 +895,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
         if target["status"] != "archived":
             raise HTTPException(409, "Only archived targets can be restored.")
 
-        has_binding = bool(target.get("account_id") and target.get("plan_role_arn"))
+        has_binding = target.get("previous_status") in _ACTIVE_TARGET_STATUSES
         if has_binding:
             next_status = "approved"
             extra = {**_CLEARED_VERIFICATION_FIELDS}
@@ -1207,15 +922,17 @@ def router(settings: Settings, store: Store) -> APIRouter:
         return updated
 
     @result.post("/targets/{target_id}/rebind")
-    async def rebind_to_current_revision(target_id: str, body: RebindRequest | None = None) -> dict[str, Any]:
+    async def rebind_to_current_revision(target_id: str) -> dict[str, Any]:
         """Rebind a discovery candidate or pinned target to the current branch HEAD revision."""
         target = store.get_target(target_id)
         if target is None:
             raise HTTPException(404, "Unknown deployment target.")
         if target["status"] == "verifying":
             raise HTTPException(409, "Cannot rebind while verification is in progress.")
-        if target["status"] in ("archived", "superseded"):
-            raise HTTPException(409, "Archived or superseded records cannot be rebound.")
+        if target["status"] == "archived" or (
+            target["status"] == "superseded" and not target.get("superseded_on_revision")
+        ):
+            raise HTTPException(409, "This record cannot be rebound. Review the current deployment target.")
 
         repo = str(target["repo"]).lower()
         branch = str(target["branch"])
@@ -1228,78 +945,47 @@ def router(settings: Settings, store: Store) -> APIRouter:
 
         repo_tree = _build_repo_tree(repo, branch, current, paths, file_contents)
         discovered_units = discover_repo(repo_tree)
-        matched = next(
-            (d for d in discovered_units if d.unit.engine == engine and d.unit.path == root_dir),
-            None,
-        )
+        matches = [d for d in discovered_units if d.unit.engine == engine and d.unit.path == root_dir]
+        unit_name = target.get("unit_name") or "default"
+        matched = next((d for d in matches if (d.unit.suggested_workspace or "default") == unit_name), None)
+        if matched is None and len(matches) == 1 and "unit_name" not in target:
+            matched = matches[0]
         if matched is None:
-            raise HTTPException(
-                409,
-                f"Unit '{root_dir}' ({engine}) was not found at the current revision {current[:8]}.",
-            )
+            raise HTTPException(409, f"Deployment unit is missing at revision {current[:8]}. Discover the repository again.")
 
-        # Case 1: Rebinding a discovery candidate (e.g., after 409 branch push during approval)
-        if target["status"] in _CANDIDATE_STATUSES:
-            draft = body.draft if body else {}
-            new_record = _build_candidate_record(
-                repo_id=repo_id,
-                repo=repo,
-                branch=branch,
-                revision=current,
-                discovered=matched,
-                ai_note=str(target.get("ai_note") or ""),
-                carry_over=target,
-                draft_override=draft,
-            )
-            store.insert_targets([new_record])
-            if new_record["id"] != target_id:
-                store.transition_target(
-                    target_id,
-                    {"status": target["status"]},
-                    {
-                        "status": "superseded",
-                        "superseded_by": new_record["id"],
-                        "superseded_at": _utcnow_iso(),
-                    },
-                )
-            return store.get_target(new_record["id"]) or new_record
+        if target["status"] in _ACTIVE_TARGET_STATUSES and current == target["revision"]:
+            raise HTTPException(409, "This deployment target is already pinned to the current revision.")
 
-        # Case 2: Rebinding an approved / verified / verification_failed pinned target
-        report_dict = matched.compatibility.to_dict()
-        if report_dict["overall_status"] == "blocked":
-            raise HTTPException(
-                409,
-                detail={
-                    "code": "compatibility_blocked",
-                    "message": (
-                        f"Cannot rebind to revision {current[:8]} because compatibility blockers were found."
-                    ),
-                    "compatibility": report_dict,
-                },
-            )
-        for vf in target.get("variable_files") or []:
-            rel = vf if root_dir == "." else str(PurePosixPath(root_dir) / vf)
-            if rel not in paths:
-                raise _field_error("variable_files", f"Variable file is missing at revision {current[:8]}: {vf}")
-
-        changes = {
-            **_CLEARED_VERIFICATION_FIELDS,
-            "revision": current,
-            "latest_branch_revision": current,
-            "branch_moved": False,
-            "evidence": list(matched.unit.evidence_files),
-            "prefill": dict(matched.unit.prefill or {}),
-            "compatibility": report_dict,
-            "status": "approved",
-            "updated_at": _utcnow_iso(),
-        }
-        updated = store.transition_target(
-            target_id,
-            {"status": target["status"], "revision": target["revision"]},
-            changes,
+        new_record = _build_candidate_record(
+            repo_id=repo_id,
+            repo=repo,
+            branch=branch,
+            revision=current,
+            discovered=matched,
+            ai_note="",
+            carry_over=target,
         )
-        if updated is None:
-            raise HTTPException(409, "Target changed concurrently. Reload and try again.")
-        return updated
+        if target["status"] in _ACTIVE_TARGET_STATUSES:
+            new_record["rebind_target_id"] = target_id
+            new_record["rebind_from_revision"] = target["revision"]
+        store.insert_targets([new_record])
+        saved = store.get_target(new_record["id"])
+        if not saved or saved["status"] not in _CANDIDATE_STATUSES:
+            raise HTTPException(409, "The current candidate has already been approved or archived. Refresh the list.")
+        if target["status"] in _ACTIVE_TARGET_STATUSES and saved.get("rebind_target_id") != target_id:
+            saved = store.transition_target(saved["id"], saved, {
+                "rebind_target_id": target_id, "rebind_from_revision": target["revision"],
+                **{key: target[key] for key in _CARRY_OVER_FIELDS if key in target},
+            })
+            if saved is None:
+                raise HTTPException(409, "The current candidate changed. Refresh and try again.")
+        if new_record["id"] != target_id and target["status"] in _CANDIDATE_STATUSES:
+            store.transition_target(target_id, target, {
+                "status": "superseded",
+                "superseded_by": new_record["id"],
+                "superseded_on_revision": current,
+                "superseded_at": _utcnow_iso(),
+            })
+        return saved
 
     return result

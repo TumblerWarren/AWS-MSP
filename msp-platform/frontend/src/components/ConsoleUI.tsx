@@ -118,6 +118,7 @@ function resolveStatusVisual(value: string, severity: boolean): StatusVisual {
       return { kind: "info", Icon: GitPullRequest, active: false };
     case "pr_merged":
       return { kind: "success", Icon: GitMerge, active: false };
+    case "discovered_blocked":
     case "blocked":
       return { kind: "error", Icon: ShieldBan, active: false };
     case "lost":
@@ -130,12 +131,14 @@ function resolveStatusVisual(value: string, severity: boolean): StatusVisual {
     case "needs_input":
     case "awaiting_approval":
     case "partial_failure":
+    case "detected_unsupported":
     case "warn":
       return { kind: "warning", Icon: AlertTriangle, active: false };
     case "manual_required":
       return { kind: "warning", Icon: ClipboardCheck, active: false };
     case "deferred":
       return { kind: "neutral", Icon: PauseCircle, active: false };
+    case "archived":
     case "superseded":
     case "cancelled":
       return { kind: "neutral", Icon: MinusCircle, active: false };
@@ -148,13 +151,13 @@ function resolveStatusVisual(value: string, severity: boolean): StatusVisual {
   }
 }
 
-export function Status({ value, severity = false }: { value: string; severity?: boolean }) {
+export function Status({ value, label, severity = false }: { value: string; label?: string; severity?: boolean }) {
   const text = value.replaceAll("_", " ");
   const { kind, Icon, active } = resolveStatusVisual(value, severity);
   return (
     <span className={`console-status ${kind}`}>
       <Icon size={16} aria-hidden="true" className={active ? "animate-spin" : undefined} />
-      {text}
+      {label ?? text}
     </span>
   );
 }

@@ -10,6 +10,7 @@ import type {
   ScanProgress,
   SelectedItemDecision,
   OnboardingBinding,
+  OnboardingPrerequisites,
   OnboardingTarget,
 } from "./types";
 
@@ -26,7 +27,7 @@ export class ApiError extends Error {
   status: number;
   fieldErrors: Record<string, string>;
 
-  constructor(message: string, status: number, fieldErrors: Record<string, string> = {}) {
+  constructor(message: string, status: number, fieldErrors: Record<string, string> = {}, public code?: string) {
     super(message);
     this.name = "ApiError";
     this.status = status;
@@ -86,6 +87,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     }
     const fallback = `${res.status} ${res.statusText}`;
     let message = fallback;
+    let code: string | undefined;
     let fieldErrors: Record<string, string> = {};
     try {
       const body = await res.json();
@@ -93,11 +95,12 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
         const parsed = parseDetailError(body.detail, fallback);
         message = parsed.message;
         fieldErrors = parsed.fieldErrors;
+        if (typeof body.detail?.code === "string") code = body.detail.code;
       }
     } catch {
       // ignore non-json
     }
-    throw new ApiError(message, res.status, fieldErrors);
+    throw new ApiError(message, res.status, fieldErrors, code);
   }
   return res.json() as Promise<T>;
 }
@@ -109,7 +112,16 @@ export interface HistoryRow {
 
 export const api = {
   history: () => req<HistoryRow[]>("/api/remediations/history"),
-  onboardingTargets: () => req<OnboardingTarget[]>("/api/onboarding/targets"),
+  onboardingTargets: () => req<OnboardingTarget[]>("/api/onboarding/targets?include_archived=true"),
+  onboardingPrerequisites: () => req<OnboardingPrerequisites>("/api/onboarding/prerequisites"),
+  checkTargetRevisions: () => req<OnboardingTarget[]>("/api/onboarding/check-revisions", { method: "POST" }),
+  rebindTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/rebind`, { method: "POST" }),
+  archiveTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/archive`, { method: "POST" }),
+  restoreTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/unarchive`, { method: "POST" }),
+  editTargetBinding: (id: string, binding: OnboardingBinding, revision: string) =>
+    req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/binding`, {
+      method: "PUT", body: JSON.stringify({ ...binding, revision }),
+    }),
   verifyTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/verify`, { method: "POST" }),
   refreshTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/refresh`, { method: "POST" }),
   discoverRepository: (repo: string, branch: string) => req<OnboardingTarget[]>("/api/onboarding/discover", {
