@@ -1215,3 +1215,16 @@ All fixtures live under `msp-platform/backend/tests/fixtures/engines/<engine>/` 
    - CloudFormation API flow tested with `botocore.stub.Stubber` / Moto verifying `DetectStackDrift` → `REVERT_DRIFT` `CreateChangeSet` → `DescribeChangeSet` → `ExecuteChangeSet` → cleanup `DeleteChangeSet`.
 4. **Workflow Contract Test** (aligned with Roadmap Phase 8):
    - Parses `.github/workflows/central-*.yml` and `verify-target.yml` to verify inputs/outputs match `central_runner.py`, `orchestrator.py`, and `onboarding_verification.py`, every job enforces the trusted default-branch check, and all `pip install` steps enforce `--require-hashes`.
+
+## Accepted decisions (product owner defaults, 2026-12-09)
+
+These are the recommended answers to the open questions above. They apply until the product owner overrides them.
+
+1. CloudFormation Restore AWS: whole-stack drift-aware change set (`REVERT_DRIFT`) only when every drifted resource in the stack is selected. Partial-stack drift, `NOT_CHECKED` resources, or `ResourceDriftIgnoredProperties` fail closed to Update IaC or manual handoff.
+2. Pulumi Restore AWS ships behind `MSP_ENABLE_PULUMI_RESTORE=false`.
+3. Pulumi backends: S3 + KMS first; Pulumi Cloud later.
+4. CDK/Pulumi installs: locked install with `--ignore-scripts`, no AWS credentials, through an allow-listed registry proxy, then synth with `--network=none`. `MSP_SANDBOX_OFFLINE_ONLY=true` enables offline-only mode.
+5. Phase 4: PRs that touch unregistered consumers are blocked with no bypass. `MSP_MAX_CONSUMER_UNITS=25`.
+6. Non-Terraform engines run only on the central runner.
+7. AI patcher starts with declarative engines (Terraform, OpenTofu, Terragrunt, CloudFormation, SAM) via `MSP_PATCHER_ENABLED_ENGINES`. CDK and Pulumi are opt-in later.
+8. Introduce `update_iac` in Phase 1 and keep `update_terraform` as a backward-compatible alias.
