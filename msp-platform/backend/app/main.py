@@ -23,6 +23,7 @@ from .config import BEDROCK_MODELS, PATCHER_MODELS, Settings, get_settings
 from .services.github_client import GitHubError
 from .models import (
     AuditEvent,
+    ConsumerApprovalsRequest,
     DecisionRequest,
     ExecuteDecisionSurfaceRequest,
     Finding,
@@ -374,6 +375,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 results.append(_serialize_finding(s, f, full=True, orch=o))
             return {"action": action, "count": len(results), "findings": results}
 
+        if action in ("approve_consumers", "approve_collateral") or payload.get("consumer_approvals"):
+            # Agents prepare; only an engineer may approve changes in other environments.
+            raise HTTPException(
+                status_code=403,
+                detail="Collateral consumer approvals must come from an engineer in the MSP console.",
+            )
         finding_id = payload.get("finding_id")
         if not finding_id:
             raise HTTPException(status_code=400, detail="finding_id is required")
@@ -614,6 +621,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload["decided_by"] = _resolve_actor(auth_actor, body.decided_by)
         result = await o.revise_pr(remediation_id, **payload)
         return {**result, "finding": _serialize_finding(s, result["finding"], full=True, orch=o)}
+
+    @app.get("/api/remediations/{remediation_id}/consumers", dependencies=[Depends(require_api_token)])
+    async def remediation_consumers(remediation_id: str, o: Orchestrator = Depends(get_orch)) -> dict[str, Any]:
+        return await o.get_remediation_consumers(remediation_id)
+
+    @app.post("/api/remediations/{remediation_id}/consumer-approvals")
+    async def approve_remediation_consumers(
+        remediation_id: str,
+        body: ConsumerApprovalsRequest,
+        auth_actor: str | None = Depends(require_api_token),
+        o: Orchestrator = Depends(get_orch),
+    ) -> dict[str, Any]:
+        result = await o.approve_consumers(
+            remediation_id,
+            decided_by=_resolve_actor(auth_actor, body.decided_by),
+            rationale=body.rationale,
+            expected_head_sha=body.expected_head_sha,
+            expected_base_sha=body.expected_base_sha,
+            approvals=[item.model_dump() for item in body.approvals],
+        )
+        return {"remediation": _serialize_remediation(result["remediation"]), "consumers": result["consumers"],
+                "message": result["message"]}
 
     @app.post("/api/remediations/{remediation_id}/reapprove")
     async def reapprove_remediation(

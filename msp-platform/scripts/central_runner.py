@@ -38,6 +38,12 @@ from msp_adapters import (  # noqa: E402
     RevisionSpec,
     get_adapter,
 )
+from msp_adapters.blast_radius import (  # noqa: E402
+    HCL_ENGINES as _HCL_ENGINES,
+    BlastRadius,
+    key_for_unit,
+    resolve_blast_radius,
+)
 from msp_adapters.hcl_base import (  # noqa: E402
     _ARN_RE,
     _SAFE_BACKEND_KEYS,
@@ -86,6 +92,22 @@ from msp_policy import (  # noqa: E402
     to_markdown,
 )
 from msp_policy.coverage import adoption_coverage, is_pinned_registry_module  # noqa: E402
+from msp_policy.blast_radius import (  # noqa: E402
+    ROLE_TARGET,
+    ROLE_UNCHANGED,
+    aggregate_markdown,
+    aggregate_verdicts,
+    amendment_digest,
+    consumer_summary_counts,
+    delta_summary,
+    effective_unit_approvals,
+    evaluate_consumer,
+    is_v2,
+    max_consumer_units,
+    plan_delta,
+    plan_digest,
+    unit_id,
+)
 from msp_policy.operation import validate_current_operation  # noqa: E402
 from msp_policy.plan import resource_changes  # noqa: E402
 from msp_policy.static_check import run_git_static_check  # noqa: E402
@@ -284,17 +306,11 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
     (out_dir / "report.json").write_text(json.dumps(report, separators=(",", ":")), encoding="utf-8")
 
 
-def cmd_pr_prepare(target: dict[str, Any]) -> None:
-    engine = _resolve_engine(target)
-    adapter = get_adapter(engine)
-    unit = target_to_bound_unit(target, engine=engine)  # type: ignore[arg-type]
-    check_approved_role(unit.plan_role_arn, kind="plan")
-    repo_dir = Path("candidate").resolve()
-    base_sha = os.environ["BASE_SHA"]
-    head_sha = os.environ["HEAD_SHA"]
-    branch = os.environ["PR_BRANCH"]
-    _verify_checkout_revision(repo_dir, target, head_sha=base_sha)
-    temp = Path(os.environ["RUNNER_TEMP"])
+_LABEL_UNSAFE = re.compile(r"[^A-Za-z0-9 ._/:@-]")
+
+
+def _pr_checkout(repo_dir: Path, base_sha: str, head_sha: str, temp: Path) -> tuple[Path, Path, str, list[str]]:
+    """Create base and merged worktrees. Returns (base_wt, merge_wt, merged_tree, changed paths)."""
     merge_wt = temp / "msp-merge-wt"
     base_wt = temp / "msp-base-wt"
     for wt in (merge_wt, base_wt):
@@ -313,49 +329,239 @@ def cmd_pr_prepare(target: dict[str, Any]) -> None:
         text=True,
         encoding="utf-8",
     ).split("\0")
+    return base_wt, merge_wt, merged_tree, [p for p in diff if p]
+
+
+def _consumer_payloads(target: dict[str, Any]) -> list[dict[str, Any]]:
+    """The approved target first, then every onboarded target the backend dispatched for this repository."""
+    payloads: list[dict[str, Any]] = [dict(target)]
+    raw = os.environ.get("MSP_CONSUMER_TARGETS", "").strip()
+    if raw:
+        parsed = json.loads(raw)
+        require(
+            isinstance(parsed, list) and len(parsed) <= 200 and all(isinstance(p, dict) for p in parsed),
+            "Invalid consumer target list.",
+        )
+        repo = str(target["repo"]).lower()
+        for item in parsed:
+            require(str(item.get("repo") or "").lower() == repo, "Consumer targets must belong to the PR repository.")
+            payloads.append(dict(item))
+    return payloads
+
+
+def _cdk_assembly_diff(repo_dir, temp, base_wt, merge_wt, base_sha, head_sha):
+    """Synthesize base and head offline per CDK app and report stacks whose template digest changed."""
+
+    def compare(consumers):
+        adapter = get_adapter("cdk")
+        changed: set[str] = set()
+        errors: list[str] = []
+        seen: set[str] = set()
+        for consumer in consumers:
+            app = consumer.unit.engine_config["cdk_app_dir"]
+            if app in seen:
+                continue
+            seen.add(app)
+            try:
+                for label, checkout, revision in (("base", base_wt, base_sha), ("head", merge_wt, head_sha)):
+                    projection = temp / f"msp-{label}-assembly-{consumer.unit_id}"
+                    ctx = ExecutionContext(checkout, temp, Path("out"), False, metadata={"projection": projection})
+                    adapter.prepare(consumer.unit, RevisionSpec(revision, "update"), ctx)
+                base, head = [
+                    adapter._prepared(ExecutionContext(
+                        repo_dir, temp, Path("out"), False,
+                        metadata={"projection": temp / f"msp-{label}-assembly-{consumer.unit_id}"},
+                    )) for label in ("base", "head")
+                ]
+                for name in base["assembly"].keys() | head["assembly"].keys():
+                    if base["assembly"].get(name) != head["assembly"].get(name):
+                        changed.add(name)
+            except Exception as exc:  # fail closed: an unsynthesizable app cannot be scoped
+                errors.append(f"CDK assembly comparison failed for {app}: {exc}")
+        return changed, errors
+
+    return compare
+
+
+def _resolve_pr(target, repo_dir, base_sha, merged_tree, diff, temp, base_wt, merge_wt, head_sha) -> BlastRadius:
+    return resolve_blast_radius(
+        repo_dir,
+        base_sha,
+        merged_tree,
+        diff,
+        _consumer_payloads(target),
+        cdk_assembly_diff=_cdk_assembly_diff(repo_dir, temp, base_wt, merge_wt, base_sha, head_sha),
+    )
+
+
+def _unit_paths(adapter, unit, diff: list[str]) -> list[str]:
+    inputs = getattr(adapter, "_input_files", None)
+    return [p for p in diff if p in inputs(unit)] if inputs else list(diff)
+
+
+def _static_errors(radius: BlastRadius, repo_dir: Path, base_sha: str, merged_tree: str, diff: list[str]) -> list[str]:
+    """Pre-credential checks over every consumer.
+
+    HCL changes may touch any consumer's root and the shared modules in their closure. Every other
+    engine checks its own stack inputs, and a changed file that no consumer covers is an error.
+    """
+    errors: list[str] = []
+    covered: set[str] = set()
+    hcl = [c for c in radius.consumers if c.unit.identity.engine in _HCL_ENGINES]
+    if hcl:
+        adapter = get_adapter("opentofu" if any(c.unit.identity.engine == "opentofu" for c in hcl) else "terraform")
+        roots = sorted({c.unit.identity.path for c in hcl} | set(radius.hcl_dirs))
+        res = run_git_static_check(
+            base_sha, merged_tree, allowed_roots=roots, repo_dir=repo_dir, protect_adoption=False,
+            allow_version_ranges=True, allowed_registries=adapter.allowed_registries,
+        )
+        errors.extend(res["errors"])
+        covered.update(p for p in diff if any(r in (".", "") or p == r or p.startswith(r.rstrip("/") + "/") for r in roots))
+    strict = False
+    for consumer in radius.consumers:
+        engine = consumer.unit.identity.engine
+        if engine in _HCL_ENGINES:
+            continue
+        adapter = get_adapter(engine)
+        if engine == "cdk":
+            app = consumer.unit.engine_config["cdk_app_dir"]
+            covered.update(p for p in diff if app in (".", "") or p.startswith(app + "/"))
+            own = list(diff)
+        else:
+            strict = True
+            own = _unit_paths(adapter, consumer.unit, diff)
+            covered.update(own)
+        result = adapter.static_security_check(consumer.unit, repo_dir, base_sha, merged_tree, own, mode="bot", protect_adoption=False)
+        errors.extend(result.errors)
+    if strict:
+        errors.extend(f"Changed file is outside every onboarded stack's inputs: {p}" for p in diff if p not in covered)
+    return list(dict.fromkeys(errors))
+
+
+def cmd_pr_consumers(target: dict[str, Any]) -> None:
+    """Prepare job: resolve every affected onboarded unit and decide the matrix. Holds no AWS credentials."""
+    repo_dir = Path("candidate").resolve()
+    base_sha, head_sha, branch = os.environ["BASE_SHA"], os.environ["HEAD_SHA"], os.environ["PR_BRANCH"]
+    _verify_checkout_revision(repo_dir, target, head_sha=base_sha)
+    temp = Path(os.environ["RUNNER_TEMP"])
+    base_wt, merge_wt, merged_tree, diff = _pr_checkout(repo_dir, base_sha, head_sha, temp)
+    errors: list[str] = []
+    if not branch.startswith("msp/drift-fix-"):
+        errors.append("Central PR gate expects an msp/drift-fix- branch.")
+    radius = _resolve_pr(target, repo_dir, base_sha, merged_tree, diff, temp, base_wt, merge_wt, head_sha)
+    approved = key_for_unit(target_to_bound_unit(target, engine=_target_engine(target)))
+    errors.extend(radius.blocking_reasons())
+    if radius.find(approved) is None:
+        errors.append("TARGET_NOT_AFFECTED: the PR has no change that reaches the approved target.")
+    if not errors:
+        errors.extend(f"STATIC_CHECK: {e}" for e in _static_errors(radius, repo_dir, base_sha, merged_tree, diff))
+    out_dir = Path("out")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    consumers = [{**c.row(), "role": ROLE_TARGET if c.key == approved else "collateral"} for c in radius.consumers]
+    report = {
+        "schema_version": "2.0",
+        "repo": str(target["repo"]).lower(),
+        "branch": branch,
+        "head_sha": head_sha,
+        "base_sha": base_sha,
+        "approved_unit": approved,
+        "consumers": consumers,
+        "unregistered": radius.unregistered,
+        "opaque": radius.opaque,
+        "limit": radius.limit,
+        "prepare_errors": errors,
+        "changed_paths": diff,
+    }
+    (out_dir / "blast-radius.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    include = [
+        {
+            "unit_id": c["unit_id"],
+            "engine": c["engine"],
+            "label": _LABEL_UNSAFE.sub("", f"{c['workspace']} / {c['account_id']} / {c['path']}")[:100],
+        }
+        for c in consumers
+    ]
+    _write_github_outputs(
+        {
+            "blocked": "true" if errors else "false",
+            "consumer_count": str(len(consumers)),
+            "matrix": json.dumps({"include": [] if errors else include}, separators=(",", ":")),
+        }
+    )
+    for error in errors:
+        print(f"::error::{error}")
+
+
+def _target_engine(target: dict[str, Any]) -> str:
+    return str(target.get("engine") or "terraform").strip().lower()
+
+
+def cmd_pr_prepare(target: dict[str, Any]) -> None:
+    """Per-unit preparation. ``target`` is the approved target. ``MSP_UNIT_ID`` selects the unit to plan."""
+    approved_engine = _target_engine(target)
+    approved_unit = target_to_bound_unit(target, engine=approved_engine)  # type: ignore[arg-type]
+    repo_dir = Path("candidate").resolve()
+    base_sha = os.environ["BASE_SHA"]
+    head_sha = os.environ["HEAD_SHA"]
+    branch = os.environ["PR_BRANCH"]
+    _verify_checkout_revision(repo_dir, target, head_sha=base_sha)
+    temp = Path(os.environ["RUNNER_TEMP"])
+    base_wt, merge_wt, merged_tree, diff = _pr_checkout(repo_dir, base_sha, head_sha, temp)
 
     require(branch.startswith("msp/drift-fix-"), "Central PR gate expects an msp/drift-fix- branch.")
+    radius = _resolve_pr(target, repo_dir, base_sha, merged_tree, diff, temp, base_wt, merge_wt, head_sha)
+    approved_key = key_for_unit(approved_unit)
+    reasons = radius.blocking_reasons()
+    wanted = os.environ.get("MSP_UNIT_ID", "").strip()
+    consumer = next((c for c in radius.consumers if (c.unit_id == wanted if wanted else c.key == approved_key)), None)
+    require(
+        not [r for r in reasons if not r.startswith("NO_CONSUMERS")],
+        "Blast radius cannot be planned:\n" + "\n".join(reasons),
+    )
+    require(
+        consumer is not None,
+        "Unit is not a consumer of this PR." if wanted else "Drift-fix PR has no affected registered Terraform root.",
+    )
+    assert consumer is not None
+    engine = consumer.unit.identity.engine
+    adapter = get_adapter(engine)
+    unit = consumer.unit
+    unit_target = parse_target(consumer.payload)
+    require(engine == os.environ.get("MSP_ENGINE", engine), f"Unit engine {engine!r} disagrees with the workflow engine.")
+    check_approved_role(unit.plan_role_arn, kind="plan")
+    role = ROLE_TARGET if consumer.key == approved_key else "collateral"
+    (temp / "pr-unit.json").write_text(
+        json.dumps({"key": consumer.key, "unit_id": consumer.unit_id, "role": role, "approved_key": approved_key, "target": unit_target}),
+        encoding="utf-8",
+    )
+
     if engine in _CFN_ENGINES:
-        _prepare_cfn_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt,
-                        base_sha, head_sha, merged_tree, [p for p in diff if p])
+        own = _unit_paths(adapter, unit, diff)
+        consumer_stacks = {
+            f"aws://{c.unit.identity.account_id}/{c.unit.identity.region}/{c.unit.identity.workspace}"
+            for c in radius.consumers if c.unit.identity.engine == "cdk"
+        }
+        _prepare_cfn_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, head_sha, merged_tree, own, consumer_stacks)
         return
-    hit, allowed = adoption_coverage(
-        repo_dir,
-        base_sha,
-        merged_tree,
-        (target["root"],),
-        diff,
-        fallback_keys={target["root"]: target["state_key"]},
-        allow_version_ranges=True,
-        allowed_registries=adapter.allowed_registries,
-        file_suffixes=(".tf", ".tf.json", ".tofu", ".tofu.json") if engine == "opentofu" else (".tf", ".tf.json"),
-    )
-    require(bool(hit), "Drift-fix PR has no affected registered Terraform root.")
-    static_res = adapter.static_security_check(
-        unit,
-        repo_dir,
-        base_sha,
-        merged_tree,
-        [p for p in diff if p],
-        mode="bot",
-        protect_adoption=False,
-    )
-    require(not static_res.errors, "Pre-credential security check failed:\n" + "\n".join(static_res.errors))
+
+    static_errors = _static_errors(radius, repo_dir, base_sha, merged_tree, diff)
+    require(not static_errors, "Pre-credential security check failed:\n" + "\n".join(static_errors))
 
     base_proj = temp / "msp-base-projection"
     head_proj = temp / "msp-head-projection"
-    base_rvars = copy_config(base_wt, base_proj, target, allow_import_blocks=True)
-    head_rvars = copy_config(merge_wt, head_proj, target, allow_import_blocks=True)
+    base_rvars = copy_config(base_wt, base_proj, unit_target, allow_import_blocks=True)
+    head_rvars = copy_config(merge_wt, head_proj, unit_target, allow_import_blocks=True)
     if os.environ.get("MSP_SCOPED_SESSIONS") == "1":
-        base_dependencies = prepare_dependencies(base_proj, target, runner=run_tf_docker)
-        head_dependencies = prepare_dependencies(head_proj, target, runner=run_tf_docker)
+        base_dependencies = prepare_dependencies(base_proj, unit_target, runner=run_tf_docker)
+        head_dependencies = prepare_dependencies(head_proj, unit_target, runner=run_tf_docker)
         require(base_dependencies == head_dependencies, "PR dependency resolution differs from the baseline")
+    private_edits = radius.private_edits.get(consumer.key, False)
     (temp / "pr-meta.json").write_text(
         json.dumps(
             {
                 "merged_tree": merged_tree,
-                "allowed_roots": sorted(allowed),
-                "private_edits": bool(hit[0]["private_edits"]),
+                "allowed_roots": sorted({unit_target["root"], *radius.hcl_dirs}),
+                "private_edits": private_edits,
                 "base_region_vars": base_rvars,
                 "head_region_vars": head_rvars,
             }
@@ -365,16 +571,17 @@ def cmd_pr_prepare(target: dict[str, Any]) -> None:
     _write_github_outputs(
         {
             "merged_tree": merged_tree,
-            "private_edits": "true" if hit[0]["private_edits"] else "false",
-            "region": target["region"],
-            "account_id": target["account_id"],
-            "plan_role_arn": target["plan_role_arn"],
+            "private_edits": "true" if private_edits else "false",
+            "region": unit_target["region"],
+            "account_id": unit_target["account_id"],
+            "plan_role_arn": unit_target["plan_role_arn"],
             "policy": json.dumps(adapter.session_policy(unit, "preview"), separators=(",", ":")),
         }
     )
 
 
-def _prepare_cfn_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, head_sha, merged_tree, diff):
+def _prepare_cfn_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, head_sha, merged_tree, diff,
+                    consumer_stacks=frozenset()):
     require(bool(diff), "Drift-fix PR has no changes for the bound stack.")
     static = adapter.static_security_check(
         unit, repo_dir, base_sha, merged_tree, diff, mode="bot", protect_adoption=False,
@@ -392,7 +599,8 @@ def _prepare_cfn_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, 
         )) for label in ("base", "head")]
         affected = {name for name in base["assembly"].keys() | head["assembly"].keys()
                     if base["assembly"].get(name) != head["assembly"].get(name)}
-        require(not affected - {head["assembly_stack"]}, "CDK PR changes additional stacks without approval.")
+        require(not affected - {head["assembly_stack"]} - set(consumer_stacks),
+                "CDK PR changes additional stacks that are not onboarded consumers.")
     (temp / "pr-meta.json").write_text(json.dumps({
         "merged_tree": merged_tree, "allowed_roots": [unit.identity.path], "private_edits": True,
         "base_region_vars": [], "head_region_vars": [],
@@ -404,15 +612,34 @@ def _prepare_cfn_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, 
     })
 
 
+def _load_unit_info(temp: Path) -> dict[str, Any] | None:
+    path = temp / "pr-unit.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def _load_consumer_approvals(temp: Path, intent: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Merge default per-consumer approvals with the engineer's content-addressed amendment, if any."""
+    digest = os.environ.get("MSP_CONSUMER_APPROVALS", "").strip().lower()
+    amendment = None
+    if digest:
+        path = temp / "msp-consumer-approvals.json"
+        require(path.is_file(), "Consumer approvals were referenced but could not be fetched.")
+        amendment = json.loads(path.read_text(encoding="utf-8"))
+        require(amendment_digest(amendment) == digest, "Consumer approvals do not match their content address.")
+    return effective_unit_approvals(intent, amendment)
+
+
 def cmd_pr_op_check(target: dict[str, Any]) -> None:
     temp = Path(os.environ["RUNNER_TEMP"])
     intent_path = temp / "msp-intent.json"
     intent = json.loads(intent_path.read_text(encoding="utf-8"))
     validate_current_operation(intent, os.environ.get("MSP_OPERATION_REGION") or target["region"])
     pr_meta_path = temp / "pr-meta.json"
+    unit_info = _load_unit_info(temp)
+    collateral = bool(unit_info) and unit_info["role"] != ROLE_TARGET
     if _resolve_engine(target) in _CFN_ENGINES:
         require("approved_adoptions" not in intent, "CloudFormation attribute adoption is unsupported.")
-    elif "approved_adoptions" in intent and pr_meta_path.is_file():
+    elif not collateral and "approved_adoptions" in intent and pr_meta_path.is_file():
         pr_meta = json.loads(pr_meta_path.read_text(encoding="utf-8"))
         base_sha = os.environ.get("BASE_SHA") or intent.get("base_sha") or ""
         merged_tree = pr_meta.get("merged_tree") or ""
@@ -429,6 +656,8 @@ def cmd_pr_op_check(target: dict[str, Any]) -> None:
                 not adopt_res["errors"],
                 "Adoption suppression check failed:\n" + "\n".join(adopt_res["errors"]),
             )
+    if is_v2(intent):
+        _load_consumer_approvals(temp, intent)  # validate bindings before any credentialed work
     (temp / "msp-op-checked.json").write_text(
         json.dumps(intent, sort_keys=True, separators=(",", ":")),
         encoding="utf-8",
@@ -442,6 +671,10 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
     adapter = get_adapter(engine)
     unit = target_to_bound_unit(target, engine=engine)  # type: ignore[arg-type]
     temp = Path(os.environ["RUNNER_TEMP"])
+    unit_info = _load_unit_info(temp)
+    role = unit_info["role"] if unit_info else ROLE_TARGET
+    unit_key = unit_info["key"] if unit_info else key_for_unit(unit)
+    unit_ident = unit_info["unit_id"] if unit_info else unit_id(unit_key)
     pr_meta = json.loads((temp / "pr-meta.json").read_text(encoding="utf-8"))
     intent_path = temp / "msp-intent.json"
     intent = json.loads(intent_path.read_text(encoding="utf-8"))
@@ -450,20 +683,23 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
     checked = json.loads(checked_path_file.read_text(encoding="utf-8"))
     require(checked == intent, "Operation approval verification mismatch.")
 
-    for key, val in {
+    identity = {
         "repo": target["repo"].lower(),
         "branch": os.environ["PR_BRANCH"],
         "head_sha": os.environ["HEAD_SHA"],
         "base_sha": os.environ["BASE_SHA"],
-        "account_id": account,
-        "region": target["region"],
-        "root_dir": target["root"],
-    }.items():
+    }
+    if role == ROLE_TARGET:
+        identity.update({"account_id": account, "region": target["region"], "root_dir": target["root"]})
+    for key, val in identity.items():
         require(bool(val) and intent.get(key) == val, f"Approval record {key} does not match CI identity.")
+    if role == ROLE_TARGET and is_v2(intent):
+        require(intent.get("target_unit") == unit_key, "Approval record target unit does not match the approved target.")
     if engine in _CFN_ENGINES:
         require("approved_adoptions" not in intent, "CloudFormation attribute adoption is unsupported.")
-        require(intent.get("workspace") == unit.identity.workspace, "Approval workspace differs from the bound stack.")
-    elif "approved_adoptions" in intent:
+        if role == ROLE_TARGET:
+            require(intent.get("workspace") == unit.identity.workspace, "Approval workspace differs from the bound stack.")
+    elif role == ROLE_TARGET and "approved_adoptions" in intent:
         require(pr_meta["private_edits"], "Use a caller-level change inside the reviewed root.")
         require(
             intent.get("workspace") == target["workspace"]
@@ -476,6 +712,7 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
     base_proj = temp / "msp-base-projection"
     out_dir = Path("out")
     out_dir.mkdir(parents=True, exist_ok=True)
+    adoption = role == ROLE_TARGET and "approved_adoptions" in intent
     ctx = ExecutionContext(
         repo_dir=Path("candidate").resolve(),
         work_dir=temp,
@@ -486,8 +723,8 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
             "region_vars": pr_meta["head_region_vars"],
             "baseline_projection": str(base_proj),
             "baseline_region_vars": pr_meta["base_region_vars"],
-            "expected_lineage": intent.get("state_lineage") if "approved_adoptions" in intent else None,
-            "expected_serial": intent.get("state_serial") if "approved_adoptions" in intent else None,
+            "expected_lineage": intent.get("state_lineage") if adoption else None,
+            "expected_serial": intent.get("state_serial") if adoption else None,
             "tf_runner": run_tf_docker,
         },
     )
@@ -515,34 +752,122 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         encoding="utf-8",
     )
 
-    approved_adoptions = resolve_approved_adoptions(intent, mode="update")
     eval_target: Any = raw_head if isinstance(raw_head, dict) else preview_res.changeset
     eval_base: Any = ctx.metadata.get("last_raw_baseline") if isinstance(ctx.metadata.get("last_raw_baseline"), dict) else preview_res.baseline_changeset
     if engine in _CFN_ENGINES:
         require(eval_base is not None and eval_base.completeness.complete,
                 "CloudFormation baseline could not be reviewed.")
-    result = evaluate(
-        eval_target,
-        "update",
-        intent.get("approved_addresses") or [],
-        expected_drift_hash=intent.get("expected_drift_hash") or None,
-        allow_create=intent.get("allow_create") is True,
-        baseline_plan=eval_base,
-        allow_scoped_changes=intent.get("allow_scoped_changes") is True,
-        scoped_custom_addresses=intent.get("scoped_custom_addresses") or [],
-        allowed_imports=intent.get("allowed_imports") or [],
-        approved_creates=intent.get("approved_creates") or [],
-        approved_replaces=intent.get("approved_replaces") or [],
-        expected_values=intent.get("expected_values") or [],
-        approved_adoptions=approved_adoptions,
-        approved_companions=intent.get("approved_companions") or [],
-        acknowledged_high_risk=intent.get("acknowledged_high_risk") or [],
-    )
+    if role == ROLE_TARGET:
+        approved_adoptions = resolve_approved_adoptions(intent, mode="update")
+        result = evaluate(
+            eval_target,
+            "update",
+            intent.get("approved_addresses") or [],
+            expected_drift_hash=intent.get("expected_drift_hash") or None,
+            allow_create=intent.get("allow_create") is True,
+            baseline_plan=eval_base,
+            allow_scoped_changes=intent.get("allow_scoped_changes") is True,
+            scoped_custom_addresses=intent.get("scoped_custom_addresses") or [],
+            allowed_imports=intent.get("allowed_imports") or [],
+            approved_creates=intent.get("approved_creates") or [],
+            approved_replaces=intent.get("approved_replaces") or [],
+            expected_values=intent.get("expected_values") or [],
+            approved_adoptions=approved_adoptions,
+            approved_companions=intent.get("approved_companions") or [],
+            acknowledged_high_risk=intent.get("acknowledged_high_risk") or [],
+        )
+        try:
+            result["blast_radius"] = {
+                "role": ROLE_TARGET,
+                "plan_digest": plan_digest(plan_delta(eval_target, eval_base)) if eval_base is not None else None,
+                "changes": delta_summary(plan_delta(eval_target, eval_base)) if eval_base is not None else [],
+            }
+        except (ValueError, KeyError, TypeError):
+            result["blast_radius"] = {"role": ROLE_TARGET, "plan_digest": None, "changes": []}
+    else:
+        approvals = _load_consumer_approvals(temp, intent) if is_v2(intent) else {}
+        entry = approvals.get(unit_key) or {"role": ROLE_UNCHANGED}
+        result = evaluate_consumer(entry["role"], entry, eval_target, eval_base)
     (out_dir / "policy.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
-    summary = f"## Stack: `{target['root']}` (`{os.environ['HEAD_SHA'][:8]}` ← `{os.environ['BASE_SHA'][:8]}`)\n" + to_markdown(result)
+    label = "Approved target" if role == ROLE_TARGET else "Collateral consumer"
+    summary = (
+        f"## {label}: `{target['root']}` / `{target.get('workspace', '')}` (`{os.environ['HEAD_SHA'][:8]}` ← `{os.environ['BASE_SHA'][:8]}`)\n"
+        + to_markdown(result)
+    )
     (out_dir / "summary.md").write_text(summary, encoding="utf-8")
+    blast = result.get("blast_radius") or {}
+    verdict = {
+        "unit_id": unit_ident,
+        "key": unit_key,
+        "role": role,
+        "decision": result["decision"],
+        "plan_digest": blast.get("plan_digest"),
+        "changes": blast.get("changes") or [],
+        "counts": blast.get("counts") or consumer_summary_counts(blast.get("changes") or []),
+        "checks": [c for c in result["checks"] if c.get("status") == "fail"],
+        "head_sha": os.environ["HEAD_SHA"],
+        "base_sha": os.environ["BASE_SHA"],
+    }
+    (out_dir / "unit-verdict.json").write_text(json.dumps(verdict, indent=2, default=str), encoding="utf-8")
     if result["decision"] != "allow":
         raise SystemExit(2)
+
+
+def cmd_pr_aggregate(target: dict[str, Any]) -> None:
+    """Aggregate job: one decision across every expected consumer. Holds no AWS credentials."""
+    out_dir = Path("out")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_path = Path(os.environ.get("MSP_BLAST_REPORT", "blast/blast-radius.json"))
+    report: dict[str, Any] = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+    prepare_errors = [str(e) for e in report.get("prepare_errors") or []]
+    errors: list[str] = []
+    if not report:
+        errors.append("PREPARE_MISSING: the consumer resolution report is missing.")
+    if os.environ.get("PREPARE_RESULT", "success") != "success":
+        errors.append(f"PREPARE_FAILED: the prepare job finished as {os.environ.get('PREPARE_RESULT')}.")
+    if os.environ.get("PLAN_RESULT", "success") not in ("success", "failure", "skipped"):
+        errors.append(f"MATRIX_INCOMPLETE: the plan jobs finished as {os.environ.get('PLAN_RESULT')}.")
+    verdicts: dict[str, dict[str, Any]] = {}
+    verdict_dir = Path(os.environ.get("MSP_VERDICT_DIR", "units"))
+    for path in sorted(verdict_dir.glob("**/unit-verdict.json")) if verdict_dir.is_dir() else []:
+        try:
+            item = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            errors.append(f"MALFORMED_CONSUMER_RESULT: {path.parent.name} could not be read.")
+            continue
+        if not isinstance(item, dict) or not isinstance(item.get("unit_id"), str):
+            errors.append(f"MALFORMED_CONSUMER_RESULT: {path.parent.name} has no unit id.")
+            continue
+        if item.get("head_sha") != report.get("head_sha") or item.get("base_sha") != report.get("base_sha"):
+            errors.append(f"STALE_CONSUMER_RESULT: result for {item.get('key')} is for a different PR revision.")
+            item = {**item, "decision": "block"}
+        verdicts[item["unit_id"]] = item
+    result = aggregate_verdicts(
+        report.get("consumers") or [],
+        verdicts,
+        unregistered=report.get("unregistered") or [],
+        opaque=report.get("opaque") or [],
+        limit=int(report.get("limit") or max_consumer_units()),
+        prepare_errors=[*prepare_errors, *errors],
+        expect_results=not prepare_errors,
+    )
+    result.update(
+        schema_version="2.0",
+        repo=report.get("repo"),
+        branch=report.get("branch"),
+        head_sha=report.get("head_sha"),
+        base_sha=report.get("base_sha"),
+        pr_number=os.environ.get("PR_NUMBER", ""),
+    )
+    (out_dir / "aggregate.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+    markdown = aggregate_markdown(result)
+    sections = []
+    for path in sorted(verdict_dir.glob("**/summary.md"))[:25] if verdict_dir.is_dir() else []:
+        sections.append(path.read_text(encoding="utf-8")[:6000])
+    (out_dir / "summary.md").write_text(markdown + ("\n" + "\n".join(sections) if sections else ""), encoding="utf-8")
+    if result["decision"] != "allow":
+        raise SystemExit(2)
+
 
 
 def cmd_restore_inputs(target: dict[str, Any]) -> None:
@@ -878,9 +1203,11 @@ def main() -> None:
             "drift-inputs",
             "drift-prepare",
             "drift-plan",
+            "pr-consumers",
             "pr-prepare",
             "pr-op-check",
             "pr-gate",
+            "pr-aggregate",
             "restore-inputs",
             "restore-prepare",
             "restore-plan",
@@ -889,18 +1216,29 @@ def main() -> None:
         ],
     )
     args = parser.parse_args()
+    if args.phase == "pr-aggregate":
+        cmd_pr_aggregate({})  # reads artifacts only; needs no target
+        return
     require_rev = args.phase in ("restore-plan", "restore-prepare", "restore-apply", "restore-verify")
     require_apply = args.phase in ("restore-inputs", "restore-apply")
     raw = json.loads(os.environ["MSP_TARGET"])
-    raw["engine"] = _resolve_engine(raw)
+    # Unit jobs plan a consumer that may use a different engine than the approved target.
+    unit_job = args.phase == "pr-prepare" and bool(os.environ.get("MSP_UNIT_ID", "").strip())
+    raw["engine"] = _target_engine(raw) if unit_job else _resolve_engine(raw)
     target = parse_target(raw, require_revision=require_rev, require_apply_role=require_apply)
+    if args.phase in ("pr-op-check", "pr-gate"):
+        unit_info = _load_unit_info(Path(os.environ["RUNNER_TEMP"]))
+        if unit_info:
+            target = parse_target(unit_info["target"])
     {
         "drift-inputs": cmd_drift_inputs,
         "drift-prepare": cmd_drift_prepare,
         "drift-plan": cmd_drift_plan,
+        "pr-consumers": cmd_pr_consumers,
         "pr-prepare": cmd_pr_prepare,
         "pr-op-check": cmd_pr_op_check,
         "pr-gate": cmd_pr_gate,
+        "pr-aggregate": cmd_pr_aggregate,
         "restore-inputs": cmd_restore_inputs,
         "restore-prepare": cmd_restore_prepare,
         "restore-plan": cmd_restore_plan,

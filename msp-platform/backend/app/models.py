@@ -405,6 +405,25 @@ class ReapproveRequest(BaseModel):
     expected_base_sha: str | None = None
 
 
+class ConsumerApprovalItem(BaseModel):
+    """An engineer's approval of one collateral consumer's reviewed plan."""
+
+    unit_key: str = PydanticField(min_length=1, max_length=512)
+    approved_plan_digest: str = PydanticField(pattern=r"^[0-9a-f]{64}$")
+    approved_addresses: list[str] = PydanticField(min_length=1, max_length=200)
+    approved_companions: list[str] = PydanticField(default_factory=list, max_length=200)
+    acknowledged_high_risk: list[str] = PydanticField(default_factory=list, max_length=200)
+    approved_replaces: list[str] = PydanticField(default_factory=list, max_length=200)
+
+
+class ConsumerApprovalsRequest(BaseModel):
+    decided_by: str = PydanticField(default="engineer", max_length=128)
+    rationale: str = PydanticField(default="", max_length=8000)
+    expected_head_sha: str = PydanticField(pattern=r"^[0-9a-f]{40}$")
+    expected_base_sha: str = PydanticField(pattern=r"^[0-9a-f]{40}$")
+    approvals: list[ConsumerApprovalItem] = PydanticField(min_length=1, max_length=50)
+
+
 class VerifyRequest(BaseModel):
     # Optional redacted plan payload for offline/local verification testing
     plan: dict[str, Any] | None = None

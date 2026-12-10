@@ -15,6 +15,7 @@ import {
 import type { PolicyResult, Remediation, RemediationPrStatus } from "../../types";
 import { api, errorMessage } from "../../api";
 import { CopyableCode, FormErrorBanner, Status, formatDirection } from "../ConsoleUI";
+import { ConsumerReview } from "./ConsumerReview";
 
 export function PolicyGateBox({ policy }: { policy: PolicyResult }) {
   const allowed = policy.decision === "allow";
@@ -147,6 +148,9 @@ export function RemediationCard({
         </div>
       )}
       {rem.policy_result && <PolicyGateBox policy={rem.policy_result} />}
+      {(rem.direction === "update_terraform" || rem.direction === "update_iac") && rem.pr_number && (rem.status === "pr_open" || rem.status === "blocked") && (
+        <ConsumerReview remediationId={rem.id} busy={busy} />
+      )}
       {rem.patch_diff && (
         <div className="rounded-console border border-console-border bg-console-surface overflow-hidden">
           <div className="border-b border-console-border bg-console-surface px-3 py-1.5 font-mono text-xs text-console-secondary">

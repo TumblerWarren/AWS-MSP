@@ -9,6 +9,7 @@ import posixpath
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Literal
 
@@ -27,6 +28,7 @@ from msp_policy.compatibility import (
     build_compatibility_report,
 )
 from msp_policy.coverage import (
+    _norm_dir as _norm_root,
     adoption_coverage,
     extract_git_module_target,
     extract_private_registry_target,
@@ -1240,6 +1242,29 @@ def bound_unit_to_target(unit: BoundUnit) -> dict[str, Any]:
     return target
 
 
+@dataclass(frozen=True)
+class HclConsumerScan:
+    """Phase 4 consumer resolution for HCL units, before it is shaped into ConsumerResolution."""
+
+    matrix: list[dict[str, Any]]
+    covered: frozenset[str]
+    unregistered: list[dict[str, Any]]
+    affected: tuple[BoundUnit, ...]
+    opaque: tuple[OpaqueDependency, ...]
+    trust_boundary_violations: tuple[str, ...]
+
+
+def _repo_path(root: str, name: str) -> str:
+    root = _norm_root(root)
+    return posixpath.normpath(name if root == "." else posixpath.join(root, name))
+
+
+def _auto_loaded_var_file(path: str) -> bool:
+    """Terraform loads these without -var-file, so they reach every workspace of the root."""
+    name = PurePosixPath(path).name
+    return name in {"terraform.tfvars", "terraform.tfvars.json"} or name.endswith((".auto.tfvars", ".auto.tfvars.json"))
+
+
 class HclPlanAdapter:
     """Shared EngineAdapter implementation for HCL-based Terraform/OpenTofu engines."""
 
@@ -1744,6 +1769,68 @@ class HclPlanAdapter:
             changed_paths=tuple(res.get("changed_paths") or changed_paths),
         )
 
+    def scan_consumers(
+        self,
+        repo_dir: Path,
+        base_rev: str,
+        head_rev: str,
+        changed_paths: list[str],
+        registered_units: list[BoundUnit],
+    ) -> HclConsumerScan:
+        """Resolve every onboarded unit whose dependency closure includes a changed path.
+
+        Units are root x workspace x var files x account. A code change reaches every unit that
+        shares the root. A change to a non-auto-loaded var file reaches only the units that list it.
+        Affected roots that are not onboarded are returned as unregistered consumers.
+        """
+        changed = [p for p in changed_paths if p]
+        listed: dict[str, list[BoundUnit]] = {}
+        for unit in registered_units:
+            for name in unit.engine_config.get("var_files") or ():
+                listed.setdefault(_repo_path(unit.identity.path, str(name)), []).append(unit)
+        var_changes = [p for p in changed if p in listed and not _auto_loaded_var_file(p)]
+        code_changes = [p for p in changed if p not in var_changes]
+        registered_paths = tuple(dict.fromkeys(u.identity.path for u in registered_units))
+        fallback_keys = {
+            u.identity.path: u.engine_config.get("state_key", "")
+            for u in registered_units if u.engine_config.get("state_key")
+        }
+        suffixes = (".tf", ".tf.json", ".tofu", ".tofu.json") if self.engine == "opentofu" else (".tf", ".tf.json")
+        unregistered: list[dict[str, Any]] = []
+        try:
+            matrix, covered = adoption_coverage(
+                repo_dir,
+                base_rev,
+                head_rev,
+                registered_paths,
+                code_changes,
+                fallback_keys=fallback_keys or None,
+                allow_version_ranges=True,
+                allowed_registries=self.allowed_registries,
+                file_suffixes=suffixes,
+                unregistered_out=unregistered,
+            )
+        except ValueError as exc:
+            message = str(exc)
+            trust = message.startswith(("Terraform backend or provider", "Terraform remote module"))
+            return HclConsumerScan(
+                matrix=[], covered=frozenset(), unregistered=[], affected=(),
+                opaque=() if trust else (OpaqueDependency("*", "", message),),
+                trust_boundary_violations=(message,) if trust else (),
+            )
+        hit_roots = {str(row["root_dir"]) for row in matrix}
+        affected_ids = {id(u) for u in registered_units if _norm_root(u.identity.path) in {_norm_root(r) for r in hit_roots}}
+        for path in var_changes:
+            affected_ids.update(id(u) for u in listed[path])
+        return HclConsumerScan(
+            matrix=matrix,
+            covered=frozenset(covered),
+            unregistered=unregistered,
+            affected=tuple(u for u in registered_units if id(u) in affected_ids),
+            opaque=(),
+            trust_boundary_violations=(),
+        )
+
     def consumers(
         self,
         repo_tree: RepoTree,
@@ -1754,33 +1841,18 @@ class HclPlanAdapter:
     ) -> ConsumerResolution:
         if repo_tree.local_dir is None:
             raise ValueError("Terraform consumers() requires RepoTree.local_dir.")
-        registered_paths = tuple(u.identity.path for u in registered_units)
-        fallback_keys = {u.identity.path: u.engine_config.get("state_key", "") for u in registered_units if u.engine_config.get("state_key")}
-        matrix, covered = adoption_coverage(
-            repo_tree.local_dir,
-            base_rev,
-            head_rev,
-            registered_paths,
-            changed_paths,
-            fallback_keys=fallback_keys or None,
-            allow_version_ranges=True,
-            allowed_registries=self.allowed_registries,
-            file_suffixes=(".tf", ".tf.json", ".tofu", ".tofu.json") if self.engine == "opentofu" else (".tf", ".tf.json"),
-        )
-        hit_paths = {m["root_dir"] for m in matrix}
-        affected = tuple(u for u in registered_units if u.identity.path in hit_paths)
-        shared_map = {
-            p: tuple(m["root_dir"] for m in matrix)
-            for p in changed_paths
-            if p
-        }
+        scan = self.scan_consumers(repo_tree.local_dir, base_rev, head_rev, changed_paths, registered_units)
+        affected_roots = tuple(dict.fromkeys(u.identity.path for u in scan.affected))
         return ConsumerResolution(
-            affected_registered=affected,
-            affected_unregistered=(),
-            opaque_dependencies=(),
-            shared_path_consumers=shared_map,
-            trust_boundary_violations=(),
-            scoped_paths=frozenset(covered),
+            affected_registered=scan.affected,
+            affected_unregistered=tuple(
+                UnregisteredConsumer(self.engine, str(u["path"]), str(u["howto"]), tuple(u["shared_paths"]))
+                for u in scan.unregistered
+            ),
+            opaque_dependencies=scan.opaque,
+            shared_path_consumers={p: affected_roots for p in changed_paths if p},
+            trust_boundary_violations=scan.trust_boundary_violations,
+            scoped_paths=scan.covered,
         )
 
     def session_policy(

@@ -577,6 +577,16 @@ def _backend_identity(config: Configuration, *, fallback_key: str | None = None)
     raise ValueError("Cannot verify the registered S3 backend state key and workspace prefix")
 
 
+ONBOARD_HINT = (
+    "Onboard it in MSP (Repositories > Discover > Approve target) with its own account, role and workspace, "
+    "or change the PR so it no longer touches code that root uses."
+)
+
+
+def unregistered_root_message(roots: Iterable[str]) -> str:
+    return f"Terraform changes affect an unregistered root: {', '.join(roots)}. {ONBOARD_HINT}"
+
+
 def adoption_coverage(
     repo: Path,
     base: str,
@@ -589,8 +599,15 @@ def adoption_coverage(
     approved_sources: Iterable[str] | None = None,
     allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
     file_suffixes: tuple[str, ...] = (".tf", ".tf.json"),
+    unregistered_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, str | bool]], set[str]]:
-    """Cover local module consumers in both revisions, or reject unverifiable coverage."""
+    """Cover local module consumers in both revisions, or reject unverifiable coverage.
+
+    Every affected root in ``registered`` is returned for planning. An affected root that is not
+    registered is a consumer MSP cannot plan or gate: without ``unregistered_out`` this raises, naming
+    each root and how to onboard it. With ``unregistered_out`` the roots are appended instead so the
+    caller can report them and block.
+    """
     registered = tuple(_norm_dir(r) for r in registered)
     before, before_entries = _load_configurations(
         repo,
@@ -612,6 +629,7 @@ def adoption_coverage(
     hits: set[str] = set()
     covered: set[str] = set()
     consumers: dict[str, set[str]] = defaultdict(set)
+    unregistered_roots: dict[str, set[str]] = defaultdict(set)
 
     for rev, configs, entries in ((base, before, before_entries), (merged, after, after_entries)):
         module_dirs = {module for config in configs.values() for module in config.modules}
@@ -636,11 +654,28 @@ def adoption_coverage(
             }
             if affected:
                 if root not in registered:
-                    raise ValueError(f"Terraform changes affect an unregistered root: {root}")
+                    unregistered_roots[root].update(
+                        path.as_posix() for path in changed_paths
+                        if any(
+                            _path_in_tf_dir(path, directory)
+                            or path.as_posix() in configs[directory].referenced_files
+                            or path.as_posix() in root_ref_files.get(directory, ())
+                            for directory in affected
+                        )
+                    )
+                    continue
                 hits.add(root)
                 covered.update(affected)
                 for directory in affected:
                     consumers[directory].add(root)
+
+    if unregistered_roots:
+        if unregistered_out is None:
+            raise ValueError(unregistered_root_message(sorted(unregistered_roots)))
+        unregistered_out.extend(
+            {"path": root, "shared_paths": sorted(paths), "howto": ONBOARD_HINT}
+            for root, paths in sorted(unregistered_roots.items())
+        )
 
     for directory in covered | hits:
         previous = before.get(directory, Configuration())

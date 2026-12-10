@@ -1,0 +1,363 @@
+"""Phase 4: central runner prepare, per-unit gate and aggregate phases."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from msp_adapters.base import PreviewResult
+from msp_policy import terraform_plan_to_changeset
+from msp_policy.blast_radius import (
+    ROLE_APPROVED,
+    build_approval_v2,
+    build_consumer_amendment,
+    amendment_digest,
+    plan_delta,
+    plan_digest,
+    unit_id,
+)
+
+from test_blast_radius import CHANGED, CLEAN, DEV, PRD, STG, backend, module, payload, plan, resource
+
+_PATH = Path(__file__).resolve().parents[2] / "scripts" / "central_runner.py"
+_SPEC = importlib.util.spec_from_file_location("central_runner_p4", _PATH)
+assert _SPEC and _SPEC.loader
+runner = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(runner)
+
+
+@pytest.fixture
+def pr(tmp_path, monkeypatch):
+    pytest.importorskip("hcl2")
+    work = tmp_path / "work"
+    repo = work / "candidate"
+    repo.mkdir(parents=True)
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    git("init", "--quiet")
+    git("config", "user.name", "CI")
+    git("config", "user.email", "ci@example.invalid")
+
+    def commit(files):
+        for path, contents in files.items():
+            target = repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(contents, encoding="utf-8")
+        git("add", "--all")
+        git("commit", "--quiet", "-m", "c")
+        return git("rev-parse", "HEAD")
+
+    base = commit({
+        "roots/net/backend.tf": backend("net"),
+        "roots/net/main.tf": module("../../modules/vpc"),
+        "roots/app/backend.tf": backend("app"),
+        "roots/app/main.tf": module("../../modules/vpc"),
+        "modules/vpc/main.tf": 'output "cidr" { value = "10.0.0.0/16" }\n',
+    })
+    head = commit({"modules/vpc/main.tf": 'output "cidr" { value = "10.1.0.0/16" }\n'})
+    temp = tmp_path / "runner_temp"
+    temp.mkdir()
+    gh_out = tmp_path / "github_output"
+    gh_out.touch()
+    monkeypatch.chdir(work)
+    for key, value in {
+        "RUNNER_TEMP": str(temp),
+        "GITHUB_OUTPUT": str(gh_out),
+        "BASE_SHA": base,
+        "HEAD_SHA": head,
+        "PR_BRANCH": "msp/drift-fix-fnd-rem",
+        "MSP_APPROVED_ROLES": "*",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("MSP_UNIT_ID", raising=False)
+    monkeypatch.delenv("MSP_CONSUMER_TARGETS", raising=False)
+    monkeypatch.delenv("MSP_MAX_CONSUMER_UNITS", raising=False)
+
+    def targets(*specs):
+        out = []
+        for root, workspace, account in specs:
+            item = payload(root, workspace, account)
+            item["revision"] = base
+            item["state_key"] = f"{root.split('/')[-1]}/terraform.tfstate"
+            out.append(item)
+        return out
+
+    def outputs():
+        result = {}
+        for line in gh_out.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            result[key] = value
+        return result
+
+    return SimpleNamespace(work=work, repo=repo, temp=temp, base=base, head=head, targets=targets, outputs=outputs, commit=commit)
+
+
+def run_consumers(env, monkeypatch, approved, others):
+    monkeypatch.setenv("MSP_CONSUMER_TARGETS", json.dumps(others))
+    runner.cmd_pr_consumers(runner.parse_target(approved))
+    return json.loads((env.work / "out" / "blast-radius.json").read_text(encoding="utf-8"))
+
+
+def test_prepare_plans_every_onboarded_environment_and_builds_the_matrix(pr, monkeypatch):
+    dev, stg, prd = pr.targets(("roots/net", "dev", DEV), ("roots/app", "staging", STG), ("roots/net", "prod", PRD))
+    report = run_consumers(pr, monkeypatch, dev, [dev, stg, prd])
+    assert report["prepare_errors"] == []
+    assert {c["workspace"] for c in report["consumers"]} == {"dev", "staging", "prod"}
+    assert [c["role"] for c in report["consumers"] if c["role"] == "approved_target"] == ["approved_target"]
+    out = pr.outputs()
+    assert out["blocked"] == "false" and out["consumer_count"] == "3"
+    matrix = json.loads(out["matrix"])["include"]
+    assert {m["unit_id"] for m in matrix} == {c["unit_id"] for c in report["consumers"]}
+    assert all(set(m) == {"unit_id", "engine", "label"} for m in matrix)
+
+
+def test_prepare_blocks_without_a_matrix_when_an_unregistered_consumer_exists(pr, monkeypatch):
+    (pr.repo / ".environments/prod").mkdir(parents=True)
+    # An unregistered root consuming the shared module, introduced before the base commit.
+    base = pr.commit({".environments/prod/main.tf": module("../../modules/vpc")})
+    head = pr.commit({"modules/vpc/main.tf": 'output "cidr" { value = "10.2.0.0/16" }\n'})
+    monkeypatch.setenv("BASE_SHA", base)
+    monkeypatch.setenv("HEAD_SHA", head)
+    dev, app = pr.targets(("roots/net", "dev", DEV), ("roots/app", "dev", DEV))
+    report = run_consumers(pr, monkeypatch, dev, [dev, app])
+    assert any(e.startswith("UNREGISTERED_CONSUMERS_AFFECTED") and ".environments/prod" in e for e in report["prepare_errors"])
+    out = pr.outputs()
+    assert out["blocked"] == "true" and json.loads(out["matrix"]) == {"include": []}
+
+
+def test_prepare_blocks_when_consumers_exceed_the_cap(pr, monkeypatch):
+    monkeypatch.setenv("MSP_MAX_CONSUMER_UNITS", "2")
+    dev, stg, prd = pr.targets(("roots/net", "dev", DEV), ("roots/app", "staging", STG), ("roots/net", "prod", PRD))
+    report = run_consumers(pr, monkeypatch, dev, [dev, stg, prd])
+    assert any(e.startswith("BLAST_RADIUS_EXCEEDS_LIMIT") for e in report["prepare_errors"])
+    assert pr.outputs()["blocked"] == "true"
+
+
+def test_consumer_targets_from_another_repository_are_rejected(pr, monkeypatch):
+    dev, stg = pr.targets(("roots/net", "dev", DEV), ("roots/app", "staging", STG))
+    stg["repo"] = "evil/infra"
+    with pytest.raises(ValueError, match="PR repository"):
+        run_consumers(pr, monkeypatch, dev, [dev, stg])
+
+
+def test_unit_prepare_selects_its_consumer_and_records_the_role(pr, monkeypatch):
+    dev, stg, prd = pr.targets(("roots/net", "dev", DEV), ("roots/app", "staging", STG), ("roots/net", "prod", PRD))
+    report = run_consumers(pr, monkeypatch, dev, [dev, stg, prd])
+    staging = next(c for c in report["consumers"] if c["workspace"] == "staging")
+    monkeypatch.setenv("MSP_UNIT_ID", staging["unit_id"])
+    monkeypatch.setenv("MSP_ENGINE", "terraform")
+    runner.cmd_pr_prepare(runner.parse_target(dev))
+    info = json.loads((pr.temp / "pr-unit.json").read_text(encoding="utf-8"))
+    assert info["role"] == "collateral" and info["target"]["workspace"] == "staging" and info["target"]["root"] == "roots/app"
+    assert info["unit_id"] == staging["unit_id"]
+    monkeypatch.setenv("MSP_UNIT_ID", "0" * 16)
+    with pytest.raises(ValueError, match="not a consumer"):
+        runner.cmd_pr_prepare(runner.parse_target(dev))
+
+
+def test_shared_module_edit_is_allowed_by_prepare_when_every_consumer_is_onboarded(pr, monkeypatch):
+    dev, app = pr.targets(("roots/net", "dev", DEV), ("roots/app", "dev", DEV))
+    monkeypatch.setenv("MSP_CONSUMER_TARGETS", json.dumps([dev, app]))
+    monkeypatch.setenv("MSP_ENGINE", "terraform")
+    runner.cmd_pr_prepare(runner.parse_target(dev))
+    meta = json.loads((pr.temp / "pr-meta.json").read_text(encoding="utf-8"))
+    assert "modules/vpc" in meta["allowed_roots"]
+
+
+# ---------------------------------------------------------------------------
+# Per-unit gate
+# ---------------------------------------------------------------------------
+
+
+class FakeAdapter:
+    allowed_registries = ("registry.terraform.io",)
+
+    def __init__(self, head, base):
+        self.head, self.base = head, base
+
+    def preview(self, unit, revision, ctx):
+        ctx.metadata["last_raw_plan"] = self.head
+        ctx.metadata["last_raw_baseline"] = self.base
+        return PreviewResult(terraform_plan_to_changeset(self.head))
+
+
+def gate_unit(pr, monkeypatch, unit_payload, role, record, head, base, *, amendment=None, key="k"):
+    target = runner.parse_target(unit_payload)
+    uid = unit_id(key)
+    (pr.temp / "pr-unit.json").write_text(
+        json.dumps({"key": key, "unit_id": uid, "role": role, "approved_key": "approved", "target": target}), encoding="utf-8"
+    )
+    (pr.temp / "msp-intent.json").write_text(json.dumps(record), encoding="utf-8")
+    (pr.temp / "msp-op-checked.json").write_text(json.dumps(record, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    (pr.temp / "pr-meta.json").write_text(json.dumps({"private_edits": False, "head_region_vars": [], "base_region_vars": []}), encoding="utf-8")
+    if amendment is not None:
+        (pr.temp / "msp-consumer-approvals.json").write_text(json.dumps(amendment), encoding="utf-8")
+        monkeypatch.setenv("MSP_CONSUMER_APPROVALS", amendment_digest(amendment))
+    monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: target["account_id"] + "\n")
+    monkeypatch.setattr(runner, "get_adapter", lambda engine: FakeAdapter(head, base))
+    monkeypatch.setattr(runner, "target_to_bound_unit", lambda t, engine="terraform": SimpleNamespace(identity=SimpleNamespace(workspace=t["workspace"])))
+    code = None
+    try:
+        runner.cmd_pr_gate(target)
+    except SystemExit as exc:
+        code = exc.code
+    return code, json.loads((pr.work / "out" / "unit-verdict.json").read_text(encoding="utf-8"))
+
+
+def v2(pr, **extra):
+    record = build_approval_v2(
+        {"repo": "acme/infra", "branch": "msp/drift-fix-fnd-rem", "head_sha": pr.head, "base_sha": pr.base,
+         "account_id": DEV, "region": "us-east-1", "root_dir": "roots/net", "approved_addresses": []},
+        target_key="approved",
+        consumers=[{"key": "approved", "identity": {}}, {"key": "k", "identity": {"workspace": "staging"}}],
+    )
+    record.update(extra)
+    return record
+
+
+def test_collateral_dev_without_its_own_approval_blocks(pr, monkeypatch):
+    stg = pr.targets(("roots/app", "staging", STG))[0]
+    code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", v2(pr), CHANGED, CLEAN)
+    assert code == 2 and verdict["decision"] == "block"
+    assert verdict["changes"][0]["address"] == "module.vpc.aws_s3_bucket.logs"
+
+
+def test_collateral_noop_plan_passes_under_must_be_noop(pr, monkeypatch):
+    stg = pr.targets(("roots/app", "staging", STG))[0]
+    code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", v2(pr), CLEAN, CLEAN)
+    assert code is None and verdict["decision"] == "allow"
+
+
+def test_collateral_passes_with_the_engineers_amendment_and_blocks_a_different_plan(pr, monkeypatch):
+    stg = pr.targets(("roots/app", "staging", STG))[0]
+    record = v2(pr)
+    row = {"unit_key": "k", "approved_addresses": ["module.vpc.aws_s3_bucket.logs"],
+           "approved_plan_digest": plan_digest(plan_delta(CHANGED, CLEAN))}
+    doc = build_consumer_amendment(record, [row], approved_by="ana", rationale="reviewed", approved_at="2026-01-01T00:00:00Z")
+    code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", record, CHANGED, CLEAN, amendment=doc)
+    assert code is None and verdict["decision"] == "allow"
+    other = plan(resource("module.vpc.aws_s3_bucket.logs", ["update"], {"tags": {"env": "dev"}}, {"tags": {"env": "other"}}))
+    code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", record, other, CLEAN, amendment=doc)
+    assert code == 2 and verdict["decision"] == "block"
+
+
+def test_collateral_amendment_with_a_wrong_content_address_is_rejected(pr, monkeypatch):
+    stg = pr.targets(("roots/app", "staging", STG))[0]
+    record = v2(pr)
+    row = {"unit_key": "k", "approved_addresses": ["a.b"], "approved_plan_digest": "d" * 64}
+    doc = build_consumer_amendment(record, [row], approved_by="ana", rationale="", approved_at="now")
+    (pr.temp / "msp-consumer-approvals.json").write_text(json.dumps({**doc, "approved_by": "mallory"}), encoding="utf-8")
+    monkeypatch.setenv("MSP_CONSUMER_APPROVALS", amendment_digest(doc))
+    with pytest.raises(ValueError, match="content address"):
+        runner._load_consumer_approvals(pr.temp, record)
+
+
+def test_legacy_v1_intent_makes_collateral_consumers_must_be_noop(pr, monkeypatch):
+    stg = pr.targets(("roots/app", "staging", STG))[0]
+    legacy = {"repo": "acme/infra", "branch": "msp/drift-fix-fnd-rem", "head_sha": pr.head, "base_sha": pr.base}
+    code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", legacy, CHANGED, CLEAN)
+    assert code == 2 and verdict["decision"] == "block"
+
+
+# ---------------------------------------------------------------------------
+# Aggregate
+# ---------------------------------------------------------------------------
+
+
+def write_report(pr, rows, **extra):
+    (pr.work / "blast").mkdir(exist_ok=True)
+    report = {"repo": "acme/infra", "branch": "b", "head_sha": pr.head, "base_sha": pr.base, "limit": 25,
+              "consumers": rows, "unregistered": [], "opaque": [], "prepare_errors": [], **extra}
+    (pr.work / "blast" / "blast-radius.json").write_text(json.dumps(report), encoding="utf-8")
+
+
+def write_verdict(pr, row, decision="allow", **extra):
+    folder = pr.work / "units" / f"msp-unit-{row['unit_id']}"
+    folder.mkdir(parents=True, exist_ok=True)
+    verdict = {"unit_id": row["unit_id"], "key": row["key"], "decision": decision, "head_sha": pr.head, "base_sha": pr.base,
+               "changes": [], "counts": {}, "checks": [], **extra}
+    (folder / "unit-verdict.json").write_text(json.dumps(verdict), encoding="utf-8")
+    (folder / "summary.md").write_text(f"unit {row['workspace']}\n", encoding="utf-8")
+
+
+def rows():
+    out = []
+    for ws, role in (("dev", "approved_target"), ("prod", "collateral")):
+        key = f"terraform|{ws}"
+        out.append({"key": key, "unit_id": unit_id(key), "engine": "terraform", "path": "roots/net", "workspace": ws,
+                    "account_id": DEV, "region": "us-east-1", "role": role})
+    return out
+
+
+def aggregate(pr, monkeypatch, **env):
+    monkeypatch.setenv("MSP_BLAST_REPORT", str(pr.work / "blast" / "blast-radius.json"))
+    monkeypatch.setenv("MSP_VERDICT_DIR", str(pr.work / "units"))
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    try:
+        runner.cmd_pr_aggregate({})
+        code = None
+    except SystemExit as exc:
+        code = exc.code
+    return code, json.loads((pr.work / "out" / "aggregate.json").read_text(encoding="utf-8"))
+
+
+def test_aggregate_allows_when_every_matrix_result_is_present_and_allowed(pr, monkeypatch):
+    write_report(pr, rows())
+    for row in rows():
+        write_verdict(pr, row)
+    code, result = aggregate(pr, monkeypatch)
+    assert code is None and result["decision"] == "allow"
+    assert "unit dev" in (pr.work / "out" / "summary.md").read_text(encoding="utf-8")
+
+
+def test_aggregate_blocks_when_a_matrix_result_is_missing(pr, monkeypatch):
+    write_report(pr, rows())
+    write_verdict(pr, rows()[0])
+    code, result = aggregate(pr, monkeypatch, PLAN_RESULT="cancelled")
+    assert code == 2 and result["decision"] == "block"
+    assert any(r.startswith("MISSING_CONSUMER_RESULT") for r in result["reasons"])
+
+
+def test_aggregate_blocks_when_any_unit_blocks_or_the_result_is_for_another_revision(pr, monkeypatch):
+    write_report(pr, rows())
+    write_verdict(pr, rows()[0])
+    write_verdict(pr, rows()[1], "block")
+    assert aggregate(pr, monkeypatch)[0] == 2
+    write_verdict(pr, rows()[1], "allow", head_sha="f" * 40)
+    code, result = aggregate(pr, monkeypatch)
+    assert code == 2 and any(r.startswith("STALE_CONSUMER_RESULT") for r in result["reasons"])
+
+
+def test_aggregate_blocks_when_prepare_failed_or_the_report_is_missing(pr, monkeypatch):
+    code, result = aggregate(pr, monkeypatch, PREPARE_RESULT="failure")
+    assert code == 2 and any(r.startswith("PREPARE_MISSING") for r in result["reasons"])
+    write_report(pr, rows(), prepare_errors=["UNREGISTERED_CONSUMERS_AFFECTED: x"])
+    code, result = aggregate(pr, monkeypatch)
+    assert code == 2 and all(u["decision"] == "not planned" for u in result["units"])
+    assert not any(r.startswith("MISSING_CONSUMER_RESULT") for r in result["reasons"])
+
+
+def test_pr_workflow_is_prepare_matrix_aggregate():
+    import yaml
+
+    wf = yaml.safe_load((Path(__file__).resolve().parents[3] / ".github/workflows/central-pr-plan.yml").read_text(encoding="utf-8"))
+    jobs = wf["jobs"]
+    assert set(jobs) == {"prepare", "plan-and-gate", "aggregate-gate"}
+    assert jobs["plan-and-gate"]["needs"] == "prepare"
+    assert jobs["plan-and-gate"]["strategy"]["fail-fast"] is False
+    assert set(jobs["aggregate-gate"]["needs"]) == {"prepare", "plan-and-gate"}
+    assert "always()" in jobs["aggregate-gate"]["if"]
+    for job in jobs.values():
+        assert isinstance(job["timeout-minutes"], int)
+    text = (Path(__file__).resolve().parents[3] / ".github/workflows/central-pr-plan.yml").read_text(encoding="utf-8")
+    assert text.count("context: 'MSP Policy Gate'") == 1
+    assert "MSP_MAX_CONSUMER_UNITS" in text
