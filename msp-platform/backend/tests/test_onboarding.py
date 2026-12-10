@@ -511,3 +511,11 @@ def test_missing_lockfile_with_version_ranges_says_so_instead_of_unsafe_provider
     assert rule.status == "fail"
     assert "ranges" in rule.message and "Non-allow-listed" not in rule.message
     assert "terraform providers lock" in rule.fix_hint
+
+
+def test_onboarding_advisory_accepts_fenced_json():
+    from app.services.onboarding_ai import _parse_notes
+
+    assert _parse_notes('{"envs/prod": "note"}') == {"envs/prod": "note"}
+    assert _parse_notes('```json\n{"envs/prod": "note"}\n```') == {"envs/prod": "note"}
+    assert _parse_notes('```\n{"a": "b"}\n```') == {"a": "b"}

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 
 import boto3
 from botocore.config import Config
@@ -11,6 +12,16 @@ from botocore.exceptions import BotoCoreError, ClientError
 from ..config import Settings
 
 logger = logging.getLogger(__name__)
+_FENCE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n?\s*```\s*$", re.S)
+
+
+def _parse_notes(raw: str):
+    """Parse the model's JSON reply, tolerating a markdown code fence around it."""
+    text = raw.strip()
+    fenced = _FENCE.match(text)
+    if fenced:
+        text = fenced.group(1)
+    return json.loads(text)
 
 
 async def interpret_inventory(
@@ -41,7 +52,7 @@ async def interpret_inventory(
             inferenceConfig={"temperature": 0, "maxTokens": 2500},
         )
         raw = "".join(item.get("text", "") for item in result["output"]["message"]["content"])
-        notes = json.loads(raw)
+        notes = _parse_notes(raw)
         if not isinstance(notes, dict):
             return {}
         return {root: note[:800] for root, note in notes.items()
