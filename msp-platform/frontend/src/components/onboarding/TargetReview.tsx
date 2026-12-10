@@ -37,14 +37,15 @@ export function BindingSummary({ target }: { target: OnboardingTarget }) {
   ];
   return <section className="console-container">
     <div className="console-container-header"><h2>{target.account_id ? "Environment binding" : "Detected configuration"}</h2></div>
-    {isHclTarget(target) && target.account_id ?
+    {target.account_id ?
       <dl className="console-metadata console-container-body">
-        {pairs.map(([label, value]) => <div key={label}>
+        {pairs.filter(([label]) => isHclTarget(target) || !["Workspace", "S3 state location", "Variable files", `${engineLabel(target)} version`].includes(label ?? "")).map(([label, value]) => <div key={label}>
           <dt>{label}</dt><dd><CopyableCode value={value} label={label ?? "binding value"} /></dd>
         </div>)}
-      </dl> :
+      </dl> : null}
+    {(!isHclTarget(target) || !target.account_id) &&
       <dl className="console-metadata console-container-body">
-        {Object.entries(target.compatibility?.prefill ?? {}).map(([key, value]) => <div key={key}>
+        {Object.entries(target.engine_config ?? target.compatibility?.prefill ?? {}).map(([key, value]) => <div key={key}>
           <dt>{key.replaceAll("_", " ")}</dt>
           <dd><CopyableCode value={typeof value === "string" ? value : JSON.stringify(value)} label={key.replaceAll("_", " ")} /></dd>
         </div>)}
@@ -80,7 +81,7 @@ export function TargetActions({ target, busy, scanBusy, onVerify, onScan, onEdit
   onArchive: () => void; onRestore: () => void; onRebind: () => void;
 }) {
   if (target.status === "archived") return <button className="console-button" disabled={busy} onClick={onRestore}>Restore</button>;
-  const editable = editableStatuses.includes(target.status) && isHclTarget(target);
+  const editable = editableStatuses.includes(target.status) && target.engine_supported !== false;
   return <div className="console-actions">
     {target.status === "verified" && onScan && (
       <button className="console-button console-primary" disabled={busy || scanBusy} onClick={onScan}>Run first drift scan</button>

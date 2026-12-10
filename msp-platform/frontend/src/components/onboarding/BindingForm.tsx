@@ -66,13 +66,15 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
       workspace_key_prefix: prefix.trim() || "env:",
       variable_files: value("variable_files").split(/\r?\n/).map(path => path.trim()).filter(Boolean),
       runner: "central",
+      engine_config: Object.fromEntries(Object.entries(initial.engine_config ?? {}).filter(([key]) =>
+        !["state_bucket", "state_key", "var_files", "engine_version", "workspace", "workspace_key_prefix", "encryption_kms_key_arn", "encryption_passphrase_secret_ref"].includes(key))),
     };
     if (isOpenTofu) {
-      binding.engine_config = Object.fromEntries(
+      binding.engine_config = { ...binding.engine_config, ...Object.fromEntries(
         ["encryption_kms_key_arn", "encryption_passphrase_secret_ref"]
           .map(key => [key, value(key)])
           .filter(([, content]) => content),
-      );
+      ) };
     }
     const submitter = (event.nativeEvent as SubmitEvent).submitter;
     if (submitter?.getAttribute("value") === "rebind") onRebind(binding);
@@ -135,6 +137,81 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
           ? <button type="submit" value="rebind" formNoValidate className="console-button console-primary" disabled={busy}>Rebind to current revision</button>
           : <button type="submit" className="console-button console-primary" disabled={busy}>{editing ? "Save binding" : "Approve deployment target"}</button>}
         <button type="button" className="console-button" onClick={onCancel} disabled={busy}>Cancel</button>
+      </div>
+    </form>
+  </section>;
+}
+
+export function GenericBindingForm({ target, busy, errors, draft, canRebind, onSave, onRebind, onCancel }: {
+  target: OnboardingTarget; busy: boolean; errors: Record<string, string>; draft?: OnboardingBinding;
+  canRebind: boolean; onSave: (binding: OnboardingBinding) => void;
+  onRebind: (binding: OnboardingBinding) => void; onCancel: () => void;
+}) {
+  const initial = draft ?? target;
+  const [config, setConfig] = useState(JSON.stringify(initial.engine_config ?? {}, null, 2));
+  const [localError, setLocalError] = useState("");
+  const specs = target.binding_fields ?? [];
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    const value = (key: string) => String(data.get(key) ?? "").trim();
+    let engineConfig: Record<string, unknown>;
+    try {
+      if (specs.length) {
+        engineConfig = { ...Object.fromEntries(Object.entries(initial.engine_config ?? {}).filter(([key]) => !specs.some(spec => spec.name === key))), ...Object.fromEntries(specs.filter(spec => value(`config.${spec.name}`) !== "").map(spec => {
+          const raw = value(`config.${spec.name}`);
+          return [spec.name, ["object", "array", "boolean", "number"].includes(spec.type ?? "") ? JSON.parse(raw) : raw];
+        })) };
+      } else {
+        const parsed: unknown = JSON.parse(config);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+        engineConfig = parsed as Record<string, unknown>;
+      }
+    } catch {
+      setLocalError("Enter a JSON object, using valid JSON for structured field values.");
+      return;
+    }
+    setLocalError("");
+    const binding: OnboardingBinding = {
+      environment: value("environment"), account_id: value("account_id"), region: value("region"),
+      plan_role_arn: value("plan_role_arn"), apply_role_arn: value("apply_role_arn"),
+      runner: "central", workspace: "default", state_locator: "", variable_files: [], engine_config: engineConfig,
+    };
+    if ((event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "rebind") onRebind(binding);
+    else onSave(binding);
+  }
+  return <section className="console-container">
+    <div className="console-container-header"><h2>{engineLabel(target)} deployment target binding</h2></div>
+    <form className="console-container-body" onSubmit={submit}>
+      <fieldset disabled={busy} className="console-form-grid">
+        <legend className="sr-only">AWS binding and engine configuration</legend>
+        {[
+          ["environment", "Environment"], ["account_id", "AWS account ID"], ["region", "AWS region"],
+          ["plan_role_arn", "Read-only plan role ARN"], ["apply_role_arn", "Restore apply role ARN (optional)"],
+        ].map(([name, label]) => <Field key={name} name={name} label={label} error={errors[name]}>
+          {props => <input {...props} required={name !== "apply_role_arn"} defaultValue={String(initial[name as keyof typeof initial] ?? "")} />}
+        </Field>)}
+        {specs.length ? specs.map(spec => {
+          const raw = initial.engine_config?.[spec.name];
+          const value = raw == null ? "" : typeof raw === "string" ? raw : JSON.stringify(raw);
+          return <Field key={spec.name} name={`config.${spec.name}`} label={spec.label} error={errors[spec.name] ?? errors[`engine_config.${spec.name}`]}>
+            {props => <div>
+              {spec.enum ? <select {...props} required={spec.required} defaultValue={value}>
+                <option value="">Select a value</option>{spec.enum.map(option => <option key={option}>{option}</option>)}
+              </select> : <input {...props} required={spec.required} defaultValue={value} />}
+              {spec.help && <p className="console-secondary">{spec.help}</p>}
+            </div>}
+          </Field>;
+        }) : <Field name="engine_config" label="Engine configuration (JSON object)" error={localError || errors.engine_config || errors._form}>
+          {props => <textarea {...props} rows={12} value={config} onChange={event => setConfig(event.target.value)} spellCheck={false} />}
+        </Field>}
+      </fieldset>
+      {specs.length > 0 && (localError || errors.engine_config) && <p role="alert">{localError || errors.engine_config}</p>}
+      <div className="console-form-actions flex flex-wrap gap-2">
+        <button type="submit" value={canRebind ? "rebind" : "save"} formNoValidate={canRebind} disabled={busy} className="console-button console-primary">
+          {canRebind ? "Rebind to current revision" : "Approve deployment target"}
+        </button>
+        <button type="button" disabled={busy} onClick={onCancel} className="console-button">Cancel</button>
       </div>
     </form>
   </section>;

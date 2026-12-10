@@ -373,6 +373,7 @@ export interface OnboardingPrerequisites {
 }
 
 export interface OnboardingTarget extends Partial<OnboardingBinding> {
+  binding_fields?: { name: string; label: string; required?: boolean; type?: string; help?: string; enum?: string[] }[];
   id: string;
   repo: string;
   branch: string;

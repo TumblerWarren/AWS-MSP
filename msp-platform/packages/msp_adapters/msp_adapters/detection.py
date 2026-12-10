@@ -851,6 +851,21 @@ def discover_repo(repo_tree: RepoTree) -> list[DiscoveredUnit]:
 
             if is_supported and adapter is not None:
                 report = adapter.compatibility(unit, repo_tree)
+                unread = [path for path in unit.evidence_files if _safe_read(repo_tree, path) is None]
+                if unread:
+                    rule = CompatibilityRule(
+                        rule_id="DISCOVERY_CONTENT_UNAVAILABLE", category="determinism",
+                        severity="blocker", status="fail", title="Configuration could not be inspected",
+                        message="Discovery could not read all deployment unit evidence within its bounded inventory.",
+                        fix_hint="Check repository read access and file sizes, then re-discover before approval.",
+                        locations=tuple(RuleLocation(path=path) for path in unread),
+                        affects_capabilities=CAPABILITY_NAMES,
+                    )
+                    report = build_compatibility_report(
+                        engine=report.engine, unit_path=report.unit_path, revision=report.revision,
+                        rules=[*report.rules, rule], base_capabilities=report.capabilities,
+                        prefill=report.prefill,
+                    )
                 # Ensure enriched prefill is reflected in report.prefill as well
                 if unit.prefill and report.prefill != unit.prefill:
                     merged_prefill = {**unit.prefill, **report.prefill}

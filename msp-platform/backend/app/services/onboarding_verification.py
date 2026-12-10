@@ -12,6 +12,7 @@ from ..config import Settings
 from ..store import Store
 from .onboarding import _CLEARED_VERIFICATION_FIELDS
 from .github_client import GitHubClient, GitHubError
+from msp_adapters import is_registered
 
 WORKFLOW = "verify-target.yml"
 
@@ -43,6 +44,17 @@ _FAILURE_MESSAGES = {
 
 
 def _inputs(target: dict, default_tf_version: str = "1.10.5") -> dict:
+    engine = target.get("engine") or "terraform"
+    if engine not in {"terraform", "opentofu"}:
+        return {
+            "engine": engine, "engine_config": target.get("engine_config") or {},
+            "repo": target["repo"], "branch": target["branch"],
+            "revision": target["revision"], "path": target["root_dir"],
+            "environment": target["environment"], "account_id": target["account_id"],
+            "region": target["region"], "plan_role_arn": target["plan_role_arn"],
+            "runner": "central",
+            **({"apply_role_arn": target["apply_role_arn"]} if target.get("apply_role_arn") else {}),
+        }
     bucket, _, key = target["state_locator"].removeprefix("s3://").partition("/")
     payload = {
         "repo": target["repo"], "revision": target["revision"], "root": target["root_dir"],
@@ -52,7 +64,7 @@ def _inputs(target: dict, default_tf_version: str = "1.10.5") -> dict:
         "terraform_version": target.get("terraform_version") or default_tf_version,
     }
     # Keep the legacy receipt shape for Terraform runs already in flight.
-    if target.get("engine") and target["engine"] != "terraform":
+    if target.get("engine") and (target["engine"] != "terraform" or target.get("engine_config")):
         payload["engine"] = target["engine"]
         payload["engine_config"] = target.get("engine_config") or {}
     prefix = (target.get("workspace_key_prefix") or "").strip()
@@ -92,6 +104,8 @@ def router(settings: Settings, store: Store) -> APIRouter:
             raise HTTPException(409, "Approve this target before verification.")
         if target.get("runner") != "central":
             raise HTTPException(409, "Verification requires the MSP worker.")
+        if not is_registered(target.get("engine") or "terraform"):
+            raise HTTPException(409, "This engine is not yet enabled for verification.")
         gh = client()
         nonce = uuid4().hex
         inputs = _inputs(target, settings.default_terraform_version)

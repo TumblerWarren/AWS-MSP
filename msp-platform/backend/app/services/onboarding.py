@@ -139,9 +139,9 @@ class _BaseBinding(BaseModel):
     workspace: str = Field(default="default", pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,89}$")
     account_id: str = Field(pattern=r"^[0-9]{12}$")
     region: str = Field(pattern=r"^[a-z]{2}(-[a-z]+)+-[0-9]+$")
-    state_locator: str = Field(pattern=r"^s3://", max_length=1100)
+    state_locator: str = Field(default="", max_length=1100)
     plan_role_arn: str = Field(pattern=r"^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+$", max_length=512)
-    apply_role_arn: str = Field(default="", max_length=512)
+    apply_role_arn: str = Field(default="", pattern=r"^(?:|arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+)$", max_length=512)
     terraform_version: str = Field(default="", max_length=32)
     workspace_key_prefix: str = Field(default="env:", max_length=128)
     runner: str = Field(default="central", max_length=32)
@@ -175,7 +175,7 @@ class _BaseBinding(BaseModel):
         if len(set(paths)) != len(paths):
             raise ValueError("Variable files must be unique.")
         for path in paths:
-            if not path.endswith((".tfvars", ".tfvars.json")) or any(
+            if any(c in path for c in "\\\r\n\x00:") or not path.endswith((".tfvars", ".tfvars.json")) or any(
                 part in {"", ".", ".."} for part in path.split("/")
             ):
                 raise ValueError("Use relative .tfvars or .tfvars.json files within the deployment unit.")
@@ -481,6 +481,9 @@ def _build_candidate_record(
         "latest_branch_revision": revision,
         "branch_moved": False,
     }
+    if discovered.supported:
+        field_spec = getattr(get_adapter(unit.engine), "binding_fields", None)
+        record["binding_fields"] = field_spec() if callable(field_spec) else []
 
     # Populate non-auth defaults from repo prefill first
     if prefill.get("region"):
@@ -493,6 +496,8 @@ def _build_candidate_record(
         record["terraform_version"] = prefill["engine_version"]
     if prefill.get("var_files"):
         record["variable_files"] = list(prefill["var_files"])
+    if unit.engine not in {"terraform", "opentofu"}:
+        record["engine_config"] = dict(prefill)
 
     # Carry over operator-entered values from previous candidate/target for same repo+path+engine
     if discovered.supported and carry_over:
@@ -549,6 +554,12 @@ def _validate_binding_with_adapter(
         "variable_files": list(binding.get("variable_files") or []),
         "runner": "central",
     }
+    if engine not in {"terraform", "opentofu"}:
+        for field in ("state_locator", "terraform_version", "workspace_key_prefix", "variable_files", "workspace"):
+            raw.pop(field, None)
+        raw["engine_config"] = dict(binding.get("engine_config") or {})
+    elif not binding.get("state_locator", "").startswith("s3://"):
+        raise _field_error("state_locator", "Enter an S3 state location (s3://bucket/key).")
     if binding.get("apply_role_arn"):
         raw["apply_role_arn"] = binding["apply_role_arn"]
     if binding.get("engine_config"):
@@ -569,6 +580,12 @@ def _validate_binding_with_adapter(
         return adapter.validate_binding(raw)
     except ValueError as exc:
         msg = str(exc)
+        if engine not in {"terraform", "opentofu"}:
+            specs = getattr(adapter, "binding_fields", None)
+            fields = specs() if callable(specs) else []
+            field = next((spec["name"] for spec in fields if spec["name"] in msg), None)
+            # Adapter errors may contain user-supplied configuration, including secrets.
+            raise _field_error(field or "engine_config", "Invalid engine configuration. Check the required fields and supported values.") from exc
         raise _field_error(_map_adapter_error_to_field(msg), msg) from exc
 
 
@@ -747,7 +764,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
             raise _field_error("engine", f"{label} engine is detected but not yet enabled for onboarding.")
         if not candidate.get("compatibility"):
             raise HTTPException(409, "Re-discover this repository to generate a compatibility report before approval.")
-        if candidate["status"] == "discovered_blocked":
+        if candidate["status"] == "discovered_blocked" or candidate["compatibility"].get("overall_status") == "blocked":
             raise HTTPException(
                 409,
                 "Resolve all compatibility blockers in the repository and re-discover before approving.",

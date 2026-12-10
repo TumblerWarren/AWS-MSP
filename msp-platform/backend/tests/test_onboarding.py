@@ -360,3 +360,86 @@ def test_runner_writes_sanitized_failure_receipt(tmp_path, monkeypatch):
         verify_target.main()
     payload = json.loads((tmp_path / "msp-verification-result" / "failure.json").read_text())
     assert payload == {"verification_id": "attempt", "code": "empty_state"}
+
+
+def test_registered_non_hcl_binding_and_verification(console, monkeypatch):
+    from types import SimpleNamespace
+
+    client, _, _ = console
+    calls = []
+
+    class Adapter:
+        def detect(self, source):
+            return [DetectedUnit(engine="cloudformation", path="stack.yaml", suggested_workspace="default", evidence_files=("main.tf",))]
+
+        def compatibility(self, unit, source):
+            return detection.build_compatibility_report(engine="cloudformation", unit_path=unit.path, revision=source.revision, rules=[], base_capabilities={})
+
+        def binding_fields(self):
+            return [{"name": "stack_name", "label": "Stack name", "required": True, "type": "string"}]
+
+        def validate_binding(self, raw):
+            calls.append(raw)
+            assert "state_locator" not in raw
+            assert "terraform_version" not in raw
+            if raw.get("engine_config", {}).get("stack_name") != "production":
+                raise ValueError("Invalid stack_name: secret-token-do-not-show")
+            return SimpleNamespace(engine_config=raw["engine_config"])
+
+    monkeypatch.setitem(registry._ADAPTER_FACTORIES, "cloudformation", Adapter)
+    candidate = next(item for item in discover(client) if item["engine"] == "cloudformation")
+    assert candidate["binding_fields"][0]["name"] == "stack_name"
+    binding = {key: BINDING[key] for key in ("environment", "account_id", "region", "plan_role_arn", "runner")}
+    bad = action(client, candidate, "approve", json={**binding, "revision": REVISION, "engine_config": {"stack_name": "bad"}})
+    assert bad.status_code == 422
+    assert bad.json()["detail"][0]["loc"] == ["body", "stack_name"]
+    assert "secret-token" not in bad.text
+    good = action(client, candidate, "approve", json={**binding, "revision": REVISION, "engine_config": {"stack_name": "production"}})
+    assert good.status_code == 200, good.text
+    dispatch = AsyncMock()
+    monkeypatch.setattr(GitHubClient, "dispatch_workflow", dispatch)
+    result = action(client, good.json(), "verify")
+    assert result.status_code == 200, result.text
+    args = dispatch.await_args.args
+    payload = json.loads(args[1]["target"])
+    assert args[1]["engine"] == "cloudformation"
+    assert payload["engine_config"] == {"stack_name": "production"}
+    assert payload["path"] == "stack.yaml"
+    assert "state_bucket" not in payload
+    assert calls[-1]["engine"] == "cloudformation"
+
+
+@pytest.mark.parametrize("path", ["..\\bad.tfvars", "C:/bad.tfvars", "bad\nfile.tfvars"])
+def test_variable_file_paths_rejected_at_boundary(console, path):
+    client, _, _ = console
+    [candidate] = discover(client)
+    result = action(client, candidate, "approve", json={**BINDING, "revision": REVISION, "variable_files": [path]})
+    assert result.status_code == 422
+    assert result.json()["detail"][0]["loc"][:2] == ["body", "variable_files"]
+
+
+def test_unread_configuration_blocks_compatibility():
+    source = RepoTree(repo=REPO, branch="main", revision=REVISION, files=frozenset({"main.tf"}), reader=lambda _: (_ for _ in ()).throw(FileNotFoundError()))
+    [found] = discover_repo(source)
+    assert found.compatibility.overall_status == "blocked"
+    rule = next(rule for rule in found.compatibility.rules if rule.rule_id == "DISCOVERY_CONTENT_UNAVAILABLE")
+    assert rule.locations[0].path == "main.tf"
+    assert not any(found.compatibility.capabilities.values())
+
+
+@pytest.mark.parametrize("method,path", [
+    ("GET", "/api/onboarding/prerequisites"),
+    ("GET", "/api/onboarding/targets"),
+    ("POST", "/api/onboarding/check-revisions"),
+    ("PUT", "/api/onboarding/targets/missing/binding"),
+    ("POST", "/api/onboarding/targets/missing/rebind"),
+    ("POST", "/api/onboarding/targets/missing/archive"),
+    ("POST", "/api/onboarding/targets/missing/unarchive"),
+])
+def test_onboarding_endpoints_require_authentication(tmp_path, method, path):
+    from app.main import create_app
+
+    settings = Settings(_env_file=None, api_token="required", database_url=f"sqlite:///{tmp_path / 'auth.db'}")
+    with TestClient(create_app(settings)) as client:
+        response = client.request(method, path, json={})
+    assert response.status_code == 401

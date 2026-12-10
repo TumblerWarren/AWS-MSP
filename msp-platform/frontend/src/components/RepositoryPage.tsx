@@ -3,7 +3,7 @@ import { RefreshCw } from "lucide-react";
 import { ApiError, api, errorMessage } from "../api";
 import type { OnboardingBinding, OnboardingPrerequisites, OnboardingTarget, PlatformConfig } from "../types";
 import { Breadcrumbs, FormErrorBanner, PageHeader } from "./ConsoleUI";
-import { BindingForm, Field } from "./onboarding/BindingForm";
+import { BindingForm, Field, GenericBindingForm } from "./onboarding/BindingForm";
 import { OnboardingSteps, Prerequisites } from "./onboarding/OnboardingPanels";
 import { BindingSummary, DiscoveryEvidence, TargetActions, TargetDetails, TargetsTable, VerificationResult } from "./onboarding/TargetReview";
 import { editableStatuses, isHclTarget } from "./onboarding/targets";
@@ -169,7 +169,7 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
   const target = targets.find(item => item.id === selected);
   const visible = targets.filter(item => item.status !== "archived" || showArchived);
   const currentStage = target ? stage(target.status) : Math.max(0, ...visible.map(item => stage(item.status)));
-  const showBinding = target && target.engine_supported !== false && isHclTarget(target)
+  const showBinding = target && target.engine_supported !== false
     && (target.status === "needs_input" || (editing && editableStatuses.includes(target.status)));
   const formError = fieldErrors._form || error;
 
@@ -196,9 +196,11 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
           <button className="console-button" disabled={busy} onClick={() => rediscover(target)}>Re-discover branch</button>
         </div>}
         <TargetDetails target={target} />
-        {showBinding ? <BindingForm key={target.id} target={target} region={config?.aws_region} busy={busy} errors={fieldErrors} draft={draft}
+        {showBinding ? (isHclTarget(target) ? <BindingForm key={target.id} target={target} region={config?.aws_region} busy={busy} errors={fieldErrors} draft={draft}
           editing={editing} canRebind={needsRebind} onSave={binding => save(target, binding)} onRebind={binding => rebind(target, binding)}
-          onCancel={() => select(editing ? target.id : null)} /> : <BindingSummary target={target} />}
+          onCancel={() => select(editing ? target.id : null)} /> : <GenericBindingForm key={target.id} target={target} busy={busy} errors={fieldErrors} draft={draft}
+          canRebind={needsRebind} onSave={binding => save(target, binding)} onRebind={binding => rebind(target, binding)}
+          onCancel={() => select(editing ? target.id : null)} />) : <BindingSummary target={target} />}
         {showBinding && !editing && <div className="console-actions">
           <button className="console-button" disabled={busy} onClick={() => toggleArchive(target)}>Archive</button>
         </div>}

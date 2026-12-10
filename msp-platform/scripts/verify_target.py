@@ -80,6 +80,9 @@ def verify(adapter, unit, projection, result_dir):
             **({"tf_runner": run_verification_command} if unit.identity.engine == "terraform" else {}),
         },
     )
+    prepared = projection.parent / "adapter-preparation.json"
+    if unit.identity.engine not in {"terraform", "opentofu"} and prepared.is_file():
+        ctx.metadata.update(json.loads(prepared.read_text()))
     snap = adapter.verify_onboarding(unit, ctx)
     raw_target = json.loads(os.environ["MSP_TARGET"])
     result_dir.mkdir(parents=True, exist_ok=True)
@@ -144,6 +147,9 @@ def _run(phase: str, work_dir: Path, result_dir: Path):
             repo_dir=source, work_dir=work_dir, out_dir=work_dir, aws_credentials_active=False,
         )
         prep = adapter.prepare(unit, RevisionSpec(commit_sha=unit.revision, mode="update"), ctx)
+        if unit.identity.engine not in {"terraform", "opentofu"}:
+            (work_dir / "adapter-preparation.json").write_text(json.dumps(prep, default=str))
+            return
         proj_path = Path(prep["projection"])
         if proj_path != projection:
             if projection.exists():
