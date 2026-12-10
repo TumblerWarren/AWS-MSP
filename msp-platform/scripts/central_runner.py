@@ -144,6 +144,9 @@ __all__ = [
 
 
 _CFN_ENGINES = {"cloudformation", "sam", "cdk"}
+_PULUMI = "pulumi"
+# Engines that cannot adopt attributes and require a complete reviewed baseline.
+_NON_HCL_GATED = _CFN_ENGINES | {_PULUMI}
 _TG_ENGINE = "terragrunt"
 
 
@@ -159,6 +162,14 @@ def _tg_meta(engine: str) -> dict[str, Any]:
 def parse_target(raw, *, require_revision=False, require_apply_role=False):
     target = json.loads(raw) if isinstance(raw, str) else dict(raw)
     engine = _resolve_engine(target)
+    if engine == _PULUMI:
+        unit = get_adapter(engine).validate_binding({k: v for k, v in target.items() if k != "terraform_version"})
+        require(not require_revision or bool(unit.revision), "Pulumi target revision is required")
+        require(not require_apply_role or bool(unit.apply_role_arn), "Pulumi apply role is required")
+        return {
+            **target, "root": unit.identity.path, "workspace": unit.identity.workspace, "branch": unit.branch,
+            "repo": unit.identity.repo, "revision": unit.revision, "terraform_version": "",
+        }
     if engine == _TG_ENGINE:
         unit = get_adapter(engine).validate_binding(target)
         require(not require_revision or bool(unit.revision), "Terragrunt target revision is required")
@@ -180,6 +191,8 @@ def parse_target(raw, *, require_revision=False, require_apply_role=False):
 
 
 def target_to_bound_unit(target, *, engine="terraform"):
+    if engine == _PULUMI:
+        return get_adapter(engine).validate_binding({k: v for k, v in target.items() if k != "terraform_version"})
     if engine == _TG_ENGINE:
         binding = {key: value for key, value in target.items() if key not in ("terraform_version", "workspace")}
         return get_adapter(engine).validate_binding(binding)
@@ -291,6 +304,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
             "commit_sha": os.environ["MSP_COMMIT_SHA"],
             "tf_runner": run_tf_docker,
             **_tg_meta(engine),
+            **(_pulumi_runtime(adapter, unit, target) if engine == _PULUMI else {}),
         },
     )
     cs = adapter.drift(unit, ctx)
@@ -566,6 +580,10 @@ def cmd_pr_prepare(target: dict[str, Any]) -> None:
         }
         _prepare_cfn_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, head_sha, merged_tree, own, consumer_stacks)
         return
+    if engine == _PULUMI:
+        _prepare_pulumi_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt,
+                           base_sha, head_sha, merged_tree, [p for p in diff if p])
+        return
     if engine == _TG_ENGINE:
         _prepare_tg_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, head_sha, merged_tree,
                        [p for p in diff if p])
@@ -694,6 +712,51 @@ def _load_consumer_approvals(temp: Path, intent: dict[str, Any]) -> dict[str, di
     return effective_unit_approvals(intent, amendment)
 
 
+def _prepare_pulumi_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, head_sha, merged_tree, diff):
+    require(bool(diff), "Drift-fix PR has no changes for the bound Pulumi project.")
+    static = adapter.static_security_check(
+        unit, repo_dir, base_sha, merged_tree, diff, mode="bot", protect_adoption=False,
+    )
+    require(not static.errors, "Pre-credential security check failed:\n" + "\n".join(static.errors))
+    tree, _ = adapter._git_tree(repo_dir, merged_tree)
+    blast = adapter.consumers(tree, base_sha, merged_tree, diff, [unit])
+    require(unit in blast.affected_registered, "Drift-fix PR does not change the bound Pulumi stack.")
+    require(not blast.affected_unregistered and not blast.opaque_dependencies and not blast.trust_boundary_violations,
+            "Drift-fix PR touches unregistered stacks or unresolvable imports. Plan every consumer or block.")
+    types = set(unit.engine_config.get("resource_types", ()))
+    for label, checkout, revision in (("base", base_wt, base_sha), ("head", merge_wt, head_sha)):
+        ctx = ExecutionContext(checkout, temp, Path("out"), False,
+                               metadata={"projection": temp / f"msp-{label}-projection", "execute_program": True})
+        prep = adapter.prepare(unit, RevisionSpec(revision, "update"), ctx)
+        types.update(prep["resource_types"])
+    (temp / "pr-meta.json").write_text(json.dumps({
+        "merged_tree": merged_tree, "allowed_roots": [unit.identity.path], "private_edits": True,
+        "base_region_vars": [], "head_region_vars": [],
+    }), encoding="utf-8")
+    _write_github_outputs({
+        "merged_tree": merged_tree, "private_edits": "true", "region": unit.identity.region,
+        "account_id": unit.identity.account_id, "plan_role_arn": unit.plan_role_arn,
+        "policy": json.dumps(adapter.session_policy(unit, "preview", state_resource_types=types), separators=(",", ":")),
+    })
+
+
+def _pulumi_runtime(adapter, unit, target) -> dict[str, Any]:
+    """Runner-only inputs for Pulumi containers: the passphrase secret, fetched with its own narrow session."""
+    ref = unit.engine_config.get("passphrase_secret_ref")
+    if not ref:
+        return {}
+    from msp_adapters.runner_credentials import fetch_secret_env
+    from msp_adapters.session_policy import validate_secret_var_allowed
+
+    source = "secretsmanager" if ref.startswith("arn:aws:secretsmanager:") else "ssm"
+    scope = {"region": unit.identity.region, "account_id": unit.identity.account_id,
+             "plan_role_arn": unit.plan_role_arn}
+    validate_secret_var_allowed(source, ref, scope)
+    values, _ = fetch_secret_env({**scope, "secret_vars": [{"name": "PULUMI_CONFIG_PASSPHRASE", "source": source, "ref": ref}]},
+                                 adapter.passphrase_session_policy(unit))
+    return {"secret_env": {"PULUMI_CONFIG_PASSPHRASE": values["TF_VAR_PULUMI_CONFIG_PASSPHRASE"]}}
+
+
 def cmd_pr_op_check(target: dict[str, Any]) -> None:
     temp = Path(os.environ["RUNNER_TEMP"])
     intent_path = temp / "msp-intent.json"
@@ -702,8 +765,8 @@ def cmd_pr_op_check(target: dict[str, Any]) -> None:
     pr_meta_path = temp / "pr-meta.json"
     unit_info = _load_unit_info(temp)
     collateral = bool(unit_info) and unit_info["role"] != ROLE_TARGET
-    if _resolve_engine(target) in _CFN_ENGINES:
-        require("approved_adoptions" not in intent, "CloudFormation attribute adoption is unsupported.")
+    if _resolve_engine(target) in _NON_HCL_GATED:
+        require("approved_adoptions" not in intent, "Attribute adoption is unsupported for this engine.")
     elif not collateral and "approved_adoptions" in intent and pr_meta_path.is_file():
         pr_meta = json.loads(pr_meta_path.read_text(encoding="utf-8"))
         base_sha = os.environ.get("BASE_SHA") or intent.get("base_sha") or ""
@@ -760,8 +823,8 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         require(bool(val) and intent.get(key) == val, f"Approval record {key} does not match CI identity.")
     if role == ROLE_TARGET and is_v2(intent):
         require(intent.get("target_unit") == unit_key, "Approval record target unit does not match the approved target.")
-    if engine in _CFN_ENGINES:
-        require("approved_adoptions" not in intent, "CloudFormation attribute adoption is unsupported.")
+    if engine in _NON_HCL_GATED:
+        require("approved_adoptions" not in intent, "Attribute adoption is unsupported for this engine.")
         if role == ROLE_TARGET:
             require(intent.get("workspace") == unit.identity.workspace, "Approval workspace differs from the bound stack.")
     elif role == ROLE_TARGET and "approved_adoptions" in intent:
@@ -792,6 +855,7 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
             "expected_serial": intent.get("state_serial") if adoption else None,
             "tf_runner": run_tf_docker,
             **_tg_meta(engine),
+            **(_pulumi_runtime(adapter, unit, target) if engine == _PULUMI else {}),
         },
     )
     try:
@@ -820,9 +884,9 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
 
     eval_target: Any = raw_head if isinstance(raw_head, dict) else preview_res.changeset
     eval_base: Any = ctx.metadata.get("last_raw_baseline") if isinstance(ctx.metadata.get("last_raw_baseline"), dict) else preview_res.baseline_changeset
-    if engine in _CFN_ENGINES:
+    if engine in _NON_HCL_GATED:
         require(eval_base is not None and eval_base.completeness.complete,
-                "CloudFormation baseline could not be reviewed.")
+                "The baseline could not be reviewed.")
     if role == ROLE_TARGET:
         approved_adoptions = resolve_approved_adoptions(intent, mode="update")
         result = evaluate(
@@ -942,6 +1006,9 @@ def cmd_restore_inputs(target: dict[str, Any]) -> None:
     unit = target_to_bound_unit(target, engine=engine)  # type: ignore[arg-type]
     check_approved_role(target["plan_role_arn"], kind="plan")
     check_approved_role(target["apply_role_arn"], kind="apply")
+    if engine == _PULUMI:
+        require(os.environ.get("MSP_ENABLE_PULUMI_RESTORE", "").lower() == "true",
+                "Pulumi Restore AWS is disabled. Set MSP_ENABLE_PULUMI_RESTORE=true to enable it.")
     _write_github_outputs(
         {
             "repo": target["repo"],
@@ -952,7 +1019,7 @@ def cmd_restore_inputs(target: dict[str, Any]) -> None:
             "apply_role_arn": target["apply_role_arn"],
             **({"apply_policy": json.dumps(adapter.session_policy(unit, "apply"), separators=(",", ":")),
                 "verify_policy": json.dumps(adapter.session_policy(unit, "verify"), separators=(",", ":"))}
-               if engine in _CFN_ENGINES else {}),
+               if engine in _NON_HCL_GATED else {}),
             "policy": json.dumps(adapter.session_policy(unit, "preview"), separators=(",", ":")),
         }
     )
@@ -968,6 +1035,9 @@ def _restore_projection(source: Path, target: dict[str, Any], name: str) -> tupl
 
 
 def cmd_restore_prepare(target: dict[str, Any]) -> None:
+    if _resolve_engine(target) == _PULUMI:
+        _pulumi_restore_prepare(target)
+        return
     if _resolve_engine(target) in _CFN_ENGINES:
         # CloudFormation-family engines prepare the reviewed template credential-free in the plan job only.
         # Apply uses the reviewed change set and verify uses fresh drift detection, so later stages need no projection.
@@ -1002,6 +1072,90 @@ def cmd_restore_prepare(target: dict[str, Any]) -> None:
                 "Restore dependency resolution differs from the approved revision")
 
 
+def _pulumi_restore_prepare(target: dict[str, Any]) -> None:
+    """Install dependencies without credentials where the program will run; verification executes no user code."""
+    stage = os.environ["MSP_RESTORE_STAGE"]
+    require(stage in ("restore", "restore-apply", "restore-verify"), "Invalid restore preparation stage")
+    repo = Path("candidate").resolve()
+    actual = _verify_checkout_revision(repo, target, expected_commit=os.environ["EXPECTED_COMMIT"])
+    require(actual == os.environ["EXPECTED_COMMIT"] or stage == "restore", "Pulumi restore requires the reviewed commit.")
+    temp = Path(os.environ["RUNNER_TEMP"])
+    unit = target_to_bound_unit(target, engine=_PULUMI)
+    ctx = ExecutionContext(repo, temp, Path("out"), False, metadata={
+        "projection": temp / f"msp-{stage}-projection", "execute_program": stage != "restore-verify"})
+    get_adapter(_PULUMI).prepare(unit, RevisionSpec(actual, "restore"), ctx)
+
+
+def _pulumi_restore_plan(adapter, unit, target, repo_dir, temp, commit):
+    allowed = json.loads(os.environ["ALLOWED_ADDRESSES"])
+    require(isinstance(allowed, list) and bool(allowed) and all(isinstance(a, str) for a in allowed),
+            "Select the drifted resource URNs for Pulumi restore.")
+    out = Path("out")
+    out.mkdir(parents=True, exist_ok=True)
+    ctx = ExecutionContext(repo_dir, temp, out, True, metadata={
+        "projection": temp / "msp-restore-projection", "commit_sha": commit,
+        "expected_lineage": os.environ["EXPECTED_LINEAGE"], "expected_serial": os.environ["EXPECTED_SERIAL"],
+        **_pulumi_runtime(adapter, unit, target)})
+    targets = tuple(allowed) if os.environ.get("TARGETED_RESTORE", "").lower() == "true" else ()
+    result = adapter.preview(unit, RevisionSpec(commit, "restore", targets), ctx)
+    artifact = result.artifact
+    saved = False
+    try:
+        redacted = redact_changeset(result.changeset).to_dict()
+        for name in ("plan.redacted.json", "changeset.redacted.json"):
+            (out / name).write_text(json.dumps(redacted, indent=2), encoding="utf-8")
+        verdict = evaluate(result.changeset, mode="restore", allowed=allowed,
+                           expected_drift_hash=os.environ["EXPECTED_DRIFT_HASH"], expected_commit=commit)
+        (out / "policy.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with Path(summary).open("a", encoding="utf-8") as stream:
+                stream.write(to_markdown(verdict) + "\n")
+        require(verdict["decision"] == "allow" and artifact is not None, "Pulumi restore policy gate blocked.")
+        import base64
+
+        receipt = {
+            "engine": artifact.engine, "artifact_kind": artifact.artifact_kind, "unit": artifact.unit.to_dict(),
+            "state": artifact.state.to_dict(), "changeset_signature": artifact.changeset_signature,
+            "artifact_digest": artifact.artifact_digest, "expires_at": artifact.expires_at, "metadata": artifact.metadata,
+            "plan_b64": base64.b64encode(artifact.local_path.read_bytes()).decode(),
+        }
+        path = temp / "reviewed-pulumi.json"
+        data = json.dumps(receipt, separators=(",", ":")).encode()
+        path.write_bytes(data)
+        _write_github_outputs({"validated_commit": commit, "plan_path": str(path), "sha": hashlib.sha256(data).hexdigest(),
+                               "dependency_digest": "", "secret_version_digest": ""})
+        saved = True
+    finally:
+        if artifact and not saved:
+            adapter.discard_review(unit, artifact, ctx)
+
+
+def _pulumi_restore_apply(adapter, unit, target, repo_dir, temp, commit):
+    import base64
+
+    data = Path(os.environ["REVIEWED_PLAN_PATH"]).read_bytes()
+    require(hashlib.sha256(data).hexdigest() == os.environ["REVIEWED_SHA"], "Pulumi review receipt hash mismatch.")
+    receipt = json.loads(data)
+    state = StateSnapshot.from_dict(receipt["state"])
+    require(state.commit_sha == commit and state.lineage == os.environ["EXPECTED_LINEAGE"]
+            and str(state.serial) == os.environ["EXPECTED_SERIAL"],
+            "Pulumi review receipt differs from the approved stack state.")
+    require(sorted(receipt["metadata"]["applied_urns"]) == sorted(json.loads(os.environ["ALLOWED_ADDRESSES"])),
+            "Pulumi review receipt differs from the approved resource selection.")
+    plan_dir = temp / "pulumi-reviewed"
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    plan = plan_dir / receipt["metadata"]["plan_name"]
+    plan.write_bytes(base64.b64decode(receipt["plan_b64"]))
+    artifact = ReviewedArtifact(
+        engine=receipt["engine"], artifact_kind=receipt["artifact_kind"], unit=UnitIdentity.from_dict(receipt["unit"]),
+        state=state, changeset_signature=receipt["changeset_signature"], artifact_digest=receipt["artifact_digest"],
+        local_path=plan, expires_at=receipt["expires_at"], metadata=receipt["metadata"])
+    ctx = ExecutionContext(repo_dir, temp, Path("out"), True, metadata={
+        "projection": temp / "msp-restore-apply-projection", "commit_sha": commit, **_pulumi_runtime(adapter, unit, target)})
+    adapter.apply_reviewed(unit, artifact, ctx)
+
+
 def cmd_restore_plan(target: dict[str, Any]) -> None:
     account = subprocess.check_output(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"], text=True).strip()
     require(account == target["account_id"], "STS identity does not match target account.")
@@ -1013,6 +1167,10 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
     require(bool(re.fullmatch(r"[0-9a-f]{40}", expected_commit)), "Invalid expected_commit")
     head_sha = _verify_checkout_revision(repo_dir, target, expected_commit=expected_commit)
     temp = Path(os.environ["RUNNER_TEMP"])
+    if engine == _PULUMI:
+        require(head_sha == expected_commit, "Pulumi restore requires the reviewed commit.")
+        _pulumi_restore_plan(adapter, unit, target, repo_dir, temp, head_sha)
+        return
     if engine in _CFN_ENGINES:
         require(head_sha == expected_commit, "CloudFormation restore requires the reviewed commit.")
         _cfn_restore_plan(adapter, unit, repo_dir, temp, head_sha)
@@ -1179,6 +1337,10 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
     temp = Path(os.environ["RUNNER_TEMP"])
     repo_dir = Path("candidate").resolve()
     commit = _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
+    if engine == _PULUMI:
+        require(commit == os.environ["EXPECTED_COMMIT"], "Pulumi apply requires the reviewed commit.")
+        _pulumi_restore_apply(adapter, unit, target, repo_dir, temp, commit)
+        return
     if engine in _CFN_ENGINES:
         require(commit == os.environ["EXPECTED_COMMIT"], "CloudFormation apply requires the reviewed commit.")
         _cfn_restore_apply(adapter, unit, repo_dir, temp, commit)
@@ -1227,7 +1389,7 @@ def cmd_restore_verify(target: dict[str, Any]) -> None:
     temp = Path(os.environ["RUNNER_TEMP"])
     repo_dir = Path("candidate").resolve()
     _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
-    if engine in _CFN_ENGINES:
+    if engine in _NON_HCL_GATED:
         proj, rvars = temp / "msp-restore-verify-projection", []
     else:
         proj, rvars = _restore_projection(repo_dir, target, "restore-verify")
@@ -1242,6 +1404,7 @@ def cmd_restore_verify(target: dict[str, Any]) -> None:
             "region_vars": rvars,
             "tf_runner": run_tf_docker,
             **_tg_meta(engine),
+            **(_pulumi_runtime(adapter, unit, target) if engine == _PULUMI else {}),
         },
     )
     pre_state = StateSnapshot(

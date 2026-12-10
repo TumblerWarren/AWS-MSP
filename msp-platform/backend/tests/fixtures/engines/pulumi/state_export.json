@@ -1,0 +1,95 @@
+{
+ "deployment": {
+  "manifest": {
+   "magic": "abc",
+   "time": "2026-12-01T10:00:00.000000000Z",
+   "version": "v3.150.0"
+  },
+  "resources": [
+   {
+    "custom": false,
+    "outputs": {},
+    "type": "pulumi:pulumi:Stack",
+    "urn": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev"
+   },
+   {
+    "custom": true,
+    "id": "uuid",
+    "type": "pulumi:providers:aws",
+    "urn": "urn:pulumi:dev::app::pulumi:providers:aws::default_6_60_0::uuid"
+   },
+   {
+    "custom": true,
+    "id": "sg-0123456789abcdef0",
+    "inputs": {
+     "description": "web",
+     "ingress": [
+      {
+       "cidrBlocks": [
+        "10.0.0.0/8"
+       ],
+       "fromPort": 22,
+       "protocol": "tcp",
+       "toPort": 22
+      }
+     ],
+     "tags": {
+      "team": "platform"
+     }
+    },
+    "outputs": {
+     "arn": "arn:aws:ec2:us-east-1:123456789012:security-group/sg-0123456789abcdef0",
+     "description": "web",
+     "id": "sg-0123456789abcdef0",
+     "ingress": [
+      {
+       "cidrBlocks": [
+        "10.0.0.0/8"
+       ],
+       "fromPort": 22,
+       "protocol": "tcp",
+       "toPort": 22
+      }
+     ],
+     "tags": {
+      "team": "platform"
+     }
+    },
+    "parent": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev",
+    "provider": "urn:pulumi:dev::app::pulumi:providers:aws::default_6_60_0::uuid",
+    "type": "aws:ec2/securityGroup:SecurityGroup",
+    "urn": "urn:pulumi:dev::app::aws:ec2/securityGroup:SecurityGroup::web"
+   },
+   {
+    "custom": true,
+    "id": "db-ABCDEFG",
+    "inputs": {
+     "backupRetentionPeriod": 7,
+     "engine": "postgres",
+     "instanceClass": "db.t3.micro",
+     "password": "[secret]"
+    },
+    "outputs": {
+     "arn": "arn:aws:rds:us-east-1:123456789012:db:db-ABCDEFG",
+     "backupRetentionPeriod": 7,
+     "engine": "postgres",
+     "id": "db-ABCDEFG",
+     "instanceClass": "db.t3.micro",
+     "password": "[secret]"
+    },
+    "parent": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev",
+    "provider": "urn:pulumi:dev::app::pulumi:providers:aws::default_6_60_0::uuid",
+    "type": "aws:rds/instance:Instance",
+    "urn": "urn:pulumi:dev::app::aws:rds/instance:Instance::db"
+   }
+  ],
+  "secrets_providers": {
+   "state": {
+    "encryptedkey": "QUJD",
+    "url": "awskms://arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab?region=us-east-1"
+   },
+   "type": "awskms"
+  }
+ },
+ "version": 3
+}

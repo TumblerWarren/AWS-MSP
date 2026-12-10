@@ -1,0 +1,1 @@
+{"name":"app","main":"index.ts","dependencies":{"@pulumi/aws":"6.60.0","@pulumi/pulumi":"3.150.0"}}

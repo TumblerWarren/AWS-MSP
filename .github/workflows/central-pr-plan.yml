@@ -51,7 +51,7 @@ permissions:
 jobs:
   prepare:
     environment: msp-onboarding
-    runs-on: ${{ inputs.engine == 'cdk' && vars.MSP_CDK_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.engine == 'cdk' && vars.MSP_CDK_RUNNER || inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     outputs:
       owner: ${{ steps.resolve.outputs.owner }}
@@ -71,6 +71,17 @@ jobs:
       MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
       MSP_APPROVED_MODULE_SOURCES: ${{ vars.MSP_APPROVED_MODULE_SOURCES || '' }}
       MSP_OPENTOFU_IMAGE: ${{ vars.MSP_OPENTOFU_IMAGE || '' }}
+      MSP_TERRAGRUNT_IMAGE: ${{ vars.MSP_TERRAGRUNT_IMAGE || '' }}
+      MSP_TERRAGRUNT_ALLOWED_ENV: ${{ vars.MSP_TERRAGRUNT_ALLOWED_ENV || '' }}
+      MSP_TERRAGRUNT_GENERATE_PATTERNS: ${{ vars.MSP_TERRAGRUNT_GENERATE_PATTERNS || '' }}
+      MSP_PULUMI_IMAGE: ${{ vars.MSP_PULUMI_IMAGE || '' }}
+      MSP_PULUMI_PLUGIN_DIR: ${{ vars.MSP_PULUMI_PLUGIN_DIR || '' }}
+      MSP_PULUMI_EGRESS_NETWORK: ${{ vars.MSP_PULUMI_EGRESS_NETWORK || '' }}
+      MSP_PULUMI_EGRESS_PROXY: ${{ vars.MSP_PULUMI_EGRESS_PROXY || '' }}
+      MSP_PULUMI_REGISTRY_NETWORK: ${{ vars.MSP_PULUMI_REGISTRY_NETWORK || '' }}
+      MSP_PULUMI_REGISTRY_PROXY: ${{ vars.MSP_PULUMI_REGISTRY_PROXY || '' }}
+      MSP_PULUMI_APPROVED_VERSIONS: ${{ vars.MSP_PULUMI_APPROVED_VERSIONS || '' }}
+      MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY || '' }}
     steps:
       - name: Require the trusted default branch
         env:
@@ -195,7 +206,7 @@ jobs:
     needs: prepare
     if: ${{ needs.prepare.outputs.blocked == 'false' }}
     environment: msp-onboarding
-    runs-on: ${{ matrix.engine == 'cdk' && vars.MSP_CDK_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.engine == 'cdk' && vars.MSP_CDK_RUNNER || matrix.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -213,6 +224,17 @@ jobs:
       MSP_APPROVED_MODULE_SOURCES: ${{ vars.MSP_APPROVED_MODULE_SOURCES || '' }}
       MSP_APPROVED_SECRET_PREFIXES: ${{ vars.MSP_APPROVED_SECRET_PREFIXES || '' }}
       MSP_OPENTOFU_IMAGE: ${{ vars.MSP_OPENTOFU_IMAGE || '' }}
+      MSP_TERRAGRUNT_IMAGE: ${{ vars.MSP_TERRAGRUNT_IMAGE || '' }}
+      MSP_TERRAGRUNT_ALLOWED_ENV: ${{ vars.MSP_TERRAGRUNT_ALLOWED_ENV || '' }}
+      MSP_TERRAGRUNT_GENERATE_PATTERNS: ${{ vars.MSP_TERRAGRUNT_GENERATE_PATTERNS || '' }}
+      MSP_PULUMI_IMAGE: ${{ vars.MSP_PULUMI_IMAGE || '' }}
+      MSP_PULUMI_PLUGIN_DIR: ${{ vars.MSP_PULUMI_PLUGIN_DIR || '' }}
+      MSP_PULUMI_EGRESS_NETWORK: ${{ vars.MSP_PULUMI_EGRESS_NETWORK || '' }}
+      MSP_PULUMI_EGRESS_PROXY: ${{ vars.MSP_PULUMI_EGRESS_PROXY || '' }}
+      MSP_PULUMI_REGISTRY_NETWORK: ${{ vars.MSP_PULUMI_REGISTRY_NETWORK || '' }}
+      MSP_PULUMI_REGISTRY_PROXY: ${{ vars.MSP_PULUMI_REGISTRY_PROXY || '' }}
+      MSP_PULUMI_APPROVED_VERSIONS: ${{ vars.MSP_PULUMI_APPROVED_VERSIONS || '' }}
+      MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY || '' }}
       AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
       MSP_OPERATION_TABLE: ${{ vars.MSP_OPERATION_TABLE || '' }}
     steps:
@@ -365,7 +387,7 @@ jobs:
     needs: [prepare, plan-and-gate]
     if: ${{ always() }}
     environment: msp-onboarding
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:
       MSP_ENGINE: ${{ inputs.engine || 'terraform' }}

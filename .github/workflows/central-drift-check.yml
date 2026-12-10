@@ -25,7 +25,7 @@ permissions:
 jobs:
   drift-check:
     environment: msp-onboarding
-    runs-on: ${{ inputs.engine == 'cdk' && vars.MSP_CDK_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.engine == 'cdk' && vars.MSP_CDK_RUNNER || inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       MSP_CORRELATION_ID: ${{ inputs.correlation_id }}
@@ -38,6 +38,14 @@ jobs:
       MSP_TERRAGRUNT_IMAGE: ${{ vars.MSP_TERRAGRUNT_IMAGE || '' }}
       MSP_TERRAGRUNT_ALLOWED_ENV: ${{ vars.MSP_TERRAGRUNT_ALLOWED_ENV || '' }}
       MSP_TERRAGRUNT_GENERATE_PATTERNS: ${{ vars.MSP_TERRAGRUNT_GENERATE_PATTERNS || '' }}
+      MSP_PULUMI_IMAGE: ${{ vars.MSP_PULUMI_IMAGE || '' }}
+      MSP_PULUMI_PLUGIN_DIR: ${{ vars.MSP_PULUMI_PLUGIN_DIR || '' }}
+      MSP_PULUMI_EGRESS_NETWORK: ${{ vars.MSP_PULUMI_EGRESS_NETWORK || '' }}
+      MSP_PULUMI_EGRESS_PROXY: ${{ vars.MSP_PULUMI_EGRESS_PROXY || '' }}
+      MSP_PULUMI_REGISTRY_NETWORK: ${{ vars.MSP_PULUMI_REGISTRY_NETWORK || '' }}
+      MSP_PULUMI_REGISTRY_PROXY: ${{ vars.MSP_PULUMI_REGISTRY_PROXY || '' }}
+      MSP_PULUMI_APPROVED_VERSIONS: ${{ vars.MSP_PULUMI_APPROVED_VERSIONS || '' }}
+      MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY || '' }}
       AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
       HAS_CENTRAL_AWS_AUTH: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN != '' || secrets.AWS_CI_ROLE_ARN != '' || secrets.AWS_ACCESS_KEY_ID != '') && 'true' || 'false' }}
       MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
@@ -72,7 +80,7 @@ jobs:
           REQ
 
       - name: Install pinned CloudFormation client and parser
-        if: ${{ contains(fromJSON('["cloudformation","sam","cdk"]'), inputs.engine) }}
+        if: ${{ contains(fromJSON('["cloudformation","sam","cdk","pulumi"]'), inputs.engine) }}
         run: |
           python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 

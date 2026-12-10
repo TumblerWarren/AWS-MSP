@@ -53,6 +53,12 @@ def _load_terragrunt_adapter() -> EngineAdapter:
     return TerragruntAdapter()
 
 
+def _load_pulumi_adapter() -> EngineAdapter:
+    from .pulumi import PulumiAdapter
+
+    return PulumiAdapter()
+
+
 _ADAPTER_FACTORIES: dict[str, Callable[[], EngineAdapter]] = {
     "terraform": _load_terraform_adapter,
     "cloudformation": _load_cloudformation_adapter,
@@ -60,6 +66,7 @@ _ADAPTER_FACTORIES: dict[str, Callable[[], EngineAdapter]] = {
     "cdk": _load_cdk_adapter,
     "opentofu": _load_opentofu_adapter,
     "terragrunt": _load_terragrunt_adapter,
+    "pulumi": _load_pulumi_adapter,
 }
 
 

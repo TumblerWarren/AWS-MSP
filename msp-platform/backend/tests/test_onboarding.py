@@ -184,8 +184,10 @@ def test_invalid_binding_is_rejected_at_approval(console, update, field):
     assert result.json()["detail"][0]["loc"] == ["body", field]
 
 
-def test_blocked_and_unsupported_candidates_are_read_only(console):
+def test_blocked_and_unsupported_candidates_are_read_only(console, monkeypatch):
     client, store, inventory = console
+    # An engine without a registered adapter is detected but cannot be approved.
+    monkeypatch.delitem(registry._ADAPTER_FACTORIES, "pulumi")
     files = {"main.tf": 'resource "aws_s3_bucket" "example" {}', "Pulumi.yaml": "runtime: nodejs"}
     inventory.return_value = (42, REVISION, set(files), files)
     output = {candidate["engine"]: candidate for candidate in discover(client)}
