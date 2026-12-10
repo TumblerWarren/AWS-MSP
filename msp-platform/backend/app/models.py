@@ -412,10 +412,18 @@ class ConsumerApprovalItem(BaseModel):
 
     unit_key: str = PydanticField(min_length=1, max_length=512)
     approved_plan_digest: str = PydanticField(pattern=r"^[0-9a-f]{64}$")
-    approved_addresses: list[str] = PydanticField(min_length=1, max_length=200)
+    approved_addresses: list[str] = PydanticField(default_factory=list, max_length=200)
+    # Output names whose changes the engineer approved. Validated like addresses by the amendment builder.
+    approved_outputs: list[str] = PydanticField(default_factory=list, max_length=200)
     approved_companions: list[str] = PydanticField(default_factory=list, max_length=200)
     acknowledged_high_risk: list[str] = PydanticField(default_factory=list, max_length=200)
     approved_replaces: list[str] = PydanticField(default_factory=list, max_length=200)
+
+    @model_validator(mode="after")
+    def _requires_a_scope(self) -> "ConsumerApprovalItem":
+        if not self.approved_addresses and not self.approved_outputs:
+            raise ValueError("Approve at least one address or output.")
+        return self
 
 
 class ConsumerApprovalsRequest(BaseModel):

@@ -772,6 +772,21 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
     monkeypatch.setenv("BASE_SHA", base_sha)
     monkeypatch.setenv("HEAD_SHA", head_sha)
     monkeypatch.setenv("PR_BRANCH", "msp/drift-fix-1")
+    # The approval job's immutable record lists exactly this one environment.
+    import hashlib
+
+    from msp_adapters.blast_radius import key_for_unit
+    from msp_policy.blast_radius import build_approval_v2
+
+    key = key_for_unit(bound_unit_from_payload(target))
+    record = build_approval_v2(
+        {"repo": "acme/app", "branch": "msp/drift-fix-1", "head_sha": head_sha, "base_sha": base_sha},
+        target_key=key, consumers=[{"key": key, "identity": {}}],
+    )
+    record_path = temp_dir / "approval.json"
+    record_path.write_bytes(json.dumps(record).encode())
+    monkeypatch.setenv("MSP_APPROVAL_RECORD", str(record_path))
+    monkeypatch.setenv("MSP_APPROVAL_SHA", hashlib.sha256(record_path.read_bytes()).hexdigest())
     with pytest.raises(ValueError, match="ignore_changes"):
         central_runner.cmd_pr_prepare(target)
 

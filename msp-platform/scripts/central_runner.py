@@ -428,7 +428,7 @@ def _cdk_assembly_diff(repo_dir, temp, base_wt, merge_wt, base_sha, head_sha):
                 ]
                 for name in base["assembly"].keys() | head["assembly"].keys():
                     if base["assembly"].get(name) != head["assembly"].get(name):
-                        changed.add(name)
+                        changed.add((app, name))  # the adapter keys results by (app, stack)
             except Exception as exc:  # fail closed: an unsynthesizable app cannot be scoped
                 errors.append(f"CDK assembly comparison failed for {app}: {exc}")
         return changed, errors
@@ -1370,6 +1370,7 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
     adapter = get_adapter(engine)
     unit = target_to_bound_unit(target, engine=engine)  # type: ignore[arg-type]
     reviewed_state = _restore_reviewed_state(unit)
+    _check_egress(adapter, engine)
     repo_dir = Path("candidate").resolve()
     expected_commit = os.environ["EXPECTED_COMMIT"]
     require(bool(re.fullmatch(r"[0-9a-f]{40}", expected_commit)), "Invalid expected_commit")
@@ -1473,8 +1474,9 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         _review(str(out_dir / "plan.redacted.json"))
     require(gate_res["decision"] == "allow", "Restore policy gate blocked.")
 
-    saved_plan = preview_res.artifact.local_path if preview_res.artifact and preview_res.artifact.local_path else (_tf_root_in(proj, target) / "restore.tfplan")
-    check_saved_plan_encryption(saved_plan, target)
+    root, inner = _restore_authorization_context(adapter, engine, unit, proj, target) if engine == _TG_ENGINE else (None, target)
+    saved_plan = preview_res.artifact.local_path if preview_res.artifact and preview_res.artifact.local_path else ((root or _tf_root_in(proj, target)) / "restore.tfplan")
+    check_saved_plan_encryption(saved_plan, inner)
     sha = preview_res.artifact.artifact_digest if preview_res.artifact else hashlib.sha256(saved_plan.read_bytes()).hexdigest()
     _write_github_outputs(
         {
@@ -1560,6 +1562,7 @@ def _restore_manifest() -> dict[str, Any]:
         "operations": json.loads(os.environ.get("REVIEWED_OPERATIONS") or "{}"),
         "dependency_digest": os.environ.get("REVIEWED_DEPENDENCY_DIGEST", ""),
         "secret_version_digest": os.environ.get("REVIEWED_SECRET_VERSION_DIGEST", ""),
+        "rendered_sha": os.environ.get("REVIEWED_RENDERED_SHA", ""),
     }
 
 
@@ -1593,6 +1596,19 @@ def _verify_restore_receipt() -> dict[str, Any]:
     return payload["review"]
 
 
+def _check_egress(adapter, engine: str) -> None:
+    """Pulumi and Terragrunt run user code or render dependencies with credentials. Verify their network first."""
+    if engine in (_PULUMI, _TG_ENGINE):
+        adapter.check_egress_readiness()
+
+
+def _restore_authorization_context(adapter, engine, unit, projection, target):
+    """The root and target that restore policy and plan-envelope checks use. Terragrunt resolves its reviewed inner unit."""
+    if engine == _TG_ENGINE:
+        return adapter.restore_authorization_context(unit, projection)
+    return _tf_root_in(projection, target), target
+
+
 def cmd_restore_authorize(target: dict[str, Any]) -> None:
     review = _verify_restore_receipt()
     require(target["plan_role_arn"] != target["apply_role_arn"],
@@ -1602,15 +1618,20 @@ def cmd_restore_authorize(target: dict[str, Any]) -> None:
     adapter = get_adapter(engine)
     unit = target_to_bound_unit(target, engine=engine)
     _restore_reviewed_state(unit)
-    if engine in _NON_HCL_GATED:
+    _check_egress(adapter, engine)
+    if engine == _PULUMI:
+        # The apply policy comes only from the engineer-approved receipt bytes.
+        data = (Path(os.environ["RUNNER_TEMP"]) / "reviewed.tfplan").read_bytes()
+        policy = adapter.apply_session_policy_from_receipt(unit, data, review["artifact_sha"])
+    elif engine in _NON_HCL_GATED:
         policy = adapter.session_policy(unit, "apply")
     else:
         projection = Path(os.environ["RUNNER_TEMP"]) / "msp-restore-apply-projection"
-        root = _tf_root_in(projection, target)
-        policy = build_apply_session_policy(target, review["operations"], backend=restore_backend_config(root))
+        root, inner = _restore_authorization_context(adapter, engine, unit, projection, target)
+        policy = build_apply_session_policy(inner, review["operations"], backend=restore_backend_config(root))
         if (root / "msp_provider_session.tf").is_file():
             # Check the write policy fits before obtaining the primary role.
-            build_apply_session_policy(target, review["operations"], chained=True)
+            build_apply_session_policy(inner, review["operations"], chained=True)
     _write_github_outputs({"policy": json.dumps(policy, separators=(",", ":"))})
 
 
@@ -1640,10 +1661,13 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
     adapter = get_adapter(engine)
     unit = target_to_bound_unit(target, engine=engine)  # type: ignore[arg-type]
     reviewed_state = _restore_reviewed_state(unit)
+    _check_egress(adapter, engine)
     temp = Path(os.environ["RUNNER_TEMP"])
     repo_dir = Path("candidate").resolve()
     commit = _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
     if engine == _PULUMI:
+        # The workflow passes the validated plan role. The adapter's preflight preview assumes exactly that role.
+        require(os.environ.get("MSP_PLAN_ROLE_ARN") == target["plan_role_arn"], REVIEW_CHANGED)
         require(commit == os.environ["EXPECTED_COMMIT"], "Pulumi apply requires the reviewed commit.")
         _pulumi_restore_apply(adapter, unit, target, repo_dir, temp, commit)
         return
@@ -1656,6 +1680,9 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
     expected_sha = os.environ["REVIEWED_SHA"]
     if engine == _TG_ENGINE:
         require(os.environ.get("REVIEWED_RENDERED_SHA") == reviewed_state["digest"], REVIEW_CHANGED)
+        # Check the downloaded plan envelope against the same reviewed inner unit that authorization used.
+        _, inner = adapter.restore_authorization_context(unit, proj)
+        check_saved_plan_encryption(reviewed_path, inner)
     artifact = ReviewedArtifact(
         engine=engine,  # type: ignore[arg-type]
         artifact_kind="tg_unit_tfplan_binary" if engine == _TG_ENGINE else "tfplan_binary",

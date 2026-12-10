@@ -711,3 +711,245 @@ def test_restore_verify_uses_the_shared_verification_policy_for_every_engine(mon
     else:
         with pytest.raises(ValueError, match="Verification still sees drift or changes"):
             runner.cmd_restore_verify(target)
+
+# ---------------------------------------------------------------------------
+# Lead steering: adapter-driven runner, workflow and backend changes
+# ---------------------------------------------------------------------------
+
+from pathlib import Path as _Path  # noqa: E402
+
+from test_blast_radius_backend import PROD_KEY, STAGING_KEY, STAGING_ROW, approve, env  # noqa: E402,F401
+from app.models import ConsumerApprovalItem  # noqa: E402
+
+
+class _Overlay:
+    """Overrides on top of the real adapter, so binding validation still uses the engine's own adapter."""
+
+    def __init__(self, real, fake):
+        self._real, self._fake = real, fake
+
+    def __getattr__(self, name):
+        return getattr(self._fake, name) if hasattr(self._fake, name) else getattr(self._real, name)
+
+
+def _install(monkeypatch, runner, fake):
+    real = runner.get_adapter
+    monkeypatch.setattr(runner, "get_adapter", lambda engine: _Overlay(real(engine), fake))
+
+
+class _Calls(list):
+    def add(self, name, *args):
+        self.append((name, *args))
+        return None
+
+
+def _authorize_env(monkeypatch, tmp_path, engine, review, target):
+    runner = central_runner
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("MSP_ENGINE", engine)
+    monkeypatch.setattr(runner, "_verify_restore_receipt", lambda: review)
+    monkeypatch.setattr(runner, "_restore_reviewed_state", lambda unit: {"lineage": "l", "serial": 1, "digest": "r" * 64})
+    outputs = {}
+    monkeypatch.setattr(runner, "_write_github_outputs", outputs.update)
+    return runner, outputs
+
+
+def test_pulumi_authorize_checks_egress_then_authorizes_only_from_the_verified_receipt(monkeypatch, tmp_path):
+    from test_adapter_contract import pulumi_binding
+
+    calls = _Calls()
+    target = central_runner.parse_target({**pulumi_binding(), "target_id": "tgt"}, require_apply_role=True)
+    (tmp_path / "reviewed.tfplan").write_bytes(b"receipt-bytes")
+    review = {"operations": {}, "artifact_sha": "a" * 64}
+    runner, outputs = _authorize_env(monkeypatch, tmp_path, "pulumi", review, target)
+
+    class Adapter:
+        def check_egress_readiness(self):
+            calls.add("egress")
+
+        def apply_session_policy_from_receipt(self, unit, data, digest):
+            calls.add("receipt_policy", unit.identity.engine, data, digest)
+            return {"Version": "2012-10-17", "Statement": []}
+
+        def session_policy(self, unit, phase):
+            raise ValueError("A receipt-bound reviewed Pulumi plan is required for apply authorization")
+
+    _install(monkeypatch, runner, Adapter())
+    runner.cmd_restore_authorize(target)
+    assert calls == [("egress",), ("receipt_policy", "pulumi", b"receipt-bytes", "a" * 64)]
+    assert json.loads(outputs["policy"]) == {"Version": "2012-10-17", "Statement": []}
+
+
+def test_terragrunt_authorize_uses_the_reviewed_inner_unit_and_checks_egress_first(monkeypatch, tmp_path):
+    calls = _Calls()
+    target = central_runner.parse_target({**_valid_binding("terragrunt"), "target_id": "tgt"}, require_apply_role=True)
+    inner = {"inner": True, "region": "us-east-1"}
+    root = tmp_path / "inner-root"
+    root.mkdir()
+    review = {"operations": {"ops": 1}, "artifact_sha": "a" * 64}
+    runner, outputs = _authorize_env(monkeypatch, tmp_path, "terragrunt", review, target)
+
+    class Adapter:
+        def check_egress_readiness(self):
+            calls.add("egress")
+
+        def restore_authorization_context(self, unit, projection):
+            calls.add("context", Path(projection).name)
+            return root, inner
+
+    _install(monkeypatch, runner, Adapter())
+    monkeypatch.setattr(runner, "restore_backend_config", lambda path: calls.add("backend", path) or {"backend": True})
+    monkeypatch.setattr(runner, "build_apply_session_policy",
+                        lambda tgt, ops, **kw: calls.add("policy", tgt, ops, tuple(sorted(kw))) or {"Statement": []})
+    (root / "msp_provider_session.tf").write_text("provider", encoding="utf-8")
+    runner.cmd_restore_authorize(target)
+    names = [call[0] for call in calls]
+    assert names[:2] == ["egress", "context"]
+    assert ("backend", root) in calls
+    policies = [call for call in calls if call[0] == "policy"]
+    assert [p[1] for p in policies] == [inner, inner] and policies[0][2] == {"ops": 1}  # primary and chained checks
+    assert "policy" in outputs
+
+
+def test_terragrunt_apply_rechecks_the_plan_envelope_against_the_inner_unit(monkeypatch, tmp_path):
+    calls = _Calls()
+    target = central_runner.parse_target({**_valid_binding("terragrunt"), "target_id": "tgt"}, require_apply_role=True,
+                                         require_revision=True)
+    runner = central_runner
+    inner = {"inner": True}
+    review = {"operations": {}, "artifact_sha": "a" * 64}
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("MSP_ENGINE", "terragrunt")
+    monkeypatch.setenv("EXPECTED_COMMIT", "a" * 40)
+    monkeypatch.setenv("REVIEWED_SHA", "b" * 64)
+    monkeypatch.setenv("REVIEWED_RENDERED_SHA", "r" * 64)
+    monkeypatch.setenv("ALLOWED_ADDRESSES", "[]")
+    monkeypatch.setattr(runner, "_verify_restore_receipt", lambda: review)
+    monkeypatch.setattr(runner, "_restore_reviewed_state", lambda unit: {"lineage": "l", "serial": 1, "digest": "r" * 64})
+    monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: target["account_id"])
+    monkeypatch.setattr(runner, "_verify_checkout_revision", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(runner, "_restore_projection", lambda *a: (tmp_path, []))
+    monkeypatch.setattr(runner, "check_saved_plan_encryption", lambda path, tgt: calls.add("encryption", Path(path).name, tgt))
+
+    class Adapter:
+        def check_egress_readiness(self):
+            calls.add("egress")
+
+        def restore_authorization_context(self, unit, projection):
+            return tmp_path, inner
+
+        def apply_reviewed(self, unit, artifact, ctx):
+            calls.add("apply")
+
+    _install(monkeypatch, runner, Adapter())
+    runner.cmd_restore_apply(target)
+    assert [c[0] for c in calls] == ["egress", "encryption", "apply"]
+    assert calls[1] == ("encryption", "reviewed.tfplan", inner)
+
+
+def test_pulumi_apply_checks_egress_and_requires_the_validated_plan_role(monkeypatch, tmp_path):
+    from test_adapter_contract import pulumi_binding
+
+    calls = _Calls()
+    runner = central_runner
+    target = runner.parse_target({**pulumi_binding(), "target_id": "tgt"}, require_apply_role=True, require_revision=True)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("MSP_ENGINE", "pulumi")
+    monkeypatch.setenv("EXPECTED_COMMIT", "a" * 40)
+    monkeypatch.setattr(runner, "_verify_restore_receipt", lambda: {"operations": {}})
+    monkeypatch.setattr(runner, "_restore_reviewed_state", lambda unit: {"lineage": "l", "serial": 1, "digest": "r" * 64})
+    monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: target["account_id"])
+    monkeypatch.setattr(runner, "_verify_checkout_revision", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(runner, "_pulumi_restore_apply", lambda *a: calls.add("apply"))
+
+    class Adapter:
+        def check_egress_readiness(self):
+            calls.add("egress")
+
+    _install(monkeypatch, runner, Adapter())
+    monkeypatch.delenv("MSP_PLAN_ROLE_ARN", raising=False)
+    with pytest.raises(ValueError, match="Reviewed binding or state changed"):
+        runner.cmd_restore_apply(target)
+    assert calls == [("egress",)]
+    monkeypatch.setenv("MSP_PLAN_ROLE_ARN", target["plan_role_arn"])
+    runner.cmd_restore_apply(target)
+    assert calls[-1] == ("apply",)
+
+
+def test_signed_restore_manifest_binds_the_rendered_sha(monkeypatch, tmp_path):
+    env_values = {
+        "MSP_CORRELATION_ID": "restore-" + "a" * 32, "MSP_FINDING_ID": "finding", "MSP_ENGINE": "terragrunt",
+        "MSP_TARGET": "{}", "ALLOWED_ADDRESSES": "[]", "EXPECTED_DRIFT_HASH": "drift", "MSP_DISPATCH_COMMIT": "b" * 40,
+        "EXPECTED_LINEAGE": "lineage", "EXPECTED_SERIAL": "4", "TARGETED_RESTORE": "false", "GITHUB_RUN_ID": "42",
+        "GITHUB_RUN_ATTEMPT": "1", "REVIEWED_COMMIT": "c" * 40, "REVIEWED_SHA": "d" * 64, "REVIEWED_KEY": "restore-plans/k",
+    }
+    for key, value in env_values.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("REVIEWED_RENDERED_SHA", "e" * 64)
+    first = central_runner._restore_manifest()
+    assert first["rendered_sha"] == "e" * 64
+    monkeypatch.setenv("REVIEWED_RENDERED_SHA", "f" * 64)
+    second = central_runner._restore_manifest()
+    assert second["rendered_sha"] == "f" * 64 and first["inputs_digest"] == second["inputs_digest"]
+    assert first != second  # a different rendered configuration cannot satisfy a receipt signed for the first
+
+
+def test_cdk_assembly_diff_keys_changed_stacks_by_app(monkeypatch, tmp_path):
+    runner = central_runner
+
+    class CdkAdapter:
+        def prepare(self, unit, revision, ctx):
+            return {}
+
+        def _prepared(self, ctx):
+            label = "base" if "-base-" in str(ctx.metadata["projection"]) else "head"
+            return {"assembly": {"Shared": label, "Same": "x"} if label else {}}
+
+    monkeypatch.setattr(runner, "get_adapter", lambda engine: CdkAdapter())
+    consumers = [SimpleNamespace(unit_id="u1", unit=SimpleNamespace(engine_config={"cdk_app_dir": "apps/a"})),
+                 SimpleNamespace(unit_id="u2", unit=SimpleNamespace(engine_config={"cdk_app_dir": "apps/b"}))]
+    compare = runner._cdk_assembly_diff(tmp_path, tmp_path, tmp_path, tmp_path, "a" * 40, "b" * 40)
+    changed, errors = compare(consumers)
+    assert errors == [] and changed == {("apps/a", "Shared"), ("apps/b", "Shared")}
+
+
+def test_every_workflow_job_that_runs_adapter_credentials_can_mint_the_oidc_token():
+    for name in ("central-restore.yml", "central-pr-plan.yml", "central-drift-check.yml", "verify-target.yml"):
+        document = _workflow(name)
+        top = (document.get("permissions") or {}).get("id-token")
+        for job_id, job in document["jobs"].items():
+            effective = (job.get("permissions") or {}).get("id-token", top)
+            assert effective == "write", f"{name}:{job_id} cannot request the OIDC token the adapter needs"
+    apply_job = _workflow("central-restore.yml")["jobs"]["apply"]
+    assert apply_job["permissions"] == {"id-token": "write", "contents": "read"}
+    step = next(s for s in apply_job["steps"] if s.get("name") == "Revalidate and apply the reviewed restore")
+    assert step["env"]["MSP_PLAN_ROLE_ARN"] == "${{ steps.inputs.outputs.plan_role_arn }}"
+    assert "REVIEWED_RENDERED_SHA" in apply_job["env"]
+    manifest = next(s for s in _workflow("central-restore.yml")["jobs"]["plan-and-gate"]["steps"]
+                    if s.get("name") == "Record the gated review manifest")
+    assert "REVIEWED_RENDERED_SHA" in manifest["env"]
+
+
+def test_collateral_approval_carries_approved_outputs_into_the_amendment(env):
+    approve(env, [{**STAGING_ROW, "approved_outputs": ["vpc_cidr"]}])
+    entry = env.written[0][4]["unit_approvals"][STAGING_KEY]
+    assert entry["approved_outputs"] == ["vpc_cidr"]
+    stored = json.loads(env.store.get_remediation(env.rem.id).approval_record_json)
+    assert stored["_consumer_approvals"]["unit_approvals"][STAGING_KEY]["approved_outputs"] == ["vpc_cidr"]
+    view = asyncio.run(env.orch.get_remediation_consumers(env.rem.id))
+    staging = next(c for c in view["consumers"] if c["environment"] == "staging")
+    assert staging["approved_outputs"] == ["vpc_cidr"]
+
+
+@pytest.mark.parametrize("outputs", [[""], ["bad\nname"], ["x" * 600], "not-a-list"])
+def test_invalid_approved_outputs_are_rejected_before_anything_is_written(env, outputs):
+    with pytest.raises(HTTPException) as err:
+        approve(env, [{**STAGING_ROW, "approved_outputs": outputs}])
+    assert err.value.status_code == 422 and env.written == [] and env.dispatched == []
+
+
+def test_the_approval_model_accepts_outputs_and_still_requires_a_scope():
+    item = ConsumerApprovalItem(unit_key="k", approved_plan_digest="c" * 64, approved_addresses=[], approved_outputs=["o"])
+    assert item.model_dump()["approved_outputs"] == ["o"]
+    with pytest.raises(ValueError):
+        ConsumerApprovalItem(unit_key="k", approved_plan_digest="c" * 64)

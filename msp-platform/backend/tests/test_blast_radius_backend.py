@@ -101,10 +101,16 @@ def test_gate_report_lookup_requires_both_reviewed_revisions():
     ])
     gh.list_run_artifacts = AsyncMock(side_effect=lambda run: [{"name": "central-pr-plan-7", "id": run}])
     gh.download_artifact_files = AsyncMock(side_effect=lambda run: {
-        "aggregate.json": {"head_sha": HEAD, "base_sha": BASE if run == 1 else "d" * 40},
+        "aggregate.json": {"head_sha": HEAD, "base_sha": BASE if run == 1 else "d" * 40, "schema_version": "2.0",
+                           "run_id": str(run)},
     })
     assert asyncio.run(blast.fetch_gate_report(gh, 7, HEAD, BASE))["base_sha"] == BASE
     assert asyncio.run(blast.fetch_gate_report(gh, 7, HEAD, "e" * 40)) is None
+    # A report copied from another run does not name this run.
+    gh.download_artifact_files = AsyncMock(return_value={
+        "aggregate.json": {"head_sha": HEAD, "base_sha": BASE, "schema_version": "2.0", "run_id": "999"},
+    })
+    assert asyncio.run(blast.fetch_gate_report(gh, 7, HEAD, BASE)) is None
 
 
 STAGING_ROW = {"unit_key": STAGING_KEY, "approved_plan_digest": DIGEST, "approved_addresses": ["module.vpc.aws_s3_bucket.logs"]}

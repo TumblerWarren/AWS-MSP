@@ -156,6 +156,7 @@ def consumer_view(
                 "engine": unit.get("engine") or identity.get("engine") or "",
                 "approval": approval,
                 "approved_plan_digest": (entry or {}).get("approved_plan_digest"),
+                "approved_outputs": list((entry or {}).get("approved_outputs") or []),
                 "plan_digest": unit.get("plan_digest"),
                 "planned_changes": changes,
                 "counts": unit.get("counts") or {},

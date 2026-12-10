@@ -12,3 +12,17 @@ The onboarding prerequisites check reports whether classic branch protection req
 4. If the base moves, bring the PR branch up to date, inspect the live revisions, and reapprove so MSP runs the gate again. Review any collateral changes for the new revision. If the binding or state changed, or the record predates the identity fields, sync a fresh central scan and start a new review.
 
 If a PR merges at a different head or base from its approval, MSP records `unexpected_merge` and leaves the operation open for manual reconciliation.
+
+## How the gate decides
+
+The workflow runs four jobs. `approval` resolves the open PR and downloads the immutable approval record with the central read role. It never checks out the target repository. `prepare` and every `plan-and-gate` job compare their copy with the record's SHA-256. `prepare` builds the matrix from the record: it plans every environment in `registered_consumers_snapshot`, and it blocks if the dispatched consumer inventory cannot supply one of them or if the PR now reaches an environment the record does not list. Changing the onboarded inventory therefore needs a new review.
+
+`aggregate-gate` allows a PR only when all of these hold:
+
+- `needs.plan-and-gate.result` is `success`. Result files from a failed, cancelled or skipped matrix never count.
+- Each unit has exactly one artifact named `msp-unit-<unit id>-<run attempt>` from the current run attempt. Its verdict carries the run ID, attempt, head and base, and its `unit-outcome.json` records that the job and gate steps succeeded.
+- The record in the approval artifact is the one `prepare` planned against, and the matrix covers exactly its units.
+
+Rerun all jobs of a run. A rerun of only the failed jobs leaves earlier attempts' artifacts unusable, so the gate blocks. Results are structured and tied to the run, but they are not cryptographically signed. A compromised worker could still write them.
+
+Restore readiness (`restore_apply_ready`) needs the reviewers check plus a receipt key on the backend and in the worker's `sandbox` environment, a distinct `MSP_AGENT_TOKEN`, the dedicated `AWS_CI_PLAN_ROLE_ARN` secret and `MSP_ENABLE_RESTORE=true`. Authenticated callers see each capability as its own check.
