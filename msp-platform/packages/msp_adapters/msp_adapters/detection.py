@@ -19,7 +19,7 @@ import json
 import posixpath
 import re
 import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -34,6 +34,9 @@ from msp_policy.compatibility import (
 )
 
 from .base import DetectedUnit, RepoTree
+from .ci_inference import (
+    EnvironmentHints, Hint, infer_atlantis, infer_root_metadata, infer_workflows,
+)
 
 IGNORED_DISCOVERY_DIRS: frozenset[str] = frozenset(
     {
@@ -86,6 +89,9 @@ class DiscoveredUnit:
     unit: DetectedUnit
     supported: bool
     compatibility: CompatibilityReport
+    provenance: dict[str, Hint] = field(default_factory=dict)
+    tf_vars: dict[str, Hint] = field(default_factory=dict)
+    inferred_environment: bool = False
 
 
 def _is_ignored(rel_path: str) -> bool:
@@ -161,13 +167,17 @@ def _is_literal_str(val: Any) -> bool:
     return isinstance(val, str) and bool(val.strip()) and "${" not in val
 
 
-def _extract_hcl_prefill(dir_path: str, files: list[str], repo_tree: RepoTree) -> dict[str, Any]:
+def _extract_hcl_prefill(
+    dir_path: str, files: list[str], repo_tree: RepoTree, origins: dict[str, Hint] | None = None,
+) -> dict[str, Any]:
     """Extract non-auth prefill hints from HCL/Terraform/OpenTofu files.
 
     Never extracts account_id, plan_role_arn, or apply_role_arn.
     """
     prefill: dict[str, Any] = {}
     provider_region: str | None = None
+    if origins is None:
+        origins = {}
 
     if repo_tree.can_read_text():
         for rel in files:
@@ -187,6 +197,7 @@ def _extract_hcl_prefill(dir_path: str, files: list[str], repo_tree: RepoTree) -
                         value = s3.get(key)
                         if _is_literal_str(value):
                             prefill[field] = value.strip()
+                            origins[field] = Hint(value.strip(), rel)
                 req_ver = blk.get("required_version")
                 if _is_literal_str(req_ver):
                     prefill.setdefault("required_version", req_ver.strip())
@@ -203,6 +214,7 @@ def _extract_hcl_prefill(dir_path: str, files: list[str], repo_tree: RepoTree) -
                         reg = cfg.get("region")
                         if _is_literal_str(reg) and _AWS_REGION_RE.fullmatch(reg.strip()):
                             provider_region = provider_region or reg.strip()
+                            origins.setdefault("provider_region", Hint(provider_region, rel))
 
         for version_file in (".opentofu-version", ".terraform-version"):
             vf_path = _join_dir(dir_path, version_file)
@@ -210,6 +222,7 @@ def _extract_hcl_prefill(dir_path: str, files: list[str], repo_tree: RepoTree) -
                 raw_v = _safe_read(repo_tree, vf_path)
                 if raw_v and _SEMVER_RE.fullmatch(raw_v.strip()):
                     prefill.setdefault("engine_version", raw_v.strip())
+                    origins.setdefault("engine_version", Hint(raw_v.strip(), vf_path))
 
     if provider_region:
         prefill["provider_region"] = provider_region
@@ -225,15 +238,18 @@ def _extract_hcl_prefill(dir_path: str, files: list[str], repo_tree: RepoTree) -
     ]
     if var_files:
         prefill.setdefault("var_files", var_files)
+        origins["var_files"] = Hint(var_files, ", ".join(_join_dir(dir_path, name) for name in var_files))
 
     return prefill
 
 
-def enrich_hcl_unit(unit: DetectedUnit, repo_tree: RepoTree) -> DetectedUnit:
+def enrich_hcl_unit(
+    unit: DetectedUnit, repo_tree: RepoTree, origins: dict[str, Hint] | None = None,
+) -> DetectedUnit:
     """Supplement an HCL adapter DetectedUnit's prefill with provider region and state_locator."""
     if unit.engine not in ("terraform", "opentofu"):
         return unit
-    extra = _extract_hcl_prefill(unit.path, list(unit.evidence_files), repo_tree)
+    extra = _extract_hcl_prefill(unit.path, list(unit.evidence_files), repo_tree, origins)
     merged = {**extra, **unit.prefill}
     if merged.get("state_bucket") and merged.get("state_key") and "state_locator" not in merged:
         merged["state_locator"] = f"s3://{merged['state_bucket']}/{merged['state_key']}"
@@ -348,7 +364,7 @@ def detect_terragrunt(repo_tree: RepoTree) -> list[DetectedUnit]:
     return units
 
 
-def detect_opentofu(repo_tree: RepoTree) -> list[DetectedUnit]:
+def detect_opentofu(repo_tree: RepoTree, *, ci_roots: frozenset[str] = frozenset()) -> list[DetectedUnit]:
     """Precedence 2a: Detect OpenTofu roots via .tofu, .opentofu-version, encryption block, or registry.opentofu.org."""
     by_dir: dict[str, list[str]] = {}
     has_tofu_ext: set[str] = set()
@@ -374,7 +390,7 @@ def detect_opentofu(repo_tree: RepoTree) -> list[DetectedUnit]:
 
     referenced_modules: set[str] = set()
     has_backend: dict[str, bool] = {}
-    is_opentofu_dir: set[str] = set(has_tofu_ext) | (has_ot_ver & set(by_dir))
+    is_opentofu_dir = has_tofu_ext | ((has_ot_ver | ci_roots) & by_dir.keys())
 
     for d, lock_rel in lockfiles.items():
         if d in by_dir:
@@ -795,6 +811,88 @@ def unsupported_engine_compatibility(unit: DetectedUnit, repo_tree: RepoTree) ->
     )
 
 
+def _group_environments(
+    ci: list[EnvironmentHints], atlantis: list[EnvironmentHints], fallback_files: list[str],
+) -> list[tuple[dict[str, Hint], dict[str, Hint]]]:
+    groups: dict[tuple, tuple[dict[str, Hint], dict[str, Hint]]] = {}
+    ci_workspaces = {candidate.fields["workspace"].value for candidate in ci}
+    for candidate in [*ci, *(project for project in atlantis if project.fields["workspace"].value not in ci_workspaces)]:
+        fields = candidate.fields.copy()
+        ws = fields["workspace"]
+        var_files = fields.get("var_files")
+        identity = (
+            ws.value, ws.references, ws.source if ws.needs_input and not ws.references else "",
+            tuple(var_files.value if var_files and var_files.value is not None else fallback_files),
+            var_files.references if var_files else (),
+            bool(var_files and var_files.needs_input),
+        )
+        current, tf_vars = groups.setdefault(identity, ({}, {}))
+        for name, hint in fields.items():
+            previous = current.get(name)
+            if previous and previous.value != hint.value:
+                # Different jobs can encode different parameters for the same tuple.
+                # Keep the sources visible so the engineer can resolve the conflict.
+                origins = sorted(set(previous.source.split(", ")) | {hint.source})
+                current[name] = Hint(None, ", ".join(origins), tuple(sorted(set(previous.references + hint.references))))
+            else:
+                current.setdefault(name, hint)
+        for name, hint in candidate.tf_vars.items():
+            previous = tf_vars.get(name)
+            if previous and previous.references != hint.references:
+                hint = Hint(None, previous.source, tuple(sorted(set(previous.references + hint.references))))
+            tf_vars[name] = hint
+    for fields, _ in groups.values():
+        for project in atlantis:
+            if project.fields["workspace"].value == fields["workspace"].value and "engine_version" in project.fields:
+                fields.setdefault("engine_version", project.fields["engine_version"])
+    return list(groups.values())
+
+
+def _hcl_environments(
+    unit: DetectedUnit, report: CompatibilityReport, supported: bool, repo_tree: RepoTree,
+    origins: dict[str, Hint], ci: list[EnvironmentHints], atlantis: list[EnvironmentHints],
+) -> list[DiscoveredUnit]:
+    metadata = infer_root_metadata(repo_tree, unit.path, unit.engine)
+    base = {**metadata, **origins}
+    groups = _group_environments(ci, atlantis, unit.prefill.get("var_files", []))
+    results = []
+    for fields, tf_vars in groups or [({}, {})]:
+        provenance = {**base, **fields}
+        version = provenance.get("engine_version")
+        if version and version.value and not _SEMVER_RE.fullmatch(version.value):
+            provenance["engine_version"] = Hint(None, version.source)
+        region = next((provenance[key] for key in ("backend_region", "ci_region", "provider_region")
+                       if key in provenance), Hint(None, ""))
+        if region.value and not _AWS_REGION_RE.fullmatch(region.value):
+            region = Hint(None, region.source)
+        provenance["region"] = region
+        prefill = dict(unit.prefill)
+        for name, hint in provenance.items():
+            if hint.value is None:
+                prefill.pop(name, None)
+            else:
+                prefill[name] = hint.value
+        prefill.pop("state_locator", None)
+        bucket = provenance.setdefault("state_bucket", Hint(None, ""))
+        key = provenance.setdefault("state_key", Hint(None, ""))
+        source = ", ".join(dict.fromkeys(hint.source for hint in (bucket, key) if hint.source))
+        locator = f"s3://{bucket.value}/{key.value}" if bucket.value and key.value else None
+        provenance["state_locator"] = Hint(locator, source, (*bucket.references, *key.references))
+        if locator:
+            prefill["state_locator"] = locator
+        workspace = fields.get("workspace")
+        workspace_name = (workspace.value or "") if workspace else unit.suggested_workspace
+        expanded = replace(unit, suggested_workspace=workspace_name, prefill=prefill)
+        report_prefill = {**report.prefill, **prefill}
+        for name in provenance:
+            if name not in prefill:
+                report_prefill.pop(name, None)
+        results.append(DiscoveredUnit(
+            expanded, supported, replace(report, prefill=report_prefill), provenance, tf_vars, bool(groups),
+        ))
+    return results
+
+
 def discover_repo(repo_tree: RepoTree) -> list[DiscoveredUnit]:
     """Run registered adapters first, then fallback heuristics in Section 5.1 precedence order.
 
@@ -807,6 +905,12 @@ def discover_repo(repo_tree: RepoTree) -> list[DiscoveredUnit]:
     from .registry import get_adapter, registered_engines
 
     repo_tree = replace(repo_tree, files=frozenset(path for path in repo_tree.files if not _is_ignored(path)))
+    ci_by_root: dict[tuple[str, str], list[EnvironmentHints]] = {}
+    for hint in infer_workflows(repo_tree):
+        ci_by_root.setdefault((hint.engine, hint.root), []).append(hint)
+    atlantis_by_root: dict[str, list[EnvironmentHints]] = {}
+    for hint in infer_atlantis(repo_tree):
+        atlantis_by_root.setdefault(hint.root, []).append(hint)
     registered = set(registered_engines())
     results: list[DiscoveredUnit] = []
     terragrunt_dirs: set[str] = set()
@@ -818,12 +922,19 @@ def discover_repo(repo_tree: RepoTree) -> list[DiscoveredUnit]:
         if is_supported:
             adapter = get_adapter(engine)
             raw_units = adapter.detect(repo_tree)
+            if engine == "opentofu":
+                ci_roots = frozenset(path for kind, path in ci_by_root
+                                     if kind == "opentofu" and ("terraform", path) not in ci_by_root)
+                if ci_roots:
+                    known = {unit.path for unit in raw_units}
+                    raw_units.extend(unit for unit in detect_opentofu(repo_tree, ci_roots=ci_roots)
+                                     if unit.path in ci_roots and unit.path not in known)
         else:
             detector = _FALLBACK_DETECTORS.get(engine)
             raw_units = detector(repo_tree) if detector is not None else []
             adapter = None
 
-        filtered: list[DetectedUnit] = []
+        filtered: list[tuple[DetectedUnit, dict[str, Hint]]] = []
         for unit in raw_units:
             if engine == "opentofu" and unit.path in terragrunt_dirs:
                 continue
@@ -833,11 +944,12 @@ def discover_repo(repo_tree: RepoTree) -> list[DiscoveredUnit]:
                 tpl = str(unit.prefill.get("template_path") or unit.path)
                 if tpl in sam_claimed_files or any(f in sam_claimed_files for f in unit.evidence_files):
                     continue
+            origins: dict[str, Hint] = {}
             if engine in ("terraform", "opentofu"):
-                unit = enrich_hcl_unit(unit, repo_tree)
-            filtered.append(unit)
+                unit = enrich_hcl_unit(unit, repo_tree, origins)
+            filtered.append((unit, origins))
 
-        for unit in filtered:
+        for unit, origins in filtered:
             if engine == "terragrunt":
                 terragrunt_dirs.add(unit.path)
             elif engine == "opentofu":
@@ -873,6 +985,12 @@ def discover_repo(repo_tree: RepoTree) -> list[DiscoveredUnit]:
             else:
                 report = unsupported_engine_compatibility(unit, repo_tree)
 
-            results.append(DiscoveredUnit(unit=unit, supported=is_supported, compatibility=report))
+            if engine in ("terraform", "opentofu"):
+                results.extend(_hcl_environments(
+                    unit, report, is_supported, repo_tree, origins,
+                    ci_by_root.get((engine, unit.path), []), atlantis_by_root.get(unit.path, []),
+                ))
+            else:
+                results.append(DiscoveredUnit(unit=unit, supported=is_supported, compatibility=report))
 
     return results

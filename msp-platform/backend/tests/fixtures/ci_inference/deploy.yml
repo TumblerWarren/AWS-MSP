@@ -1,0 +1,37 @@
+name: Deploy
+on: workflow_dispatch
+env:
+  STATE_BUCKET: ci-state
+  TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+  TF_VAR_literal_example: discard-this-literal
+jobs:
+  deploy:
+    strategy:
+      matrix:
+        workspace: [test, prod, unused]
+        exclude:
+          - workspace: unused
+        include:
+          - workspace: prod
+            vars: production.tfvars
+          - workspace: test
+            vars: test.tfvars
+    defaults:
+      run:
+        working-directory: envs/shared
+    env:
+      TF_WORKSPACE: ${{ matrix.workspace }}
+    steps:
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/deploy
+          aws-region: us-east-1
+      - run: |
+          terraform init \
+            -backend-config=bucket=$STATE_BUCKET
+          terraform plan -var-file=common.tfvars -var-file="${{ matrix.vars }}" -out=saved.tfplan
+          terraform apply saved.tfplan
+      - run: echo "terraform apply -var-file=unused.tfvars"

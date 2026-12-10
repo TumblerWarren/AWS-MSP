@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react";
-import type { OnboardingBinding, OnboardingTarget } from "../../types";
+import type { BindingProvenance, OnboardingBinding, OnboardingTarget } from "../../types";
 import { CopyableCode } from "../ConsoleUI";
 import { engineLabel } from "./targets";
 
@@ -10,17 +10,25 @@ type ControlProps = {
   "aria-describedby"?: string;
 };
 
-export function Field({ name, label, error, children }: {
-  name: string; label: string; error?: string; children: (props: ControlProps) => ReactNode;
+export function Field({ name, label, error, provenance, children }: {
+  name: string; label: string; error?: string; provenance?: BindingProvenance;
+  children: (props: ControlProps) => ReactNode;
 }) {
   const id = useId();
+  const note = provenance && [
+    provenance.needs_input ? "Needs input" : "",
+    provenance.references.join(", "),
+    provenance.source ? `from ${provenance.source}` : "",
+  ].filter(Boolean).join(" · ");
   return <div>
     <label htmlFor={id}>{label}</label>
     {children({
       id, name,
       "aria-invalid": error ? true : undefined,
-      "aria-describedby": error ? `${id}-error` : undefined,
+      "aria-describedby": [error && `${id}-error`, note && `${id}-source`].filter(Boolean).join(" ") || undefined,
     })}
+    {note && <p id={`${id}-source`} className={`mt-1 break-words text-xs ${provenance?.needs_input
+      ? "text-console-warning bg-console-warning-bg px-1" : "console-secondary"}`}>{note}</p>}
     {error && <p id={`${id}-error`} className="mt-1 text-sm text-console-error">{error}</p>}
   </div>;
 }
@@ -40,8 +48,11 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
   const initial = draft ?? target;
   const engine = engineLabel(target);
   const [workspace, setWorkspace] = useState(initial.workspace ?? "default");
-  const [prefix, setPrefix] = useState(initial.workspace_key_prefix ?? "env:");
-  const [locator, setLocator] = useState(initial.state_locator ?? "");
+  const prefixNeedsInput = !initial.workspace_key_prefix && target.provenance?.workspace_key_prefix?.needs_input;
+  const [prefix, setPrefix] = useState(initial.workspace_key_prefix ?? (prefixNeedsInput ? "" : "env:"));
+  const bucket = target.prefill?.state_bucket ?? "";
+  const key = target.prefill?.state_key ?? "";
+  const [locator, setLocator] = useState(initial.state_locator ?? (bucket || key ? `s3://${bucket}/${key}` : ""));
   const workspaceName = workspace.trim() || "default";
   const hasPrefix = workspaceName !== "default";
   const baseKey = /^s3:\/\/[^/]+\/(.+)$/.exec(locator.trim())?.[1];
@@ -49,6 +60,9 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
     ? `${(prefix.trim() || "env:").replace(/\/+$/, "")}/${workspaceName}/${baseKey}`
     : baseKey);
   const isOpenTofu = target.engine === "opentofu";
+  const provenance = editing || draft ? undefined : target.provenance;
+  const inputs = target.proposed_secret_vars ?? [];
+  const existingSecrets = (initial.engine_config?.secret_vars ?? []) as { name: string; source: string; ref: string }[];
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -69,6 +83,15 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
       engine_config: Object.fromEntries(Object.entries(initial.engine_config ?? {}).filter(([key]) =>
         !["state_bucket", "state_key", "var_files", "engine_version", "workspace", "workspace_key_prefix", "encryption_kms_key_arn", "encryption_passphrase_secret_ref"].includes(key))),
     };
+    if (inputs.length) {
+      const mappings = inputs.flatMap(({ name }) => {
+        const ref = value(`secret.${name}`);
+        return ref ? [{ name, ref, source: ref.startsWith("arn:aws:secretsmanager:") ? "secretsmanager" : "ssm" }] : [];
+      });
+      binding.engine_config = { ...binding.engine_config, secret_vars: [
+        ...existingSecrets.filter(entry => !inputs.some(input => input.name === entry.name)), ...mappings,
+      ] };
+    }
     if (isOpenTofu) {
       binding.engine_config = { ...binding.engine_config, ...Object.fromEntries(
         ["encryption_kms_key_arn", "encryption_passphrase_secret_ref"]
@@ -89,36 +112,51 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
     <form className="console-container-body" onSubmit={submit}>
       <fieldset disabled={busy} className="console-form-grid">
         <legend className="sr-only">{engine} deployment target binding</legend>
-        <Field name="environment" label="Environment" error={errors.environment}>
+        <Field name="environment" label="Environment" error={errors.environment} provenance={provenance?.environment}>
           {props => <input {...props} required defaultValue={initial.environment} />}
         </Field>
-        <Field name="workspace" label={`${engine} workspace`} error={errors.workspace}>
+        <Field name="workspace" label={`${engine} workspace`} error={errors.workspace} provenance={provenance?.workspace}>
           {props => <input {...props} required value={workspace} onChange={event => setWorkspace(event.target.value)} />}
         </Field>
-        <Field name="account_id" label="AWS account ID" error={errors.account_id}>
+        <Field name="account_id" label="AWS account ID" error={errors.account_id} provenance={provenance?.account_id}>
           {props => <input {...props} required pattern="[0-9]{12}" inputMode="numeric" maxLength={12} defaultValue={initial.account_id} />}
         </Field>
-        <Field name="region" label="AWS region" error={errors.region}>
+        <Field name="region" label="AWS region" error={errors.region} provenance={provenance?.region}>
           {props => <input {...props} required defaultValue={initial.region ?? region} />}
         </Field>
-        <Field name="state_locator" label="S3 state location" error={errors.state_locator}>
-          {props => <input {...props} required placeholder="s3://bucket/key" value={locator} onChange={event => setLocator(event.target.value)} />}
+        <Field name="state_locator" label="S3 state location" error={errors.state_locator} provenance={provenance?.state_locator}>
+          {props => <input {...props} required pattern="s3://[^/]+/.+" placeholder="s3://bucket/key" value={locator} onChange={event => setLocator(event.target.value)} />}
         </Field>
-        {hasPrefix && <Field name="workspace_key_prefix" label="Workspace key prefix" error={errors.workspace_key_prefix}>
-          {props => <input {...props} placeholder="env:" value={prefix} onChange={event => setPrefix(event.target.value)} />}
+        {hasPrefix && <Field name="workspace_key_prefix" label="Workspace key prefix" error={errors.workspace_key_prefix} provenance={provenance?.workspace_key_prefix}>
+          {props => <input {...props} required={prefixNeedsInput} placeholder="env:" value={prefix} onChange={event => setPrefix(event.target.value)} />}
         </Field>}
-        <Field name="plan_role_arn" label="Read-only plan role ARN" error={errors.plan_role_arn}>
-          {props => <input {...props} required defaultValue={initial.plan_role_arn} />}
+        <Field name="plan_role_arn" label="Read-only plan role ARN" error={errors.plan_role_arn} provenance={provenance?.plan_role_arn}>
+          {props => <>
+            <input {...props} required defaultValue={initial.plan_role_arn} />
+            {target.prefill?.ci_role_arn && <p className="console-secondary break-all text-xs">
+              CI role <code>{target.prefill.ci_role_arn}</code> from {target.provenance?.ci_role_arn?.source}
+            </p>}
+          </>}
         </Field>
         <Field name="apply_role_arn" label="Restore apply role ARN (optional)" error={errors.apply_role_arn}>
           {props => <input {...props} defaultValue={initial.apply_role_arn} />}
         </Field>
-        <Field name="terraform_version" label={`${engine} version`} error={errors.terraform_version}>
+        <Field name="terraform_version" label={`${engine} version`} error={errors.terraform_version} provenance={provenance?.terraform_version}>
           {props => <input {...props} defaultValue={initial.terraform_version} placeholder="Worker default" />}
         </Field>
-        <Field name="variable_files" label="Variable files (optional, one per line)" error={errors.variable_files}>
+        <Field name="variable_files" label="Variable files (optional, one per line)" error={errors.variable_files} provenance={provenance?.variable_files}>
           {props => <textarea {...props} rows={2} defaultValue={initial.variable_files?.join("\n")} />}
         </Field>
+        {inputs.map(input => {
+          const ref = existingSecrets.find(entry => entry.name === input.name)?.ref;
+          return <Field key={input.name} name={`secret.${input.name}`} label={`TF_VAR_${input.name}`}
+            provenance={{ ...input, needs_input: !ref && input.references.length > 0 }}>
+            {props => <>
+              <input {...props} required={input.references.length > 0} defaultValue={ref} placeholder="/parameter/path or secret ARN" />
+              <p className="console-secondary text-xs">{input.fix_hint}</p>
+            </>}
+          </Field>;
+        })}
         {isOpenTofu && <>
           <Field name="encryption_kms_key_arn" label="State encryption KMS key ARN (optional)" error={errors.encryption_kms_key_arn}>
             {props => <input {...props} defaultValue={String(initial.engine_config?.encryption_kms_key_arn ?? "")} />}
@@ -128,6 +166,7 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
           </Field>
         </>}
       </fieldset>
+      {errors.secret_vars && <p role="alert" className="mt-2 text-sm text-console-error">{errors.secret_vars}</p>}
       <div className="mt-4">
         <p className="console-secondary">Effective S3 state key</p>
         <CopyableCode value={effectiveKey} label="effective S3 state key" fallback="Enter the S3 state location" />

@@ -125,6 +125,12 @@ Reconciliation is autonomous with exactly two human checkpoints. (1) The enginee
 
 Use the **Repositories** page to discover any external AWS Terraform repository and branch, approve a target (`runner: central`, S3 state locator, `plan_role_arn`, `apply_role_arn`, optional `workspace` and `var_files`), and run **Verify** (`verify-target.yml`).
 
+### How MSP reads your CI
+
+Discovery reads checked-in GitHub Actions workflows at the selected revision. It expands literal matrices and follows reusable workflows stored in the same repository. Terraform and OpenTofu commands can supply the root, workspace, ordered variable files, and partial S3 backend settings. MSP also reads checked-in backend files, CLI version files, and Atlantis projects. The binding form shows the source of each suggestion. If a repository has no CI or metadata, discovery still uses its HCL and files.
+
+Review the inferred account and choose the read-only plan role and optional restore role the MSP worker can assume. The repository's CI role is shown for reference. Where CI relies on runtime expressions or custom scripts, supply the missing settings. For a referenced `TF_VAR_*` input, enter an SSM parameter path or Secrets Manager ARN for the worker to use. The runner requires these inputs to be declared sensitive and ephemeral. Discovery reads reference names from the workflow and never retrieves their values.
+
 - **Run Drift Scan** dispatches `central-drift-check.yml` per verified target, projecting HCL safely and running read-only Terraform plans in a container.
 - **Sync GitHub** ingests the redacted drift reports from S3 (or workflow artifacts).
 - **Review workspace restore** / **Restore AWS** dispatches `central-restore.yml` for a verified central target. Selecting **Restore AWS** while signed in is the only human step: MSP writes a write-once authorization to the approvals bucket, bound to the finding, drift hash, commit, target and state identity (only the backend role can write it, the runner can only read it), and the runner plans, gates, applies and verifies without another approval. `MSP_ENABLE_RESTORE=false` on the worker is the operator kill switch. See the [restore apply runbook](docs/restore-apply.md).
