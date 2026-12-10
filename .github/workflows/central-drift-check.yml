@@ -25,7 +25,7 @@ permissions:
 jobs:
   drift-check:
     environment: msp-onboarding
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.engine == 'cdk' && vars.MSP_CDK_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       MSP_CORRELATION_ID: ${{ inputs.correlation_id }}
@@ -64,6 +64,10 @@ jobs:
           regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
           REQ
 
+      - name: Install pinned CloudFormation client and parser
+        if: ${{ contains(fromJSON('["cloudformation","sam","cdk"]'), inputs.engine) }}
+        run: python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
+
       - id: inputs
         name: Validate target binding and session policy
         env:
@@ -84,6 +88,11 @@ jobs:
 
       - id: prepare
         name: Project safe HCL workspace
+        env:
+          MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK }}
+          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY }}
+          MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY }}
         run: python -I trusted/msp-platform/scripts/central_runner.py drift-prepare
 
       - uses: aws-actions/configure-aws-credentials@v4

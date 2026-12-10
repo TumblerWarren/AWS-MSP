@@ -622,10 +622,14 @@ version = "0.1.0"
 source = { editable = "../packages/msp_adapters" }
 dependencies = [
     { name = "msp-policy" },
+    { name = "pyyaml" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "msp-policy" }]
+requires-dist = [
+    { name = "msp-policy" },
+    { name = "pyyaml", specifier = "==6.0.4" },
+]
 
 [[package]]
 name = "msp-backend"

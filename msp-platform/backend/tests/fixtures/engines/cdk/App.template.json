@@ -1,0 +1,5 @@
+{
+  "Resources": {
+    "Database": {"Type":"AWS::RDS::DBInstance","Properties":{"BackupRetentionPeriod":7}}
+  }
+}

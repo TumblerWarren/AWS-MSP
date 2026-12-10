@@ -1,0 +1,8 @@
+Transform: AWS::Serverless-2016-10-31
+Resources:
+  Function:
+    Type: AWS::Serverless::Function
+    Properties:
+      InlineCode: 'def handler(event, context): return 0'
+      Handler: index.handler
+      Runtime: python3.12
