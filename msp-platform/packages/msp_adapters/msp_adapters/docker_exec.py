@@ -28,6 +28,7 @@ def run_container(
     projection: Path,
     *args: str,
     env_vars: dict[str, str] | None = None,
+    secret_env_vars: dict[str, str] | None = None,
     pass_aws_creds: bool = True,
     aws_region: str | None = None,
     timeout_seconds: float | None = None,
@@ -40,6 +41,7 @@ def run_container(
         "docker",
         "run",
         "--rm",
+        "--log-driver=none",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--read-only",
@@ -67,14 +69,26 @@ def run_container(
     cmd.extend(["-e", "AWS_EC2_METADATA_DISABLED=true"])
     for k, v in (env_vars or {}).items():
         cmd.extend(["-e", f"{k}={v}"])
+
+    proc_env: dict[str, str] | None = None
+    if secret_env_vars:
+        proc_env = dict(os.environ)
+        for k, v in secret_env_vars.items():
+            # Pass only the env key on argv so secret values never appear in process arguments.
+            cmd.extend(["-e", k])
+            proc_env[k] = v
+
     cmd.extend([image, *args])
 
     timeout_s = timeout_seconds if timeout_seconds is not None else tf_timeout_seconds()
     action_label = args[0] if args else "command"
     try:
-        res = subprocess.run(cmd, capture_output=True, timeout=timeout_s)
+        res = subprocess.run(cmd, capture_output=True, timeout=timeout_s, env=proc_env)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{error_prefix} {action_label} timed out after {timeout_s}s") from exc
+    if secret_env_vars and res.returncode != 0:
+        # Diagnostics can contain escaped, transformed, or split secret values.
+        res.stderr = b"Container diagnostics omitted for a credential-bearing command."
     if check and res.returncode != 0:
         err = res.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"{error_prefix} {action_label} failed: {err[:1500]}")

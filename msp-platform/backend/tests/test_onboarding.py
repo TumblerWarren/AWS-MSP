@@ -94,7 +94,10 @@ def test_mixed_repo_detection_and_compatibility():
     assert tf.unit.prefill["provider_region"] == "us-west-2"
     assert tf.unit.prefill["engine_version"] == "1.11.0"
     assert not {"account_id", "plan_role_arn", "apply_role_arn"} & tf.unit.prefill.keys()
-    assert tf.compatibility.overall_status == "compatible"
+    # Provider region (us-west-2) differs from the backend region, so Phase 2 needs allowed_regions in the
+    # binding. Before binding this is a warning (needs input), not a repository blocker.
+    assert tf.compatibility.overall_status == "compatible_with_warnings"
+    assert {r.rule_id for r in tf.compatibility.rules if r.status == "warn"} == {"TF_PROVIDER_IDENTITY"}
     assert units["terraform", "provider", "default"].unit.prefill["region"] == "eu-west-1"
     assert units["pulumi", "pulumi", "prod"].unit.prefill["region"] == "eu-west-1"
     assert units["opentofu", "tofu", "default"].unit.prefill["engine_version"] == "1.9.0"

@@ -159,7 +159,8 @@ def _sample_repo_tree(engine: str, tmp_path: Path, *, blocked: bool = False) -> 
             encoding="utf-8",
         )
         (repo / "stacks" / "app" / ".terraform.lock.hcl").write_text(
-            'provider "registry.terraform.io/hashicorp/aws" {\n  version = "5.0.0"\n}\n',
+            'provider "registry.terraform.io/hashicorp/aws" {\n  version = "5.0.0"\n'
+            '  hashes = ["zh:' + '1' * 64 + '"]\n}\n',
             encoding="utf-8",
         )
         files = frozenset(
@@ -171,6 +172,10 @@ def _sample_repo_tree(engine: str, tmp_path: Path, *, blocked: bool = False) -> 
                 "node_modules/ignored.tf",
             }
         )
+    if engine == "opentofu":
+        # OpenTofu only claims roots with OpenTofu evidence, not every HCL root.
+        (repo / "stacks" / "app" / ".opentofu-version").write_text("1.9.0\n", encoding="utf-8")
+        files = files | {"stacks/app/.opentofu-version"}
     return RepoTree(
         repo="acme/infra",
         branch="main",

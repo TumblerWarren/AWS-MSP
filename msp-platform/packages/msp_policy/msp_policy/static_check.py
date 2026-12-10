@@ -7,9 +7,9 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
-from .coverage import is_pinned_registry_module
+from .coverage import is_approved_remote_module, is_pinned_registry_module
 
-ALLOWED_PATCH_EXTENSIONS: frozenset[str] = frozenset({".tf", ".tfvars", ".json", ".tftpl"})
+ALLOWED_PATCH_EXTENSIONS: frozenset[str] = frozenset({".tf", ".tofu", ".tfvars", ".json", ".tftpl"})
 
 _DISALLOWED_HCL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("backend_block", re.compile(r'^\s*backend\s+"', re.IGNORECASE)),
@@ -29,7 +29,9 @@ def _strip_hcl_comment(line: str) -> str:
 
 def _override_file_errors(rel_path: str) -> list[str]:
     filename = PurePosixPath(rel_path).name
-    if filename in ("override.tf", "override.tf.json") or filename.endswith(("_override.tf", "_override.tf.json")):
+    if filename in ("override.tf", "override.tf.json", "override.tofu", "override.tofu.json") or filename.endswith(
+        ("_override.tf", "_override.tf.json", "_override.tofu", "_override.tofu.json")
+    ):
         return [f"Reconciliation cannot change a Terraform override file: {rel_path}"]
     return []
 
@@ -37,12 +39,12 @@ def _override_file_errors(rel_path: str) -> list[str]:
 def _parse_tf_ast(content: str, rel_path: str) -> dict[str, Any] | None:
     if not content.strip():
         return {}
-    if rel_path.endswith(".tf.json"):
+    if rel_path.endswith((".tf.json", ".tofu.json")):
         try:
             data = json.loads(content)
         except Exception as exc:
             raise ValueError(f"Invalid JSON Terraform configuration: {rel_path}") from exc
-    elif rel_path.endswith(".tf"):
+    elif rel_path.endswith((".tf", ".tofu")):
         try:
             import hcl2
         except ImportError:
@@ -177,7 +179,7 @@ def lifecycle_diff_errors(base_content: str, head_content: str, rel_path: str) -
     if override_errs:
         return override_errs
     filename = PurePosixPath(rel_path).name
-    if not filename.endswith((".tf", ".tf.json")):
+    if not filename.endswith((".tf", ".tf.json", ".tofu", ".tofu.json")):
         return []
     try:
         base_ast = _parse_tf_ast(base_content, rel_path) if base_content.strip() else {}
@@ -208,7 +210,7 @@ def adoption_suppression_errors(content: str, rel_path: str) -> list[str]:
     if override_errs:
         return override_errs
     filename = PurePosixPath(rel_path).name
-    if not filename.endswith((".tf", ".tf.json")) or not content.strip():
+    if not filename.endswith((".tf", ".tf.json", ".tofu", ".tofu.json")) or not content.strip():
         return []
     try:
         ast_doc = _parse_tf_ast(content, rel_path)
@@ -271,7 +273,7 @@ def _extract_trust_boundary_blocks(content: str, rel_path: str) -> tuple[list[An
     for block in terraform if isinstance(terraform, list) else [terraform]:
         if not isinstance(block, dict):
             continue
-        for field in ("backend", "cloud"):
+        for field in ("backend", "cloud", "encryption"):
             if field in block:
                 backend_blocks.append({field: block[field]})
         if "required_providers" in block:
@@ -384,7 +386,7 @@ def scan_hcl_content(content: str, rel_path: str, *, include_trust_boundary: boo
         errors.append(f"Disallowed file extension in {rel_path}")
         return errors
 
-    if rel_path.endswith(".tf.json"):
+    if rel_path.endswith((".tf.json", ".tofu.json")):
         try:
             data = json.loads(content) if content.strip() else {}
         except ValueError:
@@ -426,7 +428,7 @@ def scan_hcl_content(content: str, rel_path: str, *, include_trust_boundary: boo
                             errors.append(f"Disallowed remote module source in {rel_path}")
         return list(dict.fromkeys(errors))
 
-    if suffix == ".tf":
+    if suffix in (".tf", ".tofu"):
         cleaned = _strip_hcl_block_comments(content)
         for raw_line in cleaned.splitlines():
             stripped = raw_line.strip()
@@ -456,6 +458,18 @@ def scan_hcl_content(content: str, rel_path: str, *, include_trust_boundary: boo
                         for dblock in (data_blocks if isinstance(data_blocks, list) else [data_blocks]):
                             if isinstance(dblock, dict) and "external" in dblock:
                                 errors.append(f"Disallowed external data source in {rel_path}")
+                    enc_blocks = node.get("encryption")
+                    if enc_blocks is not None:
+                        for eblock in (enc_blocks if isinstance(enc_blocks, list) else [enc_blocks]):
+                            if isinstance(eblock, dict):
+                                kps = eblock.get("key_provider") or []
+                                for kp in (kps if isinstance(kps, list) else [kps]):
+                                    if isinstance(kp, dict):
+                                        bad_kps = set(kp) - {"aws_kms", "pbkdf2"}
+                                        if bad_kps:
+                                            errors.append(
+                                                f"Disallowed OpenTofu encryption key_provider {sorted(bad_kps)} in {rel_path}"
+                                            )
     return list(dict.fromkeys(errors))
 
 
@@ -595,7 +609,7 @@ def _list_git_tf_files_in_dirs(
         if err:
             errors.append(err)
         p = PurePosixPath(rel)
-        if not p.name.startswith(".") and rel.endswith((".tf", ".tf.json")):
+        if not p.name.startswith(".") and rel.endswith((".tf", ".tf.json", ".tofu", ".tofu.json")):
             files.append(rel)
     return files, errors
 
@@ -621,6 +635,9 @@ def _trust_boundary_change_errors(
     head_content: str,
     *,
     repo_dir: Path | None = None,
+    allow_version_ranges: bool = False,
+    approved_sources: Iterable[str] | None = None,
+    allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
 ) -> list[str]:
     base_content = _read_git_blob_at(base_sha, rel, repo_dir=repo_dir)
     try:
@@ -638,7 +655,16 @@ def _trust_boundary_change_errors(
     if base_blocks[2] != head_blocks[2]:
         return [f"Disallowed remote module source or version change in {rel}"]
     for mod_name, source, version in head_blocks[2]:
-        if not is_pinned_registry_module(source, version):
+        if not (
+            is_pinned_registry_module(source, version)
+            or is_approved_remote_module(
+                source,
+                version or None,
+                approved_sources=approved_sources,
+                allow_version_ranges=allow_version_ranges,
+                allowed_registries=allowed_registries,
+            )
+        ):
             return [f"Disallowed unpinned or non-registry remote module ({mod_name}) in {rel}"]
     return []
 
@@ -650,6 +676,9 @@ def run_git_static_check(
     allowed_roots: Iterable[str],
     repo_dir: Path | None = None,
     protect_adoption: bool = False,
+    allow_version_ranges: bool = False,
+    approved_sources: Iterable[str] | None = None,
+    allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
 ) -> dict[str, list[str]]:
     """Run pre-credential static git diff verification scanning FULL file contents at head_sha."""
     entries, errors = _collect_git_diff_entries(base_sha, head_sha, repo_dir=repo_dir)
@@ -678,8 +707,19 @@ def run_git_static_check(
             continue
         if content:
             errors.extend(scan_hcl_content(content, rel, include_trust_boundary=False))
-        if norm.endswith((".tf", ".tf.json")):
-            errors.extend(_trust_boundary_change_errors(base_sha, head_sha, rel, content, repo_dir=repo_dir))
+        if norm.endswith((".tf", ".tf.json", ".tofu", ".tofu.json")):
+            errors.extend(
+                _trust_boundary_change_errors(
+                    base_sha,
+                    head_sha,
+                    rel,
+                    content,
+                    repo_dir=repo_dir,
+                    allow_version_ranges=allow_version_ranges,
+                    approved_sources=approved_sources,
+                    allowed_registries=allowed_registries,
+                )
+            )
 
     if protect_adoption:
         all_tf, _ = _list_git_tf_files_in_dirs(head_sha, allowed_roots, repo_dir=repo_dir)
@@ -704,6 +744,9 @@ def scan_pr_security_full(
     scoped_dirs: Iterable[str] | None = None,
     extra_scan_dirs: Iterable[str] | None = None,
     check_immutable_blocks: bool = True,
+    allow_version_ranges: bool = False,
+    approved_sources: Iterable[str] | None = None,
+    allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
 ) -> dict[str, list[str]]:
     """Pre-credential security check for human PRs inspecting FULL changed TF files at head_sha."""
     entries, errors = _collect_git_diff_entries(
@@ -721,15 +764,26 @@ def scan_pr_security_full(
         if norm.endswith(".terraform.lock.hcl"):
             errors.append(f"Modifying .terraform.lock.hcl requires manual review outside pre-credential plan: {rel}")
             continue
-        if rel in deleted_paths or not (norm.endswith(".tf") or norm.endswith(".tf.json")):
+        if rel in deleted_paths or not (norm.endswith((".tf", ".tf.json", ".tofu", ".tofu.json"))):
             continue
         content = _read_git_blob_at(head_sha, rel, repo_dir=repo_dir)
         if content:
             for err in scan_hcl_content(content, rel, include_trust_boundary=False):
-                if any(tag in err for tag in _EXECUTION_RISK_TAGS):
+                if any(tag in err for tag in _EXECUTION_RISK_TAGS) or "key_provider" in err:
                     errors.append(err)
         if check_immutable_blocks:
-            errors.extend(_trust_boundary_change_errors(base_sha, head_sha, rel, content, repo_dir=repo_dir))
+            errors.extend(
+                _trust_boundary_change_errors(
+                    base_sha,
+                    head_sha,
+                    rel,
+                    content,
+                    repo_dir=repo_dir,
+                    allow_version_ranges=allow_version_ranges,
+                    approved_sources=approved_sources,
+                    allowed_registries=allowed_registries,
+                )
+            )
 
     if extra_scan_dirs:
         extra_files, mode_errors = _list_git_tf_files_in_dirs(head_sha, extra_scan_dirs, repo_dir=repo_dir)
@@ -741,7 +795,7 @@ def scan_pr_security_full(
             content = _read_git_blob_at(head_sha, rel, repo_dir=repo_dir)
             if content:
                 for err in scan_hcl_content(content, rel, include_trust_boundary=False):
-                    if any(tag in err for tag in _EXECUTION_RISK_TAGS):
+                    if any(tag in err for tag in _EXECUTION_RISK_TAGS) or "key_provider" in err:
                         errors.append(err)
 
     return {"errors": errors, "warnings": warnings, "changed_paths": changed_paths}

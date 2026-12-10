@@ -1,0 +1,119 @@
+"""Runner-only AWS and dependency credentials. Values remain in process memory."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import subprocess
+from typing import Any
+from urllib.request import Request, urlopen
+
+from msp_policy.coverage import approved_module_sources
+from .session_policy import secret_entries, secret_resource_arn
+
+
+def module_fetch_env() -> dict[str, str]:
+    patterns = approved_module_sources() or ()
+    env = {"GIT_TERMINAL_PROMPT": "0"}
+    git_config = {"protocol.file.allow": "never", "http.followRedirects": "false"}
+
+    registry_tokens = json.loads(os.environ.get("MSP_MODULE_REGISTRY_TOKENS") or "{}")
+    git_tokens = json.loads(os.environ.get("MSP_MODULE_GIT_TOKENS") or "{}")
+    if not isinstance(registry_tokens, dict) or not isinstance(git_tokens, dict):
+        raise ValueError("Module fetch tokens must be JSON mappings")
+    for host, token in registry_tokens.items():
+        if (not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", host)
+                or not any(pattern.split("/")[0] == host for pattern in patterns)
+                or not isinstance(token, str) or not token or any(ord(c) < 33 for c in token)):
+            raise ValueError("Registry fetch token host must appear in MSP_APPROVED_MODULE_SOURCES")
+        env["TF_TOKEN_" + host.replace("-", "__").replace(".", "_")] = token
+    for scope, token in git_tokens.items():
+        if (not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}/[A-Za-z0-9_.-]+", scope)
+                or not any(pattern == scope or pattern.startswith(scope + "/") for pattern in patterns)
+                or not isinstance(token, str) or not token or any(ord(c) < 33 for c in token)):
+            raise ValueError("Git fetch token host/org must appear in MSP_APPROVED_MODULE_SOURCES")
+        encoded = base64.b64encode(("x-access-token:" + token).encode()).decode()
+        git_config[f"http.https://{scope}/.extraHeader"] = "Authorization: Basic " + encoded
+    env["GIT_CONFIG_COUNT"] = str(len(git_config))
+    for i, (key, value) in enumerate(git_config.items()):
+        env[f"GIT_CONFIG_KEY_{i}"] = key
+        env[f"GIT_CONFIG_VALUE_{i}"] = value
+    return env
+
+
+def _aws_json(*args: str, env: dict[str, str], document: dict[str, Any] | None = None) -> Any:
+    # The Linux central runner supplies protected values on stdin. Never put an
+    # OIDC token on argv or include command output in an exception.
+    argv = ["aws", *args, "--output", "json", "--no-cli-pager"]
+    if document is not None:
+        argv.extend(["--cli-input-json", "file:///dev/stdin"])
+    try:
+        result = subprocess.run(
+            argv, env=env, input=json.dumps(document).encode() if document is not None else None,
+            capture_output=True, timeout=60, check=False,
+        )
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    raise ValueError(f"Runner AWS operation failed ({args[0]} {args[1]})")
+
+
+def assume_plan_session(target: dict[str, Any], policy: dict[str, Any]) -> dict[str, str]:
+    url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
+    token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+    if not url or not token:
+        raise ValueError("Scoped plan sessions require GitHub Actions OIDC")
+    separator = "&" if "?" in url else "?"
+    try:
+        request = Request(url + separator + "audience=sts.amazonaws.com", headers={"Authorization": "Bearer " + token})
+        with urlopen(request, timeout=20) as stream:
+            oidc = json.load(stream)["value"]
+    except (OSError, ValueError, KeyError):
+        raise ValueError("Could not obtain GitHub Actions OIDC token") from None
+    credentials = _aws_json(
+        "sts", "assume-role-with-web-identity", "--region", target["region"],
+        env={key: value for key, value in os.environ.items() if key != "ACTIONS_ID_TOKEN_REQUEST_TOKEN"},
+        document={
+            "RoleArn": target["plan_role_arn"],
+            "RoleSessionName": "msp-hcl-" + os.environ.get("GITHUB_RUN_ID", "runner"),
+            "WebIdentityToken": oidc,
+            "Policy": json.dumps(policy, separators=(",", ":")),
+        },
+    )["Credentials"]
+    return {f"AWS_{name}": credentials[field] for name, field in [
+        ("ACCESS_KEY_ID", "AccessKeyId"), ("SECRET_ACCESS_KEY", "SecretAccessKey"),
+        ("SESSION_TOKEN", "SessionToken"),
+    ]}
+
+
+def fetch_secret_env(target: dict[str, Any], policy: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any]]:
+    entries = secret_entries(target)
+    if not entries:
+        return {}, {}
+    env = {**os.environ, **assume_plan_session(target, policy)}
+    result = {}
+    versions = {}
+    for item in entries:
+        source, ref = item["source"], item["ref"]
+        arn = secret_resource_arn(source, ref, target)
+        if source == "ssm":
+            parameter = _aws_json("ssm", "get-parameter", "--name", arn, "--with-decryption", "--region",
+                                  target["region"], env=env)["Parameter"]
+            value = parameter["Value"]
+            version = [parameter["Version"], parameter["LastModifiedDate"]]
+        else:
+            secret = _aws_json("secretsmanager", "get-secret-value", "--secret-id", arn, "--region",
+                               target["region"], env=env)
+            value = secret.get("SecretString")
+            version = secret["VersionId"]
+        if not isinstance(value, str) or not value or "\x00" in value:
+            raise ValueError("Bound secret must contain a non-empty text value")
+        key = "TF_VAR_" + item["name"]
+        if item["name"] == "TF_ENCRYPTION" and "encryption_passphrase_secret_ref" in target:
+            key = "TF_ENCRYPTION"
+        result[key] = value
+        versions[key] = [arn, version]
+    return result, versions

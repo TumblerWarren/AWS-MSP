@@ -41,11 +41,18 @@ def _load_cdk_adapter() -> EngineAdapter:
     return CdkAdapter()
 
 
+def _load_opentofu_adapter() -> EngineAdapter:
+    from .opentofu import OpenTofuAdapter
+
+    return OpenTofuAdapter()
+
+
 _ADAPTER_FACTORIES: dict[str, Callable[[], EngineAdapter]] = {
     "terraform": _load_terraform_adapter,
     "cloudformation": _load_cloudformation_adapter,
     "sam": _load_sam_adapter,
     "cdk": _load_cdk_adapter,
+    "opentofu": _load_opentofu_adapter,
 }
 
 

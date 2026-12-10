@@ -191,7 +191,10 @@ def _diff_addresses(rev_items: list[dict[str, Any]], fresh_items: list[dict[str,
 
 
 def _compare(reviewed_path: str, fresh_path: str) -> None:
-    reviewed, fresh = load_plan(reviewed_path), load_plan(fresh_path)
+    compare_plans(load_plan(reviewed_path), load_plan(fresh_path))
+
+
+def compare_plans(reviewed: dict, fresh: dict) -> None:
     targeted = os.environ.get("TARGETED_RESTORE", "").lower() == "true"
     rev_sig = _plan_signature(reviewed, targeted=targeted)
     fresh_sig = _plan_signature(fresh, targeted=targeted)
@@ -210,11 +213,14 @@ def _compare(reviewed_path: str, fresh_path: str) -> None:
 
 
 def _compare_revisions(reviewed_path: str, fresh_path: str) -> None:
-    approved, current = load_plan(reviewed_path), load_plan(fresh_path)
+    compare_plan_revisions(load_plan(reviewed_path), load_plan(fresh_path))
+
+
+def compare_plan_revisions(approved: dict, current: dict) -> None:
     for field in ("configuration", "terraform_version", "variables"):
         if field not in approved or approved[field] != current.get(field):
             raise SystemExit(f"Terraform {field} changed or could not be verified. Sync a fresh scan and review again.")
-    _compare(reviewed_path, fresh_path)
+    compare_plans(approved, current)
 
 
 def _review(path: str) -> None:

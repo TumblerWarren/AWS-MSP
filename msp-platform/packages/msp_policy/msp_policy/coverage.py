@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
+import os
 import posixpath
 import re
 import subprocess
@@ -18,17 +20,46 @@ _FILE_READ = re.compile(
     re.DOTALL,
 )
 _FILE_DATA_SOURCES = {"archive_file", "local_file", "local_sensitive_file"}
-_LOCAL_TEMPLATE = re.compile(r'\btemplatefile\(\s*"\$\{path\.module\}/([A-Za-z0-9][A-Za-z0-9_.-]*\.tftpl)"\s*,')
+_STATIC_FILE_CALL_RE = re.compile(
+    r'\b(?P<func>file|filebase64|fileexists|templatefile|filemd5|filesha1|filesha256|'
+    r'filesha512|filebase64sha256|filebase64sha512)\s*\(\s*"\$\{path\.(?P<scope>module|root)\}/(?P<rel>[^"\r\n\\]+)"\s*(?=[,)])'
+)
+_ALL_FILE_CALL_RE = re.compile(
+    r'\b(?P<func>file|filebase64|fileexists|fileset|templatefile|filemd5|filesha1|filesha256|'
+    r'filesha512|filebase64sha256|filebase64sha512)\s*\('
+)
 
-
+_PUBLIC_REGISTRIES = ("registry.terraform.io", "registry.opentofu.org")
 _REGISTRY_SOURCE_RE = re.compile(
-    r"^(?:registry\.terraform\.io/)?"
+    r"^(?:(?:registry\.terraform\.io|registry\.opentofu\.org)/)?"
     r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?/"
     r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?/"
     r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
     r"(?://[A-Za-z0-9_./-]+)?$"
 )
+_PRIVATE_REGISTRY_SOURCE_RE = re.compile(
+    r"^(?P<host>[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,})/"
+    r"(?P<ns>[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)/"
+    r"(?P<name>[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)/"
+    r"(?P<prov>[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)"
+    r"(?://[A-Za-z0-9_./-]+)?$"
+)
 _EXACT_VERSION_RE = re.compile(r"^(?:=\s*)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+_VERSION_CLAUSE_RE = re.compile(
+    r"^(?:=|!=|>=|<=|>|<|~>)?\s*\d+(?:\.\d+(?:\.\d+(?:-[0-9A-Za-z.-]+)?)?)?$"
+)
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def is_exact_version_pin(version: Any) -> bool:
+    return isinstance(version, str) and bool(_EXACT_VERSION_RE.fullmatch(version.strip()))
+
+
+def is_valid_version_constraint(version: Any) -> bool:
+    if not isinstance(version, str) or not version.strip():
+        return False
+    parts = [p.strip() for p in version.split(",")]
+    return bool(parts) and all(bool(_VERSION_CLAUSE_RE.fullmatch(p)) for p in parts)
 
 
 def is_pinned_registry_module(source: Any, version: Any) -> bool:
@@ -40,6 +71,241 @@ def is_pinned_registry_module(source: Any, version: Any) -> bool:
     if not src or ".." in src or any(tok in src for tok in ("${", "%{", "\\", "\n", "\r")):
         return False
     return bool(_REGISTRY_SOURCE_RE.fullmatch(src) and _EXACT_VERSION_RE.fullmatch(ver))
+
+
+def is_registry_module_source(
+    source: Any,
+    *,
+    allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
+) -> bool:
+    if not isinstance(source, str):
+        return False
+    src = source.strip()
+    if not src or ".." in src or any(tok in src for tok in ("${", "%{", "\\", "\n", "\r")):
+        return False
+    if not _REGISTRY_SOURCE_RE.fullmatch(src):
+        return False
+    for reg in _PUBLIC_REGISTRIES:
+        if src.startswith(f"{reg}/") and reg not in allowed_registries:
+            return False
+    return True
+
+
+def _normalize_module_pattern(raw: str) -> str:
+    pat = raw.strip()
+    for prefix in ("git::", "https://", "ssh://"):
+        if pat.startswith(prefix):
+            pat = pat[len(prefix) :]
+    if pat.startswith("git@") and ":" in pat:
+        pat = pat.removeprefix("git@").replace(":", "/", 1)
+    elif "@" in pat.split("/", 1)[0]:
+        pat = pat.split("@", 1)[1]
+    pat = pat.split("?", 1)[0].strip().rstrip("/")
+    if pat.endswith(".git"):
+        pat = pat[:-4]
+    return pat.lower()
+
+
+def approved_module_sources(override: Iterable[str] | None = None) -> tuple[str, ...] | None:
+    """Parse MSP_APPROVED_MODULE_SOURCES host/org patterns; never allows wildcard-all."""
+    if override is not None:
+        raw_items = [str(item).strip() for item in override if str(item).strip()]
+    else:
+        raw = os.environ.get("MSP_APPROVED_MODULE_SOURCES", "").strip()
+        if not raw:
+            return None
+        if raw.startswith("["):
+            parsed = json.loads(raw)
+            if not isinstance(parsed, list):
+                raise ValueError("MSP_APPROVED_MODULE_SOURCES JSON must be a list")
+            raw_items = [str(item).strip() for item in parsed if str(item).strip()]
+        else:
+            raw_items = [part.strip() for part in raw.split(",") if part.strip()]
+    patterns: list[str] = []
+    for item in raw_items:
+        norm = _normalize_module_pattern(item)
+        if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}/[a-z0-9_.-]+(?:/[a-z0-9_.*?-]+)*", norm) or ".." in norm:
+            raise ValueError("MSP_APPROVED_MODULE_SOURCES requires a literal host and organization")
+        patterns.append(norm)
+    return tuple(patterns) if patterns else None
+
+
+def extract_git_module_target(source: str) -> tuple[str, str] | None:
+    """Parse git module source, returning (normalized_host_org_repo, 40_hex_ref) or None."""
+    if not isinstance(source, str):
+        return None
+    match = re.fullmatch(
+        r"git::https://(?P<host>[a-z0-9.-]+\.[a-z]{2,})/"
+        r"(?P<org>[A-Za-z0-9][A-Za-z0-9_.-]*)/(?P<repo>[A-Za-z0-9][A-Za-z0-9_.-]*)"
+        r"(?://[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)?\?ref=(?P<ref>[0-9a-fA-F]{40})",
+        source,
+    )
+    if not match or ".." in source:
+        return None
+    host, org, repo, ref = match.groups()
+    return f"{host}/{org.lower()}/{repo.removesuffix('.git').lower()}", ref.lower()
+
+
+def extract_private_registry_target(source: str) -> str | None:
+    """Parse private registry module source into normalized host/namespace/name/provider."""
+    if not isinstance(source, str):
+        return None
+    src = source.strip()
+    if not src or ".." in src or any(tok in src for tok in ("${", "%{", "\\", "\n", "\r", " ")):
+        return None
+    m = _PRIVATE_REGISTRY_SOURCE_RE.fullmatch(src)
+    if not m:
+        return None
+    host = m.group("host").lower()
+    if host in _PUBLIC_REGISTRIES:
+        return None
+    return f"{host}/{m.group('ns').lower()}/{m.group('name').lower()}/{m.group('prov').lower()}"
+
+
+def matches_module_source_pattern(norm_target: str, pattern: str) -> bool:
+    norm_pat = _normalize_module_pattern(pattern)
+    if not norm_pat or "/" not in norm_pat:
+        return False
+    if "*" in norm_pat or "?" in norm_pat:
+        return fnmatch.fnmatchcase(norm_target, norm_pat)
+    return norm_target == norm_pat or norm_target.startswith(norm_pat + "/")
+
+
+def is_approved_remote_module(
+    source: Any,
+    version: Any = None,
+    *,
+    approved_sources: Iterable[str] | None = None,
+    allow_version_ranges: bool = False,
+    allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
+) -> bool:
+    """Validate public registry, private registry, or git module source + pin."""
+    if not isinstance(source, str):
+        return False
+    src = source.strip()
+    if is_registry_module_source(src, allowed_registries=allowed_registries):
+        if allow_version_ranges:
+            return is_valid_version_constraint(version)
+        return is_exact_version_pin(version)
+
+    patterns = approved_module_sources(approved_sources)
+    if not patterns:
+        return False
+
+    git_info = extract_git_module_target(src)
+    if git_info is not None:
+        norm_repo, _ref = git_info
+        return version is None and any(matches_module_source_pattern(norm_repo, pat) for pat in patterns)
+
+    priv_target = extract_private_registry_target(src)
+    if priv_target is not None:
+        return is_exact_version_pin(version) and any(matches_module_source_pattern(priv_target, pat) for pat in patterns)
+
+    return False
+
+
+def _strip_hcl_comments(content: str) -> str:
+    """Strip HCL #, //, and /* ... */ comments outside strings and heredocs."""
+    out: list[str] = []
+    i = 0
+    n = len(content)
+    in_string = False
+    in_comment = False
+    heredoc_tag: str | None = None
+    heredoc_indented = False
+    heredoc_re = re.compile(r"<<(-?)([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\r?\n")
+
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+        if heredoc_tag is not None:
+            nl = content.find("\n", i)
+            line = content[i:] if nl == -1 else content[i : nl + 1]
+            out.append(line)
+            trimmed = line.rstrip("\r\n")
+            if (trimmed.lstrip(" \t") if heredoc_indented else trimmed) == heredoc_tag:
+                heredoc_tag = None
+            i = n if nl == -1 else nl + 1
+            continue
+        if in_comment:
+            if ch == "*" and nxt == "/":
+                in_comment = False
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == "#" or (ch == "/" and nxt == "/"):
+            nl = content.find("\n", i)
+            out.append("\n" if nl != -1 else "")
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "<" and nxt == "<":
+            m = heredoc_re.match(content, i)
+            if m:
+                heredoc_indented = bool(m.group(1))
+                heredoc_tag = m.group(2)
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_comment = True
+            out.append("  ")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def is_safe_static_relpath(rel: str) -> bool:
+    if not isinstance(rel, str) or not rel:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*", rel):
+        return False
+    if any(tok in rel for tok in ("${", "%{", "\\", "\n", "\r", "\x00", '"')):
+        return False
+    parts = PurePosixPath(rel).parts
+    return bool(parts) and all(p not in ("", ".", "..") for p in parts)
+
+
+def extract_static_file_reads(content: str, *, is_json: bool = False) -> tuple[list[tuple[str, str, str]], bool]:
+    """Extract static repo-internal file reads via path.module/path.root.
+
+    Returns ([(func, scope, rel_path), ...], has_opaque_file_read).
+    """
+    text = content if is_json else _strip_hcl_comments(content)
+    refs: list[tuple[str, str, str]] = []
+
+    def _consume(match: re.Match[str]) -> str:
+        func = match.group("func")
+        scope = match.group("scope")
+        rel = match.group("rel")
+        if not is_safe_static_relpath(rel):
+            return match.group(0)
+        norm_rel = PurePosixPath(rel).as_posix()
+        refs.append((func, scope, norm_rel))
+        return ""
+
+    remainder = _STATIC_FILE_CALL_RE.sub(_consume, text)
+    has_opaque = bool(_FILE_READ.search(remainder))
+    return refs, has_opaque
 
 
 def _norm_dir(value: str) -> str:
@@ -60,6 +326,8 @@ class Configuration:
     modules: set[str] = field(default_factory=set)
     remote_modules: set[tuple[str, str]] = field(default_factory=set)
     unpinned_remote_modules: set[tuple[str, str]] = field(default_factory=set)
+    referenced_files: set[str] = field(default_factory=set)
+    root_referenced_files: set[tuple[str, str]] = field(default_factory=set)
     opaque: bool = False
     backend: list[dict[str, Any]] = field(default_factory=list)
     providers: list[dict[str, Any]] = field(default_factory=list)
@@ -87,6 +355,10 @@ def _parse_tf_file(
     metadata: str,
     name: str,
     config: Configuration,
+    *,
+    allow_version_ranges: bool = False,
+    approved_sources: Iterable[str] | None = None,
+    allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
 ) -> None:
     import hcl2
 
@@ -116,8 +388,14 @@ def _parse_tf_file(
                         continue
                     source = module.get("source")
                     if not isinstance(source, str) or not source.startswith(("./", "../")):
-                        if is_pinned_registry_module(source, module.get("version")):
-                            config.remote_modules.add((source.strip(), str(module["version"]).strip()))
+                        if is_approved_remote_module(
+                            source,
+                            module.get("version"),
+                            approved_sources=approved_sources,
+                            allow_version_ranges=allow_version_ranges,
+                            allowed_registries=allowed_registries,
+                        ):
+                            config.remote_modules.add((source.strip(), str(module.get("version") or "").strip()))
                         else:
                             config.unpinned_remote_modules.add((str(source or "").strip(), str(module.get("version") or "").strip()))
                             config.opaque = True
@@ -129,20 +407,33 @@ def _parse_tf_file(
                     if target == ".." or target.startswith("../"):
                         raise ValueError(f"Local module source escapes the repository in {name}")
                     config.modules.add(target)
-        # Literal templates in the same directory are covered by the
-        # root/module path test below. Dynamic paths remain opaque.
-        def resolve_template(match: re.Match[str]) -> str:
-            template_path = str(path.parent / match[1])
-            if entries.get(template_path, "").split(" ", 1)[0] not in {"100644", "100755"}:
-                return match[0]
-            template = subprocess.check_output(
-                ["git", "-C", str(repo), "show", f"{revision}:{template_path}"],
-                encoding="utf-8",
-            )
-            return match[0] if _FILE_READ.search(template) else ""
 
         parsed = json.dumps(data).replace(r'\"', '"')
-        config.opaque |= any(_FILE_READ.search(_LOCAL_TEMPLATE.sub(resolve_template, source)) for source in (raw, parsed))
+        raw_refs, raw_opaque = extract_static_file_reads(raw, is_json=name.endswith(".json"))
+        parsed_refs, parsed_opaque = extract_static_file_reads(parsed, is_json=True)
+        config.opaque |= raw_opaque or parsed_opaque
+
+        for func, scope, rel in raw_refs + parsed_refs:
+            if scope == "module":
+                resolved = rel if path.parent == PurePosixPath(".") else posixpath.normpath(posixpath.join(str(path.parent), rel))
+                if resolved == ".." or resolved.startswith("../"):
+                    config.opaque = True
+                    continue
+                if entries.get(resolved, "").split(" ", 1)[0] not in {"100644", "100755"}:
+                    config.opaque = True
+                    continue
+                if func == "templatefile":
+                    template = subprocess.check_output(
+                        ["git", "-C", str(repo), "show", f"{revision}:{resolved}"],
+                        encoding="utf-8",
+                    )
+                    if _FILE_READ.search(template):
+                        config.opaque = True
+                        continue
+                config.referenced_files.add(resolved)
+            elif scope == "root":
+                config.root_referenced_files.add((func, rel))
+
         config.opaque |= any(
             _FILE_DATA_SOURCES.intersection(block)
             for block in _iter_data_blocks(data)
@@ -151,7 +442,16 @@ def _parse_tf_file(
         raise ValueError(f"Cannot resolve Terraform dependencies in {name}") from exc
 
 
-def _configurations(repo: Path, revision: str, *, roots: Iterable[str] | None = None) -> dict[str, Configuration]:
+def _load_configurations(
+    repo: Path,
+    revision: str,
+    *,
+    roots: Iterable[str] | None = None,
+    allow_version_ranges: bool = False,
+    approved_sources: Iterable[str] | None = None,
+    allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
+    file_suffixes: tuple[str, ...] = (".tf", ".tf.json"),
+) -> tuple[dict[str, Configuration], dict[str, str]]:
     records = subprocess.check_output(
         ["git", "-C", str(repo), "ls-tree", "-rz", "--full-tree", revision],
         text=True,
@@ -163,16 +463,26 @@ def _configurations(repo: Path, revision: str, *, roots: Iterable[str] | None = 
         for record in filter(None, records):
             metadata, name = record.split("\t", 1)
             path = PurePosixPath(name)
-            if path.name.startswith(".") or not name.endswith((".tf", ".tf.json")):
+            if path.name.startswith(".") or not name.endswith(file_suffixes):
                 continue
-            _parse_tf_file(repo, revision, entries, metadata, name, configs[str(path.parent)])
-        return configs
+            _parse_tf_file(
+                repo,
+                revision,
+                entries,
+                metadata,
+                name,
+                configs[str(path.parent)],
+                allow_version_ranges=allow_version_ranges,
+                approved_sources=approved_sources,
+                allowed_registries=allowed_registries,
+            )
+        return configs, entries
 
     dir_records: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for record in filter(None, records):
         metadata, name = record.split("\t", 1)
         path = PurePosixPath(name)
-        if path.name.startswith(".") or not name.endswith((".tf", ".tf.json")):
+        if path.name.startswith(".") or not name.endswith(file_suffixes):
             continue
         dir_records[str(path.parent)].append((metadata, name))
 
@@ -187,9 +497,24 @@ def _configurations(repo: Path, revision: str, *, roots: Iterable[str] | None = 
             continue
         config = Configuration()
         for metadata, name in dir_records[directory]:
-            _parse_tf_file(repo, revision, entries, metadata, name, config)
+            _parse_tf_file(
+                repo,
+                revision,
+                entries,
+                metadata,
+                name,
+                config,
+                allow_version_ranges=allow_version_ranges,
+                approved_sources=approved_sources,
+                allowed_registries=allowed_registries,
+            )
         configs[directory] = config
         queue.extend(config.modules)
+    return configs, entries
+
+
+def _configurations(repo: Path, revision: str, *, roots: Iterable[str] | None = None) -> dict[str, Configuration]:
+    configs, _ = _load_configurations(repo, revision, roots=roots)
     return configs
 
 
@@ -212,6 +537,34 @@ def _closure(root: str, configs: dict[str, Configuration]) -> set[str]:
     return seen
 
 
+def _resolve_root_referenced_files(
+    repo: Path,
+    revision: str,
+    root: str,
+    dependencies: set[str],
+    configs: dict[str, Configuration],
+    entries: dict[str, str],
+) -> dict[str, set[str]]:
+    """Resolve ${path.root}/<rel> references for each module in a root's closure."""
+    resolved_by_dir: dict[str, set[str]] = defaultdict(set)
+    for directory in dependencies:
+        for func, rel in configs[directory].root_referenced_files:
+            resolved = rel if root == "." else posixpath.normpath(posixpath.join(root, rel))
+            if resolved == ".." or resolved.startswith("../"):
+                raise ValueError(f"Cannot verify repository file or module dependencies for {root}")
+            if entries.get(resolved, "").split(" ", 1)[0] not in {"100644", "100755"}:
+                raise ValueError(f"Cannot verify repository file or module dependencies for {root}")
+            if func == "templatefile":
+                template = subprocess.check_output(
+                    ["git", "-C", str(repo), "show", f"{revision}:{resolved}"],
+                    encoding="utf-8",
+                )
+                if _FILE_READ.search(template):
+                    raise ValueError(f"Cannot verify repository file or module dependencies for {root}")
+            resolved_by_dir[directory].add(resolved)
+    return resolved_by_dir
+
+
 def _backend_identity(config: Configuration, *, fallback_key: str | None = None) -> tuple[str, str]:
     if len(config.backend) == 1 and "backend" in config.backend[0]:
         raw = config.backend[0]["backend"]
@@ -232,16 +585,35 @@ def adoption_coverage(
     changed: list[str],
     *,
     fallback_keys: dict[str, str] | None = None,
+    allow_version_ranges: bool = False,
+    approved_sources: Iterable[str] | None = None,
+    allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
+    file_suffixes: tuple[str, ...] = (".tf", ".tf.json"),
 ) -> tuple[list[dict[str, str | bool]], set[str]]:
     """Cover local module consumers in both revisions, or reject unverifiable coverage."""
     registered = tuple(_norm_dir(r) for r in registered)
-    before, after = (_configurations(repo, rev) for rev in (base, merged))
+    before, before_entries = _load_configurations(
+        repo,
+        base,
+        allow_version_ranges=allow_version_ranges,
+        approved_sources=approved_sources,
+        allowed_registries=allowed_registries,
+        file_suffixes=file_suffixes,
+    )
+    after, after_entries = _load_configurations(
+        repo,
+        merged,
+        allow_version_ranges=allow_version_ranges,
+        approved_sources=approved_sources,
+        allowed_registries=allowed_registries,
+        file_suffixes=file_suffixes,
+    )
     changed_paths = [PurePosixPath(path) for path in filter(None, changed)]
     hits: set[str] = set()
     covered: set[str] = set()
     consumers: dict[str, set[str]] = defaultdict(set)
 
-    for configs in (before, after):
+    for rev, configs, entries in ((base, before, before_entries), (merged, after, after_entries)):
         module_dirs = {module for config in configs.values() for module in config.modules}
         roots = set(registered) | (configs.keys() - module_dirs)
         roots.update(directory for directory, config in configs.items() if config.backend)
@@ -252,9 +624,15 @@ def adoption_coverage(
                 for directory in dependencies
             ):
                 raise ValueError(f"Cannot verify repository file or module dependencies for {root}")
+            root_ref_files = _resolve_root_referenced_files(repo, rev, root, dependencies, configs, entries)
             affected = {
                 directory for directory in dependencies
-                if any(_path_in_tf_dir(path, directory) for path in changed_paths)
+                if any(
+                    _path_in_tf_dir(path, directory)
+                    or path.as_posix() in configs[directory].referenced_files
+                    or path.as_posix() in root_ref_files.get(directory, ())
+                    for path in changed_paths
+                )
             }
             if affected:
                 if root not in registered:
@@ -293,12 +671,37 @@ def adoption_coverage(
 
 
 def planned_scope(
-    repo: Path, base: str, merged: str, registered: tuple[str, ...], changed: list[str]
+    repo: Path,
+    base: str,
+    merged: str,
+    registered: tuple[str, ...],
+    changed: list[str],
+    *,
+    allow_version_ranges: bool = False,
+    approved_sources: Iterable[str] | None = None,
+    allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
+    file_suffixes: tuple[str, ...] = (".tf", ".tf.json"),
 ) -> tuple[list[dict[str, str]], set[str], set[str]]:
     """Resolve registered roots affected by a PR plus transitive modules and trust invariance."""
     registered = tuple(_norm_dir(r) for r in registered)
-    before = _configurations(repo, base, roots=registered)
-    after = _configurations(repo, merged, roots=registered)
+    before, before_entries = _load_configurations(
+        repo,
+        base,
+        roots=registered,
+        allow_version_ranges=allow_version_ranges,
+        approved_sources=approved_sources,
+        allowed_registries=allowed_registries,
+        file_suffixes=file_suffixes,
+    )
+    after, after_entries = _load_configurations(
+        repo,
+        merged,
+        roots=registered,
+        allow_version_ranges=allow_version_ranges,
+        approved_sources=approved_sources,
+        allowed_registries=allowed_registries,
+        file_suffixes=file_suffixes,
+    )
     changed_paths = [PurePosixPath(path) for path in filter(None, changed)]
     hits: set[str] = set()
     scoped_dirs: set[str] = set()
@@ -308,9 +711,18 @@ def planned_scope(
         before_deps = _closure(root, before)
         after_deps = _closure(root, after)
         all_deps = before_deps | after_deps
+        before_root_files = _resolve_root_referenced_files(repo, base, root, before_deps, before, before_entries)
+        after_root_files = _resolve_root_referenced_files(repo, merged, root, after_deps, after, after_entries)
         affected = {
             directory for directory in all_deps
-            if any(_path_in_tf_dir(path, directory) for path in changed_paths)
+            if any(
+                _path_in_tf_dir(path, directory)
+                or path.as_posix() in before.get(directory, Configuration()).referenced_files
+                or path.as_posix() in after.get(directory, Configuration()).referenced_files
+                or path.as_posix() in before_root_files.get(directory, ())
+                or path.as_posix() in after_root_files.get(directory, ())
+                for path in changed_paths
+            )
         }
         if not affected:
             continue
