@@ -147,7 +147,7 @@ _ALLOWED_ENGINE_CONFIG_KEYS = frozenset(
         "var_files",
         "variable_files",
     }
-)
+) | _PHASE2_FIELDS
 
 
 def require(ok: Any, message: str) -> None:
@@ -353,6 +353,8 @@ def _validate_aws_provider(
     if "assume_role" not in cfg:
         return
     roles = cfg["assume_role"]
+    if name == "awscc" and isinstance(roles, dict):
+        roles = [roles]
     require(is_root and isinstance(roles, list) and len(roles) == 1 and isinstance(roles[0], dict),
             "Provider assume_role requires one root provider role in allowed_assume_roles")
     role = roles[0]
@@ -653,6 +655,10 @@ def inject_provider_session_policy(raw: str) -> str:
         for child in block.children[-1].children:
             if getattr(child, "data", None) == "block" and str(child.children[0].children[0]) == "assume_role":
                 edits.append(child.meta.end_pos - 1)
+            elif getattr(child, "data", None) == "attribute" and str(child.children[0].children[0]) == "assume_role":
+                objects = list(child.find_data("object"))
+                require(len(objects) == 1, "Provider assume_role must be a literal object")
+                edits.append(objects[0].meta.end_pos - 1)
     for position in sorted(edits, reverse=True):
         raw = raw[:position] + f"\n  policy = var.{_PROVIDER_POLICY_VAR}\n" + raw[position:]
     return raw
@@ -823,6 +829,10 @@ def validate_tfvars(path: Path, secret_names: set[str]) -> None:
 
     raw = path.read_text(encoding="utf-8")
     doc = json.loads(raw) if path.name.endswith(".json") else hcl2.loads(raw)
+    validate_tfvars_document(doc, secret_names)
+
+
+def validate_tfvars_document(doc: Any, secret_names: set[str]) -> None:
     require(isinstance(doc, dict) and not set(doc).intersection({*secret_names, _PROVIDER_POLICY_VAR}),
             "Variable files may not override secret_vars or MSP session policy")
 
@@ -1357,6 +1367,7 @@ class HclPlanAdapter:
             extra_cfg = set(eng_cfg) - _ALLOWED_ENGINE_CONFIG_KEYS
             require(not extra_cfg, f"Unknown engine_config fields: {sorted(extra_cfg)}")
             for k, v in eng_cfg.items():
+                require(k not in flat or flat[k] == v, f"Conflicting engine_config field {k}")
                 flat.setdefault(k, v)
 
         if "path" in flat and "root" not in flat and "root_dir" not in flat:
@@ -1373,6 +1384,7 @@ class HclPlanAdapter:
             flat.setdefault("state_key", k)
         if flat.get("engine") is not None:
             require(flat["engine"] == self.engine, f"Engine mismatch: expected {self.engine!r}")
+        flat["engine"] = self.engine
         runner = str(flat.get("runner") or "central")
         require(runner in ("central", "existing"), f"Invalid runner: {runner!r}")
         if runner == "existing":
@@ -1411,8 +1423,12 @@ class HclPlanAdapter:
         parse_issues: list[RuleLocation] = []
         trust_issues: dict[str, list[RuleLocation]] = {
             "TF_PROVIDER_IDENTITY": [], "TF_REMOTE_STATE": [], "TF_SECRET_VARS": [], "OT_ENCRYPTION": [],
+            "TF_EXECUTION_POLICY": [], "TF_SESSION_POLICY": [],
+            "OT_RUNTIME_IMAGE": [],
         }
         needs_checksums = False
+        requires_lock = False
+        resource_types: set[str] = set()
         root_variables: dict[str, Any] = {}
         pending = [unit_path]
         seen = set()
@@ -1440,6 +1456,18 @@ class HclPlanAdapter:
                 except Exception:
                     parse_issues.append(where)
                     continue
+                for kind in ("resource", "data", "ephemeral"):
+                    for block in doc.get(kind, []):
+                        resource_types.update(block)
+                requires_lock |= any("assume_role" in cfg for block in doc.get("provider", [])
+                                     for cfg in block.values() if isinstance(cfg, dict))
+                if isinstance(unit, BoundUnit):
+                    try:
+                        inspect_tf_doc(doc, is_root=directory == unit_path, is_remote_module=False,
+                                       target=target, allow_import_blocks=True,
+                                       allowed_registries=self.allowed_registries)
+                    except (ValueError, TypeError, KeyError):
+                        trust_issues["TF_EXECUTION_POLICY"].append(where)
                 try:
                     for func, scope, name in file_reads(raw):
                         location = posixpath.join(unit_path if scope == "root" else directory, name).removeprefix("./")
@@ -1512,13 +1540,41 @@ class HclPlanAdapter:
                             elif not is_allowed_tf_type(name) or any("provisioner" in props for props in instances.values()):
                                 prov_issues.append(where)
 
+        requires_lock |= bool(target.get("secret_vars"))
+        secret_names = {entry["name"] for entry in target.get("secret_vars", [])}
+        variable_files = {
+            posixpath.join(unit_path, name).removeprefix("./") for name in target.get("var_files", [])
+        }
+        variable_files.update(rel for rel in tree_files if str(PurePosixPath(rel).parent) == unit_path
+                              and (PurePosixPath(rel).name in {"terraform.tfvars", "terraform.tfvars.json"}
+                                   or rel.endswith((".auto.tfvars", ".auto.tfvars.json"))))
+        for rel in sorted(variable_files):
+            try:
+                raw = repo_tree.read_text(rel)
+                validate_tfvars_document(json.loads(raw) if rel.endswith(".json") else hcl2.loads(raw), secret_names)
+            except Exception:
+                trust_issues["TF_SECRET_VARS" if secret_names else "TF_EXECUTION_POLICY"].append(RuleLocation(path=rel))
+        if isinstance(unit, BoundUnit):
+            if self.engine == "opentofu":
+                try:
+                    engine_image(target)
+                except ValueError:
+                    trust_issues["OT_RUNTIME_IMAGE"].append(RuleLocation(path=unit_path))
+            try:
+                validate_phase2_binding(target)
+                build_session_policy_bundle(target, config_resource_types=resource_types)
+                if target.get("allowed_assume_roles"):
+                    build_session_policy_bundle(target, config_resource_types=resource_types, chained=True)
+            except (ValueError, TypeError, KeyError):
+                trust_issues["TF_SESSION_POLICY"].append(RuleLocation(path=unit_path))
         if lockfile in repo_tree.files:
             try:
                 validate_lock_document(hcl2.loads(repo_tree.read_text(lockfile)),
-                                       allowed_prefixes=self.allowed_lock_prefixes, require_hashes=needs_checksums)
+                                       allowed_prefixes=self.allowed_lock_prefixes,
+                                       require_hashes=needs_checksums or requires_lock or self.engine == "opentofu")
             except Exception:
                 provider_issues.append(RuleLocation(path=lockfile))
-        elif needs_checksums:
+        elif needs_checksums or requires_lock:
             provider_issues.append(RuleLocation(path=lockfile))
         for entry in secret_entries(target):
             if entry["name"] == "TF_ENCRYPTION":
@@ -1603,8 +1659,14 @@ class HclPlanAdapter:
              "Set secret_vars and MSP_APPROVED_SECRET_PREFIXES, and declare sensitive ephemeral variables."),
             ("OT_ENCRYPTION", "OpenTofu encryption key provider",
              "Set encryption_kms_key_arn or encryption_passphrase_secret_ref and MSP_APPROVED_SECRET_PREFIXES."),
+            ("TF_EXECUTION_POLICY", "Runner configuration policy",
+             "Use supported HCL settings and match the state_bucket, state_key, region and provider allow-list binding fields."),
+            ("TF_SESSION_POLICY", "Bounded runner session policy",
+             "Check secret_vars against MSP_APPROVED_SECRET_PREFIXES and reduce allowed_regions, allowed_assume_roles or remote_state_keys to fit the 2048-character STS limit."),
+            ("OT_RUNTIME_IMAGE", "Digest-pinned OpenTofu image",
+             "Set MSP_OPENTOFU_IMAGE to ghcr.io/opentofu/opentofu:<engine_version>-minimal@sha256:<digest>."),
         ]:
-            if rule_id == "OT_ENCRYPTION" and self.engine != "opentofu" and not trust_issues[rule_id]:
+            if rule_id.startswith("OT_") and self.engine != "opentofu" and not trust_issues[rule_id]:
                 continue
             locations = trust_issues[rule_id]
             rules.append(CompatibilityRule(
@@ -1969,7 +2031,7 @@ class HclPlanAdapter:
             prepare_dependencies(projection, target, runner=runner)
         actual_dependencies = dependency_evidence(projection)
         reviewed_dependencies = artifact.metadata.get("dependency_digest")
-        if reviewed_dependencies or actual_dependencies.get("modules"):
+        if reviewed_dependencies or actual_dependencies or artifact.metadata.get("dependencies"):
             reviewed_dependencies = reviewed_dependencies or (
                 dependency_digest(artifact.metadata["dependencies"]) if artifact.metadata.get("dependencies") else None)
             require(reviewed_dependencies == dependency_digest(actual_dependencies),

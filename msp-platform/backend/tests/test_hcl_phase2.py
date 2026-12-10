@@ -16,6 +16,8 @@ from msp_adapters.hcl_base import (
     prepare_dependencies,
 )
 from msp_adapters.session_policy import build_session_policy_bundle, extract_state_resource_types
+from msp_adapters.base import ReviewedArtifact
+from msp_policy.changeset import StateSnapshot
 from msp_policy.coverage import extract_static_file_reads
 
 ACCOUNT = "123456789012"
@@ -66,7 +68,7 @@ provider "aws" {
 }
 provider "awscc" {
   alias = "east"
-  assume_role { role_arn = "''' + ROLE + '''" }
+  assume_role = { role_arn = "''' + ROLE + '''" }
 }
 ''')
     binding = target(allowed_assume_roles=[ROLE, OTHER_ROLE], allowed_regions=["us-west-2"],
@@ -352,3 +354,100 @@ data "terraform_remote_state" "network" {
     unit = adapter.validate_binding(target(allowed_regions=["us-west-2"], remote_state_keys=["s3://net-state/net.tfstate"]))
     passed = {r.rule_id: r for r in adapter.compatibility(unit, tree).rules}
     assert passed["TF_PROVIDER_IDENTITY"].status == passed["TF_REMOTE_STATE"].status == "pass"
+
+
+def test_phase2_engine_config_round_trip_and_conflicts():
+    adapter = get_adapter()
+    binding = target()
+    binding["engine_config"] = {"allowed_regions": ["us-west-2"], "allowed_assume_roles": [ROLE]}
+    unit = adapter.validate_binding(binding)
+    assert bound_unit_to_target(unit)["allowed_assume_roles"] == [ROLE]
+    assert adapter.validate_binding({**target(), "engine_config": unit.engine_config}) == unit
+    with pytest.raises(ValueError, match="Conflicting engine_config"):
+        adapter.validate_binding({**binding, "allowed_regions": ["us-east-2"]})
+
+
+@pytest.mark.parametrize("config", [
+    'terraform { cloud { organization = "unapproved" } }',
+    'provider "aws" { endpoints { s3 = "https://unapproved.example" } }',
+    'data "terraform_remote_state" "bad" { backend = "http" }',
+])
+def test_bound_compatibility_shares_runner_validation(tmp_path, config):
+    base = repo(tmp_path, config)
+    adapter = get_adapter()
+    unit = adapter.validate_binding(target())
+    tree = RepoTree("acme/infra", "main", "a" * 40,
+                    frozenset(path.name for path in base.iterdir()), local_dir=base)
+    assert adapter.compatibility(unit, tree).overall_status == "blocked"
+    with pytest.raises(ValueError):
+        copy_config(base, tmp_path / "projection", target())
+
+
+def test_compatibility_revalidates_operator_secret_prefix(tmp_path, monkeypatch):
+    monkeypatch.setenv("MSP_APPROVED_SECRET_PREFIXES", "ssm:/app/")
+    adapter = get_adapter()
+    unit = adapter.validate_binding(target(secret_vars=[{"name": "token", "source": "ssm", "ref": "/app/token"}]))
+    base = repo(tmp_path, 'variable "token" { sensitive = true\n ephemeral = true }')
+    tree = RepoTree("acme/infra", "main", "a" * 40,
+                    frozenset(path.name for path in base.iterdir()), local_dir=base)
+    assert adapter.compatibility(unit, tree).overall_status == "compatible"
+    (base / "terraform.tfvars").write_text('token = "override"')
+    overridden = RepoTree("acme/infra", "main", "a" * 40,
+                          frozenset(path.name for path in base.iterdir()), local_dir=base)
+    assert adapter.compatibility(unit, overridden).overall_status == "blocked"
+    monkeypatch.setenv("MSP_APPROVED_SECRET_PREFIXES", "ssm:/other/")
+    assert adapter.compatibility(unit, tree).overall_status == "blocked"
+
+
+def test_provider_only_dependency_evidence_is_fenced_before_apply(tmp_path):
+    adapter = get_adapter()
+    unit = adapter.validate_binding(target())
+    plan = tmp_path / "reviewed.tfplan"
+    plan.write_bytes(b"reviewed")
+    evidence = {"provider_lock_sha256": "current", "modules": []}
+    (tmp_path / ".msp-dependencies.json").write_text(json.dumps(evidence))
+    artifact = ReviewedArtifact(
+        engine="terraform", artifact_kind="tfplan_binary", unit=unit.identity,
+        state=StateSnapshot(commit_sha="a" * 40, lineage="lineage", serial=1),
+        changeset_signature="", artifact_digest="", local_path=plan,
+        metadata={"dependencies": {**evidence, "provider_lock_sha256": "reviewed"}},
+    )
+    def forbidden(*args, **kwargs):
+        pytest.fail("AWS execution must not happen after dependency evidence changes")
+    ctx = ExecutionContext(repo_dir=tmp_path, work_dir=tmp_path, out_dir=tmp_path,
+                           aws_credentials_active=True,
+                           metadata={"projection": str(tmp_path), "tf_runner": forbidden})
+    with pytest.raises(ValueError, match="resolution changed"):
+        adapter.apply_reviewed(unit, artifact, ctx)
+
+
+@pytest.mark.parametrize("host,allowed", [("private.example", True), ("other.example", False)])
+def test_module_credentials_are_scoped_to_operator_hosts(monkeypatch, host, allowed):
+    monkeypatch.setenv("MSP_APPROVED_MODULE_SOURCES", "private.example/acme")
+    monkeypatch.setenv("MSP_MODULE_REGISTRY_TOKENS", json.dumps({host: "runner-token"}))
+    if allowed:
+        assert runner_credentials.module_fetch_env()["TF_TOKEN_private_example"] == "runner-token"
+    else:
+        with pytest.raises(ValueError, match="MSP_APPROVED_MODULE_SOURCES"):
+            runner_credentials.module_fetch_env()
+
+
+@pytest.mark.parametrize("pin", ['version = "5.1.0"', 'version = "~> 5.0"\n hashes = ["bad"]'])
+def test_prepare_rejects_unverifiable_provider_pins(tmp_path, pin):
+    (tmp_path / ".terraform.lock.hcl").write_text('provider "registry.terraform.io/hashicorp/aws" {\n' + pin + '\n}')
+    def forbidden(*args, **kwargs):
+        pytest.fail("Invalid pins must be rejected before init")
+    with pytest.raises(ValueError, match="checksums"):
+        prepare_dependencies(tmp_path, target(), runner=forbidden)
+
+
+def test_opentofu_compatibility_requires_operator_image_pin(tmp_path, monkeypatch):
+    monkeypatch.delenv("MSP_OPENTOFU_IMAGE", raising=False)
+    base = repo(tmp_path, "", lock_registry="registry.opentofu.org")
+    adapter = get_adapter("opentofu")
+    unit = adapter.validate_binding(target(engine="opentofu", terraform_version="1.11.0"))
+    tree = RepoTree("acme/infra", "main", "a" * 40,
+                    frozenset(path.name for path in base.iterdir()), local_dir=base)
+    assert adapter.compatibility(unit, tree).overall_status == "blocked"
+    monkeypatch.setenv("MSP_OPENTOFU_IMAGE", "ghcr.io/opentofu/opentofu:1.11.0-minimal@sha256:" + "a" * 64)
+    assert adapter.compatibility(unit, tree).overall_status == "compatible"

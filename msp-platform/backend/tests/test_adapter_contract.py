@@ -136,7 +136,8 @@ def _sample_repo_tree(engine: str, tmp_path: Path, *, blocked: bool = False) -> 
             encoding="utf-8",
         )
         (repo / "stacks" / "app" / ".terraform.lock.hcl").write_text(
-            'provider "registry.terraform.io/hashicorp/aws" {\n  version = "5.0.0"\n}\n',
+            'provider "registry.terraform.io/hashicorp/aws" {\n  version = "5.0.0"\n'
+            '  hashes = ["zh:' + '1' * 64 + '"]\n}\n',
             encoding="utf-8",
         )
         files = frozenset(
