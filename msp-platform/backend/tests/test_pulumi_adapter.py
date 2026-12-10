@@ -62,12 +62,32 @@ class FakePulumi:
         self.plan = b'{"resourcePlans":{"sg":{"steps":["update"]}}}'
         self.refresh_override = None
         self.up_exit = 0
+        self.up_writes_before_failing = False
+
+    def tag_restore(self):
+        """Use the original security group and a tag-only transition for the supported apply lane."""
+        refresh, update = (copy.deepcopy(self.preview_doc["steps"][i]) for i in (0, 2))
+        for step in (refresh, update):
+            step["detailedDiff"] = {"tags.team": {"kind": "update"}}
+            for state in (step["oldState"], step["newState"]):
+                state["inputs"]["ingress"] = copy.deepcopy(update["oldState"]["inputs"]["ingress"])
+                state["outputs"]["ingress"] = copy.deepcopy(state["inputs"]["ingress"])
+            for key in ("inputs", "outputs"):
+                step["oldState"][key]["tags"]["team"] = "platform" if step["op"] == "refresh" else "drifted"
+                step["newState"][key]["tags"]["team"] = "drifted" if step["op"] == "refresh" else "platform"
+        self.preview_doc = {"steps": [refresh, update]}
+        self.drift_doc = {"steps": [{**refresh, "op": "update"}]}
+        self.plan = json.dumps({"resourcePlans": {SG: {"steps": ["update"], "goal": {
+            "type": "aws:ec2/securityGroup:SecurityGroup", "custom": True,
+            "inputDiff": {"updates": {"tags": {"team": "platform"}}},
+        }}}}).encode()
 
     def _touch(self, stamp):
         self.state["deployment"]["manifest"]["time"] = stamp
 
     def __call__(self, args, *, unit, ctx, program, aws, plan_dir, writable, baseline):
-        self.calls.append(SimpleNamespace(args=list(args), program=program, aws=aws, plan_dir=plan_dir, baseline=baseline))
+        self.calls.append(SimpleNamespace(args=list(args), program=program, aws=aws, plan_dir=plan_dir, baseline=baseline,
+                                          live_preview=bool(ctx.metadata.get("pulumi_live_preview"))))
         out, code = b"", 0
         if args[0] == "version":
             out = self.version.encode()
@@ -76,11 +96,7 @@ class FakePulumi:
         elif args[0] == "refresh" and "--preview-only" in args:
             out = json.dumps(self.drift_doc).encode()
         elif args[0] == "refresh":
-            resources = {r["urn"]: r for r in self.state["deployment"]["resources"]}
-            for step in self.preview_doc["steps"]:
-                if step["op"] == "refresh":
-                    resources[step["urn"]].update(copy.deepcopy(self.refresh_override or step["newState"]))
-            self._touch("2026-12-01T11:00:00.000000000Z")
+            raise AssertionError("A standalone refresh would commit the checkpoint before the reviewed update")
         elif args[0] == "preview":
             out = json.dumps(self.preview_doc).encode()
             if "--save-plan" in args:
@@ -88,6 +104,15 @@ class FakePulumi:
         elif args[0] == "up":
             assert (plan_dir / "restore.plan.json").read_bytes() == self.plan
             code = self.up_exit
+            if "--refresh" in args and (not code or self.up_writes_before_failing):
+                # The refresh runs inside the update session, so its writes land with the update's.
+                resources = {r["urn"]: r for r in self.state["deployment"]["resources"]}
+                for step in self.preview_doc["steps"]:
+                    if step["op"] == "refresh":
+                        resources[step["urn"]].update(copy.deepcopy(self.refresh_override or step["newState"]))
+                self._touch("2026-12-01T11:00:00.000000000Z")
+            if code:
+                return SimpleNamespace(returncode=code, stdout=out, stderr=b"boom")
             for step in self.preview_doc["steps"]:
                 if step["op"] == "update":
                     for r in self.state["deployment"]["resources"]:
@@ -388,19 +413,142 @@ def test_plan_policy_is_read_only_and_scoped(adapter):
         assert deny["Action"] == "s3:GetObject"
 
 
-def test_apply_policy_adds_state_writes_and_service_writes(adapter):
-    policy = adapter.session_policy(bound(), "apply", state_resource_types={"aws:s3/bucketV2:BucketV2"})
+def test_apply_policy_scopes_tag_writes_to_reviewed_arn_and_values(adapter, env, restore_on):
+    import base64
+
+    unit, result = _reviewed(adapter, env)
+    artifact = result.artifact
+    receipt = json.dumps({
+        "engine": artifact.engine, "unit": unit.identity.to_dict(), "artifact_kind": artifact.artifact_kind,
+        "expires_at": artifact.expires_at, "metadata": artifact.metadata, "artifact_digest": artifact.artifact_digest,
+        "plan_b64": base64.b64encode(env[0].plan).decode(),
+    }).encode()
+    policy = adapter.apply_session_policy_from_receipt(unit, receipt, pulumi_mod._sha256(receipt))
     text = json.dumps(policy)
-    assert "s3:PutObject" in text and "kms:Encrypt" in text and "ec2:*" in text and "s3:*" in text
-    assert "role/msp-*" in text
+    assert "s3:PutObject" in text and "kms:Encrypt" in text and "ec2:*" not in text and "s3:*" not in text
+    tagging = next(s for s in policy["Statement"] if s["Action"] == "ec2:CreateTags")
+    assert tagging["Resource"] == "arn:aws:ec2:us-east-1:123456789012:security-group/sg-0123456789abcdef0"
+    assert tagging["Condition"]["StringEqualsIfExists"] == {"aws:RequestTag/team": "platform"}
     assert len(json.dumps(policy, separators=(",", ":"))) <= inputs.STS_POLICY_LIMIT
 
 
-def test_oversized_policy_fails_closed(adapter):
-    services = ("EC2", "RDS", "S3", "IAM", "Lambda", "DynamoDB", "SNS", "SQS", "KMS", "ECS", "ECR", "EKS", "EFS", "ElastiCache",
-                "DocDB", "Neptune", "Redshift", "MSK", "Backup", "Route53", "SecretsManager", "AutoScaling", "Logs", "Events", "FSx")
-    with pytest.raises(ValueError, match="session policy"):
-        adapter.session_policy(bound(), "apply", state_resource_types={f"AWS::{s}::Thing" for s in services})
+def test_oversized_policy_fails_closed(adapter, env, restore_on):
+    unit, result = _reviewed(adapter, env)
+    operations = result.artifact.metadata["apply_operations"]
+    operations[SG]["set_tags"] = {f"tag-{index}": "value" for index in range(50)}
+    with pytest.raises(ValueError, match=r"apply session policy is \d+ characters, above the 2048-character packed limit"):
+        pulumi_mod._apply_policy(unit, env[0].plan, operations)
+
+
+def _plan_with(fake, **mutations):
+    document = json.loads(fake.plan)
+    document["resourcePlans"][SG].update(mutations.pop("sg", {}))
+    document["resourcePlans"].update(mutations.pop("extra", {}))
+    return json.dumps(document).encode()
+
+
+@pytest.mark.parametrize("mutation", [
+    {"sg": {"steps": ["create"]}},
+    {"sg": {"steps": ["delete"]}},
+    {"sg": {"steps": ["create-replacement", "replace", "delete-replaced"]}},
+    {"sg": {"steps": ["update", "update"]}},
+    {"extra": {DB: {"steps": ["update"], "goal": {"type": "aws:rds/instance:Instance", "custom": True,
+                                                  "inputDiff": {"updates": {"tags": {"a": "b"}}}}}}},
+    {"extra": {"urn:pulumi:dev::app::aws:iam/role:Role::r": {"steps": ["delete"]}}},
+    {"extra": {"urn:pulumi:prod::other::aws:ec2/instance:Instance::i": {"steps": ["update"]}}},
+    {"sg": {"goal": {"type": "aws:ec2/securityGroup:SecurityGroup", "custom": True,
+                     "inputDiff": {"updates": {"ingress": [{"cidrBlocks": ["0.0.0.0/0"]}]}}}}},
+    {"sg": {"goal": {"type": "aws:ec2/securityGroup:SecurityGroup", "custom": True, "id": "sg-0aaaaaaaaaaaaaaaa",
+                     "inputDiff": {"updates": {"tags": {"team": "platform"}}}}}},
+])
+def test_apply_policy_rejects_any_plan_operation_without_a_mapping(adapter, env, restore_on, mutation):
+    unit, result = _reviewed(adapter, env)
+    operations = result.artifact.metadata["apply_operations"]
+    with pytest.raises(ValueError, match="Pulumi"):
+        pulumi_mod._apply_policy(unit, _plan_with(env[0], **copy.deepcopy(mutation)), operations)
+
+
+def test_apply_policy_requires_operations_for_every_planned_update(adapter, env, restore_on):
+    unit, result = _reviewed(adapter, env)
+    with pytest.raises(ValueError, match="No isolated Pulumi apply policy"):
+        pulumi_mod._apply_policy(unit, env[0].plan, {})
+    operations = copy.deepcopy(result.artifact.metadata["apply_operations"])
+    operations[DB] = {**operations[SG], "type": "aws:rds/instance:Instance"}
+    with pytest.raises(ValueError, match="do not match the saved plan"):
+        pulumi_mod._apply_policy(unit, env[0].plan, operations)
+
+
+def test_apply_policy_ignores_unchanged_resources_and_the_stack_component(adapter, env, restore_on):
+    unit, result = _reviewed(adapter, env)
+    extra = {DB: {"steps": ["same"]},
+             STACK: {"steps": ["update"], "goal": {"type": "pulumi:pulumi:Stack", "custom": False}}}
+    policy = pulumi_mod._apply_policy(unit, _plan_with(env[0], extra=extra), result.artifact.metadata["apply_operations"])
+    assert not any("rds:" in json.dumps(s) for s in policy["Statement"] if s["Effect"] == "Allow")
+
+
+def test_apply_policy_is_derived_from_the_receipt_and_rejects_a_tampered_one(adapter, env, restore_on):
+    import base64
+
+    unit, result = _reviewed(adapter, env)
+    artifact = result.artifact
+    document = {
+        "engine": artifact.engine, "unit": unit.identity.to_dict(), "artifact_kind": artifact.artifact_kind,
+        "expires_at": artifact.expires_at, "metadata": artifact.metadata, "artifact_digest": artifact.artifact_digest,
+        "plan_b64": base64.b64encode(env[0].plan).decode(),
+    }
+
+    def authorize(doc, digest=None):
+        data = json.dumps(doc).encode()
+        return adapter.apply_session_policy_from_receipt(unit, data, digest or pulumi_mod._sha256(data))
+
+    authorize(document)
+    with pytest.raises(ValueError, match="receipt hash mismatch"):
+        authorize(document, "0" * 64)
+    with pytest.raises(ValueError, match="changed after review"):
+        authorize({**document, "plan_b64": base64.b64encode(env[0].plan + b" ").decode()})
+    with pytest.raises(ValueError, match="Malformed"):
+        authorize({k: v for k, v in document.items() if k != "metadata"})
+    with pytest.raises(ValueError, match="expired"):
+        authorize({**document, "expires_at": "2020-01-01T00:00:00+00:00"})
+
+
+def test_unsupported_update_cannot_produce_a_review(adapter, env, restore_on):
+    fake, ctx = env
+    with pytest.raises(ValueError, match="No isolated Pulumi apply policy"):
+        adapter.preview(bound(), RevisionSpec(REV, "restore"), ctx)
+    assert not list(ctx.work_dir.glob("pulumi-plan-*"))
+
+
+def test_apply_policy_requires_reviewed_plan_evidence(adapter):
+    with pytest.raises(ValueError, match="reviewed Pulumi"):
+        adapter.session_policy(bound(), "apply")
+
+
+def test_pulumi_readiness_checks_internal_program_network():
+    with pytest.raises(ValueError, match="internal Docker network"):
+        pulumi_mod.check_egress_readiness({
+            "MSP_PULUMI_EGRESS_NETWORK": "pulumi-net",
+            "MSP_PULUMI_EGRESS_PROXY": "http://proxy:3128",
+        }, inspect=lambda _: False)
+    assert pulumi_mod.check_egress_readiness({"MSP_SANDBOX_OFFLINE_ONLY": "true"}) == ("none", "")
+
+
+def test_pulumi_readiness_requires_a_proxy_and_fails_closed_on_inspection_errors(monkeypatch):
+    internal = {"MSP_PULUMI_EGRESS_NETWORK": "pulumi-net", "MSP_PULUMI_EGRESS_PROXY": "http://proxy:3128"}
+    assert get_adapter("pulumi").check_egress_readiness(internal, inspect=lambda _: True) == ("pulumi-net", "http://proxy:3128")
+    with pytest.raises(ValueError, match="MSP_PULUMI_EGRESS_PROXY"):
+        pulumi_mod.check_egress_readiness({"MSP_PULUMI_EGRESS_NETWORK": "pulumi-net"}, inspect=lambda _: True)
+    with pytest.raises(ValueError, match="MSP_PULUMI_EGRESS_NETWORK"):
+        pulumi_mod.check_egress_readiness({}, inspect=lambda _: True)
+
+    def broken(_):
+        raise FileNotFoundError("docker")
+
+    with pytest.raises(ValueError, match="could not be inspected"):
+        pulumi_mod.check_egress_readiness(internal, inspect=broken)
+    # Offline mode does not excuse a network that is configured but not internal.
+    with pytest.raises(ValueError, match="internal Docker network"):
+        pulumi_mod.check_egress_readiness({**internal, "MSP_SANDBOX_OFFLINE_ONLY": "true"}, inspect=lambda _: False)
 
 # ----------------------------------------------------------------- sandbox
 def test_install_command_has_no_credentials_and_ignores_scripts(tmp_path):
@@ -569,8 +717,15 @@ def restore_on(monkeypatch):
     monkeypatch.setenv("MSP_ENABLE_PULUMI_RESTORE", "true")
 
 
+def replace_ctx(ctx, **metadata):
+    from dataclasses import replace
+
+    return replace(ctx, metadata={**ctx.metadata, **metadata})
+
+
 def _reviewed(adapter, env, targets=()):
     fake, ctx = env
+    fake.tag_restore()
     unit = bound()
     result = adapter.preview(unit, RevisionSpec(REV, "restore", tuple(targets)), ctx)
     return unit, result
@@ -603,16 +758,16 @@ def test_full_restore_flow(adapter, env, restore_on):
     assert artifact.artifact_digest == pulumi_mod._sha256(fake.plan) and artifact.changeset_signature == result.changeset.signature()
     save = next(c for c in fake.calls if c.args[0] == "preview")
     assert "--save-plan" in save.args and "--refresh" in save.args and save.program
-    assert evaluate(result.changeset, mode="restore", allowed=[SG, DB])["decision"] == "allow"
+    assert evaluate(result.changeset, mode="restore", allowed=[SG])["decision"] == "allow"
     applied = adapter.apply_reviewed(unit, artifact, ctx)
-    assert applied.succeeded and set(applied.applied_addresses) == {SG, DB}
-    order = fake.verbs
-    assert order.index("refresh") < order.index("up")
+    assert applied.succeeded and applied.applied_addresses == (SG,)
     up = next(c for c in fake.calls if c.args[0] == "up")
-    assert up.args[:3] == ["up", "--plan", "/out/restore.plan.json"] and "--refresh" not in up.args and up.program
-    refresh = [c for c in fake.calls if c.args[0] == "refresh" and "--yes" in c.args]
-    assert refresh and not refresh[0].program
-    assert (ctx.out_dir / "pre-apply-checkpoint.json").is_file()
+    assert up.args[:3] == ["up", "--plan", "/out/restore.plan.json"] and "--refresh" in up.args and up.program
+    assert not up.live_preview and "refresh" not in fake.verbs  # no standalone checkpoint-writing refresh
+    previews = [c for c in fake.calls if c.args[0] == "preview" and c.live_preview]
+    assert len(previews) == 1 and "--refresh" in previews[0].args and "--save-plan" not in previews[0].args
+    assert fake.verbs.index("up") > max(i for i, c in enumerate(fake.calls) if c.live_preview)
+    assert not (ctx.out_dir / "pre-apply-checkpoint.json").exists() and not list(ctx.out_dir.glob("*checkpoint*"))
     verified = adapter.verify(unit, (SG, DB), applied.post_state, ctx)
     assert verified.mode == "verify" and not verified.drift_entries and verified.completeness.complete
     assert "--expect-no-changes" in [c for c in fake.calls if "--preview-only" in c.args][-1].args
@@ -656,14 +811,11 @@ def _mutate_resource(fake, ctx, artifact):
 
 
 def _mutate_preview(fake, ctx, artifact):
-    fake.preview_doc["steps"][3]["newState"]["inputs"]["backupRetentionPeriod"] = 30
+    fake.preview_doc["steps"][1]["newState"]["inputs"]["tags"]["team"] = "changed"
 
 
 def _mutate_refresh(fake, ctx, artifact):
-    state = copy.deepcopy(fake.preview_doc["steps"][0]["newState"])
-    state["inputs"]["tags"] = {"team": "other"}
-    state["outputs"]["tags"] = {"team": "other"}
-    fake.refresh_override = state
+    fake.preview_doc["steps"][0]["newState"]["outputs"]["tags"]["team"] = "other"
 
 
 def _expire(fake, ctx, artifact):
@@ -679,7 +831,7 @@ def _wrong_commit(fake, ctx, artifact):
     (_mutate_checkpoint, "state checkpoint changed"),
     (_mutate_resource, "state checkpoint changed"),
     (_mutate_preview, "no longer matches"),
-    (_mutate_refresh, "Refreshed Pulumi state differs"),
+    (_mutate_refresh, "live Pulumi preview no longer matches"),
     (_expire, "Invalid or expired"),
     (_wrong_commit, "Invalid or expired"),
 ])
@@ -687,17 +839,59 @@ def test_apply_never_runs_up_for_a_mutated_review(adapter, env, restore_on, muta
     fake, ctx = env
     unit, result = _reviewed(adapter, env)
     mutation(fake, ctx, result.artifact)
+    checkpoint = copy.deepcopy(fake.state)
     with pytest.raises(ValueError, match=message):
         adapter.apply_reviewed(unit, result.artifact, ctx)
     assert "up" not in fake.verbs
+    assert fake.state == checkpoint  # a refused apply never commits refreshed state
 
 
 def test_up_failure_is_not_swallowed(adapter, env, restore_on):
     fake, ctx = env
     unit, result = _reviewed(adapter, env)
+    checkpoint = copy.deepcopy(fake.state)
     fake.up_exit = 255
     with pytest.raises(RuntimeError, match="failed"):
         adapter.apply_reviewed(unit, result.artifact, ctx)
+    assert not any(c.args[0] == "refresh" and "--preview-only" not in c.args for c in fake.calls)
+    assert fake.state == checkpoint
+    assert not (ctx.out_dir / "pre-apply-checkpoint.json").exists()
+    assert not list(ctx.work_dir.glob("pulumi-apply-*"))
+
+
+def test_failed_update_reports_a_partial_checkpoint_write(adapter, env, restore_on):
+    fake, ctx = env
+    unit, result = _reviewed(adapter, env)
+    fake.up_exit, fake.up_writes_before_failing = 255, True
+    with pytest.raises(RuntimeError, match="checkpoint changed before the failure"):
+        adapter.apply_reviewed(unit, result.artifact, ctx)
+    assert not list(ctx.work_dir.glob("pulumi-apply-*")) and not list(ctx.out_dir.glob("*checkpoint*"))
+
+
+def test_apply_preflight_runs_under_a_read_only_plan_session(adapter, env, monkeypatch):
+    """The apply-session credentials must never reach program code before the saved plan runs."""
+    fake, ctx = env
+    unit = bound()
+    sessions = []
+    monkeypatch.setattr(pulumi_mod, "assume_plan_session",
+                        lambda target, policy: sessions.append(policy) or {"AWS_ACCESS_KEY_ID": "plan"})
+    docker = get_adapter("pulumi")
+    monkeypatch.setattr(sandbox, "egress_settings", lambda *a, **k: ("net", "http://proxy:3128"))
+    monkeypatch.setattr(sandbox, "pulumi_command", lambda *a, **k: ["docker"])
+    seen = []
+    monkeypatch.setattr(sandbox, "run", lambda command, timeout, env: seen.append(env) or SimpleNamespace(returncode=0, stdout=b"", stderr=b""))
+    monkeypatch.setattr(sandbox, "plugin_dir", lambda: Path("."))
+    monkeypatch.setattr(sandbox, "image", lambda: "pulumi@sha256:" + "a" * 64)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "apply")
+    live = replace_ctx(ctx, pulumi_live_preview=True)
+    live.metadata.pop("pulumi_runner")
+    plain = replace_ctx(ctx)
+    plain.metadata.pop("pulumi_runner")
+    docker._docker_runner(["preview"], unit=unit, ctx=live, program=True, aws=True, plan_dir=None, writable=False, baseline=False)
+    docker._docker_runner(["up"], unit=unit, ctx=plain, program=True, aws=True, plan_dir=None, writable=False, baseline=False)
+    assert [env["AWS_ACCESS_KEY_ID"] for env in seen] == ["plan", "apply"]
+    statements = json.dumps([s for s in sessions[0]["Statement"] if s["Effect"] == "Allow"])
+    assert "s3:PutObject" not in statements and "ec2:CreateTags" not in statements
 
 
 def test_artifact_for_another_unit_or_kind_is_rejected(adapter, env, restore_on):

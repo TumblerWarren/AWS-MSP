@@ -195,6 +195,20 @@ def _change_signature_map(cs: ChangeSet) -> dict[tuple[str, str], dict[str, Any]
     return out
 
 
+def _output_signature_map(cs: ChangeSet | None) -> dict[str, dict[str, Any]]:
+    if cs is None:
+        return {}
+    return {
+        output.name: {
+            **output.signature_payload(),
+            "sensitive_digest": output.sensitive_digest,
+        }
+        for output in cs.output_changes
+        if not output.is_noop or output.sensitive or output.unknown_after or
+        output.before_sensitive_paths or output.after_sensitive_paths or output.after_unknown_paths
+    }
+
+
 def _normalize_import_specs(raw_items: Iterable[Any]) -> list[dict[str, Any]]:
     specs: list[dict[str, Any]] = []
     for item in raw_items:
@@ -423,6 +437,7 @@ def evaluate(
     approved_adoptions: list[dict[str, Any]] | None = None,
     compare_unchanged: bool = False,
     approved_companions: Iterable[str] = (),
+    approved_outputs: Iterable[str] | None = None,
     acknowledged_high_risk: Iterable[str] = (),
     commit_revalidated: bool = False,
     targeted: bool = False,
@@ -620,6 +635,17 @@ def evaluate(
     elif is_scoped_update:
         if baseline_cs is not None and (baseline_cs.completeness.errored or not baseline_cs.completeness.complete):
             checks.append(Check("BASELINE_VALID", "fail", "A complete baseline plan is required for this comparison."))
+        # Only callers that pass ``approved_outputs`` (the collateral approval lane) opt in. Other scoped
+        # update callers keep their existing output handling.
+        head_outputs, base_outputs = _output_signature_map(cs), _output_signature_map(baseline_cs)
+        scoped_outputs = set(approved_outputs or ())
+        unapproved_outputs = [] if approved_outputs is None else [
+            f"output.{name}" for name in sorted((head_outputs.keys() | base_outputs.keys()) - scoped_outputs)
+            if head_outputs.get(name) != base_outputs.get(name)
+        ]
+        if unapproved_outputs:
+            checks.append(Check("UNAPPROVED_OUTPUT_CHANGES", "fail", "Output changes require explicit approval.",
+                                unapproved_outputs))
         expected_val_list = [
             ev for ev in expected_values if isinstance(ev, dict) and str(ev.get("attribute_path") or "").strip()
         ]

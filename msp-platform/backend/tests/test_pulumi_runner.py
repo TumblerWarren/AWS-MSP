@@ -59,9 +59,10 @@ def test_restore_inputs_fail_closed_while_disabled(monkeypatch, outputs):
     # The apply session policy is no longer issued at plan time; restore-authorize issues it only after
     # a valid engineer receipt (safety review C1). Plan-time outputs carry the preview and verify policies.
     assert {"policy", "verify_policy"} <= outputs.keys() and "apply_policy" not in outputs
-    apply_policy = json.dumps(runner.get_adapter("pulumi").session_policy(runner.target_to_bound_unit(parsed, engine="pulumi"), "apply"))
+    with pytest.raises(ValueError, match="reviewed Pulumi plan"):
+        runner.get_adapter("pulumi").session_policy(runner.target_to_bound_unit(parsed, engine="pulumi"), "apply")
     allows = [s for s in json.loads(outputs["policy"])["Statement"] if s["Effect"] == "Allow"]
-    assert "s3:PutObject" in apply_policy and "s3:PutObject" not in json.dumps(allows)
+    assert "s3:PutObject" not in json.dumps(allows)
 
 
 def test_passphrase_is_fetched_by_the_runner_only(monkeypatch):
@@ -92,6 +93,7 @@ def restore_env(monkeypatch, tmp_path):
     monkeypatch.setenv("MSP_ENABLE_PULUMI_RESTORE", "true")
     monkeypatch.chdir(tmp_path)
     fake = FakePulumi()
+    fake.tag_restore()
     adapter = get_adapter("pulumi")
     adapter._docker_runner = fake
     for name in ("msp-restore-projection", "msp-restore-apply-projection"):
@@ -103,8 +105,8 @@ def restore_env(monkeypatch, tmp_path):
         aws_credentials_active=True, timeout_seconds=60, metadata={"pulumi_runner": fake, "projection": str(tmp_path / "msp-restore-projection")},
         repo_dir=tmp_path, work_dir=tmp_path, out_dir=tmp_path / "out"))
     for key, value in {
-        "ALLOWED_ADDRESSES": json.dumps([SG, DB]), "EXPECTED_LINEAGE": scan.state.lineage,
-        "EXPECTED_SERIAL": str(scan.state.serial), "EXPECTED_DRIFT_HASH": scan.drift_hash([SG, DB]),
+        "ALLOWED_ADDRESSES": json.dumps([SG]), "EXPECTED_LINEAGE": scan.state.lineage,
+        "EXPECTED_SERIAL": str(scan.state.serial), "EXPECTED_DRIFT_HASH": scan.drift_hash([SG]),
         "MSP_TARGET": json.dumps({**payload, "reviewed_identity": reviewed_identity(
             payload, scan.state.lineage, scan.state.serial, scan.state.state_digest,
         )}),
@@ -143,7 +145,7 @@ def test_receipt_tampering_blocks_apply(restore_env, outputs, monkeypatch, tampe
         receipt.write_bytes(json.dumps(data).encode())
         sha = __import__("hashlib").sha256(receipt.read_bytes()).hexdigest()
     elif tamper == "selection":
-        monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps([SG]))
+        monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps([DB]))
     else:
         monkeypatch.setenv("EXPECTED_SERIAL", "different")
     (tmp_path / "reviewed.tfplan").write_bytes(receipt.read_bytes())
@@ -157,7 +159,7 @@ def test_restore_plan_blocks_when_gate_denies(restore_env, outputs):
     adapter, unit, fake, tmp_path = restore_env
     import os
 
-    os.environ["ALLOWED_ADDRESSES"] = json.dumps([SG])
+    os.environ["ALLOWED_ADDRESSES"] = json.dumps([DB])
     with pytest.raises(ValueError, match="policy gate blocked"):
         runner._pulumi_restore_plan(adapter, unit, {}, tmp_path, tmp_path, REV)
     assert "plan_path" not in outputs

@@ -14,7 +14,8 @@ with npm. Design reference: `design/engine-adapters.md` section 3.6.
 | Dependency install (`npm ci --ignore-scripts`) | No | None. No AWS or Pulumi variables, internal network to an allow-listed registry proxy only |
 | Update IaC gate: `pulumi preview --refresh --json --diff` on base and head | Yes, in a read-only container | Plan role, egress through the proxy |
 | Restore plan: `pulumi preview --refresh --save-plan` | Yes | Plan role |
-| Restore apply: `pulumi refresh --yes` then `pulumi up --plan` | `up` only | Apply role, default-branch commit after human approval |
+| Restore apply preflight: `pulumi preview --refresh --json` (no `--save-plan`) | Yes | A separate read-only plan-role session obtained inside the adapter. The apply session is never given to this run |
+| Restore apply: `pulumi up --plan --refresh` | Yes | Apply role, narrowed to the reviewed operations (see Apply session policy). Default-branch commit after human approval |
 
 The AI patcher is not enabled for Pulumi. Keep `pulumi` out of `MSP_PATCHER_ENABLED_ENGINES`.
 
@@ -48,11 +49,10 @@ Plan role session policy (`session_policy(unit, "drift"|"preview"|"verify")`):
 - Explicit deny of S3 `GetObject` outside the state objects, and of S3 writes, `kms:Encrypt`,
   `kms:GenerateDataKey*` and `iam:PassRole`.
 
-Apply role session policy adds state writes (stack JSON, backups, history, locks), KMS encrypt, and
-`<service>:*` for the services of the bound types. Deny covers `role/msp-*`. The apply role itself
-still needs to be least-privilege; a session policy can only narrow it.
+There is no generic apply policy. `session_policy(unit, "apply")` raises. See "Apply session policy" below.
 
-Sessions must fit STS's 2048-character inline policy limit. Oversized policies fail closed.
+Sessions must fit STS's 2048-character inline policy limit. Oversized policies fail closed. The apply
+policy fails with a message that names its packed size and the limit.
 The runner fetches a passphrase with its own session (`passphrase_session_policy`), never the
 program container's session.
 
@@ -69,7 +69,7 @@ program container's session.
 | `MSP_PULUMI_RUNNER` | Optional self-hosted runner label with Docker and the networks above |
 | `MSP_ENABLE_PULUMI_RESTORE` | `true` enables Restore AWS. Default `false` |
 
-Both networks must be Docker `--internal`; the adapter checks this. The egress proxy must allow only
+Both networks must be Docker `--internal`; the adapter checks this (see "Readiness checks"). The egress proxy must allow only
 the hosts from `adapter.egress_allowlist(unit)`: `*.<region>.amazonaws.com`, `sts.<region>…`,
 the state bucket host, `kms.<region>…` and the global IAM and Route 53 endpoints. The list is also
 attached as the `msp.egress-allow` container label. MSP does not configure the proxy for you.
@@ -78,20 +78,87 @@ Credentialed containers get `--cap-drop=ALL`, `--read-only`, no-new-privileges, 
 PID limits, a tmpfs `/tmp`, a read-only source mount, `AWS_EC2_METADATA_DISABLED=true`, and AWS keys
 and the passphrase passed by variable name so values never appear on a command line.
 
+## Readiness checks
+
+`PulumiAdapter.check_egress_readiness()` (module function `msp_adapters.pulumi.check_egress_readiness`)
+verifies, before any credentialed container starts, that `MSP_PULUMI_EGRESS_NETWORK` names a Docker network
+with `Internal=true` and that `MSP_PULUMI_EGRESS_PROXY` is a well-formed proxy URL. A missing variable, a
+network that is not internal, and any failure to inspect the network (Docker missing, timeout) raise
+`ValueError`. The runner should call it before it obtains target credentials. `_docker_runner` calls it again
+on every run.
+
+`MSP_SANDBOX_OFFLINE_ONLY=true` is the only way to skip the check, and only when neither egress variable is
+set. The container then runs with `--network=none` and cannot reach AWS. If either egress variable is set, it is
+still verified in offline mode.
+
+The check proves the network is internal and the proxy is configured. It cannot prove that the proxy enforces
+the allow-list or that no other container is attached to the network. Test those with flow tests on the runner.
+
 ## Restore AWS
 
 Disabled by default. When `MSP_ENABLE_PULUMI_RESTORE=true`:
 
 1. `preview(mode="restore")` writes `restore.plan.json` and returns a `ReviewedArtifact` bound to the plan
    SHA-256, the state checkpoint identity (backend and stack, manifest time, SHA-256 of the exported
-   checkpoint), the `ChangeSet` signature, and per-resource digests of the refreshed state.
-2. `apply_reviewed` verifies the plan hash and checkpoint, re-previews and compares the signature, writes
-   `pre-apply-checkpoint.json` to the job output directory, runs `refresh --yes`, checks the refreshed
-   resources against the reviewed digests, then runs `up --plan`. Any mismatch stops before `up`.
+   checkpoint), the `ChangeSet` signature (which covers every operation and every refresh drift entry) and the
+   `apply_operations` that the apply session policy is built from. The preview fails if any operation has no
+   permission mapping or the policy exceeds the STS limit, so an unmappable plan never reaches review.
+2. `apply_reviewed` checks the plan hash, the stack checkpoint and the apply policy mapping. It then runs a
+   non-writing `pulumi preview --refresh` under a read-only plan session and requires the same `ChangeSet`
+   signature and the same operations as the review. Only then does it run
+   `up --plan --refresh --skip-preview --yes` with the apply session. Any mismatch stops before `up`.
 3. `verify` re-runs the refresh preview with `--expect-no-changes` and reports drift that remains.
 
-Pulumi does not allow `--refresh` with `--plan`, so the refresh and the plan run as separate steps.
-A failure after `refresh --yes` leaves the refreshed state in the backend; use the checkpoint backup.
+### State writes during apply
+
+Apply never runs `pulumi refresh --yes`. Previously it exported the raw checkpoint into the job output
+directory, committed a stack-wide refresh, and only then checked and applied the plan. A failed check or update
+left the refreshed state committed, and the raw checkpoint stayed on disk.
+
+Now the refresh happens inside the one `up` session. The preflight signature includes every refresh drift
+entry in the stack, so the refresh can record only drift that was reviewed and approved, not unrelated live
+drift. No checkpoint is written to disk. The saved plan is copied into a private per-attempt temporary
+directory (mode 0700) that is removed on success and failure. If `up` fails, `apply_reviewed` re-reads the
+checkpoint and the error says whether it changed (`The Pulumi checkpoint changed before the failure, so the
+update may be partial`) or not. A changed checkpoint means a refresh or earlier step was committed; run a fresh
+drift scan before retrying. A race between the preflight and `up` could still record drift that appeared in
+between. The saved plan limits what `up` may change, not what the refresh may record.
+
+Whether this Pulumi version accepts `--refresh` together with `--plan`, and enforces the plan after the
+refresh, is unverified against a live backend. If it refuses, apply fails closed and writes nothing.
+
+### Apply session policy
+
+The runner obtains the apply session from
+`PulumiAdapter.apply_session_policy_from_receipt(unit, receipt_bytes, expected_sha256)`. Call it only after the
+engineer receipt was verified for these bytes. It rebuilds the policy from the saved plan and
+`apply_operations` inside the receipt, and rejects an expired receipt, a plan whose digest differs from the
+receipt, and a malformed receipt.
+
+The policy grants only:
+
+- State and KMS: read and write for this stack's checkpoint (`<prefix>/stacks/<project>/<stack>.json*`),
+  backups, history and locks, plus the secrets key.
+- Read actions for the reviewed resource types, limited to the unit's region.
+- `ec2:CreateTags` and `ec2:DeleteTags` on the exact ARN of each reviewed instance or security group, with
+  `aws:TagKeys` limited to the reviewed keys and `aws:RequestTag/<key>` equal to the reviewed value.
+
+Every step in the saved plan is checked. `same` and `read` steps need nothing. The `pulumi:pulumi:Stack`
+component update needs nothing. Anything else is rejected, including create, delete, replace, updates to any
+other resource type, updates that change anything other than `tags` or `tagsAll`, an unknown or mismatched
+resource ID, and a plan step without a matching reviewed operation. **Pulumi restore therefore supports
+in-place tag corrections on `aws:ec2/instance:Instance` and `aws:ec2/securityGroup:SecurityGroup` only.**
+Earlier versions also allowed any update on the bound services (`<service>:*`), which let the program do
+anything the apply role allowed. To support another resource type, add an entry that maps its reviewed
+attributes to exact IAM actions and a known ARN. Do not widen an existing entry.
+
+The program still runs inside the apply container, so it can make direct AWS calls. The session policy confines
+those calls to the reviewed resources and actions. The effective permissions are the intersection with the apply
+role, and the apply role must itself be least-privilege.
+
+The preflight preview calls `assume_plan_session`, which needs GitHub Actions OIDC variables and the plan role
+in the apply job.
+
 Plans are validated per batch, so a mid-run mismatch can stop after earlier batches applied.
 Resources whose values are unknown until apply make the plan non-applyable, so restore is blocked.
 Targeted restore passes `--target <urn>` for URNs belonging to this stack and project only.

@@ -60,6 +60,27 @@ tarballs with SHA-512 integrity and `npm ci --ignore-scripts`. Synthesis always
 uses `--network=none`, `env -i`, no AWS environment or credential mounts, and
 `cdk synth --no-lookups`. All required lookups must be cached in `cdk.context.json`.
 
+## CDK consumers
+
+A CDK app is Node code that can read any tracked file, import code owned by another app, and follow workspace
+links. Ownership by directory therefore does not say which apps a change affects. For a change to any path
+other than ignored directories (`node_modules`, `cdk.out`, `.git` and similar), `CdkAdapter.consumers()`
+returns every registered CDK app as a candidate with the reason `CDK_ASSEMBLY_COMPARE_REASON`.
+`resolve_blast_radius` then synthesizes each candidate on the base and head revisions and keeps only the stacks
+whose templates differ. Documentation-only paths are no longer exempt.
+
+- The comparison callback returns `(app path, stack key)` pairs, so two apps that define the same stack name in the
+  same account and region are matched separately. A bare stack key is still accepted from older callbacks and
+  matches every candidate with that key.
+- If the callback is missing, or any app cannot be synthesized or compared at either revision, every candidate
+  is a consumer and the result carries an opaque dependency that blocks the PR.
+- A CDK app that is detected in the tree (or whose `cdk.json` is deleted in the PR) but not onboarded is
+  reported as an unregistered consumer for every change, even if none of its files changed, because its imports
+  cannot be ruled out. Onboard it or remove it.
+- A changed stack that no registered unit covers is reported as unregistered with its app.
+
+The cost is two synthesis runs per registered app on any PR in a repository that has CDK targets.
+
 ## Boundaries
 
 Restore only supports whole-stack, fully checked drift, using `REVERT_DRIFT`.

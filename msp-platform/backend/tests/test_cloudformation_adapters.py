@@ -25,6 +25,29 @@ ROLE = "arn:aws:iam::123456789012:role/app-cfn-service"
 STAMP = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
+def test_cdk_compares_other_apps_when_a_construct_owned_by_one_app_changes():
+    adapter = get_adapter("cdk")
+    files = {
+        "a/cdk.json": '{"app":"node index.js"}',
+        "a/shared.js": "module.exports = {};",
+        "b/cdk.json": '{"app":"node index.js"}',
+        "b/index.js": "require('./wrapper');",
+        "b/wrapper.js": "require('../a/shared');",
+        "c/cdk.json": '{"app":"node index.js"}',
+        "c/index.js": "require('./unresolved');",
+    }
+    units = []
+    for app in ("a", "b"):
+        raw = _valid_binding("cdk")
+        raw["root"] = raw["engine_config"]["cdk_app_dir"] = app
+        units.append(adapter.validate_binding(raw))
+    tree = RepoTree("", "", REV, frozenset(files), reader=files.__getitem__)
+    result = adapter.consumers(tree, "b" * 40, REV, ["a/shared.js"], units)
+    assert {unit.identity.path for unit in result.affected_registered} == {"a", "b"}
+    assert {item.unit_path for item in result.opaque_dependencies} == {"a", "b"}
+    assert {item.path for item in result.affected_unregistered} == {"c"}
+
+
 class CloudFormation:
     def __init__(self, template):
         self.template = template

@@ -302,6 +302,24 @@ def test_collateral_approval_for_another_address_blocks():
     assert evaluate_consumer(ROLE_APPROVED, entry, CHANGED, CLEAN)["decision"] == "block"
 
 
+@pytest.mark.parametrize("changed", [
+    {"after": {"host": "elsewhere"}},
+    {"after_sensitive": {"host": True}},
+    {"after_unknown": {"host": True}},
+])
+def test_collateral_digest_binds_output_values_and_evidence(changed):
+    output = {"actions": ["update"], "before": {"host": "old"}, "after": {"host": "new"}}
+    reviewed = {**CHANGED, "output_changes": {"endpoint": output}}
+    entry = approval_for(reviewed, CLEAN, approved_outputs=["endpoint"])
+    assert evaluate_consumer(ROLE_APPROVED, entry, reviewed, CLEAN)["decision"] == "allow"
+    assert evaluate_consumer(ROLE_APPROVED, approval_for(reviewed, CLEAN), reviewed, CLEAN)["decision"] == "block"
+    modified = {**CHANGED, "output_changes": {"endpoint": {**output, **changed}}}
+    result = evaluate_consumer(ROLE_APPROVED, entry, modified, CLEAN)
+    assert result["decision"] == "block"
+    assert any(check["id"] == "COLLATERAL_PLAN_MISMATCH" for check in result["checks"])
+    assert any(row["address"] == "output.endpoint" for row in result["blast_radius"]["changes"])
+
+
 def test_collateral_gate_requires_a_baseline_and_a_known_role():
     with pytest.raises(ValueError, match="baseline"):
         evaluate_consumer(ROLE_UNCHANGED, None, CLEAN, None)
@@ -423,3 +441,135 @@ def test_amendment_rejects_invalid_approvals(row, message):
 def test_amendment_requires_a_v2_record():
     with pytest.raises(ValueError, match="predates"):
         build_consumer_amendment({"version": "1.0"}, [amendment_row()], approved_by="ana", rationale="", approved_at="now")
+
+
+# ---------------------------------------------------------------------------
+# CDK: apps can import code owned by another app (safety review round 2, H2)
+# ---------------------------------------------------------------------------
+
+
+def _cdk_payload(app):
+    from test_adapter_contract import _valid_binding
+
+    raw = _valid_binding("cdk")
+    raw["root"] = raw["engine_config"]["cdk_app_dir"] = app
+    return raw
+
+
+def _cdk_repo(commit):
+    manifest = '{"app":"node index.js"}'
+    return commit({
+        "a/cdk.json": manifest, "a/shared.js": "module.exports = 1;\n",
+        "b/cdk.json": manifest, "b/index.js": "require('./wrapper');\n", "b/wrapper.js": "require('../a/shared');\n",
+    })
+
+
+def _cdk_changed(commit):
+    return commit({"a/shared.js": "module.exports = 2;\n"})
+
+
+STACK_KEY = "aws://123456789012/us-east-1/app"
+
+
+def test_cdk_change_owned_by_one_app_reaches_the_app_that_imports_it(repo):
+    root, commit = repo
+    base = _cdk_repo(commit)
+    head = _cdk_changed(commit)
+    seen = []
+
+    def compare(consumers):
+        seen.append(sorted(c.unit.identity.path for c in consumers))
+        return {("b", STACK_KEY)}, []
+
+    result = resolve_blast_radius(root, base, head, ["a/shared.js"], [_cdk_payload("a"), _cdk_payload("b")],
+                                  cdk_assembly_diff=compare)
+    assert seen == [["a", "b"]]
+    assert [c.unit.identity.path for c in result.consumers] == ["b"]
+    assert not result.opaque and not result.unregistered
+
+
+def test_cdk_apps_with_the_same_stack_name_are_matched_per_app(repo):
+    root, commit = repo
+    base = _cdk_repo(commit)
+    head = _cdk_changed(commit)
+    result = resolve_blast_radius(root, base, head, ["a/shared.js"], [_cdk_payload("a"), _cdk_payload("b")],
+                                  cdk_assembly_diff=lambda consumers: ({("a", STACK_KEY)}, []))
+    assert [c.unit.identity.path for c in result.consumers] == ["a"]
+
+
+def test_cdk_without_an_assembly_comparison_blocks_every_app(repo):
+    root, commit = repo
+    base = _cdk_repo(commit)
+    head = _cdk_changed(commit)
+    result = resolve_blast_radius(root, base, head, ["a/shared.js"], [_cdk_payload("a"), _cdk_payload("b")])
+    assert {c.unit.identity.path for c in result.consumers} == {"a", "b"}
+    assert {item["unit_path"] for item in result.opaque} == {"a", "b"} and result.blocking_reasons()
+
+
+def test_cdk_comparison_errors_fail_closed(repo):
+    root, commit = repo
+    base = _cdk_repo(commit)
+    head = _cdk_changed(commit)
+    result = resolve_blast_radius(root, base, head, ["a/shared.js"], [_cdk_payload("a"), _cdk_payload("b")],
+                                  cdk_assembly_diff=lambda consumers: (set(), ["CDK assembly comparison failed for b"]))
+    assert {c.unit.identity.path for c in result.consumers} == {"a", "b"}
+    assert any("comparison failed" in item["reason"] for item in result.opaque) and result.blocking_reasons()
+
+
+def test_cdk_unregistered_app_is_reported_even_when_its_directory_is_untouched(repo):
+    root, commit = repo
+    base = commit({"a/cdk.json": '{"app":"node index.js"}', "a/shared.js": "1\n",
+                   "c/cdk.json": '{"app":"node index.js"}', "c/index.js": "require('../a/shared');\n"})
+    head = commit({"a/shared.js": "2\n"})
+    result = resolve_blast_radius(root, base, head, ["a/shared.js"], [_cdk_payload("a")],
+                                  cdk_assembly_diff=lambda consumers: (set(), []))
+    assert [item["path"] for item in result.unregistered] == ["c"] and result.blocking_reasons()
+
+
+def test_cdk_comparison_result_keyed_only_by_stack_still_matches(repo):
+    root, commit = repo
+    base = _cdk_repo(commit)
+    head = _cdk_changed(commit)
+    result = resolve_blast_radius(root, base, head, ["a/shared.js"], [_cdk_payload("a"), _cdk_payload("b")],
+                                  cdk_assembly_diff=lambda consumers: ({STACK_KEY}, []))
+    assert {c.unit.identity.path for c in result.consumers} == {"a", "b"}
+
+
+def test_output_only_collateral_change_needs_an_output_scoped_approval():
+    output = {"actions": ["update"], "before": {"host": "old"}, "after": {"host": "new"}}
+    head = {**CLEAN, "output_changes": {"endpoint": output}}
+    assert evaluate_consumer(ROLE_UNCHANGED, None, head, CLEAN)["decision"] == "block"
+    entry = {"role": ROLE_APPROVED, "approved_outputs": ["endpoint"],
+             "approved_plan_digest": plan_digest(plan_delta(head, CLEAN))}
+    assert evaluate_consumer(ROLE_APPROVED, entry, head, CLEAN)["decision"] == "allow"
+    elsewhere = {**entry, "approved_outputs": ["other"]}
+    result = evaluate_consumer(ROLE_APPROVED, elsewhere, head, CLEAN)
+    assert result["decision"] == "block"
+    assert any(c["id"] == "UNAPPROVED_OUTPUT_CHANGES" and c["addresses"] == ["output.endpoint"] for c in result["checks"])
+
+
+def test_output_scope_survives_the_amendment_round_trip():
+    output = {"actions": ["update"], "before": {"host": "old"}, "after": {"host": "new"}}
+    head = {**CLEAN, "output_changes": {"endpoint": output}}
+    record = {
+        "schema_version": "2.0", "target_unit": "target", "registered_consumers_snapshot": ["target", "consumer"],
+        "repo": "acme/infra", "branch": "main", "head_sha": "b" * 40, "base_sha": "a" * 40,
+        "unit_approvals": {"consumer": {"role": ROLE_UNCHANGED, "unit_identity": {}}},
+    }
+    amendment = build_consumer_amendment(
+        record,
+        [{"unit_key": "consumer", "approved_outputs": ["endpoint"], "approved_plan_digest": plan_digest(plan_delta(head, CLEAN))}],
+        approved_by="eng", rationale="", approved_at="2026-12-10T00:00:00Z",
+    )
+    effective = effective_unit_approvals(record, amendment)["consumer"]
+    assert effective["approved_outputs"] == ["endpoint"]
+    assert evaluate_consumer(ROLE_APPROVED, effective, head, CLEAN)["decision"] == "allow"
+
+
+def test_other_scoped_update_callers_keep_their_output_handling():
+    from msp_policy import evaluate
+
+    output = {"actions": ["create"], "before": None, "after": {"host": "new"}}
+    head = {**CLEAN, "output_changes": {"endpoint": output}}
+    result = evaluate(head, "update", ["module.vpc.aws_s3_bucket.logs"], baseline_plan=CLEAN, allow_scoped_changes=True)
+    assert not any(c["id"] == "UNAPPROVED_OUTPUT_CHANGES" for c in result["checks"])
