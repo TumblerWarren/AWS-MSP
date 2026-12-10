@@ -87,6 +87,8 @@ def test_passphrase_is_fetched_by_the_runner_only(monkeypatch):
 
 @pytest.fixture
 def restore_env(monkeypatch, tmp_path):
+    from test_central_runner import reviewed_identity
+
     monkeypatch.setenv("MSP_ENABLE_PULUMI_RESTORE", "true")
     monkeypatch.chdir(tmp_path)
     fake = FakePulumi()
@@ -95,13 +97,17 @@ def restore_env(monkeypatch, tmp_path):
     for name in ("msp-restore-projection", "msp-restore-apply-projection"):
         (tmp_path / name).mkdir()
         (tmp_path / name / "pulumi-input.json").write_text(json.dumps({"executes_program": True}))
-    unit = adapter.validate_binding(target())
+    payload = {**target(), "target_id": "target"}
+    unit = adapter.validate_binding(payload)
     scan = adapter.drift(unit, SimpleNamespace(
         aws_credentials_active=True, timeout_seconds=60, metadata={"pulumi_runner": fake, "projection": str(tmp_path / "msp-restore-projection")},
         repo_dir=tmp_path, work_dir=tmp_path, out_dir=tmp_path / "out"))
     for key, value in {
         "ALLOWED_ADDRESSES": json.dumps([SG, DB]), "EXPECTED_LINEAGE": scan.state.lineage,
         "EXPECTED_SERIAL": str(scan.state.serial), "EXPECTED_DRIFT_HASH": scan.drift_hash([SG, DB]),
+        "MSP_TARGET": json.dumps({**payload, "reviewed_identity": reviewed_identity(
+            payload, scan.state.lineage, scan.state.serial, scan.state.state_digest,
+        )}),
     }.items():
         monkeypatch.setenv(key, value)
     return adapter, unit, fake, tmp_path

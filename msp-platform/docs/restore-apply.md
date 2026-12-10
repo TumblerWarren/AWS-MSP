@@ -11,10 +11,12 @@ Restore uses verified central targets. Onboard and verify older targets with the
 
 ## Approve a restore
 
-1. Prepare the restore in MSP and inspect the gated plan in the linked GitHub Actions run. For CloudFormation, SAM, and CDK, select all drifted resources in the stack.
+1. Sync a fresh central drift scan, prepare the restore in MSP, and inspect the gated plan in the linked GitHub Actions run. For CloudFormation, SAM, and CDK, select all drifted resources in the stack.
 2. While the apply job is waiting for the `sandbox` reviewer, sign in to MSP with an engineer account. Refresh the restore status, choose **Load apply review**, verify the revision and plan digest, and choose **Approve apply**. The API uses `GET /api/remediations/{id}/apply-review` and `POST /api/remediations/{id}/approve-apply` with the returned `reviewed_manifest_sha` and an engineer session cookie.
 3. Complete the GitHub deployment review. The worker verifies the signed receipt and the downloaded artifact digest before assuming the target apply role. The receipt binds the exact dispatch inputs, target, revision, artifact, GitHub run and attempt. It expires after 45 minutes. Cancel any still-waiting attempt and request a fresh plan after expiry, a changed plan, or a failed attempt. A previous receipt cannot authorize a rerun.
 
 OpenTofu bindings that pin a KMS key or passphrase require a pinned state method and a pinned plan method, each with `enforced = true`. The compatibility report checks them separately. The runner checks the saved plan's encrypted format before upload. [OpenTofu encrypted plan implementation](https://github.com/opentofu/opentofu/blob/main/internal/encryption/plan.go)
 
-A PR that merges at a different head or base from its approval is recorded as `unexpected_merge`. Its operation remains open for manual reconciliation. PR status invalidation on base movement (H3) and full state identity in dedicated PR approval lanes (M4) remain deferred to Phase 4.
+The restore dispatch and signed receipt bind the reviewed target ID, binding hash, engine, workspace or stack, state locator, and state identity. If a binding or state has changed, sync a fresh central scan and start a new review. Requests created before this identity was recorded require a fresh scan and a new restore.
+
+Post-apply verification checks the selected resources for drift and pending operations, including imports, moves, and forgets. Output changes block verification across the workspace or stack. CloudFormation, SAM, and CDK also require the rest of the stack to be clean.

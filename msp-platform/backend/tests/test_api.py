@@ -39,10 +39,13 @@ def publication_reads_are_offline(monkeypatch):
     monkeypatch.setattr("app.services.github_client.GitHubClient.get_branch_head", AsyncMock(return_value=None))
 
 
-def _verified_restore_target(settings: Settings, finding: dict) -> str:
+def _verified_restore_target(settings: Settings, finding: dict, *, include_workspace: bool = True) -> str:
+    from test_central_runner import reviewed_identity
+
     target_id = "target-" + uuid4().hex
     account = finding["account_id"]
-    Store(settings.database_url).insert_targets([{
+    store = Store(settings.database_url)
+    target = {
         "id": target_id, "engine": "terraform", "runner": "central", "status": "verified",
         "repo": finding["repo"], "root_dir": finding["root_dir"], "workspace": finding["workspace"],
         "account_id": account, "region": finding["region"], "revision": finding["commit_sha"],
@@ -50,7 +53,19 @@ def _verified_restore_target(settings: Settings, finding: dict) -> str:
         "plan_role_arn": f"arn:aws:iam::{account}:role/test-plan",
         "apply_role_arn": f"arn:aws:iam::{account}:role/test-apply",
         "state_locator": f"s3://test-state/{target_id}.tfstate",
-    }])
+    }
+    store.insert_targets([target])
+    payload = Orchestrator(store, settings)._target_payload(target)
+    for item in store.list_findings():
+        matches = all(getattr(item, field) == finding[field] for field in (
+            "repo", "root_dir", "workspace", "account_id", "region", "state_lineage", "state_serial",
+        ))
+        if item.id == finding["id"] or include_workspace and matches:
+            item.target_id = target_id
+            item.reviewed_identity_json = json.dumps(reviewed_identity(
+                payload, item.state_lineage, item.state_serial, item.state_digest,
+            ))
+            store.save_finding(item)
     return target_id
 
 
@@ -969,7 +984,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
         ec2 = next(f for f in findings if f["address"] == "aws_instance.app")
         rds = next(f for f in findings if f["address"] == "aws_db_instance.main")
 
-        target_id = _verified_restore_target(settings, ec2)
+        target_id = _verified_restore_target(settings, ec2, include_workspace=False)
         # 1. Targeted workspace restore passes targeted="true" when sibling drift exists
         tr = client.post(
             "/api/remediations/restore-workspace",

@@ -10,9 +10,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from msp_adapters.base import PreviewResult
-from msp_policy import terraform_plan_to_changeset
+from msp_policy import StateSnapshot, terraform_plan_to_changeset
 from msp_policy.blast_radius import (
     ROLE_APPROVED,
     build_approval_v2,
@@ -24,12 +25,65 @@ from msp_policy.blast_radius import (
 )
 
 from test_blast_radius import CHANGED, CLEAN, DEV, PRD, STG, backend, module, payload, plan, resource
+from test_central_runner import reviewed_identity
 
 _PATH = Path(__file__).resolve().parents[2] / "scripts" / "central_runner.py"
 _SPEC = importlib.util.spec_from_file_location("central_runner_p4", _PATH)
 assert _SPEC and _SPEC.loader
 runner = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(runner)
+
+
+@pytest.mark.parametrize("base_result, expected", [("current", "success"), ("advanced", "failure"), ("unreadable", "failure")])
+def test_aggregate_rechecks_live_pr_immediately_before_posting(tmp_path, base_result, expected):
+    import os
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required to execute the workflow's github-script step")
+    workflow = Path(__file__).resolve().parents[3] / ".github/workflows/central-pr-plan.yml"
+    steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["aggregate-gate"]["steps"]
+    script = next(step["with"]["script"] for step in steps if step.get("uses") == "actions/github-script@v7")
+    base, head = "b" * 40, "a" * 40
+    (tmp_path / "out").mkdir()
+    report = tmp_path / "out" / "aggregate.json"
+    report.write_text(json.dumps({
+        "decision": "allow", "head_sha": head, "base_sha": base, "pr_number": "1", "repo": "acme/infra",
+    }), encoding="utf-8")
+    harness = """
+        const calls = [];
+        const fs = require("fs");
+        const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
+        const rest = {
+          pulls: { get: async () => {
+            calls.push("read");
+            if (process.env.BASE_RESULT === "unreadable") throw new Error("403");
+            return { data: {
+              state: "open",
+              head: {sha: process.env.PR_HEAD_SHA, repo: {full_name: "acme/infra"}},
+              base: {sha: process.env.BASE_RESULT === "current" ? process.env.PR_BASE_SHA : "c".repeat(40), ref: "main"}
+            }};
+          }},
+          repos: { createCommitStatus: async status => calls.push(status) },
+          issues: { createComment: async () => calls.push("comment") }
+        };
+        const core = { setFailed: message => calls.push(message) };
+        const context = { serverUrl: "https://github.com", repo: {owner: "acme", repo: "worker"}, runId: 1 };
+        const execute = new AsyncFunction("require", "github", "context", "core", JSON.parse(fs.readFileSync(0, "utf8")));
+        execute(require, {rest}, context, core).then(() => console.log(JSON.stringify(calls)));
+    """
+    run = subprocess.run([node, "-e", harness], input=json.dumps(script), capture_output=True, text=True, check=True,
+                         cwd=tmp_path, env={**os.environ, "PR_BASE_SHA": base, "PR_HEAD_SHA": head, "BASE_RESULT": base_result,
+                                            "PR_NUMBER": "1", "MSP_TARGET": '{"repo":"acme/infra"}', "GATE_OUTCOME": "success"})
+    calls = json.loads(run.stdout)
+    assert calls[0] == "read"
+    assert calls[1]["state"] == expected and calls[1]["sha"] == head and base in calls[1]["description"]
+    saved = json.loads(report.read_text(encoding="utf-8"))
+    assert saved["base_sha"] == base and saved["head_sha"] == head
+    if expected == "failure":
+        assert saved["decision"] == "block"
+    if base_result == "advanced":
+        assert "base moved, re-run" in calls[1]["description"] and saved["live_base_sha"] == "c" * 40
 
 
 @pytest.fixture
@@ -180,16 +234,19 @@ def test_shared_module_edit_is_allowed_by_prepare_when_every_consumer_is_onboard
 class FakeAdapter:
     allowed_registries = ("registry.terraform.io",)
 
-    def __init__(self, head, base):
+    def __init__(self, head, base, serial):
         self.head, self.base = head, base
+        self.serial = serial
 
     def preview(self, unit, revision, ctx):
         ctx.metadata["last_raw_plan"] = self.head
         ctx.metadata["last_raw_baseline"] = self.base
-        return PreviewResult(terraform_plan_to_changeset(self.head))
+        return PreviewResult(terraform_plan_to_changeset(
+            self.head, state=StateSnapshot(lineage="lin-1", serial=self.serial),
+        ))
 
 
-def gate_unit(pr, monkeypatch, unit_payload, role, record, head, base, *, amendment=None, key="k"):
+def gate_unit(pr, monkeypatch, unit_payload, role, record, head, base, *, amendment=None, key="k", serial=1):
     target = runner.parse_target(unit_payload)
     uid = unit_id(key)
     (pr.temp / "pr-unit.json").write_text(
@@ -202,8 +259,7 @@ def gate_unit(pr, monkeypatch, unit_payload, role, record, head, base, *, amendm
         (pr.temp / "msp-consumer-approvals.json").write_text(json.dumps(amendment), encoding="utf-8")
         monkeypatch.setenv("MSP_CONSUMER_APPROVALS", amendment_digest(amendment))
     monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: target["account_id"] + "\n")
-    monkeypatch.setattr(runner, "get_adapter", lambda engine: FakeAdapter(head, base))
-    monkeypatch.setattr(runner, "target_to_bound_unit", lambda t, engine="terraform": SimpleNamespace(identity=SimpleNamespace(workspace=t["workspace"])))
+    monkeypatch.setattr(runner, "get_adapter", lambda engine: FakeAdapter(head, base, serial))
     code = None
     try:
         runner.cmd_pr_gate(target)
@@ -213,11 +269,14 @@ def gate_unit(pr, monkeypatch, unit_payload, role, record, head, base, *, amendm
 
 
 def v2(pr, **extra):
+    dev, stg = pr.targets(("roots/net", "dev", DEV), ("roots/app", "staging", STG))
     record = build_approval_v2(
         {"repo": "acme/infra", "branch": "msp/drift-fix-fnd-rem", "head_sha": pr.head, "base_sha": pr.base,
-         "account_id": DEV, "region": "us-east-1", "root_dir": "roots/net", "approved_addresses": []},
+         "account_id": DEV, "region": "us-east-1", "root_dir": "roots/net", "approved_addresses": [],
+         "reviewed_identity": reviewed_identity(dev)},
         target_key="approved",
-        consumers=[{"key": "approved", "identity": {}}, {"key": "k", "identity": {"workspace": "staging"}}],
+        consumers=[{"key": "approved", "identity": {}},
+                   {"key": "k", "identity": {"workspace": "staging", "reviewed_identity": reviewed_identity(stg)}}],
     )
     record.update(extra)
     return record
@@ -260,11 +319,30 @@ def test_collateral_amendment_with_a_wrong_content_address_is_rejected(pr, monke
         runner._load_consumer_approvals(pr.temp, record)
 
 
-def test_legacy_v1_intent_makes_collateral_consumers_must_be_noop(pr, monkeypatch):
+def test_legacy_v1_intent_without_consumer_identity_fails_closed(pr, monkeypatch):
     stg = pr.targets(("roots/app", "staging", STG))[0]
     legacy = {"repo": "acme/infra", "branch": "msp/drift-fix-fnd-rem", "head_sha": pr.head, "base_sha": pr.base}
-    code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", legacy, CHANGED, CLEAN)
-    assert code == 2 and verdict["decision"] == "block"
+    with pytest.raises(ValueError, match="Reviewed binding or state changed"):
+        gate_unit(pr, monkeypatch, stg, "collateral", legacy, CLEAN, CLEAN)
+
+
+@pytest.mark.parametrize("changes", [{"state_key": "another.tfstate"}, {"plan_role_arn": f"arn:aws:iam::{DEV}:role/another"}, {}])
+def test_dedicated_target_approval_rejects_binding_or_state_mismatch(pr, monkeypatch, changes):
+    dev = pr.targets(("roots/net", "dev", DEV))[0]
+    record = v2(pr, approved_creates=[{"address": "aws_instance.new"}])
+    with pytest.raises(ValueError, match="Reviewed binding or state changed"):
+        gate_unit(pr, monkeypatch, {**dev, **changes}, "approved_target", record, CLEAN, CLEAN,
+                  key="approved", serial=1 if changes else 2)
+
+
+def test_collateral_approval_rejects_new_state_even_when_plan_digest_is_unchanged(pr, monkeypatch):
+    stg = pr.targets(("roots/app", "staging", STG))[0]
+    record = v2(pr)
+    row = {"unit_key": "k", "approved_addresses": ["module.vpc.aws_s3_bucket.logs"],
+           "approved_plan_digest": plan_digest(plan_delta(CHANGED, CLEAN))}
+    doc = build_consumer_amendment(record, [row], approved_by="ana", rationale="reviewed", approved_at="now")
+    with pytest.raises(ValueError, match="Reviewed binding or state changed"):
+        gate_unit(pr, monkeypatch, stg, "collateral", record, CHANGED, CLEAN, amendment=doc, serial=2)
 
 
 # ---------------------------------------------------------------------------

@@ -1,12 +1,15 @@
 ﻿"""Check onboarding prerequisites without exposing credentials or workflow variable values."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator
+from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from ..config import Settings
+from ..store import Store
 from .onboarding import _github_headers
 
 _WORKFLOWS = ("verify-target.yml", "central-drift-check.yml", "central-pr-plan.yml", "central-restore.yml")
@@ -94,11 +97,34 @@ async def restore_environment_check(repo: str, token: str) -> dict[str, str]:
         return await _restore_check(client, repo)
 
 
-def router(settings: Settings) -> APIRouter:
+async def _strict_gate_check(client: httpx.AsyncClient | None, repo: str, branch: str) -> dict[str, str]:
+    key = f"strict_policy_gate:{repo}:{branch}"
+    title = f"MSP Policy Gate branch protection for {repo}:{branch}"
+    fix = ("In GitHub, require the MSP Policy Gate status check and enable Require branches to be up to date "
+           "before merging. A merge queue must evaluate the queued merge tree with the required gate.")
+    unverified = _check(key, title, "warn", "Unverified. GitHub branch protection could not be read.", fix)
+    if client is None:
+        return unverified
+    try:
+        response = await client.get(f"/repos/{repo}/branches/{quote(branch, safe='')}/protection/required_status_checks")
+        response.raise_for_status()
+        checks = response.json()
+        if not isinstance(checks, dict):
+            raise ValueError("Invalid branch protection response")
+        names = set(checks.get("contexts") or [])
+        names.update(item.get("context") for item in checks.get("checks") or [])
+        if checks.get("strict") is True and "MSP Policy Gate" in names:
+            return _check(key, title, "pass", "The MSP Policy Gate is required with strict status checks.")
+        return _check(key, title, "warn", "Strict MSP Policy Gate protection is missing.", fix)
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        return unverified
+
+
+def router(settings: Settings, store: Store) -> APIRouter:
     routes = APIRouter(prefix="/api/onboarding")
 
     @routes.get("/prerequisites")
-    async def prerequisites() -> dict:
+    async def prerequisites(target_repo: str | None = None, target_branch: str | None = None) -> dict:
         auth = bool(settings.api_token.strip())
         repo = settings.resolved_central_runner_repo if auth else ""
         token = bool(settings.github_token.strip())
@@ -113,15 +139,26 @@ def router(settings: Settings) -> APIRouter:
         ]
         restore = _check("restore_required_reviewers", "Sandbox environment required reviewers", "warn",
                          "Sandbox environment protection could not be verified.")
+        targets = set(settings.registered_repositories.items())
+        if auth:
+            targets.update((target["repo"], target.get("branch") or "main") for target in store.list_targets()
+                           if target.get("repo") and target.get("status") not in {"archived", "superseded"})
+        if target_repo:
+            if not re.fullmatch(r"[\w.-]+/[\w.-]+", target_repo, re.ASCII):
+                raise HTTPException(422, "Expected target repository in owner/repo form.")
+            name = target_repo.lower()
+            targets = {(name, target_branch or settings.registered_repositories.get(name, "main"))}
         if auth and repo and github:
             async with httpx.AsyncClient(
                 base_url="https://api.github.com", timeout=8, headers=_github_headers(settings.github_token),
             ) as client:
-                workflows, roles, restore = await asyncio.gather(
-                    _workflow_check(client, repo), _roles_check(client, repo), _restore_check(client, repo)
+                workflows, roles, restore, *target_checks = await asyncio.gather(
+                    _workflow_check(client, repo), _roles_check(client, repo), _restore_check(client, repo),
+                    *(_strict_gate_check(client, name, branch) for name, branch in sorted(targets)),
                 )
                 checks.extend((workflows, roles))
         else:
+            target_checks = [await _strict_gate_check(None, name, branch) for name, branch in sorted(targets)] if auth else []
             checks.extend([
                 _check("central_runner_workflows", "MSP worker repository and workflows", "warn" if repo or not auth else "fail",
                        "Workflow check is pending." if repo or not auth else "No MSP worker repository is configured.",
@@ -131,7 +168,7 @@ def router(settings: Settings) -> APIRouter:
             ])
         return {
             "ready": all(check["status"] == "pass" for check in checks),
-            "checks": [*checks, restore],
+            "checks": [*checks, *target_checks, restore],
             "restore_apply_ready": restore["status"] == "pass",
         }
 

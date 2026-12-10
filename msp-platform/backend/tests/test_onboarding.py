@@ -146,7 +146,7 @@ def console(tmp_path, monkeypatch):
     app = FastAPI()
     app.include_router(onboarding.router(settings, store))
     app.include_router(onboarding_verification.router(settings, store))
-    app.include_router(onboarding_prerequisites.router(settings))
+    app.include_router(onboarding_prerequisites.router(settings, store))
     inventory = AsyncMock(return_value=(42, REVISION, {"main.tf"}, {"main.tf": STATE}))
     monkeypatch.setattr(onboarding, "inventory_tree", inventory)
     monkeypatch.setattr("app.services.onboarding_ai.interpret_inventory", AsyncMock(return_value={}))
@@ -344,14 +344,47 @@ def test_live_prerequisites_read_only(console, monkeypatch):
             ]
         elif route.endswith("/actions/variables"):
             payload["variables"] = [{"name": "MSP_APPROVED_PLAN_ROLES", "value": "private-role-arn"}]
+        elif route.endswith("/protection/required_status_checks"):
+            payload = {"strict": True, "contexts": ["MSP Policy Gate"]}
         return httpx.Response(200, json=payload, request=httpx.Request("GET", f"https://api.github.com{route}"))
 
     monkeypatch.setattr(httpx.AsyncClient, "get", github_get)
     result = client.get("/api/onboarding/prerequisites")
     assert result.json()["ready"] is True
-    assert len(result.json()["checks"]) == 5
+    assert len(result.json()["checks"]) == 6
     assert result.json()["restore_apply_ready"] is False
     assert "private-role-arn" not in result.text
+
+
+@pytest.mark.parametrize("api_status, strict, context, status, message", [
+    (200, True, "MSP Policy Gate", "pass", "strict status checks"),
+    (200, False, "MSP Policy Gate", "warn", "protection is missing"),
+    (200, True, "Other gate", "warn", "protection is missing"),
+    (403, False, "", "warn", "Unverified"),
+    (404, False, "", "warn", "Unverified"),
+])
+def test_onboarding_checks_strict_policy_gate_without_blocking(api_status, strict, context, status, message, console, monkeypatch):
+    client, _, _ = console
+    routes = []
+
+    async def github_get(self, route, **kwargs):
+        routes.append(route)
+        request = httpx.Request("GET", f"https://api.github.com{route}")
+        if route.endswith("/protection/required_status_checks"):
+            return httpx.Response(api_status, json={"strict": strict, "checks": [{"context": context}]}, request=request)
+        return httpx.Response(200, json={
+            "workflows": [{"path": f".github/workflows/{name}", "state": "active"}
+                          for name in onboarding_prerequisites._WORKFLOWS],
+            "variables": [{"name": "MSP_APPROVED_PLAN_ROLES", "value": "test"}],
+        }, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", github_get)
+    result = client.get("/api/onboarding/prerequisites", params={"target_repo": REPO, "target_branch": "release/prod"}).json()
+    assert f"/repos/{REPO}/branches/release%2Fprod/protection/required_status_checks" in routes
+    check = next(row for row in result["checks"] if row["id"] == f"strict_policy_gate:{REPO}:release/prod")
+    assert result["ready"] is True
+    assert check["status"] == status and message in check["message"]
+    assert status == "pass" or "Require branches to be up to date" in check["fix_hint"]
 
 
 def test_runner_writes_sanitized_failure_receipt(tmp_path, monkeypatch):

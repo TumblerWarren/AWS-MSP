@@ -18,7 +18,7 @@ import re
 import subprocess
 import sys
 import time
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -86,6 +86,13 @@ from msp_adapters.hcl_base import (  # noqa: E402
     workspace_key_prefix as _workspace_key_prefix,
 )
 from msp_adapters.session_policy import build_apply_session_policy, reviewed_operations  # noqa: E402
+from msp_adapters.review_identity import (  # noqa: E402
+    REVIEW_CHANGED,
+    binding_identity,
+    require_reviewed_binding,
+    require_reviewed_state,
+    state_identity,
+)
 from msp_policy import (  # noqa: E402
     StateSnapshot,
     UnitIdentity,
@@ -94,12 +101,12 @@ from msp_policy import (  # noqa: E402
     redact_changeset,
     redact_plan,
     resolve_approved_adoptions,
+    verification_unresolved,
     to_markdown,
 )
 from msp_policy.coverage import adoption_coverage, is_pinned_registry_module  # noqa: E402
 from msp_policy.blast_radius import (  # noqa: E402
     ROLE_TARGET,
-    ROLE_UNCHANGED,
     aggregate_markdown,
     aggregate_verdicts,
     amendment_digest,
@@ -114,7 +121,6 @@ from msp_policy.blast_radius import (  # noqa: E402
     unit_id,
 )
 from msp_policy.operation import validate_current_operation  # noqa: E402
-from msp_policy.plan import resource_changes  # noqa: E402
 from msp_policy.static_check import run_git_static_check  # noqa: E402
 from msp_policy.workspace import (  # noqa: E402
     _check_workspace as _ws_check_unused,  # noqa: F401
@@ -176,7 +182,7 @@ def parse_target(raw, *, require_revision=False, require_apply_role=False):
             "repo": unit.identity.repo, "revision": unit.revision, "terraform_version": "",
         }
     if engine == _TG_ENGINE:
-        unit = get_adapter(engine).validate_binding(target)
+        unit = target_to_bound_unit(target, engine=engine)
         require(not require_revision or bool(unit.revision), "Terragrunt target revision is required")
         require(not require_apply_role or bool(unit.apply_role_arn), "Terragrunt apply role is required")
         return {
@@ -334,6 +340,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
         "state_serial": cs.state.serial,
         "state_lineage": cs.state.lineage,
         "state_digest": cs.state.state_digest,
+        "reviewed_identity": {**binding_identity(unit), "state": state_identity(cs.state)},
         "terraform_version": redacted.get("terraform_version") or cs.unit.engine_version,
         "drift_count": len(entries),
         "generated_at": redacted.get("timestamp") or cs.timestamp,
@@ -830,22 +837,25 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         require(intent.get("target_unit") == unit_key, "Approval record target unit does not match the approved target.")
     if engine in _NON_HCL_GATED:
         require("approved_adoptions" not in intent, "Attribute adoption is unsupported for this engine.")
-        if role == ROLE_TARGET:
-            require(intent.get("workspace") == unit.identity.workspace, "Approval workspace differs from the bound stack.")
     elif role == ROLE_TARGET and "approved_adoptions" in intent:
         require(pr_meta["private_edits"], "Use a caller-level change inside the reviewed root.")
-        require(
-            intent.get("workspace") == target["workspace"]
-            and isinstance(intent.get("state_lineage"), str)
-            and type(intent.get("state_serial")) is int,
-            "Adoption approval is missing the reviewed workspace state identity.",
-        )
+
+    entry = {}
+    if role == ROLE_TARGET:
+        reviewed = intent.get("reviewed_identity")
+    elif is_v2(intent):
+        entry = _load_consumer_approvals(temp, intent).get(unit_key) or {}
+        reviewed = (entry.get("unit_identity") or {}).get("reviewed_identity")
+        original = intent["unit_approvals"].get(unit_key) or {}
+        require(reviewed == (original.get("unit_identity") or {}).get("reviewed_identity"), REVIEW_CHANGED)
+    else:
+        reviewed = None
+    reviewed_state = require_reviewed_binding(unit, reviewed)
 
     head_proj = temp / "msp-head-projection"
     base_proj = temp / "msp-base-projection"
     out_dir = Path("out")
     out_dir.mkdir(parents=True, exist_ok=True)
-    adoption = role == ROLE_TARGET and "approved_adoptions" in intent
     ctx = ExecutionContext(
         repo_dir=Path("candidate").resolve(),
         work_dir=temp,
@@ -856,14 +866,14 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
             "region_vars": pr_meta["head_region_vars"],
             "baseline_projection": str(base_proj),
             "baseline_region_vars": pr_meta["base_region_vars"],
-            "expected_lineage": intent.get("state_lineage") if adoption else None,
-            "expected_serial": intent.get("state_serial") if adoption else None,
+            "expected_lineage": reviewed_state["lineage"],
+            "expected_serial": reviewed_state["serial"],
             "tf_runner": run_tf_docker,
             **_tg_meta(engine),
             **(_pulumi_runtime(adapter, unit, target) if engine == _PULUMI else {}),
         },
     )
-    try:
+    with _state_change_error():
         preview_res = adapter.preview(
             unit,
             RevisionSpec(
@@ -874,10 +884,16 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
             ),
             ctx,
         )
-    except ValueError as exc:
-        if "changed. Sync a fresh scan" in str(exc):
-            raise ValueError("Reviewed Terraform state changed. Sync a fresh scan and review again.") from exc
-        raise
+    live = preview_res.changeset.state
+    baseline = preview_res.baseline_changeset
+    if engine == _TG_ENGINE:
+        # Terragrunt's digest includes rendered configuration. Compare it on the
+        # reviewed base, so the intentional PR edit can change the render.
+        require(baseline is not None, REVIEW_CHANGED)
+        live = StateSnapshot(lineage=live.lineage, serial=live.serial, state_digest=baseline.state.state_digest)
+    require_reviewed_state(reviewed_state, live)
+    if baseline is not None:
+        require_reviewed_state(reviewed_state, baseline.state)
 
     raw_head = ctx.metadata.get("last_raw_plan")
     redacted = redact_plan(raw_head) if isinstance(raw_head, dict) else redact_changeset(preview_res.changeset).to_dict()
@@ -920,8 +936,6 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         except (ValueError, KeyError, TypeError):
             result["blast_radius"] = {"role": ROLE_TARGET, "plan_digest": None, "changes": []}
     else:
-        approvals = _load_consumer_approvals(temp, intent) if is_v2(intent) else {}
-        entry = approvals.get(unit_key) or {"role": ROLE_UNCHANGED}
         result = evaluate_consumer(entry["role"], entry, eval_target, eval_base)
     (out_dir / "policy.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
     label = "Approved target" if role == ROLE_TARGET else "Collateral consumer"
@@ -1102,10 +1116,13 @@ def _pulumi_restore_plan(adapter, unit, target, repo_dir, temp, commit):
         "expected_lineage": os.environ["EXPECTED_LINEAGE"], "expected_serial": os.environ["EXPECTED_SERIAL"],
         **_pulumi_runtime(adapter, unit, target)})
     targets = tuple(allowed) if os.environ.get("TARGETED_RESTORE", "").lower() == "true" else ()
-    result = adapter.preview(unit, RevisionSpec(commit, "restore", targets), ctx)
+    reviewed_state = _restore_reviewed_state(unit)
+    with _state_change_error():
+        result = adapter.preview(unit, RevisionSpec(commit, "restore", targets), ctx)
     artifact = result.artifact
     saved = False
     try:
+        require_reviewed_state(reviewed_state, result.changeset.state)
         redacted = redact_changeset(result.changeset).to_dict()
         for name in ("plan.redacted.json", "changeset.redacted.json"):
             (out / name).write_text(json.dumps(redacted, indent=2), encoding="utf-8")
@@ -1143,9 +1160,8 @@ def _pulumi_restore_apply(adapter, unit, target, repo_dir, temp, commit):
     require(hashlib.sha256(data).hexdigest() == os.environ["REVIEWED_SHA"], "Pulumi review receipt hash mismatch.")
     receipt = json.loads(data)
     state = StateSnapshot.from_dict(receipt["state"])
-    require(state.commit_sha == commit and state.lineage == os.environ["EXPECTED_LINEAGE"]
-            and str(state.serial) == os.environ["EXPECTED_SERIAL"],
-            "Pulumi review receipt differs from the approved stack state.")
+    require(state.commit_sha == commit, "Pulumi review receipt differs from the approved commit.")
+    require_reviewed_state(_restore_reviewed_state(unit), state)
     require(sorted(receipt["metadata"]["applied_urns"]) == sorted(json.loads(os.environ["ALLOWED_ADDRESSES"])),
             "Pulumi review receipt differs from the approved resource selection.")
     plan_dir = temp / "pulumi-reviewed"
@@ -1158,7 +1174,29 @@ def _pulumi_restore_apply(adapter, unit, target, repo_dir, temp, commit):
         local_path=plan, expires_at=receipt["expires_at"], metadata=receipt["metadata"])
     ctx = ExecutionContext(repo_dir, temp, Path("out"), True, metadata={
         "projection": temp / "msp-restore-apply-projection", "commit_sha": commit, **_pulumi_runtime(adapter, unit, target)})
-    adapter.apply_reviewed(unit, artifact, ctx)
+    with _state_change_error():
+        adapter.apply_reviewed(unit, artifact, ctx)
+
+
+@contextmanager
+def _state_change_error():
+    try:
+        yield
+    except ValueError as exc:
+        message = str(exc).lower()
+        if "state mismatch" in message or "verification found a different stack" in message or (
+            "changed" in message and any(word in message for word in ("state", "lineage", "serial", "checkpoint", "terragrunt configuration"))
+        ):
+            raise ValueError(REVIEW_CHANGED) from exc
+        raise
+
+
+def _restore_reviewed_state(unit: BoundUnit) -> dict[str, Any]:
+    reviewed = json.loads(os.environ.get("MSP_TARGET", "{}")).get("reviewed_identity")
+    state = require_reviewed_binding(unit, reviewed)
+    require(state["lineage"] == os.environ.get("EXPECTED_LINEAGE")
+            and str(state["serial"]) == os.environ.get("EXPECTED_SERIAL"), REVIEW_CHANGED)
+    return state
 
 
 def cmd_restore_plan(target: dict[str, Any]) -> None:
@@ -1167,6 +1205,7 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
     engine = _resolve_engine(target)
     adapter = get_adapter(engine)
     unit = target_to_bound_unit(target, engine=engine)  # type: ignore[arg-type]
+    reviewed_state = _restore_reviewed_state(unit)
     repo_dir = Path("candidate").resolve()
     expected_commit = os.environ["EXPECTED_COMMIT"]
     require(bool(re.fullmatch(r"[0-9a-f]{40}", expected_commit)), "Invalid expected_commit")
@@ -1201,11 +1240,13 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
             **_tg_meta(engine),
         },
     )
-    preview_res = adapter.preview(
-        unit,
-        RevisionSpec(commit_sha=head_sha, mode="restore", target_addresses=target_addrs),
-        ctx,
-    )
+    with _state_change_error():
+        preview_res = adapter.preview(
+            unit,
+            RevisionSpec(commit_sha=head_sha, mode="restore", target_addresses=target_addrs),
+            ctx,
+        )
+    require_reviewed_state(reviewed_state, preview_res.changeset.state)
     plan_raw = ctx.metadata.get("last_raw_plan")
 
     validated_commit = expected_commit
@@ -1222,10 +1263,13 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
             subprocess.run(["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(approved_wt), expected_commit], check=True)
         app_proj, app_rvars = _restore_projection(approved_wt, target, "approved")
         runner = adapter._runner_from_ctx(ctx)
-        _init_and_check_state(app_proj, target, runner=runner)
+        lineage, serial = _init_and_check_state(app_proj, target, runner=runner)
+        require_reviewed_state(reviewed_state, StateSnapshot(lineage=lineage, serial=serial))
         t_args = _restore_target_flags()
         runner(app_proj, target, "plan", "-input=false", "-lock=false", "-no-color", *_var_args(target, app_rvars), *t_args, "-out=approved.tfplan")
         approved = json.loads(runner(app_proj, target, "show", "-json", "approved.tfplan").stdout)
+        lineage, serial = _check_state(app_proj, target, runner=runner)
+        require_reviewed_state(reviewed_state, StateSnapshot(lineage=lineage, serial=serial))
         require(isinstance(plan_raw, dict), "Current engine plan could not be compared")
         compare_plan_revisions(approved, plan_raw)
         validated_commit = head_sha
@@ -1289,10 +1333,13 @@ def _cfn_restore_plan(adapter, unit, repo_dir, temp, commit):
         "expected_lineage": os.environ["EXPECTED_LINEAGE"],
         "expected_serial": os.environ["EXPECTED_SERIAL"],
     })
-    result = adapter.preview(unit, RevisionSpec(commit, "restore", tuple(allowed)), ctx)
+    reviewed_state = _restore_reviewed_state(unit)
+    with _state_change_error():
+        result = adapter.preview(unit, RevisionSpec(commit, "restore", tuple(allowed)), ctx)
     artifact = result.artifact
     saved = False
     try:
+        require_reviewed_state(reviewed_state, result.changeset.state)
         redacted = redact_changeset(result.changeset).to_dict()
         for name in ("plan.redacted.json", "changeset.redacted.json"):
             (out / name).write_text(json.dumps(redacted, indent=2), encoding="utf-8")
@@ -1386,8 +1433,10 @@ def cmd_restore_authorize(target: dict[str, Any]) -> None:
     os.environ.pop("MSP_RESTORE_RECEIPT_KEY", None)
     engine = _resolve_engine(target)
     adapter = get_adapter(engine)
+    unit = target_to_bound_unit(target, engine=engine)
+    _restore_reviewed_state(unit)
     if engine in _NON_HCL_GATED:
-        policy = adapter.session_policy(target_to_bound_unit(target, engine=engine), "apply")
+        policy = adapter.session_policy(unit, "apply")
     else:
         projection = Path(os.environ["RUNNER_TEMP"]) / "msp-restore-apply-projection"
         root = _tf_root_in(projection, target)
@@ -1405,14 +1454,14 @@ def _cfn_restore_apply(adapter, unit, repo_dir, temp, commit):
     receipt = json.loads(data)
     state = StateSnapshot(**receipt.pop("state"))
     identity = UnitIdentity(**receipt.pop("unit"))
-    require(state.commit_sha == commit and state.lineage == os.environ["EXPECTED_LINEAGE"]
-            and str(state.serial) == os.environ["EXPECTED_SERIAL"],
-            "CloudFormation review receipt differs from the approved stack state.")
+    require(state.commit_sha == commit, "CloudFormation review receipt differs from the approved commit.")
+    require_reviewed_state(_restore_reviewed_state(unit), state)
     require(sorted(receipt["metadata"]["targets"]) == sorted(json.loads(os.environ["ALLOWED_ADDRESSES"])),
             "CloudFormation review receipt differs from the approved resource selection.")
     artifact = ReviewedArtifact(unit=identity, state=state, **receipt)
     ctx = ExecutionContext(repo_dir, temp, Path("out"), True, metadata={"commit_sha": commit})
-    adapter.apply_reviewed(unit, artifact, ctx)
+    with _state_change_error():
+        adapter.apply_reviewed(unit, artifact, ctx)
 
 
 def cmd_restore_apply(target: dict[str, Any]) -> None:
@@ -1423,6 +1472,7 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
     engine = _resolve_engine(target)
     adapter = get_adapter(engine)
     unit = target_to_bound_unit(target, engine=engine)  # type: ignore[arg-type]
+    reviewed_state = _restore_reviewed_state(unit)
     temp = Path(os.environ["RUNNER_TEMP"])
     repo_dir = Path("candidate").resolve()
     commit = _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
@@ -1437,14 +1487,17 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
     proj, rvars = _restore_projection(repo_dir, target, "restore-apply")
     reviewed_path = (Path(os.environ["RUNNER_TEMP"]) / "reviewed.tfplan")
     expected_sha = os.environ["REVIEWED_SHA"]
+    if engine == _TG_ENGINE:
+        require(os.environ.get("REVIEWED_RENDERED_SHA") == reviewed_state["digest"], REVIEW_CHANGED)
     artifact = ReviewedArtifact(
         engine=engine,  # type: ignore[arg-type]
         artifact_kind="tg_unit_tfplan_binary" if engine == _TG_ENGINE else "tfplan_binary",
         unit=unit.identity,
         state=StateSnapshot(
             commit_sha=os.environ.get("EXPECTED_COMMIT"),
-            lineage=os.environ["EXPECTED_LINEAGE"],
-            serial=int(os.environ["EXPECTED_SERIAL"]) if os.environ["EXPECTED_SERIAL"].isdigit() else os.environ["EXPECTED_SERIAL"],
+            lineage=reviewed_state["lineage"],
+            serial=reviewed_state["serial"],
+            state_digest=reviewed_state["digest"],
         ),
         changeset_signature="",
         artifact_digest=expected_sha,
@@ -1467,7 +1520,8 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
             **_tg_meta(engine),
         },
     )
-    adapter.apply_reviewed(unit, artifact, ctx)
+    with _state_change_error():
+        adapter.apply_reviewed(unit, artifact, ctx)
 
 
 def cmd_restore_verify(target: dict[str, Any]) -> None:
@@ -1476,6 +1530,7 @@ def cmd_restore_verify(target: dict[str, Any]) -> None:
     engine = _resolve_engine(target)
     adapter = get_adapter(engine)
     unit = target_to_bound_unit(target, engine=engine)  # type: ignore[arg-type]
+    reviewed_state = _restore_reviewed_state(unit)
     temp = Path(os.environ["RUNNER_TEMP"])
     repo_dir = Path("candidate").resolve()
     _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
@@ -1499,29 +1554,16 @@ def cmd_restore_verify(target: dict[str, Any]) -> None:
     )
     pre_state = StateSnapshot(
         commit_sha=os.environ.get("EXPECTED_COMMIT"),
-        lineage=os.environ["EXPECTED_LINEAGE"],
+        lineage=reviewed_state["lineage"],
     )
-    ver_cs = adapter.verify(unit, tuple(sorted(targets)), pre_state, ctx)
-    raw_plan = ctx.metadata.get("last_raw_plan")
-    if isinstance(raw_plan, dict):
-        plan = redact_plan(raw_plan)
-        unresolved = targets & (
-            {entry.address for entry in drift_entries(plan)}
-            | {entry.address for entry in resource_changes(plan) if not entry.is_noop}
-        )
-        require(not plan.get("errored") and plan.get("complete") is not False and not unresolved, f"Verification still sees drift or changes on: {sorted(unresolved)}")
-    else:
-        cs_red = redact_changeset(ver_cs)
-        unresolved = targets & (
-            {entry.address for entry in cs_red.drift_entries}
-            | {entry.address for entry in cs_red.resource_changes if not entry.is_noop}
-        )
-        if engine in _CFN_ENGINES:
-            unresolved.update(entry.address for entry in cs_red.drift_entries)
-        require(
-            not cs_red.completeness.errored and cs_red.completeness.complete and not unresolved,
-            f"Verification still sees drift or changes on: {sorted(unresolved)}",
-        )
+    with _state_change_error():
+        ver_cs = adapter.verify(unit, tuple(sorted(targets)), pre_state, ctx)
+    require(ver_cs.state.lineage == pre_state.lineage, REVIEW_CHANGED)
+    unresolved = verification_unresolved(ver_cs, () if engine in _CFN_ENGINES else targets)
+    require(
+        not ver_cs.completeness.errored and ver_cs.completeness.complete and not unresolved,
+        f"Verification still sees drift or changes on: {unresolved}",
+    )
     print("Verified restored resources: " + ", ".join(sorted(targets)))
 
 
@@ -1554,6 +1596,8 @@ def main() -> None:
     require_rev = args.phase in ("restore-plan", "restore-prepare", "restore-apply", "restore-verify")
     require_apply = args.phase in ("restore-authorize", "restore-apply")
     raw = json.loads(os.environ["MSP_TARGET"])
+    if args.phase.startswith("restore-"):
+        raw.pop("reviewed_identity", None)  # validated separately against the normalized binding
     # Unit jobs plan a consumer that may use a different engine than the approved target.
     unit_job = args.phase == "pr-prepare" and bool(os.environ.get("MSP_UNIT_ID", "").strip())
     raw["engine"] = _target_engine(raw) if unit_job else _resolve_engine(raw)

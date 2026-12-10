@@ -8,6 +8,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field as PydanticField, field_validator, model_validator
+from sqlalchemy import Integer
 from sqlmodel import Field, SQLModel
 
 _TF_INDEX_RE = r'(?:\[(?:\d+|"(?:[^"\\]|\\.)*")\])?'
@@ -183,9 +184,10 @@ class Finding(SQLModel, table=True):
     workspace: str = "default"
     target_id: str | None = Field(default=None, index=True)
     commit_sha: str | None = None
-    state_serial: int | None = None
+    state_serial: int | str | None = Field(default=None, sa_type=Integer)
     state_lineage: str | None = None
     state_digest: str | None = None
+    reviewed_identity_json: str | None = None
 
     drift_hash: str
     fingerprint: str = Field(index=True)

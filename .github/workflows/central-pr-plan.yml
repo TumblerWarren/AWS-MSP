@@ -457,29 +457,74 @@ jobs:
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
           PR_HEAD_SHA: ${{ inputs.head_sha }}
+          PR_BASE_SHA: ${{ inputs.base_sha }}
           MSP_TARGET: ${{ inputs.target }}
           GATE_OUTCOME: ${{ steps.gate.outcome }}
         with:
           github-token: ${{ secrets.MSP_GITHUB_PAT || secrets.MSP_ONBOARDING_READ_TOKEN || github.token }}
           script: |
             const fs = require('fs');
-            const [owner, repo] = String(JSON.parse(process.env.MSP_TARGET).repo || '').split('/');
+            const target = JSON.parse(process.env.MSP_TARGET);
+            const [owner, repo] = String(target.repo || '').split('/');
             const prNumber = Number(process.env.PR_NUMBER || '');
             const headSha = String(process.env.PR_HEAD_SHA || '').trim();
-            const ok = process.env.GATE_OUTCOME === 'success';
-            if (owner && repo && prNumber && fs.existsSync('out/summary.md')) {
-              const body = fs.readFileSync('out/summary.md', 'utf8').slice(0, 60000);
-              await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+            const baseSha = String(process.env.PR_BASE_SHA || '').trim();
+            if (!owner || !repo || !prNumber || !/^[0-9a-f]{40}$/.test(headSha) || !/^[0-9a-f]{40}$/.test(baseSha)) {
+              core.setFailed('Invalid PR gate status identity.');
+              return;
             }
-            if (owner && repo && headSha) {
+            const reportPath = 'out/aggregate.json';
+            const summaryPath = 'out/summary.md';
+            let report = {};
+            try {
+              const candidate = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+              if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) report = candidate;
+            } catch {
+              // A missing or unreadable report can only publish failure.
+            }
+            const passed = process.env.GATE_OUTCOME === 'success' && report.decision === 'allow'
+              && report.head_sha === headSha && report.base_sha === baseSha
+              && report.pr_number === String(prNumber) && report.repo === `${owner}/${repo}`.toLowerCase();
+            let live;
+            let reason;
+            try {
+              ({ data: live } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber }));
+              if (live.base?.sha !== baseSha || live.base?.ref !== (target.branch || 'main')) {
+                reason = 'base moved, re-run';
+              } else if (live.state !== 'open' || live.head?.sha !== headSha
+                         || live.head?.repo?.full_name?.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) {
+                reason = 'PR changed, re-run';
+              }
+            } catch {
+              reason = 'PR revision unverified, re-run';
+            }
+            const ok = passed && !reason;
+            try {
               await github.rest.repos.createCommitStatus({
                 owner, repo, sha: headSha,
                 state: ok ? 'success' : 'failure',
                 context: 'MSP Policy Gate',
-                description: ok ? 'MSP Policy Gate passed for every affected environment.' : 'MSP Policy Gate blocked this PR.',
+                description: `base=${baseSha} | ${reason || (ok ? 'passed' : 'blocked')}`,
                 target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               });
+            } catch {
+              reason = reason || 'PR status could not be published, re-run';
             }
+            fs.mkdirSync('out', { recursive: true });
+            report.head_sha ??= headSha;
+            report.base_sha ??= baseSha;
+            report.live_base_sha = live?.base?.sha ?? null;
+            if (reason || !ok) {
+              report.decision = 'block';
+              if (reason) report.reasons = [...(Array.isArray(report.reasons) ? report.reasons : []), reason];
+              core.setFailed(reason || 'MSP Policy Gate blocked this PR.');
+            }
+            fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
+            const summary = fs.existsSync(summaryPath) ? fs.readFileSync(summaryPath, 'utf8') : '';
+            const body = `Reviewed head: \`${headSha}\`\nReviewed base: \`${baseSha}\`\n\n`
+              + (reason ? `**MSP Policy Gate blocked: ${reason}.**\n\n` : '') + summary;
+            fs.writeFileSync(summaryPath, body);
+            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: body.slice(0, 60000) });
 
       - name: Upload aggregate result
         if: always()
