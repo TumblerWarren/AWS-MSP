@@ -46,6 +46,7 @@ Common fields are the same as every engine. `engine_config` for Terragrunt:
 | `allowed_assume_roles[]` | no | provider `assume_role` allow-list (same rules as Terraform) |
 | `secret_var_refs{}` | no | `{"var": "ssm:/path"}` or `{"var": "secretsmanager:<arn>"}`, checked against `MSP_APPROVED_SECRET_PREFIXES` |
 | `stack_generated` | no | reserved. Accepted, but execution is refused (see limits) |
+| `encryption_kms_key_arn`, `encryption_passphrase_secret_ref` | no, `opentofu` only | the same OpenTofu encryption pins as the standalone OpenTofu adapter. They are passed to the inner unit, so the rendered module must contain exactly one enforced state and plan `encryption` block that uses them, and the saved plan must be an encrypted envelope. Rejected when `underlying_engine` is `terraform` |
 | `allowed_regions[]`, `allowed_assume_role_accounts[]`, `provider_variables{}` | no | passed to the HCL rules for multi-region and cross-account providers |
 
 ## Hard blocks
@@ -69,6 +70,51 @@ Reported at onboarding by `compatibility()` and enforced again by `prepare()`:
 3. Optional repository variables: `MSP_TERRAGRUNT_ALLOWED_ENV`, `MSP_TERRAGRUNT_GENERATE_PATTERNS`. `MSP_OPENTOFU_IMAGE` is still required for OpenTofu units.
 4. Onboard units from discovery. The binding form shows the fields above. Fill `dependency_state_keys` from the upstream units' resolved state keys (render them with `terragrunt render` locally if unsure).
 5. The workflows `verify-target.yml`, `central-drift-check.yml` and `central-restore.yml` already accept `engine=terragrunt` and now export the Terragrunt variables.
+
+## Dependency render session and network
+
+The credentialed `terragrunt render --dependency-fetch-output-from-state` is the only Terragrunt command that
+receives AWS credentials. It gets its own session, never the ordinary plan session:
+
+- The adapter calls `assume_plan_session` with a policy of `s3:GetObject` on exactly the upstream state objects
+  that the credential-free prepare step rendered and matched against `dependency_state_keys`. It fails if there
+  is no such evidence. The policy is limited to 2048 characters. It has no KMS access, so an upstream state
+  bucket encrypted with SSE-KMS needs a bucket policy that lets the plan role read it, or the render fails.
+- The container mounts the projection read-only, uses `--read-only`, `--cap-drop=ALL`, a tmpfs `/tmp` and
+  `TG_DOWNLOAD_DIR=/tmp/tg-download`, passes the key names (not values) on the command line, and sets the proxy
+  variables. Only a `render` with `--dependency-fetch-output-from-state` is accepted when credentials are present.
+  Failure output is replaced with a fixed message.
+- It runs on `MSP_TERRAGRUNT_EGRESS_NETWORK` with `MSP_TERRAGRUNT_EGRESS_PROXY`. `TerragruntAdapter.check_egress_readiness()`
+  verifies that the network is Docker `--internal`, that the proxy is a well-formed URL, and that Docker can be
+  inspected. Anything else raises `ValueError`. `MSP_SANDBOX_OFFLINE_ONLY=true` skips the check only when neither
+  egress variable is set (the container then has no network and cannot read state). If either is set, it is
+  still verified. The runner should call the method before it obtains credentials.
+
+The check proves the network is internal and the proxy is configured. It does not prove the proxy enforces an
+allow-list. Test forbidden destinations, unexpected peers and access to other state objects on the runner.
+
+## Restore authorization
+
+The unit directory (`live/prod/app`) is not necessarily the module root. Terragrunt renders the unit into a
+downloaded module, so the S3 backend, the saved plan and the encryption block live under `inner_root`. The runner
+must not search the outer unit directory. Call:
+
+```python
+root, inner_target = adapter.restore_authorization_context(unit, projection)
+```
+
+`projection` is the prepared projection directory (`msp-restore-apply-projection` in the restore workflow).
+The method re-checks that the preparation belongs to this unit and underlying engine and that the projection
+files still match the prepared manifest, then returns the real module root `Path` and the inner target dict
+(engine `opentofu` or `terraform`, `root` set to the module root, the encryption pins when present). Use both
+for everything that authorizes a restore:
+
+- `build_apply_session_policy(inner_target, review["operations"], backend=restore_backend_config(root))`
+- `check_saved_plan_encryption(saved_plan, inner_target)` before upload, and again before apply. With the outer
+  `terragrunt` target the check is skipped, which is how an unencrypted plan used to pass.
+
+The adapter itself still compares the rendered config SHA before the inner apply. The runner should add that
+SHA (`rendered_sha`) to the signed receipt next to the dependency and secret-version digests.
 
 ## Consumers (Phase 4 input)
 

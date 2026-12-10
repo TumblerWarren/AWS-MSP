@@ -20,18 +20,7 @@ def _project_path(root, file):
 
 
 #: Reason carried by OpaqueDependency when only a synthesized base/head comparison can scope a change.
-CDK_ASSEMBLY_COMPARE_REASON = "Shared code outside the CDK apps requires comparing synthesized base and head assemblies."
-_INERT_SUFFIXES = {".md", ".txt", ".rst"}
-_INERT_NAMES = {"LICENSE", ".gitignore", ".editorconfig", ".prettierignore"}
-
-
-def _inert_path(path):
-    file = PurePosixPath(path)
-    return file.suffix.lower() in _INERT_SUFFIXES or file.name in _INERT_NAMES or file.parts[:1] == ("docs",)
-
-
-def _in_app(path, app):
-    return app == "." or path == app or path.startswith(app + "/")
+CDK_ASSEMBLY_COMPARE_REASON = "CDK code can read the entire tracked tree. Compare synthesized base and head assemblies."
 
 
 def _object(raw):
@@ -188,38 +177,23 @@ class CdkAdapter(CloudFormationAdapter):
         return [], set(cfg.get("resource_types", ()))
 
     def consumers(self, repo_tree, base_rev, head_rev, changed_paths, registered_units):
-        """Stacks whose app directory contains a change, plus every stack when shared code changed.
-
-        App code can read any tracked file, so a change outside every app directory is reported as
-        an opaque dependency until the runner compares the synthesized base and head assemblies.
-        """
+        """Scope changes by assembly, since Node code can read files anywhere in the checkout."""
         units = tuple(unit for unit in registered_units if unit.identity.engine == self.engine)
-        changed = [p for p in changed_paths if p and not _inert_path(p)]
+        changed = [p for p in changed_paths if p and not IGNORED.intersection(PurePosixPath(p).parts)]
         if not changed:
             return ConsumerResolution((), (), (), {}, (), frozenset())
         registered_apps = {unit.engine_config["cdk_app_dir"] for unit in units}
-        unregistered_apps = sorted(
-            {u.path for u in self.detect(repo_tree)} - registered_apps
-        ) if repo_tree.can_read_text() else []
-
-        def owner(path: str) -> str | None:
-            """Most specific app directory (registered or not) that contains the path."""
-            candidates = [a for a in registered_apps | set(unregistered_apps) if _in_app(path, a)]
-            return max(candidates, key=lambda a: (a != ".", len(a)), default=None)
-
-        owners = {path: owner(path) for path in changed}
-        direct = tuple(u for u in units if any(owners[p] == u.engine_config["cdk_app_dir"] for p in changed))
+        detected_apps = {u.path for u in self.detect(repo_tree)}
+        # A deleted cdk.json can only be identified from the changed paths in a head tree.
+        detected_apps.update(str(PurePosixPath(p).parent) for p in changed if PurePosixPath(p).name == "cdk.json")
         unregistered = tuple(
-            UnregisteredConsumer(self.engine, app, "CDK app is not onboarded", tuple(p for p in changed if owners[p] == app))
-            for app in unregistered_apps if any(owners[p] == app for p in changed)
+            UnregisteredConsumer(self.engine, app, "CDK app is not onboarded and its assembly cannot be compared",
+                                 tuple(changed))
+            for app in sorted(detected_apps - registered_apps)
         )
-        outside = [p for p in changed if owners[p] is None]
-        if outside:
-            affected = units
-            opaque = tuple(OpaqueDependency(u.identity.path, outside[0], CDK_ASSEMBLY_COMPARE_REASON) for u in units)
-        else:
-            affected, opaque = direct, ()
-        return ConsumerResolution(affected, unregistered, opaque, {p: tuple(u.identity.path for u in affected) for p in changed},
+        opaque = tuple(OpaqueDependency(app, changed[0], CDK_ASSEMBLY_COMPARE_REASON)
+                       for app in sorted(registered_apps))
+        return ConsumerResolution(units, unregistered, opaque, {p: tuple(sorted(registered_apps)) for p in changed},
                                   (), frozenset(changed))
 
     def static_security_check(self, unit, repo_dir, base_rev, head_rev, changed_paths, *, mode, protect_adoption):
