@@ -119,7 +119,9 @@ def test_restore_plan_and_apply_round_trip_through_a_receipt(restore_env, output
     assert json.loads((tmp_path / "out/policy.json").read_text())["decision"] == "allow"
     assert "restore.plan.json" not in (tmp_path / "out/changeset.redacted.json").read_text()
     receipt = Path(outputs["plan_path"])
-    monkeypatch.setenv("REVIEWED_PLAN_PATH", str(receipt))
+    # The workflow downloads the receipt to RUNNER_TEMP/reviewed.tfplan and exports no plan path variable.
+    (tmp_path / "reviewed.tfplan").write_bytes(receipt.read_bytes())
+    monkeypatch.delenv("REVIEWED_PLAN_PATH", raising=False)
     monkeypatch.setenv("REVIEWED_SHA", outputs["sha"])
     runner._pulumi_restore_apply(adapter, unit, {}, tmp_path, tmp_path, REV)
     assert fake.verbs.count("up") == 1
@@ -144,7 +146,7 @@ def test_receipt_tampering_blocks_apply(restore_env, outputs, monkeypatch, tampe
         monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps([SG]))
     else:
         monkeypatch.setenv("EXPECTED_SERIAL", "different")
-    monkeypatch.setenv("REVIEWED_PLAN_PATH", str(receipt))
+    (tmp_path / "reviewed.tfplan").write_bytes(receipt.read_bytes())
     monkeypatch.setenv("REVIEWED_SHA", sha)
     with pytest.raises(ValueError):
         runner._pulumi_restore_apply(adapter, unit, {}, tmp_path, tmp_path, REV)
@@ -256,3 +258,10 @@ def test_drift_plan_writes_redacted_report_through_the_shared_path(tmp_path, mon
     assert meta["engine"] == "pulumi" and meta["state_lineage"].startswith("s3://acme-pulumi-state/infra#") and meta["drift_count"] == 2
     assert {d["address"] for d in drift} == {SG, DB} and "password" not in json.dumps(drift)
     assert "up" not in fake.verbs and all(not c.program for c in fake.calls)
+
+
+def test_apply_reads_only_the_receipt_path_the_restore_workflow_provides():
+    workflow = (REPO_ROOT / ".github/workflows/central-restore.yml").read_text(encoding="utf-8")
+    assert "$RUNNER_TEMP/reviewed.tfplan" in workflow
+    assert "REVIEWED_PLAN_PATH" not in workflow
+    assert "REVIEWED_PLAN_PATH" not in Path(runner.__file__).read_text(encoding="utf-8")

@@ -356,6 +356,14 @@ data "aws_iam_policy_document" "ci_plan_s3_and_lock" {
     resources = ["${local.drift_report_bucket_arn}/approvals/*"]
   }
 
+  # Central restore downloads the reviewed plan with a session policy limited to this prefix.
+  statement {
+    sid       = "ReadReviewedRestorePlans"
+    effect    = "Allow"
+    actions   = ["s3:GetObject"]
+    resources = ["${local.drift_report_bucket_arn}/restore-plans/*"]
+  }
+
   statement {
     sid    = "DenySecretsDecryption"
     effect = "Deny"

@@ -26,6 +26,7 @@ import httpx
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
 from msp_adapters.review_identity import REVIEW_CHANGED, require_reviewed_binding, require_reviewed_state
+from msp_adapters.target_payload import serialize_target
 from msp_policy import (
     ChangeSet,
     StateSnapshot,
@@ -69,9 +70,8 @@ from ..services.a2ui_compiler import compile_decision_surface
 from ..services.github_client import GitHubClient, GitHubError
 from ..store import Store
 from . import blast_radius as blast
-from .onboarding_verification import _inputs as _verification_inputs
 from .operations import Operations, digest, revision, scope
-from .pr_sync import STALE_BASE
+from .pr_sync import STALE_BASE, UNEXPECTED_MERGE, classify_closed_pr
 from .restore_approval import approval_storage_error, canonical_json
 from .scan_evidence import normalize_legacy_evidence, normalize_typed_evidence, persisted_restore_evidence
 
@@ -211,35 +211,7 @@ class Orchestrator:
         return (target or {}).get("branch")
 
     def _target_payload(self, target: dict[str, Any]) -> dict[str, Any]:
-        if str(target.get("engine") or "terraform") not in {"terraform", "opentofu"}:
-            return {**_verification_inputs(target), "target_id": target.get("id")}
-        bucket, _, key = str(target.get("state_locator") or "").removeprefix("s3://").partition("/")
-        payload: dict[str, Any] = {
-            "target_id": target.get("id"),
-            "repo": target["repo"],
-            "branch": target.get("branch") or "main",
-            "revision": target.get("revision") or "",
-            "root": target["root_dir"],
-            "workspace": target.get("workspace") or "default",
-            "account_id": target["account_id"],
-            "region": target["region"],
-            "state_bucket": bucket,
-            "state_key": key,
-            "var_files": target.get("variable_files") or [],
-            "plan_role_arn": target.get("plan_role_arn") or "",
-            "terraform_version": target.get("terraform_version") or self.settings.default_terraform_version,
-        }
-        ws_prefix = str(target.get("workspace_key_prefix") or "").strip()
-        if ws_prefix and ws_prefix != "env:":
-            payload["workspace_key_prefix"] = ws_prefix
-        if target.get("apply_role_arn"):
-            payload["apply_role_arn"] = target["apply_role_arn"]
-        for field in ("engine", "engine_config", "environment", "allowed_regions", "allowed_assume_roles", "allowed_assume_role_accounts",
-                      "provider_variables", "remote_state_keys", "secret_vars", "encryption_kms_key_arn",
-                      "encryption_passphrase_secret_ref"):
-            if field in target:
-                payload[field] = target[field]
-        return payload
+        return serialize_target(target, self.settings.default_terraform_version)
 
     def reviewed_identity(self, finding: Finding, target: dict[str, Any]) -> dict[str, Any]:
         """Require a trusted scan for the currently verified binding."""
@@ -2495,10 +2467,22 @@ class Orchestrator:
         if existing:
             self.operations.save(key, op, receipt={"number": existing["number"], "url": existing["html_url"], "head": head})
             if existing.get("state") == "closed":
-                closed_status = "pr_merged" if existing.get("merged_at") else "pr_closed"
+                closed_status, closed_error = classify_closed_pr(existing, record)
                 closed_rem = Remediation.model_validate(self.operations.remediation(op))
                 closed_rem.finding_id = finding.id
                 closed_rem.pr_number, closed_rem.pr_url, closed_rem.status = existing["number"], existing["html_url"], closed_status
+                closed_rem.error = closed_error
+                if closed_status == "unexpected_merge":
+                    # Keep the operation open with its evidence. Only a person can reconcile a merge at other revisions.
+                    self.operations.save(key, op, phase="publication_review_required", error=closed_error,
+                                         remediation=closed_rem.model_dump(mode="json"))
+                    self.store.restore_remediation_projection(closed_rem)
+                    self.store.record_audit(finding.id, "unexpected_merge", closed_error or UNEXPECTED_MERGE,
+                                            details={"pr_number": existing["number"], "operation_id": op["id"],
+                                                     "head_sha": (existing.get("head") or {}).get("sha"),
+                                                     "base_sha": (existing.get("base") or {}).get("sha"),
+                                                     "approved_head_sha": head, "approved_base_sha": base})
+                    raise HTTPException(409, UNEXPECTED_MERGE)
                 self.operations.save(key, op, phase=closed_status, remediation=closed_rem.model_dump(mode="json"))
                 self.store.restore_remediation_projection(closed_rem)
                 raise HTTPException(409, "The operation's PR was closed. A new decision requires a new request_id.")
@@ -2989,10 +2973,10 @@ class Orchestrator:
         except ClientError as exc:
             status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
             if exc.response.get("Error", {}).get("Code") != "PreconditionFailed" and status != 412:
-                raise HTTPException(502, "Could not write immutable S3 consumer approvals.") from exc
+                raise approval_storage_error(exc) from exc
             # Same content address means the same document.
         except BotoCoreError as exc:
-            raise HTTPException(502, f"Could not write S3 consumer approvals: {exc}") from exc
+            raise approval_storage_error(exc) from exc
         return key
 
     async def approve_consumers(

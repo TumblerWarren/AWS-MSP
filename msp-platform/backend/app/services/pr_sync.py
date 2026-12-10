@@ -16,6 +16,18 @@ from .operations import Operations
 
 
 STALE_BASE = "PR base moved. Review the live revisions and re-run the MSP Policy Gate."
+UNEXPECTED_MERGE = "Merged PR revisions differ from the recorded approval. Reconcile this merge manually."
+
+
+def classify_closed_pr(pr: dict, approval: object) -> tuple[str, str | None]:
+    """Classify a closed PR. Sync and publication recovery both use this, so a merge at other revisions never reads as success."""
+    if pr.get("merged") is not True and not pr.get("merged_at"):
+        return "pr_closed", None
+    head, base = pr.get("head") or {}, pr.get("base") or {}
+    if (isinstance(approval, dict) and approval.get("head_sha") and approval.get("base_sha")
+            and head.get("sha") == approval["head_sha"] and base.get("sha") == approval["base_sha"]):
+        return "pr_merged", None
+    return "unexpected_merge", UNEXPECTED_MERGE
 
 
 async def sync_pr_statuses(settings: Settings, store: Store,
@@ -66,14 +78,7 @@ async def sync_pr_statuses(settings: Settings, store: Store,
                     continue
                 status, error = rem.status, STALE_BASE
             elif pr.get("state") == "closed":
-                status, error = "pr_closed", None
-                if pr.get("merged") is True:
-                    if (isinstance(approval, dict) and approval.get("head_sha") and approval.get("base_sha")
-                        and head.get("sha") == approval["head_sha"] and base.get("sha") == approval["base_sha"]):
-                        status = "pr_merged"
-                    else:
-                        status = "unexpected_merge"
-                        error = "Merged PR revisions differ from the recorded approval. Reconcile this merge manually."
+                status, error = classify_closed_pr(pr, approval)
             else:
                 continue
             with Session(store.engine) as session:

@@ -351,7 +351,7 @@ def test_live_prerequisites_read_only(console, monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "get", github_get)
     result = client.get("/api/onboarding/prerequisites")
     assert result.json()["ready"] is True
-    assert len(result.json()["checks"]) == 6
+    assert len(result.json()["checks"]) == 11  # six onboarding checks and five restore capabilities
     assert result.json()["restore_apply_ready"] is False
     assert "private-role-arn" not in result.text
 

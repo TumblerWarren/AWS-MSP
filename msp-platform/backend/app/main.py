@@ -673,12 +673,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def approve_remediation_consumers(
         remediation_id: str,
         body: ConsumerApprovalsRequest,
-        auth_actor: str | None = Depends(require_api_token),
+        actor: str = Depends(require_engineer_session),
         o: Orchestrator = Depends(get_orch),
     ) -> dict[str, Any]:
         result = await o.approve_consumers(
             remediation_id,
-            decided_by=_resolve_actor(auth_actor, body.decided_by),
+            decided_by=actor,
             rationale=body.rationale,
             expected_head_sha=body.expected_head_sha,
             expected_base_sha=body.expected_base_sha,

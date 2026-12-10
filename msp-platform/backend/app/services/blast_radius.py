@@ -204,7 +204,17 @@ async def fetch_gate_report(central_gh: Any, pr_number: int, head_sha: str, base
                 files = await central_gh.download_artifact_files(artifact["id"])
                 report = files.get("aggregate.json")
                 if (isinstance(report, dict) and report.get("head_sha") == head_sha
-                        and report.get("base_sha") == base_sha):
+                        and report.get("base_sha") == base_sha and _run_provenance_matches(report, run)):
                     report["run_url"] = run.get("html_url")
+                    if report.get("decision") == "allow" and run.get("conclusion") != "success":
+                        report = {**report, "decision": "block",
+                                  "reasons": [*(report.get("reasons") or []), "RUN_NOT_SUCCESSFUL: the workflow run did not succeed."]}
                     return report
     return None
+
+
+def _run_provenance_matches(report: dict[str, Any], run: dict[str, Any]) -> bool:
+    """The aggregate names the run and attempt that produced it. A file copied from another run does not match."""
+    attempt = run.get("run_attempt")
+    return (str(report.get("run_id") or "") == str(run.get("id")) and report.get("schema_version") == "2.0"
+            and (attempt is None or str(report.get("run_attempt") or "") == str(attempt)))

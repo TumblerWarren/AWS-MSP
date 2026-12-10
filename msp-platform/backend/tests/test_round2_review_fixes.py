@@ -1,0 +1,713 @@
+"""Round 2 safety review fixes for the runner, workflows, backend and bootstrap (H1, M1, M4 to M6, M8, M9, L1, L2)."""
+from __future__ import annotations
+
+import fnmatch
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+
+
+def _workflow(name: str) -> dict:
+    return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# M6: the central plan role can read reviewed restore plans and engineer receipts
+# ---------------------------------------------------------------------------
+
+def _allowed_resources(statements, action: str, bucket_arn: str) -> list[str]:
+    return [
+        resource.replace("${local.drift_report_bucket_arn}", bucket_arn)
+        for statement in statements
+        if statement.get("effect", "Allow") == "Allow" and action in statement["actions"]
+        for resource in statement["resources"]
+    ]
+
+
+def test_bootstrap_plan_role_reads_the_reviewed_plan_and_receipt_within_the_session_policy():
+    hcl2 = pytest.importorskip("hcl2")
+    with (REPO_ROOT / "msp-platform/bootstrap/main.tf").open(encoding="utf-8") as stream:
+        document = hcl2.load(stream)
+    identity = next(
+        doc["aws_iam_policy_document"]["ci_plan_s3_and_lock"]["statement"]
+        for doc in document["data"] if "aws_iam_policy_document" in doc
+        and "ci_plan_s3_and_lock" in doc["aws_iam_policy_document"]
+    )
+    bucket = "arn:aws:s3:::msp-drift-reports-123456789012-us-east-1"
+    granted = _allowed_resources(identity, "s3:GetObject", bucket)
+
+    download = next(
+        step for step in _workflow("central-restore.yml")["jobs"]["apply"]["steps"]
+        if step.get("name") == "Configure central AWS credentials to download reviewed plan"
+    )
+    session = json.loads(download["with"]["inline-session-policy"])["Statement"][0]
+    assert session["Action"] == "s3:GetObject"
+    session_resources = list(session["Resource"])
+
+    plan_key = "restore-plans/acme/app/42/1.tfplan"
+    receipt_key = "approvals/restore/restore-" + "a" * 32 + "/42/1.json"
+    for key in (plan_key, receipt_key):
+        arn = f"{bucket}/{key}"
+        assert any(fnmatch.fnmatchcase(arn, pattern) for pattern in granted), key
+        assert any(fnmatch.fnmatchcase(arn, pattern) for pattern in session_resources), key
+    # Exactly the reviewed prefixes: no whole-bucket read and no other prefix.
+    assert f"{bucket}/restore-plans/*" in granted
+    assert not any(pattern in (f"{bucket}/*", f"{bucket}") for pattern in granted)
+    assert not any(fnmatch.fnmatchcase(f"{bucket}/other/object", pattern) for pattern in granted)
+
+
+# ---------------------------------------------------------------------------
+# M8: HCL restore keeps the trusted targeted flag when it evaluates the raw plan
+# ---------------------------------------------------------------------------
+
+from types import SimpleNamespace  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
+from msp_policy import StateSnapshot, drift_hash, redact_plan, terraform_plan_to_changeset  # noqa: E402
+from msp_adapters.base import PreviewResult  # noqa: E402
+
+from test_central_runner import central_runner, reviewed_identity  # noqa: E402
+
+WEB, DB = "aws_instance.web", "aws_instance.db"
+
+
+def _restore_plan(*, complete: bool) -> dict:
+    return {
+        "format_version": "1.2", "terraform_version": "1.10.5", "applyable": True, "complete": complete,
+        "errored": False, "configuration": {"root_module": {}}, "variables": {},
+        "resource_drift": [{"address": WEB, "mode": "managed", "type": "aws_instance", "name": "web",
+                            "change": {"actions": ["update"], "before": {"tags": {"A": "1"}}, "after": {"tags": {"A": "2"}}}}],
+        "resource_changes": [{"address": WEB, "mode": "managed", "type": "aws_instance", "name": "web",
+                              "change": {"actions": ["update"], "before": {"tags": {"A": "2"}}, "after": {"tags": {"A": "1"}}}}],
+    }
+
+
+def _run_restore_plan(monkeypatch, tmp_path, *, complete: bool, targeted: bool, allowed: list[str]):
+    runner = central_runner
+    commit = "a" * 40
+    target = runner.parse_target({
+        "repo": "acme/app", "target_id": "target", "root": ".", "revision": commit, "account_id": "123456789012",
+        "region": "us-east-1", "state_bucket": "acme-tfstate", "state_key": "app.tfstate",
+        "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+    }, require_revision=True)
+    plan = _restore_plan(complete=complete)
+    work = tmp_path / "work"
+    work.mkdir()
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.chdir(work)
+    saved = temp / "restore.tfplan"
+    saved.write_bytes(b"plan")
+    for key, value in {
+        "RUNNER_TEMP": str(temp), "EXPECTED_COMMIT": commit, "EXPECTED_LINEAGE": "lin-1", "EXPECTED_SERIAL": "1",
+        "ALLOWED_ADDRESSES": json.dumps(allowed), "TARGETED_RESTORE": "true" if targeted else "false",
+        "EXPECTED_DRIFT_HASH": drift_hash(redact_plan(plan), allowed), "GITHUB_OUTPUT": str(temp / "out.txt"),
+        "MSP_TARGET": json.dumps({**target, "reviewed_identity": reviewed_identity(target)}),
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("MSP_ENGINE", raising=False)
+    state = StateSnapshot(lineage="lin-1", serial=1)
+
+    def preview(unit, revision, ctx):
+        ctx.metadata["last_raw_plan"] = plan
+        changeset = terraform_plan_to_changeset(plan, state=state, mode="restore_plan", targeted=bool(revision.target_addresses))
+        artifact = SimpleNamespace(local_path=saved, artifact_digest="b" * 64, metadata={})
+        return PreviewResult(changeset=changeset, artifact=artifact)
+
+    monkeypatch.setattr(runner, "get_adapter", lambda engine: SimpleNamespace(preview=preview))
+    monkeypatch.setattr(runner, "_verify_checkout_revision", lambda *a, **k: commit)
+    monkeypatch.setattr(runner, "_restore_projection", lambda *a: (tmp_path, []))
+    monkeypatch.setattr(runner, "dependency_evidence", lambda *a: {})
+    monkeypatch.setattr(runner, "check_saved_plan_encryption", lambda *a: None)
+    monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: "123456789012")
+    try:
+        runner.cmd_restore_plan(target)
+    finally:
+        policy = json.loads((work / "out/policy.json").read_text(encoding="utf-8")) if (work / "out/policy.json").exists() else {}
+    return policy
+
+
+def _failed(policy: dict) -> set[str]:
+    return {check["id"] for check in policy["checks"] if check["status"] == "fail"}
+
+
+def test_hcl_restore_accepts_a_complete_plan(monkeypatch, tmp_path):
+    policy = _run_restore_plan(monkeypatch, tmp_path, complete=True, targeted=True, allowed=[WEB])
+    assert policy["decision"] == "allow"
+
+
+def test_hcl_restore_accepts_an_eligible_targeted_incomplete_plan(monkeypatch, tmp_path):
+    policy = _run_restore_plan(monkeypatch, tmp_path, complete=False, targeted=True, allowed=[WEB])
+    assert policy["decision"] == "allow" and not _failed(policy)
+
+
+def test_hcl_restore_blocks_an_ineligible_targeted_incomplete_plan(monkeypatch, tmp_path):
+    with pytest.raises((ValueError, SystemExit)):
+        _run_restore_plan(monkeypatch, tmp_path, complete=False, targeted=True, allowed=[WEB, DB])
+    policy = json.loads((tmp_path / "work/out/policy.json").read_text(encoding="utf-8"))
+    assert "TARGETED_SCOPE_COVERAGE" in _failed(policy) and "PLAN_VALID" not in _failed(policy)
+
+
+def test_hcl_restore_still_blocks_an_incomplete_plan_that_was_not_targeted(monkeypatch, tmp_path):
+    with pytest.raises((ValueError, SystemExit)):
+        _run_restore_plan(monkeypatch, tmp_path, complete=False, targeted=False, allowed=[WEB])
+    policy = json.loads((tmp_path / "work/out/policy.json").read_text(encoding="utf-8"))
+    assert "PLAN_VALID" in _failed(policy)
+
+# ---------------------------------------------------------------------------
+# M5: a valid collateral approval from a signed-in engineer reaches the orchestrator
+# ---------------------------------------------------------------------------
+
+from unittest.mock import AsyncMock  # noqa: E402
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app.config import Settings  # noqa: E402
+from app.main import create_app  # noqa: E402
+from app.models import Remediation  # noqa: E402
+from app.services.orchestrator import Orchestrator  # noqa: E402
+
+HEAD, BASE = "a" * 40, "b" * 40
+
+
+def _settings(tmp_path, **overrides) -> Settings:
+    return Settings(
+        _env_file=None, database_url=f"sqlite:///{tmp_path / 'round2.db'}",
+        api_token="engineer-test", agent_token="agent-test", **overrides,
+    )
+
+
+def test_collateral_approval_route_uses_the_signed_in_engineer(tmp_path, monkeypatch):
+    cfg = _settings(tmp_path)
+    rem = Remediation(finding_id="finding", direction="update_iac", status="pr_open")
+    approve = AsyncMock(return_value={"remediation": rem, "consumers": {"consumers": []}, "message": "ok"})
+    monkeypatch.setattr(Orchestrator, "approve_consumers", approve)
+    path = "/api/remediations/rem_x/consumer-approvals"
+    body = {
+        "decided_by": "spoofed", "rationale": "reviewed", "expected_head_sha": HEAD, "expected_base_sha": BASE,
+        "approvals": [{"unit_key": "k", "approved_plan_digest": "c" * 64, "approved_addresses": ["a.b"]}],
+    }
+    with TestClient(create_app(cfg), base_url="https://testserver") as client:
+        # The engineer API bearer and the agent token are not browser sessions.
+        for token in ("engineer-test", "agent-test"):
+            assert client.post(path, json=body, headers={"Authorization": f"Bearer {token}"}).status_code == 401
+        approve.assert_not_awaited()
+        headers = {"Origin": "https://testserver"}
+        login = client.post("/api/auth/login", json={"username": cfg.login_username, "password": "engineer-test"}, headers=headers)
+        assert login.status_code == 200
+        assert client.post(path, json=body, headers={"Origin": "https://other.example"}).status_code == 403
+        response = client.post(path, json=body, headers=headers)
+        assert response.status_code == 200, response.text
+    approve.assert_awaited_once()
+    assert approve.await_args.kwargs["decided_by"] == cfg.login_username
+    assert approve.await_args.kwargs["expected_head_sha"] == HEAD
+
+
+# ---------------------------------------------------------------------------
+# L1: consumer approval storage errors return a stable code, never SDK detail
+# ---------------------------------------------------------------------------
+
+from botocore.exceptions import ClientError, EndpointConnectionError  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
+
+from app.store import Store  # noqa: E402
+
+
+@pytest.mark.parametrize("error", [
+    EndpointConnectionError(endpoint_url="https://secret-bucket.s3.internal.example:9000/key"),
+    ClientError({"Error": {"Code": "AccessDenied", "Message": "arn:aws:iam::123456789012:role/secret denied"},
+                 "ResponseMetadata": {"HTTPStatusCode": 403}}, "PutObject"),
+])
+def test_consumer_approval_storage_failures_return_a_stable_code(tmp_path, monkeypatch, error):
+    cfg = _settings(tmp_path, drift_report_bucket="approvals-test")
+    store = Store(cfg.database_url)
+    store.init_db()
+    orchestrator = Orchestrator(store, cfg)
+    client = type("S3", (), {"put_object": lambda self, **kwargs: (_ for _ in ()).throw(error)})()
+    monkeypatch.setattr("app.services.orchestrator.boto3.client", lambda *a, **k: client)
+    with pytest.raises(HTTPException) as caught:
+        orchestrator._write_s3_consumer_approvals("acme/app", "msp/drift-fix-1", HEAD, BASE, {"unit_approvals": {}}, "d" * 64)
+    assert caught.value.status_code == 502
+    assert caught.value.detail == {"code": "approval_storage_failed", "message": "Could not access approval storage."}
+    assert "secret" not in json.dumps(caught.value.detail) and "9000" not in json.dumps(caught.value.detail)
+
+# ---------------------------------------------------------------------------
+# M9: publication recovery classifies a merged PR like normal sync
+# ---------------------------------------------------------------------------
+
+import asyncio  # noqa: E402
+from unittest.mock import Mock  # noqa: E402
+
+from test_operations import registry, remediation  # noqa: E402,F401  (fixture and helper)
+
+
+def _recover_closed(registry, monkeypatch, *, head_sha: str, base_sha: str):
+    store, finding, settings, operations = registry
+    orchestrator = Orchestrator(store, settings)
+    rem = store.save_remediation(remediation(finding))
+    key, op, _ = operations.claim(finding, "request", rem)
+    record = {"head_sha": "b" * 40, "base_sha": "c" * 40}
+    blob = operations.put_artifact(json.dumps({"approval": record, "branch": "branch"}).encode(), op["id"])
+    operations.save(key, op, phase="publishing", publication=blob)
+    github = Mock(repo=finding.repo)
+    github.find_branch_pull_request = AsyncMock(return_value={
+        "state": "closed", "number": 7, "html_url": "https://example/7", "merged_at": "2026-12-10T00:00:00Z",
+        "head": {"sha": head_sha}, "base": {"sha": base_sha},
+    })
+    github.open_pull_request = AsyncMock()
+    monkeypatch.setattr(orchestrator, "_gh", lambda *_: github)
+    with pytest.raises(HTTPException) as closed:
+        asyncio.run(orchestrator._recover_publication(finding, key, op))
+    return store, finding, operations, key, rem, closed.value, github
+
+
+def test_recovery_of_a_pr_merged_at_other_revisions_is_an_unexpected_merge(registry, monkeypatch):
+    store, finding, operations, key, rem, error, github = _recover_closed(
+        registry, monkeypatch, head_sha="d" * 40, base_sha="c" * 40)
+    assert error.status_code == 409 and "Reconcile this merge manually" in error.detail
+    assert operations.read(key)[1]["operation"]["phase"] == "publication_review_required"  # open, with its evidence
+    saved = store.get_remediation(rem.id)
+    assert (saved.status, saved.pr_number) == ("unexpected_merge", 7)
+    events = [e for e in store.list_audit(finding.id) if e.event_type == "unexpected_merge"]
+    assert events and json.loads(events[0].details_json)["head_sha"] == "d" * 40
+    github.open_pull_request.assert_not_awaited()
+
+
+def test_recovery_of_a_pr_merged_at_the_approved_revisions_is_still_a_merge(registry, monkeypatch):
+    store, finding, operations, key, rem, error, _ = _recover_closed(
+        registry, monkeypatch, head_sha="b" * 40, base_sha="c" * 40)
+    assert error.status_code == 409
+    assert operations.read(key)[1]["operation"]["phase"] == "pr_merged"
+    assert store.get_remediation(rem.id).status == "pr_merged"
+    assert not [e for e in store.list_audit(finding.id) if e.event_type == "unexpected_merge"]
+
+# ---------------------------------------------------------------------------
+# L2: a legacy setup is never reported as restore-ready
+# ---------------------------------------------------------------------------
+
+import httpx  # noqa: E402
+from fastapi import FastAPI  # noqa: E402
+
+from app.services import onboarding_prerequisites  # noqa: E402
+
+RESTORE_REVIEWERS = {"protection_rules": [{"type": "required_reviewers", "reviewers": [{"type": "User"}]}]}
+
+
+def _prerequisites(tmp_path, monkeypatch, *, secrets: dict[str, list[str]], variables: dict[str, str], **overrides):
+    cfg = Settings(_env_file=None, api_token="engineer-test", github_repo="example/worker", github_token="gh-token",
+                   github_default_branch="main", dry_run_github=False, **overrides)
+    store = Store(f"sqlite:///{tmp_path / 'prereq.db'}")
+    store.init_db()
+    app = FastAPI()
+    app.include_router(onboarding_prerequisites.router(cfg, store))
+
+    async def github_get(self, route, **kwargs):
+        request = httpx.Request("GET", f"https://api.github.com{route}")
+        if route.endswith("/actions/workflows"):
+            payload = {"workflows": [{"path": f".github/workflows/{name}", "state": "active"}
+                                     for name in onboarding_prerequisites._WORKFLOWS]}
+        elif route.endswith("/environments/sandbox"):
+            payload = RESTORE_REVIEWERS
+        elif "/variables/" in route:
+            name = route.rsplit("/", 1)[1]
+            scope = "sandbox" if "/environments/sandbox/" in route else "repo"
+            if scope == "repo" and name in variables:
+                return httpx.Response(200, json={"name": name, "value": variables[name]}, request=request)
+            return httpx.Response(404, json={}, request=request)
+        elif route.endswith("/actions/variables"):
+            payload = {"variables": [{"name": "MSP_APPROVED_PLAN_ROLES", "value": "arn"}]}
+        elif route.endswith("/secrets"):
+            scope = "sandbox" if "/environments/sandbox/" in route else "repo"
+            payload = {"secrets": [{"name": name} for name in secrets.get(scope, [])]}
+        else:
+            payload = {"strict": True, "contexts": ["MSP Policy Gate"]}
+        return httpx.Response(200, json=payload, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", github_get)
+    with TestClient(app) as client:
+        return client.get("/api/onboarding/prerequisites").json()
+
+
+def _by_id(result: dict) -> dict:
+    return {check["id"]: check for check in result["checks"]}
+
+
+def test_legacy_restore_setup_is_not_restore_ready(tmp_path, monkeypatch):
+    # Reviewers exist, but there is no receipt key, no agent token, only the legacy role secret, and no opt-in.
+    result = _prerequisites(tmp_path, monkeypatch, secrets={"repo": ["AWS_CI_ROLE_ARN"]}, variables={})
+    checks = _by_id(result)
+    assert checks["restore_required_reviewers"]["status"] == "pass"
+    assert result["restore_apply_ready"] is False
+    for capability in ("restore_receipt_signer", "restore_agent_token", "restore_worker_receipt_key", "restore_plan_role"):
+        assert checks[capability]["status"] == "fail", capability
+    assert checks["restore_apply_opt_in"]["status"] == "warn" and "plan-only" in checks["restore_apply_opt_in"]["message"]
+    assert result["ready"] is True  # onboarding itself is unaffected
+
+
+def test_restore_is_ready_only_when_every_capability_is_confirmed(tmp_path, monkeypatch):
+    full = {"secrets": {"repo": ["AWS_CI_PLAN_ROLE_ARN"], "sandbox": ["MSP_RESTORE_RECEIPT_KEY"]},
+            "variables": {"MSP_ENABLE_RESTORE": "true"}, "restore_receipt_key": "k" * 40, "agent_token": "agent-token"}
+    ready = _prerequisites(tmp_path, monkeypatch, **full)
+    assert ready["restore_apply_ready"] is True
+    assert "k" * 40 not in json.dumps(ready) and "agent-token" not in json.dumps(ready)
+    for removal in ({"restore_receipt_key": ""}, {"agent_token": ""}, {"agent_token": "engineer-test"},
+                    {"restore_receipt_key": "short"}, {"secrets": {"repo": ["AWS_CI_ROLE_ARN"], "sandbox": ["MSP_RESTORE_RECEIPT_KEY"]}},
+                    {"secrets": {"repo": ["AWS_CI_PLAN_ROLE_ARN"], "sandbox": []}},
+                    {"variables": {"MSP_ENABLE_RESTORE": "false"}}, {"variables": {}}):
+        result = _prerequisites(tmp_path, monkeypatch, **{**full, **removal})
+        assert result["restore_apply_ready"] is False, removal
+
+
+def test_unauthenticated_prerequisites_stay_minimal(tmp_path):
+    cfg = Settings(_env_file=None, api_token="", allow_insecure_local=True, restore_receipt_key="k" * 40, agent_token="a")
+    store = Store(f"sqlite:///{tmp_path / 'minimal.db'}")
+    store.init_db()
+    app = FastAPI()
+    app.include_router(onboarding_prerequisites.router(cfg, store))
+    with TestClient(app) as client:
+        result = client.get("/api/onboarding/prerequisites").json()
+    assert result["restore_apply_ready"] is False
+    assert not {c["id"] for c in result["checks"]} & {"restore_receipt_signer", "restore_agent_token", "restore_plan_role"}
+
+# ---------------------------------------------------------------------------
+# M1: mixed-engine matrix stages select the unit before parsing, and one serializer feeds every entry point
+# ---------------------------------------------------------------------------
+
+import sys  # noqa: E402
+
+from msp_adapters import get_adapter  # noqa: E402
+from msp_adapters.blast_radius import bound_unit_from_payload  # noqa: E402
+from msp_adapters.review_identity import binding_identity  # noqa: E402
+from msp_adapters.target_payload import serialize_target  # noqa: E402
+
+from app.services import onboarding_verification  # noqa: E402
+from test_adapter_contract import _valid_binding  # noqa: E402
+
+APPROVED_TERRAFORM = {
+    "repo": "acme/app", "target_id": "approved", "root": ".", "revision": "a" * 40, "account_id": "123456789012",
+    "region": "us-east-1", "state_bucket": "acme-tfstate", "state_key": "app.tfstate",
+    "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan", "engine": "terraform",
+}
+
+
+@pytest.mark.parametrize("phase", ["pr-prepare", "pr-op-check", "pr-gate"])
+def test_mixed_engine_unit_stages_do_not_compare_the_approved_engine_with_the_unit_engine(monkeypatch, tmp_path, phase):
+    runner = central_runner
+    seen = {}
+    for name in ("cmd_pr_prepare", "cmd_pr_op_check", "cmd_pr_gate"):
+        monkeypatch.setattr(runner, name, lambda target, name=name: seen.update({name: target}))
+    unit_target = runner.parse_target({**_valid_binding("cloudformation"), "target_id": "collateral"})
+    (tmp_path / "pr-unit.json").write_text(json.dumps({"key": "k", "unit_id": "0" * 16, "role": "collateral",
+                                                       "approved_key": "a", "target": unit_target}), encoding="utf-8")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("MSP_ENGINE", "cloudformation")  # the matrix job plans the CloudFormation consumer
+    monkeypatch.setenv("MSP_UNIT_ID", "0" * 16)
+    monkeypatch.setenv("MSP_APPROVED_ROLES", "*")
+    monkeypatch.setenv("MSP_TARGET", json.dumps(APPROVED_TERRAFORM))
+    monkeypatch.setattr(sys, "argv", ["central_runner.py", phase])
+    runner.main()
+    (name, target), = seen.items()
+    if phase == "pr-prepare":
+        assert target["engine"] == "terraform" and target["target_id"] == "approved"  # approved target, unit chosen later
+    else:
+        assert target["engine"] == "cloudformation" and target["target_id"] == "collateral"
+
+
+def _record(engine: str) -> dict:
+    """An onboarded target record as the store holds it."""
+    binding = _valid_binding(engine)
+    base = {"id": f"tgt_{engine}", "engine": engine, "repo": binding["repo"], "branch": "main", "revision": binding["revision"],
+            "root_dir": binding["root"], "account_id": binding["account_id"], "region": binding["region"],
+            "plan_role_arn": binding["plan_role_arn"], "apply_role_arn": binding["apply_role_arn"], "runner": "central",
+            "environment": "prod", "status": "verified"}
+    if "engine_config" in binding:
+        return {**base, "engine_config": binding["engine_config"]}
+    return {**base, "workspace": "default", "state_locator": "s3://acme-tfstate/app.tfstate", "variable_files": [],
+            "terraform_version": "1.10.5", "engine_config": {}}
+
+
+@pytest.mark.parametrize("engine", ["terraform", "opentofu", "terragrunt", "cloudformation", "sam", "cdk", "pulumi"])
+def test_one_serializer_round_trips_through_dispatch_matrix_and_runner(engine, tmp_path):
+    record = _record(engine)
+    payload = serialize_target(record, "1.10.5")
+    # The backend dispatch and the verification workflow call the same serializer.
+    cfg = Settings(_env_file=None, database_url=f"sqlite:///{tmp_path / 'rt.db'}")
+    store = Store(cfg.database_url)
+    store.init_db()
+    assert Orchestrator(store, cfg)._target_payload(record) == payload
+    if engine not in ("terraform", "opentofu"):
+        assert onboarding_verification._inputs(record) == {k: v for k, v in payload.items() if k != "target_id"}
+    # The PR matrix loader and the runner entry point yield the same unit as the adapter that owns the engine.
+    matrix_unit = bound_unit_from_payload(payload)
+    parsed = central_runner.parse_target({**payload, "engine": engine} if engine != "terraform" else payload)
+    runner_unit = central_runner.target_to_bound_unit(parsed, engine=engine)
+    assert matrix_unit.identity.engine == engine == runner_unit.identity.engine
+    assert matrix_unit.target_id == runner_unit.target_id == record["id"]
+    assert binding_identity(matrix_unit) == binding_identity(runner_unit)
+    assert matrix_unit.identity.path == record["root_dir"] and matrix_unit.engine_config == runner_unit.engine_config
+    if engine in ("terragrunt", "pulumi", "cloudformation", "sam", "cdk"):
+        # Native fields survive. Nothing was serialized through the Terraform shape.
+        assert matrix_unit.engine_config == record["engine_config"] or record["engine_config"].items() <= matrix_unit.engine_config.items()
+        assert "state_bucket" not in payload and "workspace" not in payload
+
+# ---------------------------------------------------------------------------
+# H1: the matrix plans exactly the environments the immutable approval lists
+# M4: aggregation requires successful jobs, one current-attempt result per unit, and the approval record
+# ---------------------------------------------------------------------------
+
+from msp_adapters.blast_radius import bound_unit_from_payload as _bound, key_for_unit as _key  # noqa: E402
+from test_blast_radius import DEV, PRD, STG  # noqa: E402
+import shutil  # noqa: E402
+
+from msp_policy.blast_radius import unit_id as _unit_id_of  # noqa: E402
+from test_blast_radius import CHANGED, CLEAN  # noqa: E402
+from test_blast_radius_runner import (  # noqa: E402,F401
+    ATTEMPT, RUN_ID, aggregate, gate_unit, pr, rows, run_consumers, v2, write_record, write_report, write_verdict,
+)
+from test_blast_radius_runner import runner as pr_runner  # noqa: E402
+
+
+def _three(pr):
+    return pr.targets(("roots/net", "dev", DEV), ("roots/app", "staging", STG), ("roots/net", "prod", PRD))
+
+
+def test_prepare_blocks_a_partial_dispatch_that_omits_an_approved_environment(pr, monkeypatch):
+    dev, stg, prd = _three(pr)
+    # The approval lists all three environments, but the dispatch inventory supplies only two.
+    monkeypatch.setenv("MSP_CONSUMER_TARGETS", json.dumps([dev, stg]))
+    write_record(pr, monkeypatch, dev, [dev, stg, prd])
+    central_runner.cmd_pr_consumers(central_runner.parse_target(dev))
+    report = json.loads((pr.work / "out/blast-radius.json").read_text(encoding="utf-8"))
+    assert any(e.startswith("INVENTORY_OMITS_APPROVED_UNIT") for e in report["prepare_errors"])
+    assert pr.outputs()["blocked"] == "true" and json.loads(pr.outputs()["matrix"]) == {"include": []}
+
+
+def test_prepare_plans_an_approved_environment_the_resolver_missed(pr, monkeypatch):
+    dev, stg, prd = _three(pr)
+    real = pr_runner.resolve_blast_radius
+
+    def resolver_that_sees_one_workspace(*args, **kwargs):
+        radius = real(*args, **kwargs)
+        radius.consumers = [c for c in radius.consumers if c.unit.identity.workspace != "prod"]
+        return radius
+
+    monkeypatch.setattr(pr_runner, "resolve_blast_radius", resolver_that_sees_one_workspace)
+    report = run_consumers(pr, monkeypatch, dev, [dev, stg, prd])
+    assert report["prepare_errors"] == []
+    assert {c["workspace"] for c in report["consumers"]} == {"dev", "staging", "prod"}
+    assert {m["unit_id"] for m in json.loads(pr.outputs()["matrix"])["include"]} == {c["unit_id"] for c in report["consumers"]}
+
+
+def test_prepare_blocks_a_consumer_the_approval_never_listed(pr, monkeypatch):
+    dev, stg, prd = _three(pr)
+    report = run_consumers(pr, monkeypatch, dev, [dev, stg, prd], snapshot=[_key(_bound(dev)), _key(_bound(stg))])
+    assert any(e.startswith("CONSUMER_INVENTORY_CHANGED") for e in report["prepare_errors"])
+    assert pr.outputs()["blocked"] == "true"
+
+
+@pytest.mark.parametrize("record, expected", [
+    ({"record": False}, "APPROVAL_RECORD_MISSING"),
+    ({"head_sha": "f" * 40}, "APPROVAL_RECORD_MISMATCH"),
+    ({"schema_version": "1.0"}, "LEGACY_APPROVAL_RECORD"),
+])
+def test_prepare_blocks_without_a_matching_v2_approval_record(pr, monkeypatch, record, expected):
+    dev, stg, prd = _three(pr)
+    report = run_consumers(pr, monkeypatch, dev, [dev, stg, prd], **record)
+    assert any(e.startswith(expected) for e in report["prepare_errors"]), report["prepare_errors"]
+    assert pr.outputs()["blocked"] == "true"
+
+
+def test_prepare_blocks_a_record_that_is_not_the_one_the_approval_job_fetched(pr, monkeypatch):
+    dev, stg, prd = _three(pr)
+    monkeypatch.setenv("MSP_CONSUMER_TARGETS", json.dumps([dev, stg, prd]))
+    write_record(pr, monkeypatch, dev, [dev, stg, prd])
+    monkeypatch.setenv("MSP_APPROVAL_SHA", "0" * 64)
+    central_runner.cmd_pr_consumers(central_runner.parse_target(dev))
+    report = json.loads((pr.work / "out/blast-radius.json").read_text(encoding="utf-8"))
+    assert any(e.startswith("APPROVAL_RECORD_MISMATCH") for e in report["prepare_errors"])
+
+
+def test_aggregate_blocks_when_the_record_lists_an_environment_with_no_matrix_row(pr, monkeypatch):
+    both = rows()
+    write_report(pr, both[:1], record={"registered_consumers_snapshot": sorted(r["key"] for r in both)})
+    write_verdict(pr, both[0])
+    code, result = aggregate(pr, monkeypatch)
+    assert code == 2 and any(r.startswith("APPROVED_UNIT_NOT_PLANNED") for r in result["reasons"])
+
+
+def test_aggregate_blocks_when_the_planned_inventory_differs_from_the_records_snapshot(pr, monkeypatch):
+    both = rows()
+    write_report(pr, both, record={"registered_consumers_snapshot": [both[0]["key"]], "unit_approvals": {}})
+    for row in both:
+        write_verdict(pr, row)
+    code, result = aggregate(pr, monkeypatch)
+    assert code == 2 and any(r.startswith("CONSUMER_INVENTORY_CHANGED") for r in result["reasons"])
+
+
+@pytest.mark.parametrize("env, expected", [
+    ({"MSP_APPROVAL_SHA": "0" * 64}, "APPROVAL_RECORD_MISMATCH"),
+    ({"MSP_APPROVAL_RECORD": "missing.json"}, "APPROVAL_RECORD_MISSING"),
+])
+def test_aggregate_requires_the_approval_record_the_matrix_was_planned_against(pr, monkeypatch, env, expected):
+    write_report(pr, rows())
+    for row in rows():
+        write_verdict(pr, row)
+    code, result = aggregate(pr, monkeypatch, **env)
+    assert code == 2 and any(r.startswith(expected) for r in result["reasons"])
+
+
+def test_aggregate_blocks_a_failed_matrix_even_when_every_result_file_claims_success(pr, monkeypatch):
+    write_report(pr, rows())
+    for row in rows():
+        write_verdict(pr, row)
+    for result in ("failure", "cancelled", "skipped", ""):
+        code, report = aggregate(pr, monkeypatch, PLAN_RESULT=result)
+        assert code == 2 and any(r.startswith("MATRIX_INCOMPLETE") for r in report["reasons"]), result
+
+
+@pytest.mark.parametrize("outcome, expected", [
+    ({"gate_outcome": "failure"}, "UNIT_JOB_FAILED"),
+    ({"job_status": "failure"}, "UNIT_JOB_FAILED"),
+    ({"run_id": "1"}, "UNIT_OUTCOME_MISSING"),
+    ({"unit_id": "f" * 16}, "UNIT_OUTCOME_MISSING"),
+    (False, "UNIT_OUTCOME_MISSING"),
+])
+def test_aggregate_requires_each_unit_job_to_have_succeeded(pr, monkeypatch, outcome, expected):
+    write_report(pr, rows())
+    write_verdict(pr, rows()[0])
+    write_verdict(pr, rows()[1], outcome=outcome)  # an allow verdict file from a job that did not succeed
+    code, result = aggregate(pr, monkeypatch)
+    assert code == 2 and any(r.startswith(expected) for r in result["reasons"])
+    assert {u["key"]: u["decision"] for u in result["units"]}[rows()[1]["key"]] == "block"
+
+
+@pytest.mark.parametrize("extra, expected", [
+    ({"run_id": "1"}, "STALE_CONSUMER_RESULT"),
+    ({"run_attempt": "0"}, "STALE_CONSUMER_RESULT"),
+    ({"schema_version": "1.0"}, "MALFORMED_CONSUMER_RESULT"),
+])
+def test_aggregate_rejects_results_that_are_not_from_this_run_attempt(pr, monkeypatch, extra, expected):
+    write_report(pr, rows())
+    write_verdict(pr, rows()[0])
+    write_verdict(pr, rows()[1], **extra)
+    code, result = aggregate(pr, monkeypatch)
+    assert code == 2 and any(r.startswith(expected) for r in result["reasons"])
+
+
+def test_aggregate_rejects_an_earlier_attempts_artifact_and_a_misnamed_artifact(pr, monkeypatch):
+    write_report(pr, rows())
+    write_verdict(pr, rows()[0])
+    write_verdict(pr, rows()[1], attempt="0")  # artifact msp-unit-<id>-0 from a previous attempt
+    code, result = aggregate(pr, monkeypatch)
+    assert code == 2 and any(r.startswith("RESULT_NAME_MISMATCH") for r in result["reasons"])
+    # A verdict claiming one unit inside another unit's artifact is also rejected.
+    write_verdict(pr, rows()[1])
+    shutil.rmtree(pr.work / "units" / f"msp-unit-{rows()[1]['unit_id']}-0")
+    folder = pr.work / "units" / f"msp-unit-{rows()[1]['unit_id']}-{ATTEMPT}"
+    stolen = pr.work / "units" / f"msp-unit-{rows()[0]['unit_id']}-{ATTEMPT}"
+    (stolen / "unit-verdict.json").write_bytes((folder / "unit-verdict.json").read_bytes())
+    code, result = aggregate(pr, monkeypatch)
+    assert code == 2 and any(r.startswith("RESULT_NAME_MISMATCH") for r in result["reasons"])
+
+
+def test_aggregate_rejects_duplicate_results_for_one_unit(pr, monkeypatch):
+    write_report(pr, rows())
+    for row in rows():
+        write_verdict(pr, row)
+    write_verdict(pr, rows()[1], parent="units/extra")  # same artifact name, different location
+    code, result = aggregate(pr, monkeypatch)
+    assert code == 2 and any(r.startswith("DUPLICATE_CONSUMER_RESULT") for r in result["reasons"])
+
+
+def test_aggregate_report_carries_the_run_provenance(pr, monkeypatch):
+    write_report(pr, rows())
+    for row in rows():
+        write_verdict(pr, row)
+    code, result = aggregate(pr, monkeypatch)
+    assert code is None and result["decision"] == "allow"
+    assert (result["run_id"], result["run_attempt"], result["approval_sha"]) == (RUN_ID, ATTEMPT, pr.approval_sha)
+    assert result["schema_version"] == "2.0"
+
+
+def test_unit_outcome_phase_records_how_the_job_ended(pr, monkeypatch):
+    for key, value in {"MSP_UNIT_ID": "a" * 16, "GITHUB_RUN_ID": RUN_ID, "GITHUB_RUN_ATTEMPT": ATTEMPT,
+                       "GATE_OUTCOME": "failure", "JOB_STATUS": "success"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "argv", ["central_runner.py", "pr-unit-outcome"])
+    central_runner.main()
+    outcome = json.loads((pr.work / "out/unit-outcome.json").read_text(encoding="utf-8"))
+    assert (outcome["unit_id"], outcome["run_id"], outcome["run_attempt"]) == ("a" * 16, RUN_ID, ATTEMPT)
+    assert (outcome["gate_outcome"], outcome["job_status"]) == ("failure", "success")
+
+
+def test_unit_verdict_names_its_run_and_attempt(pr, monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ID", RUN_ID)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", ATTEMPT)
+    stg = pr.targets(("roots/app", "staging", STG))[0]
+    code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", v2(pr), CLEAN, CLEAN)
+    assert code is None and verdict["schema_version"] == "2.0"
+    assert (verdict["run_id"], verdict["run_attempt"], verdict["unit_id"]) == (RUN_ID, ATTEMPT, _unit_id_of("k"))
+
+
+# ---------------------------------------------------------------------------
+# Round 1 M1 wiring: restore-verify uses the shared verification policy for every engine
+# ---------------------------------------------------------------------------
+
+from msp_adapters.review_identity import state_identity  # noqa: E402
+
+
+@pytest.mark.parametrize("engine", ["terraform", "opentofu", "terragrunt", "cloudformation", "sam", "cdk", "pulumi"])
+@pytest.mark.parametrize("case", ["pending_import", "pending_move", "output_only", "clean"])
+def test_restore_verify_uses_the_shared_verification_policy_for_every_engine(monkeypatch, tmp_path, engine, case):
+    runner = central_runner
+    address = "aws_instance.web"
+    monkeypatch.setenv("MSP_ENGINE", engine)
+    target = runner.parse_target({**_valid_binding(engine), "target_id": f"tgt_{engine}"}, require_revision=True)
+    unit = runner.target_to_bound_unit(target, engine=engine)
+    reviewed = {**binding_identity(unit), "state": state_identity(StateSnapshot(lineage="lin-1", serial=1, state_digest="d" * 64))}
+    change = {"address": address, "type": "aws_instance", "mode": "managed"}
+    plans = {
+        "pending_import": {"resource_changes": [{**change, "change": {"actions": ["no-op"], "importing": {"id": "i-1"}}}]},
+        "pending_move": {"resource_changes": [{**change, "previous_address": "aws_instance.old", "change": {"actions": ["no-op"]}}]},
+        "output_only": {"resource_changes": [], "output_changes": {"name": {"actions": ["update"]}}},
+        "clean": {"resource_changes": [{**change, "change": {"actions": ["no-op"]}}]},
+    }
+    plan = {"complete": True, "errored": False, **plans[case]}
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps([address]))
+    monkeypatch.setenv("EXPECTED_LINEAGE", "lin-1")
+    monkeypatch.setenv("EXPECTED_SERIAL", "1")
+    monkeypatch.setenv("MSP_TARGET", json.dumps({**target, "reviewed_identity": reviewed}))
+    monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: target["account_id"])
+    monkeypatch.setattr(runner, "_verify_checkout_revision", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "_restore_projection", lambda *a: (tmp_path, []))
+
+    def fake_verify(unit_, targets, state, ctx):
+        ctx.metadata["last_raw_plan"] = plan
+        return terraform_plan_to_changeset(plan, state=state)
+
+    real_get_adapter = runner.get_adapter
+
+    class Proxy:
+        """The real adapter for binding validation, with a faked live verification."""
+
+        def __init__(self, name):
+            self._adapter = real_get_adapter(name)
+
+        def __getattr__(self, attribute):
+            return getattr(self._adapter, attribute)
+
+        verify = staticmethod(fake_verify)
+
+    monkeypatch.setattr(runner, "get_adapter", Proxy)
+    if case == "clean":
+        runner.cmd_restore_verify(target)
+    else:
+        with pytest.raises(ValueError, match="Verification still sees drift or changes"):
+            runner.cmd_restore_verify(target)

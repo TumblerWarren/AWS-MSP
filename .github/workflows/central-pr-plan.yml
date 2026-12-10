@@ -49,10 +49,11 @@ permissions:
   id-token: write
 
 jobs:
-  prepare:
+  approval:
+    name: Resolve the PR and fetch its immutable approval record
     environment: msp-onboarding
-    runs-on: ${{ inputs.engine == 'cdk' && vars.MSP_CDK_RUNNER || inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    runs-on: ${{ inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
     outputs:
       owner: ${{ steps.resolve.outputs.owner }}
       repo: ${{ steps.resolve.outputs.repo }}
@@ -60,6 +61,112 @@ jobs:
       head_sha: ${{ steps.resolve.outputs.head_sha }}
       base_sha: ${{ steps.resolve.outputs.base_sha }}
       branch: ${{ steps.resolve.outputs.branch }}
+      record_sha: ${{ steps.record.outputs.sha }}
+    env:
+      MSP_TARGET: ${{ inputs.target }}
+      MSP_ENGINE: ${{ inputs.engine || 'terraform' }}
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+
+      - name: Validate engine input against allow-list
+        run: |
+          case "$MSP_ENGINE" in
+            terraform|opentofu|terragrunt|cloudformation|sam|cdk|pulumi) ;;
+            *) echo "Unsupported engine: $MSP_ENGINE" >&2; exit 1 ;;
+          esac
+
+      - name: Resolve and verify exact open PR on target repository
+        id: resolve
+        uses: actions/github-script@v7
+        env:
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+          INPUT_BASE_SHA: ${{ inputs.base_sha }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+        with:
+          github-token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
+          script: |
+            const target = JSON.parse(process.env.MSP_TARGET);
+            const [owner, repo] = String(target.repo || '').split('/');
+            const prNumber = Number(process.env.INPUT_PR_NUMBER || '');
+            const expectedHead = String(process.env.INPUT_HEAD_SHA || '').trim();
+            const expectedBase = String(process.env.INPUT_BASE_SHA || '').trim();
+            const expectedBranch = String(process.env.INPUT_BRANCH || '').trim();
+            const expectedBaseRef = String(target.branch || 'main').trim();
+            if (!owner || !repo || !prNumber) { core.setFailed('Invalid target repo or pr_number.'); return; }
+            core.setOutput('owner', owner);
+            core.setOutput('repo', repo);
+            core.setOutput('pr_number', String(prNumber));
+            if (expectedHead) core.setOutput('head_sha', expectedHead);
+            if (expectedBase) core.setOutput('base_sha', expectedBase);
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            if (pr.state !== 'open') { core.setFailed(`PR #${prNumber} is ${pr.state}, not open.`); return; }
+            const headRepo = pr.head && pr.head.repo ? pr.head.repo.full_name.toLowerCase() : '';
+            if (headRepo !== `${owner}/${repo}`.toLowerCase()) { core.setFailed(`Cross-fork PRs blocked (${headRepo}).`); return; }
+            if (pr.base.ref !== expectedBaseRef) { core.setFailed(`PR base branch mismatch (expected ${expectedBaseRef}, live ${pr.base.ref}).`); return; }
+            if (pr.head.sha !== expectedHead || pr.base.sha !== expectedBase) {
+              core.setFailed(`PR revision changed (expected ${expectedHead}/${expectedBase}, live ${pr.head.sha}/${pr.base.sha}).`);
+              return;
+            }
+            if (expectedBranch && pr.head.ref !== expectedBranch) {
+              core.setFailed(`PR branch mismatch (expected ${expectedBranch}, live ${pr.head.ref}).`);
+              return;
+            }
+            core.setOutput('branch', pr.head.ref);
+
+      - name: Configure central AWS credentials to read the approval record
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN != '' && secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # This job runs only trusted workflow code. It never checks out the candidate repository, so the credentials
+      # are not reachable by target code. Later jobs compare their own copies with this record's digest.
+      - name: Fetch the immutable approval record
+        id: record
+        env:
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
+          REPO_LOWER: ${{ steps.resolve.outputs.owner }}/${{ steps.resolve.outputs.repo }}
+          PR_BRANCH: ${{ steps.resolve.outputs.branch }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="${MSP_DRIFT_REPORT_BUCKET:-msp-drift-reports-${ACCOUNT_ID}-${AWS_REGION}}"
+          KEY="approvals/${REPO_LOWER,,}/${PR_BRANCH}/${HEAD_SHA}/${BASE_SHA}.json"
+          mkdir -p approval
+          aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
+            --key "$KEY" --no-cli-pager approval/approval.json >/dev/null
+          echo "sha=$(sha256sum approval/approval.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the approval record
+        uses: actions/upload-artifact@v4
+        with:
+          name: msp-approval-record
+          path: approval/approval.json
+          retention-days: 14
+          if-no-files-found: error
+
+  prepare:
+    needs: approval
+    environment: msp-onboarding
+    runs-on: ${{ inputs.engine == 'cdk' && vars.MSP_CDK_RUNNER || inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    outputs:
+      owner: ${{ needs.approval.outputs.owner }}
+      repo: ${{ needs.approval.outputs.repo }}
+      pr_number: ${{ needs.approval.outputs.pr_number }}
+      head_sha: ${{ needs.approval.outputs.head_sha }}
+      base_sha: ${{ needs.approval.outputs.base_sha }}
+      branch: ${{ needs.approval.outputs.branch }}
       blocked: ${{ steps.consumers.outputs.blocked }}
       matrix: ${{ steps.consumers.outputs.matrix }}
       consumer_count: ${{ steps.consumers.outputs.consumer_count }}
@@ -116,49 +223,10 @@ jobs:
         run: |
           python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 
-      - name: Resolve and verify exact open PR on target repository
-        id: resolve
-        uses: actions/github-script@v7
-        env:
-          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
-          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
-          INPUT_BASE_SHA: ${{ inputs.base_sha }}
-          INPUT_BRANCH: ${{ inputs.branch }}
-        with:
-          github-token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
-          script: |
-            const target = JSON.parse(process.env.MSP_TARGET);
-            const [owner, repo] = String(target.repo || '').split('/');
-            const prNumber = Number(process.env.INPUT_PR_NUMBER || '');
-            const expectedHead = String(process.env.INPUT_HEAD_SHA || '').trim();
-            const expectedBase = String(process.env.INPUT_BASE_SHA || '').trim();
-            const expectedBranch = String(process.env.INPUT_BRANCH || '').trim();
-            const expectedBaseRef = String(target.branch || 'main').trim();
-            if (!owner || !repo || !prNumber) { core.setFailed('Invalid target repo or pr_number.'); return; }
-            core.setOutput('owner', owner);
-            core.setOutput('repo', repo);
-            core.setOutput('pr_number', String(prNumber));
-            if (expectedHead) core.setOutput('head_sha', expectedHead);
-            if (expectedBase) core.setOutput('base_sha', expectedBase);
-            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
-            if (pr.state !== 'open') { core.setFailed(`PR #${prNumber} is ${pr.state}, not open.`); return; }
-            const headRepo = pr.head && pr.head.repo ? pr.head.repo.full_name.toLowerCase() : '';
-            if (headRepo !== `${owner}/${repo}`.toLowerCase()) { core.setFailed(`Cross-fork PRs blocked (${headRepo}).`); return; }
-            if (pr.base.ref !== expectedBaseRef) { core.setFailed(`PR base branch mismatch (expected ${expectedBaseRef}, live ${pr.base.ref}).`); return; }
-            if (pr.head.sha !== expectedHead || pr.base.sha !== expectedBase) {
-              core.setFailed(`PR revision changed (expected ${expectedHead}/${expectedBase}, live ${pr.head.sha}/${pr.base.sha}).`);
-              return;
-            }
-            if (expectedBranch && pr.head.ref !== expectedBranch) {
-              core.setFailed(`PR branch mismatch (expected ${expectedBranch}, live ${pr.head.ref}).`);
-              return;
-            }
-            core.setOutput('branch', pr.head.ref);
-
       - uses: actions/checkout@v4
         with:
-          repository: ${{ steps.resolve.outputs.owner }}/${{ steps.resolve.outputs.repo }}
-          ref: ${{ steps.resolve.outputs.base_sha }}
+          repository: ${{ needs.approval.outputs.owner }}/${{ needs.approval.outputs.repo }}
+          ref: ${{ needs.approval.outputs.base_sha }}
           fetch-depth: 0
           path: candidate
           token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
@@ -169,19 +237,27 @@ jobs:
       - name: Fetch PR head commit into candidate checkout
         working-directory: candidate
         env:
-          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
-          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          BASE_SHA: ${{ needs.approval.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.approval.outputs.head_sha }}
           GH_TOKEN: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
         run: |
           git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
             fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
 
+      - name: Download the approval record
+        uses: actions/download-artifact@v4
+        with:
+          name: msp-approval-record
+          path: approval
+
       - id: consumers
         name: Resolve every affected onboarded unit (no AWS credentials)
         env:
-          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
-          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
-          PR_BRANCH: ${{ steps.resolve.outputs.branch }}
+          MSP_APPROVAL_RECORD: approval/approval.json
+          MSP_APPROVAL_SHA: ${{ needs.approval.outputs.record_sha }}
+          BASE_SHA: ${{ needs.approval.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.approval.outputs.head_sha }}
+          PR_BRANCH: ${{ needs.approval.outputs.branch }}
           MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
@@ -203,7 +279,7 @@ jobs:
 
   plan-and-gate:
     name: Plan and gate (${{ matrix.label }})
-    needs: prepare
+    needs: [approval, prepare]
     if: ${{ needs.prepare.outputs.blocked == 'false' }}
     environment: msp-onboarding
     runs-on: ${{ matrix.engine == 'cdk' && vars.MSP_CDK_RUNNER || matrix.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
@@ -293,9 +369,17 @@ jobs:
           git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
             fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
 
+      - name: Download the approval record
+        uses: actions/download-artifact@v4
+        with:
+          name: msp-approval-record
+          path: approval
+
       - id: prepare
         name: Select this unit and prepare it without credentials
         env:
+          MSP_APPROVAL_RECORD: approval/approval.json
+          MSP_APPROVAL_SHA: ${{ needs.approval.outputs.record_sha }}
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
           PR_BRANCH: ${{ needs.prepare.outputs.branch }}
@@ -328,6 +412,7 @@ jobs:
           HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           MSP_OPERATION_REGION: ${{ env.AWS_REGION }}
+          MSP_APPROVAL_SHA: ${{ needs.approval.outputs.record_sha }}
           MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
@@ -338,6 +423,8 @@ jobs:
           KEY="approvals/${REPO_LOWER,,}/${PR_BRANCH}/${HEAD_SHA}/${BASE_SHA}.json"
           aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
             --key "$KEY" --no-cli-pager "$RUNNER_TEMP/msp-intent.json" >/dev/null
+          # Every unit gates against the exact record the approval job fetched and the prepare job planned for.
+          echo "$MSP_APPROVAL_SHA  $RUNNER_TEMP/msp-intent.json" | sha256sum --check --status
           if [ -n "${MSP_CONSUMER_APPROVALS:-}" ]; then
             [[ "$MSP_CONSUMER_APPROVALS" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid consumer approvals digest" >&2; exit 1; }
             AKEY="approvals/${REPO_LOWER,,}/${PR_BRANCH}/${HEAD_SHA}/${BASE_SHA}.consumers/${MSP_CONSUMER_APPROVALS}.json"
@@ -364,13 +451,24 @@ jobs:
           PR_BRANCH: ${{ needs.prepare.outputs.branch }}
         run: python -I trusted/msp-platform/scripts/central_runner.py pr-gate
 
+      - name: Record this unit's job outcome
+        if: always()
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
+          JOB_STATUS: ${{ job.status }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py pr-unit-outcome
+
       - name: Upload this unit's verdict
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: msp-unit-${{ matrix.unit_id }}
+          # One artifact per unit and run attempt. The aggregate job rejects any other name.
+          name: msp-unit-${{ matrix.unit_id }}-${{ github.run_attempt }}
           path: |
             out/unit-verdict.json
+            out/unit-outcome.json
             out/summary.md
             out/policy.json
             out/plan.redacted.json
@@ -384,7 +482,7 @@ jobs:
 
   aggregate-gate:
     name: Aggregate MSP Policy Gate
-    needs: [prepare, plan-and-gate]
+    needs: [approval, prepare, plan-and-gate]
     if: ${{ always() }}
     environment: msp-onboarding
     runs-on: ${{ inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
@@ -433,15 +531,23 @@ jobs:
           name: msp-blast-radius
           path: blast
 
+      - name: Download the approval record
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: msp-approval-record
+          path: approval
+
       - name: Download every unit verdict
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          pattern: msp-unit-*
+          # Only this attempt's artifacts. An earlier attempt's results can never satisfy this run.
+          pattern: msp-unit-*-${{ github.run_attempt }}
           path: units
 
       - id: gate
-        name: Aggregate verdicts (missing, stale or blocked results block)
+        name: Aggregate verdicts (missing, stale, failed or blocked results block)
         continue-on-error: true
         env:
           PREPARE_RESULT: ${{ needs.prepare.result }}
@@ -449,6 +555,8 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number }}
           MSP_BLAST_REPORT: blast/blast-radius.json
           MSP_VERDICT_DIR: units
+          MSP_APPROVAL_RECORD: approval/approval.json
+          MSP_APPROVAL_SHA: ${{ needs.approval.outputs.record_sha }}
         run: python -I trusted/msp-platform/scripts/central_runner.py pr-aggregate
 
       - name: Publish PR comment & the single MSP Policy Gate commit status

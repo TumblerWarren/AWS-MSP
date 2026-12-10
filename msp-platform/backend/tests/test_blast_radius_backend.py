@@ -187,12 +187,16 @@ def test_the_agent_endpoint_cannot_approve_collateral_consumers(tmp_path):
 
 
 def test_consumer_endpoints_validate_input_before_reaching_the_orchestrator(tmp_path):
-    settings = Settings(database_url=f"sqlite:///{tmp_path / 'api.db'}", github_repo="", github_token="", dry_run_github=True, allow_insecure_local=True)
-    with TestClient(create_app(settings)) as client:
+    settings = Settings(_env_file=None, database_url=f"sqlite:///{tmp_path / 'api.db'}", github_repo="", github_token="",
+                        dry_run_github=True, api_token="engineer-test")
+    with TestClient(create_app(settings), base_url="https://testserver") as client:
+        headers = {"Origin": "https://testserver"}
+        assert client.post("/api/auth/login", json={"username": settings.login_username, "password": "engineer-test"},
+                           headers=headers).status_code == 200
         bad = client.post("/api/remediations/rem_x/consumer-approvals", json={
             "expected_head_sha": HEAD, "expected_base_sha": BASE,
             "approvals": [{"unit_key": "k", "approved_plan_digest": "short", "approved_addresses": ["a.b"]}],
-        })
+        }, headers=headers)
         assert bad.status_code == 422
         assert client.get("/api/remediations/rem_x/consumers").status_code == 404
 

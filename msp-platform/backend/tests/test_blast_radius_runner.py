@@ -12,7 +12,10 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+import hashlib
+
 from msp_adapters.base import PreviewResult
+from msp_adapters.blast_radius import bound_unit_from_payload, key_for_unit
 from msp_policy import StateSnapshot, terraform_plan_to_changeset
 from msp_policy.blast_radius import (
     ROLE_APPROVED,
@@ -154,8 +157,29 @@ def pr(tmp_path, monkeypatch):
     return SimpleNamespace(work=work, repo=repo, temp=temp, base=base, head=head, targets=targets, outputs=outputs, commit=commit)
 
 
-def run_consumers(env, monkeypatch, approved, others):
+def write_record(env, monkeypatch, approved, others, *, snapshot=None, **overrides):
+    """Write the immutable approval record the approval job downloads, and pin its digest like the workflow does."""
+    keys = {key_for_unit(bound_unit_from_payload(item)): item for item in (approved, *others)}
+    target_key = key_for_unit(bound_unit_from_payload(approved))
+    record = build_approval_v2(
+        {"repo": "acme/infra", "branch": "msp/drift-fix-fnd-rem", "head_sha": env.head, "base_sha": env.base},
+        target_key=target_key,
+        consumers=[{"key": key, "identity": {}} for key in (snapshot if snapshot is not None else keys)],
+    )
+    record.update(overrides)
+    path = env.work / "approval" / "approval.json"
+    path.parent.mkdir(exist_ok=True)
+    data = json.dumps(record).encode()
+    path.write_bytes(data)
+    monkeypatch.setenv("MSP_APPROVAL_RECORD", str(path))
+    monkeypatch.setenv("MSP_APPROVAL_SHA", hashlib.sha256(data).hexdigest())
+    return record
+
+
+def run_consumers(env, monkeypatch, approved, others, **record):
     monkeypatch.setenv("MSP_CONSUMER_TARGETS", json.dumps(others))
+    if record.get("record", True):
+        write_record(env, monkeypatch, approved, others, **{k: v for k, v in record.items() if k != "record"})
     runner.cmd_pr_consumers(runner.parse_target(approved))
     return json.loads((env.work / "out" / "blast-radius.json").read_text(encoding="utf-8"))
 
@@ -220,6 +244,7 @@ def test_unit_prepare_selects_its_consumer_and_records_the_role(pr, monkeypatch)
 def test_shared_module_edit_is_allowed_by_prepare_when_every_consumer_is_onboarded(pr, monkeypatch):
     dev, app = pr.targets(("roots/net", "dev", DEV), ("roots/app", "dev", DEV))
     monkeypatch.setenv("MSP_CONSUMER_TARGETS", json.dumps([dev, app]))
+    write_record(pr, monkeypatch, dev, [dev, app])
     monkeypatch.setenv("MSP_ENGINE", "terraform")
     runner.cmd_pr_prepare(runner.parse_target(dev))
     meta = json.loads((pr.temp / "pr-meta.json").read_text(encoding="utf-8"))
@@ -350,20 +375,42 @@ def test_collateral_approval_rejects_new_state_even_when_plan_digest_is_unchange
 # ---------------------------------------------------------------------------
 
 
-def write_report(pr, rows, **extra):
+RUN_ID, ATTEMPT = "4242", "1"
+
+
+def write_report(pr, rows, *, record=True, **extra):
     (pr.work / "blast").mkdir(exist_ok=True)
+    target_key = next((r["key"] for r in rows if r["role"] == "approved_target"), rows[0]["key"] if rows else "")
+    sha = ""
+    if record:
+        approval = build_approval_v2(
+            {"repo": "acme/infra", "branch": "b", "head_sha": pr.head, "base_sha": pr.base},
+            target_key=target_key, consumers=[{"key": r["key"], "identity": {}} for r in rows],
+        )
+        data = json.dumps({**approval, **(record if isinstance(record, dict) else {})}).encode()
+        (pr.work / "approval").mkdir(exist_ok=True)
+        (pr.work / "approval" / "approval.json").write_bytes(data)
+        sha = hashlib.sha256(data).hexdigest()
+    pr.approval_sha = sha
     report = {"repo": "acme/infra", "branch": "b", "head_sha": pr.head, "base_sha": pr.base, "limit": 25,
+              "approved_unit": target_key, "approval_sha": sha,
               "consumers": rows, "unregistered": [], "opaque": [], "prepare_errors": [], **extra}
     (pr.work / "blast" / "blast-radius.json").write_text(json.dumps(report), encoding="utf-8")
 
 
-def write_verdict(pr, row, decision="allow", **extra):
-    folder = pr.work / "units" / f"msp-unit-{row['unit_id']}"
+def write_verdict(pr, row, decision="allow", *, outcome=True, attempt=ATTEMPT, parent="units", **extra):
+    folder = pr.work / parent / f"msp-unit-{row['unit_id']}-{attempt}"
     folder.mkdir(parents=True, exist_ok=True)
-    verdict = {"unit_id": row["unit_id"], "key": row["key"], "decision": decision, "head_sha": pr.head, "base_sha": pr.base,
+    verdict = {"schema_version": "2.0", "unit_id": row["unit_id"], "key": row["key"], "decision": decision,
+               "head_sha": pr.head, "base_sha": pr.base, "run_id": RUN_ID, "run_attempt": attempt,
                "changes": [], "counts": {}, "checks": [], **extra}
     (folder / "unit-verdict.json").write_text(json.dumps(verdict), encoding="utf-8")
     (folder / "summary.md").write_text(f"unit {row['workspace']}\n", encoding="utf-8")
+    if outcome:
+        record = {"schema_version": "2.0", "unit_id": row["unit_id"], "run_id": RUN_ID, "run_attempt": attempt,
+                  "head_sha": pr.head, "base_sha": pr.base, "gate_outcome": "success", "job_status": "success",
+                  **(outcome if isinstance(outcome, dict) else {})}
+        (folder / "unit-outcome.json").write_text(json.dumps(record), encoding="utf-8")
 
 
 def rows():
@@ -378,6 +425,11 @@ def rows():
 def aggregate(pr, monkeypatch, **env):
     monkeypatch.setenv("MSP_BLAST_REPORT", str(pr.work / "blast" / "blast-radius.json"))
     monkeypatch.setenv("MSP_VERDICT_DIR", str(pr.work / "units"))
+    monkeypatch.setenv("MSP_APPROVAL_RECORD", str(pr.work / "approval" / "approval.json"))
+    monkeypatch.setenv("MSP_APPROVAL_SHA", getattr(pr, "approval_sha", ""))
+    monkeypatch.setenv("GITHUB_RUN_ID", RUN_ID)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", ATTEMPT)
+    monkeypatch.setenv("PLAN_RESULT", "success")
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     try:
@@ -386,7 +438,6 @@ def aggregate(pr, monkeypatch, **env):
     except SystemExit as exc:
         code = exc.code
     return code, json.loads((pr.work / "out" / "aggregate.json").read_text(encoding="utf-8"))
-
 
 def test_aggregate_allows_when_every_matrix_result_is_present_and_allowed(pr, monkeypatch):
     write_report(pr, rows())
@@ -429,10 +480,10 @@ def test_pr_workflow_is_prepare_matrix_aggregate():
 
     wf = yaml.safe_load((Path(__file__).resolve().parents[3] / ".github/workflows/central-pr-plan.yml").read_text(encoding="utf-8"))
     jobs = wf["jobs"]
-    assert set(jobs) == {"prepare", "plan-and-gate", "aggregate-gate"}
-    assert jobs["plan-and-gate"]["needs"] == "prepare"
+    assert set(jobs) == {"approval", "prepare", "plan-and-gate", "aggregate-gate"}
+    assert jobs["prepare"]["needs"] == "approval" and set(jobs["plan-and-gate"]["needs"]) == {"approval", "prepare"}
     assert jobs["plan-and-gate"]["strategy"]["fail-fast"] is False
-    assert set(jobs["aggregate-gate"]["needs"]) == {"prepare", "plan-and-gate"}
+    assert set(jobs["aggregate-gate"]["needs"]) == {"approval", "prepare", "plan-and-gate"}
     assert "always()" in jobs["aggregate-gate"]["if"]
     for job in jobs.values():
         assert isinstance(job["timeout-minutes"], int)

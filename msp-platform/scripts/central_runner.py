@@ -43,6 +43,8 @@ from msp_adapters import (  # noqa: E402
 from msp_adapters.blast_radius import (  # noqa: E402
     HCL_ENGINES as _HCL_ENGINES,
     BlastRadius,
+    ConsumerUnit,
+    bound_unit_from_payload,
     key_for_unit,
     resolve_blast_radius,
 )
@@ -170,9 +172,11 @@ def _tg_meta(engine: str) -> dict[str, Any]:
     return {"tg_runner": run_terragrunt_docker}
 
 
-def parse_target(raw, *, require_revision=False, require_apply_role=False):
+def parse_target(raw, *, require_revision=False, require_apply_role=False, engine=None):
+    """Validate one target. ``engine`` selects the adapter explicitly. A mixed-engine job passes it so that the
+    workflow engine (the unit being planned) is not compared with the approved target's engine."""
     target = json.loads(raw) if isinstance(raw, str) else dict(raw)
-    engine = _resolve_engine(target)
+    engine = engine or _resolve_engine(target)
     if engine == _PULUMI:
         unit = get_adapter(engine).validate_binding({k: v for k, v in target.items() if k != "terraform_version"})
         require(not require_revision or bool(unit.revision), "Pulumi target revision is required")
@@ -192,7 +196,7 @@ def parse_target(raw, *, require_revision=False, require_apply_role=False):
         }
     if engine not in _CFN_ENGINES:
         return _parse_hcl_target(raw, require_revision=require_revision, require_apply_role=require_apply_role)
-    unit = get_adapter(engine).validate_binding(target)
+    unit = get_adapter(engine).validate_binding({k: v for k, v in target.items() if k != "terraform_version"})
     require(not require_revision or bool(unit.revision), "CloudFormation target revision is required")
     require(not require_apply_role or bool(unit.apply_role_arn), "CloudFormation apply role is required")
     return {
@@ -432,6 +436,90 @@ def _cdk_assembly_diff(repo_dir, temp, base_wt, merge_wt, base_sha, head_sha):
     return compare
 
 
+def _approval_record() -> tuple[dict[str, Any] | None, str, list[str]]:
+    """Load the immutable approval record the trusted approval job downloaded. Returns (record, sha256, errors)."""
+    path = Path(os.environ.get("MSP_APPROVAL_RECORD", "") or "-")
+    pinned = os.environ.get("MSP_APPROVAL_SHA", "").strip().lower()
+    if not path.is_file():
+        return None, "", ["APPROVAL_RECORD_MISSING: the immutable approval record was not downloaded."]
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if not re.fullmatch(r"[0-9a-f]{64}", pinned) or digest != pinned:
+        return None, digest, ["APPROVAL_RECORD_MISMATCH: the approval record is not the one the approval job fetched."]
+    try:
+        record = json.loads(data)
+    except json.JSONDecodeError:
+        return None, digest, ["APPROVAL_RECORD_MALFORMED: the approval record is not valid JSON."]
+    if not isinstance(record, dict) or not is_v2(record):
+        return None, digest, ["LEGACY_APPROVAL_RECORD: the approval record predates per-consumer approvals. Open a new PR."]
+    return record, digest, []
+
+
+def approval_units(record: dict[str, Any]) -> set[str]:
+    """Every unit the immutable record approves or lists as a collateral consumer."""
+    snapshot = record.get("registered_consumers_snapshot")
+    approvals = record.get("unit_approvals")
+    keys = [record.get("target_unit"), *(snapshot if isinstance(snapshot, list) else []),
+            *(approvals if isinstance(approvals, dict) else [])]
+    return {key for key in keys if isinstance(key, str) and key}
+
+
+def approval_inventory_errors(record: dict[str, Any], planned: set[str], *, approved_target: str | None = None) -> list[str]:
+    """The matrix must cover exactly the units in the record. Anything else needs a new review."""
+    approved = approval_units(record)
+    errors = []
+    if approved_target is not None and record.get("target_unit") != approved_target:
+        errors.append("APPROVAL_TARGET_MISMATCH: the approval record names a different approved target unit.")
+    errors += [f"APPROVED_UNIT_NOT_PLANNED: the approval lists {key} but the matrix has no result for it."
+               for key in sorted(approved - planned)]
+    errors += [f"CONSUMER_INVENTORY_CHANGED: {key} is affected by this PR but is not in the approval record's "
+               "registered consumers snapshot. Review the PR again." for key in sorted(planned - approved)]
+    return errors
+
+
+def _approval_identity_errors(record: dict[str, Any], *, repo: str, branch: str, head_sha: str, base_sha: str) -> list[str]:
+    actual = (str(record.get("repo") or "").lower(), record.get("branch"), record.get("head_sha"), record.get("base_sha"))
+    if actual != (repo.lower(), branch, head_sha, base_sha):
+        return ["APPROVAL_RECORD_MISMATCH: the approval record is for a different repository, branch or revision."]
+    return []
+
+
+def _with_approved_units(radius: BlastRadius, target: dict[str, Any], record: dict[str, Any]) -> list[str]:
+    """Plan every unit listed in the record. A unit the dispatched inventory cannot supply blocks the PR."""
+    known = {c.key for c in radius.consumers}
+    missing = approval_units(record) - known
+    inventory: dict[str, tuple[dict[str, Any], BoundUnit]] = {}
+    for payload in _consumer_payloads(target):
+        unit = bound_unit_from_payload(payload)
+        inventory.setdefault(key_for_unit(unit), (payload, unit))
+    errors = []
+    for key in sorted(missing):
+        if key in inventory:
+            payload, unit = inventory[key]
+            radius.consumers.append(ConsumerUnit(key, unit_id(key), unit, payload))
+        else:
+            errors.append(f"INVENTORY_OMITS_APPROVED_UNIT: the dispatched consumer inventory has no binding for {key}.")
+    radius.consumers.sort(key=lambda c: c.key)
+    return errors
+
+
+def _resolve_approved_pr(target, repo_dir, base_sha, merged_tree, diff, temp, base_wt, merge_wt, head_sha):
+    """Resolve the blast radius, then bind it to the immutable approval record. Returns (radius, record, digest, errors)."""
+    radius = _resolve_pr(target, repo_dir, base_sha, merged_tree, diff, temp, base_wt, merge_wt, head_sha)
+    record, digest, errors = _approval_record()
+    if record is not None:
+        errors += _approval_identity_errors(
+            record, repo=str(target["repo"]), branch=os.environ["PR_BRANCH"], head_sha=head_sha, base_sha=base_sha,
+        )
+        if not errors:
+            errors += _with_approved_units(radius, target, record)
+            errors += approval_inventory_errors(
+                record, {c.key for c in radius.consumers},
+                approved_target=key_for_unit(target_to_bound_unit(target, engine=_target_engine(target))),
+            )
+    return radius, record, digest, errors
+
+
 def _resolve_pr(target, repo_dir, base_sha, merged_tree, diff, temp, base_wt, merge_wt, head_sha) -> BlastRadius:
     return resolve_blast_radius(
         repo_dir,
@@ -497,8 +585,11 @@ def cmd_pr_consumers(target: dict[str, Any]) -> None:
     errors: list[str] = []
     if not branch.startswith("msp/drift-fix-"):
         errors.append("Central PR gate expects an msp/drift-fix- branch.")
-    radius = _resolve_pr(target, repo_dir, base_sha, merged_tree, diff, temp, base_wt, merge_wt, head_sha)
+    radius, record, record_sha, approval_errors = _resolve_approved_pr(
+        target, repo_dir, base_sha, merged_tree, diff, temp, base_wt, merge_wt, head_sha,
+    )
     approved = key_for_unit(target_to_bound_unit(target, engine=_target_engine(target)))
+    errors.extend(approval_errors)
     errors.extend(radius.blocking_reasons())
     if radius.find(approved) is None:
         errors.append("TARGET_NOT_AFFECTED: the PR has no change that reaches the approved target.")
@@ -514,6 +605,7 @@ def cmd_pr_consumers(target: dict[str, Any]) -> None:
         "head_sha": head_sha,
         "base_sha": base_sha,
         "approved_unit": approved,
+        "approval_sha": record_sha,
         "consumers": consumers,
         "unregistered": radius.unregistered,
         "opaque": radius.opaque,
@@ -558,7 +650,10 @@ def cmd_pr_prepare(target: dict[str, Any]) -> None:
     base_wt, merge_wt, merged_tree, diff = _pr_checkout(repo_dir, base_sha, head_sha, temp)
 
     require(branch.startswith("msp/drift-fix-"), "Central PR gate expects an msp/drift-fix- branch.")
-    radius = _resolve_pr(target, repo_dir, base_sha, merged_tree, diff, temp, base_wt, merge_wt, head_sha)
+    radius, _record, _record_sha, approval_errors = _resolve_approved_pr(
+        target, repo_dir, base_sha, merged_tree, diff, temp, base_wt, merge_wt, head_sha,
+    )
+    require(not approval_errors, "Approval record does not cover this PR:\n" + "\n".join(approval_errors))
     approved_key = key_for_unit(approved_unit)
     reasons = radius.blocking_reasons()
     wanted = os.environ.get("MSP_UNIT_ID", "").strip()
@@ -946,6 +1041,7 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
     (out_dir / "summary.md").write_text(summary, encoding="utf-8")
     blast = result.get("blast_radius") or {}
     verdict = {
+        "schema_version": "2.0",
         "unit_id": unit_ident,
         "key": unit_key,
         "role": role,
@@ -956,10 +1052,74 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         "checks": [c for c in result["checks"] if c.get("status") == "fail"],
         "head_sha": os.environ["HEAD_SHA"],
         "base_sha": os.environ["BASE_SHA"],
+        "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+        "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
     }
     (out_dir / "unit-verdict.json").write_text(json.dumps(verdict, indent=2, default=str), encoding="utf-8")
     if result["decision"] != "allow":
         raise SystemExit(2)
+
+
+def cmd_pr_unit_outcome() -> None:
+    """Record how this matrix job's own steps ended. Runs last in every unit job, even after a failure."""
+    out_dir = Path("out")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    outcome = {
+        "schema_version": "2.0",
+        "unit_id": os.environ.get("MSP_UNIT_ID", ""),
+        "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+        "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        "head_sha": os.environ.get("HEAD_SHA", ""),
+        "base_sha": os.environ.get("BASE_SHA", ""),
+        "gate_outcome": os.environ.get("GATE_OUTCOME", ""),
+        "job_status": os.environ.get("JOB_STATUS", ""),
+    }
+    (out_dir / "unit-outcome.json").write_text(json.dumps(outcome, indent=2), encoding="utf-8")
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        item = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return item if isinstance(item, dict) else None
+
+
+def _collect_unit_results(verdict_dir: Path, report: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Accept exactly one verdict per unit, from the current run attempt, backed by a successful job outcome."""
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "").strip()
+    errors: list[str] = []
+    verdicts: dict[str, dict[str, Any]] = {}
+    for path in sorted(verdict_dir.glob("**/unit-verdict.json")) if verdict_dir.is_dir() else []:
+        folder = path.parent
+        item = _read_json_object(path)
+        if item is None or not isinstance(item.get("unit_id"), str) or not re.fullmatch(r"[0-9a-f]{16}", item["unit_id"]):
+            errors.append(f"MALFORMED_CONSUMER_RESULT: {folder.name} has no valid unit id.")
+            continue
+        uid = item["unit_id"]
+        problems = []
+        if folder.name != f"msp-unit-{uid}-{attempt}":
+            problems.append(f"RESULT_NAME_MISMATCH: artifact {folder.name} does not belong to unit {uid} of attempt {attempt or '?'}.")
+        if item.get("schema_version") != "2.0":
+            problems.append(f"MALFORMED_CONSUMER_RESULT: result for {uid} has an unsupported schema.")
+        if (str(item.get("run_id") or ""), str(item.get("run_attempt") or "")) != (run_id, attempt) or not run_id or not attempt:
+            problems.append(f"STALE_CONSUMER_RESULT: result for {item.get('key')} is not from this run attempt.")
+        if item.get("head_sha") != report.get("head_sha") or item.get("base_sha") != report.get("base_sha"):
+            problems.append(f"STALE_CONSUMER_RESULT: result for {item.get('key')} is for a different PR revision.")
+        outcome = _read_json_object(folder / "unit-outcome.json")
+        if (outcome is None or outcome.get("unit_id") != uid or outcome.get("schema_version") != "2.0"
+                or (str(outcome.get("run_id") or ""), str(outcome.get("run_attempt") or "")) != (run_id, attempt)
+                or (outcome.get("head_sha"), outcome.get("base_sha")) != (item.get("head_sha"), item.get("base_sha"))):
+            problems.append(f"UNIT_OUTCOME_MISSING: the job outcome for {item.get('key')} is missing or not from this run.")
+        elif (outcome.get("gate_outcome"), outcome.get("job_status")) != ("success", "success"):
+            problems.append(f"UNIT_JOB_FAILED: the job for {item.get('key')} ended as "
+                            f"{outcome.get('job_status')}/{outcome.get('gate_outcome')} and cannot allow the PR.")
+        if uid in verdicts:
+            problems.append(f"DUPLICATE_CONSUMER_RESULT: more than one result claims unit {uid}.")
+        errors.extend(problems)
+        verdicts[uid] = {**item, "decision": "block"} if problems or uid in verdicts else item
+    return verdicts, errors
 
 
 def cmd_pr_aggregate(target: dict[str, Any]) -> None:
@@ -974,23 +1134,26 @@ def cmd_pr_aggregate(target: dict[str, Any]) -> None:
         errors.append("PREPARE_MISSING: the consumer resolution report is missing.")
     if os.environ.get("PREPARE_RESULT", "success") != "success":
         errors.append(f"PREPARE_FAILED: the prepare job finished as {os.environ.get('PREPARE_RESULT')}.")
-    if os.environ.get("PLAN_RESULT", "success") not in ("success", "failure", "skipped"):
-        errors.append(f"MATRIX_INCOMPLETE: the plan jobs finished as {os.environ.get('PLAN_RESULT')}.")
-    verdicts: dict[str, dict[str, Any]] = {}
+    plan_result = os.environ.get("PLAN_RESULT", "")
+    if not prepare_errors and plan_result != "success":
+        # A failed, cancelled or skipped matrix cannot allow a PR, whatever its result files claim.
+        errors.append(f"MATRIX_INCOMPLETE: the plan jobs finished as {plan_result or 'unknown'}.")
+    if report:
+        record, record_sha, record_errors = _approval_record()
+        errors.extend(record_errors)
+        if record is not None:
+            errors.extend(_approval_identity_errors(
+                record, repo=str(report.get("repo") or ""), branch=str(report.get("branch") or ""),
+                head_sha=str(report.get("head_sha") or ""), base_sha=str(report.get("base_sha") or ""),
+            ))
+            if report.get("approval_sha") != record_sha:
+                errors.append("APPROVAL_RECORD_MISMATCH: the matrix was planned against a different approval record.")
+            errors.extend(approval_inventory_errors(
+                record, {str(c.get("key")) for c in report.get("consumers") or []}, approved_target=report.get("approved_unit"),
+            ))
     verdict_dir = Path(os.environ.get("MSP_VERDICT_DIR", "units"))
-    for path in sorted(verdict_dir.glob("**/unit-verdict.json")) if verdict_dir.is_dir() else []:
-        try:
-            item = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            errors.append(f"MALFORMED_CONSUMER_RESULT: {path.parent.name} could not be read.")
-            continue
-        if not isinstance(item, dict) or not isinstance(item.get("unit_id"), str):
-            errors.append(f"MALFORMED_CONSUMER_RESULT: {path.parent.name} has no unit id.")
-            continue
-        if item.get("head_sha") != report.get("head_sha") or item.get("base_sha") != report.get("base_sha"):
-            errors.append(f"STALE_CONSUMER_RESULT: result for {item.get('key')} is for a different PR revision.")
-            item = {**item, "decision": "block"}
-        verdicts[item["unit_id"]] = item
+    verdicts, result_errors = _collect_unit_results(verdict_dir, report)
+    errors.extend(result_errors)
     result = aggregate_verdicts(
         report.get("consumers") or [],
         verdicts,
@@ -1007,6 +1170,9 @@ def cmd_pr_aggregate(target: dict[str, Any]) -> None:
         head_sha=report.get("head_sha"),
         base_sha=report.get("base_sha"),
         pr_number=os.environ.get("PR_NUMBER", ""),
+        run_id=os.environ.get("GITHUB_RUN_ID", ""),
+        run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        approval_sha=report.get("approval_sha"),
     )
     (out_dir / "aggregate.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
     markdown = aggregate_markdown(result)
@@ -1016,8 +1182,6 @@ def cmd_pr_aggregate(target: dict[str, Any]) -> None:
     (out_dir / "summary.md").write_text(markdown + ("\n" + "\n".join(sections) if sections else ""), encoding="utf-8")
     if result["decision"] != "allow":
         raise SystemExit(2)
-
-
 
 def cmd_restore_inputs(target: dict[str, Any]) -> None:
     engine = _resolve_engine(target)
@@ -1156,7 +1320,7 @@ def _pulumi_restore_plan(adapter, unit, target, repo_dir, temp, commit):
 def _pulumi_restore_apply(adapter, unit, target, repo_dir, temp, commit):
     import base64
 
-    data = Path(os.environ["REVIEWED_PLAN_PATH"]).read_bytes()
+    data = (temp / "reviewed.tfplan").read_bytes()  # the workflow downloads the verified receipt to this fixed path
     require(hashlib.sha256(data).hexdigest() == os.environ["REVIEWED_SHA"], "Pulumi review receipt hash mismatch.")
     receipt = json.loads(data)
     state = StateSnapshot.from_dict(receipt["state"])
@@ -1282,6 +1446,8 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         encoding="utf-8",
     )
     gate_target: Any = plan_raw if isinstance(plan_raw, dict) else preview_res.changeset
+    # The adapter marks a targeted ChangeSet. The raw plan dictionary carries no such mark, so pass the trusted flag.
+    targeted = bool(target_addrs) or bool(preview_res.changeset.completeness.targeted)
     gate_res = evaluate(
         gate_target,
         mode="restore",
@@ -1290,6 +1456,7 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         expected_commit=expected_commit,
         actual_commit=head_sha,
         commit_revalidated=commit_revalidated,
+        targeted=targeted,
     )
     gate_res["dependencies"] = dependency_evidence(proj)
     (out_dir / "policy.json").write_text(json.dumps(gate_res, indent=2, default=str), encoding="utf-8")
@@ -1580,6 +1747,7 @@ def main() -> None:
             "pr-op-check",
             "pr-gate",
             "pr-aggregate",
+            "pr-unit-outcome",
             "restore-inputs",
             "restore-prepare",
             "restore-plan",
@@ -1593,19 +1761,23 @@ def main() -> None:
     if args.phase == "pr-aggregate":
         cmd_pr_aggregate({})  # reads artifacts only; needs no target
         return
+    if args.phase == "pr-unit-outcome":
+        cmd_pr_unit_outcome()  # records step conclusions only; runs even after a failed gate
+        return
     require_rev = args.phase in ("restore-plan", "restore-prepare", "restore-apply", "restore-verify")
     require_apply = args.phase in ("restore-authorize", "restore-apply")
     raw = json.loads(os.environ["MSP_TARGET"])
     if args.phase.startswith("restore-"):
         raw.pop("reviewed_identity", None)  # validated separately against the normalized binding
-    # Unit jobs plan a consumer that may use a different engine than the approved target.
-    unit_job = args.phase == "pr-prepare" and bool(os.environ.get("MSP_UNIT_ID", "").strip())
-    raw["engine"] = _target_engine(raw) if unit_job else _resolve_engine(raw)
-    target = parse_target(raw, require_revision=require_rev, require_apply_role=require_apply)
-    if args.phase in ("pr-op-check", "pr-gate"):
-        unit_info = _load_unit_info(Path(os.environ["RUNNER_TEMP"]))
-        if unit_info:
-            target = parse_target(unit_info["target"])
+    # A matrix unit may use a different engine than the approved target. Select the unit before parsing, and parse the
+    # approved target under its own engine rather than the workflow engine of the unit being planned.
+    unit_info = _load_unit_info(Path(os.environ["RUNNER_TEMP"])) if args.phase in ("pr-op-check", "pr-gate") else None
+    if unit_info:
+        target = parse_target(unit_info["target"])
+    else:
+        unit_job = args.phase == "pr-prepare" and bool(os.environ.get("MSP_UNIT_ID", "").strip())
+        raw["engine"] = _target_engine(raw) if unit_job else _resolve_engine(raw)
+        target = parse_target(raw, require_revision=require_rev, require_apply_role=require_apply, engine=raw["engine"])
     {
         "drift-inputs": cmd_drift_inputs,
         "drift-prepare": cmd_drift_prepare,
@@ -1615,6 +1787,7 @@ def main() -> None:
         "pr-op-check": cmd_pr_op_check,
         "pr-gate": cmd_pr_gate,
         "pr-aggregate": cmd_pr_aggregate,
+        "pr-unit-outcome": lambda _target: cmd_pr_unit_outcome(),
         "restore-inputs": cmd_restore_inputs,
         "restore-prepare": cmd_restore_prepare,
         "restore-plan": cmd_restore_plan,
