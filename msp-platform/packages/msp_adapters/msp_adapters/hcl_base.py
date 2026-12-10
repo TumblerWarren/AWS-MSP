@@ -1640,6 +1640,10 @@ class HclPlanAdapter:
         for rel in sorted(variable_files):
             try:
                 raw = repo_tree.read_text(rel)
+            except (OSError, ValueError):
+                parse_issues.append(RuleLocation(path=rel))
+                continue
+            try:
                 validate_tfvars_document(json.loads(raw) if rel.endswith(".json") else hcl2.loads(raw), secret_names)
             except Exception:
                 trust_issues["TF_SECRET_VARS" if secret_names else "TF_EXECUTION_POLICY"].append(RuleLocation(path=rel))
@@ -1656,6 +1660,7 @@ class HclPlanAdapter:
                     build_session_policy_bundle(target, config_resource_types=resource_types, chained=True)
             except (ValueError, TypeError, KeyError):
                 trust_issues["TF_SESSION_POLICY"].append(RuleLocation(path=unit_path))
+        lock_missing_for_ranges = False
         if lockfile in repo_tree.files:
             try:
                 validate_lock_document(hcl2.loads(repo_tree.read_text(lockfile)),
@@ -1664,6 +1669,7 @@ class HclPlanAdapter:
             except Exception:
                 provider_issues.append(RuleLocation(path=lockfile))
         elif needs_checksums or requires_lock:
+            lock_missing_for_ranges = True
             provider_issues.append(RuleLocation(path=lockfile))
         for entry in secret_entries(target):
             if entry["name"] == "TF_ENCRYPTION":
@@ -1705,10 +1711,21 @@ class HclPlanAdapter:
                 severity="blocker",
                 status="fail" if provider_issues else ("warn" if lockfile not in repo_tree.files else "pass"),
                 title="Allow-listed providers and lockfile",
-                message="Non-allow-listed provider declared."
+                message=(
+                    "Provider or module versions use ranges (for example ~> 5.80), so a committed "
+                    ".terraform.lock.hcl with exact versions and checksums is required."
+                    if lock_missing_for_ranges and len(provider_issues) == 1
+                    else "Non-allow-listed provider declared, or the provider lockfile is invalid."
+                )
                 if provider_issues
                 else ("Commit .terraform.lock.hcl for pinned provider checksums." if lockfile not in repo_tree.files else "All providers are allow-listed and locked."),
-                fix_hint="Use allow-listed hashicorp/* providers and commit .terraform.lock.hcl.",
+                fix_hint=(
+                    "Run `terraform init` in this root and commit .terraform.lock.hcl "
+                    "(add `terraform providers lock -platform=linux_amd64` for the CI runner), "
+                    "or pin exact versions such as version = \"5.82.2\"."
+                    if lock_missing_for_ranges and len(provider_issues) == 1
+                    else "Use allow-listed hashicorp/* providers and commit .terraform.lock.hcl."
+                ),
                 locations=tuple(provider_issues),
                 affects_capabilities=all_caps,
             ),

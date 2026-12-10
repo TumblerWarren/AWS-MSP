@@ -251,6 +251,9 @@ def _should_fetch_for_discovery(rel_path: str) -> bool:
         return True
     if rel_path.endswith((".tf", ".tf.json", ".tofu", ".hcl", ".template")):
         return True
+    # Variable files and templates are inputs to the plan; compatibility must read them.
+    if rel_path.endswith((".tfvars", ".tfvars.json", ".tftpl")):
+        return True
     if "/bin/" in f"/{rel_path}" and rel_path.endswith((".ts", ".js", ".py")):
         return True
     if rel_path.endswith((".yaml", ".yml", ".json")):
