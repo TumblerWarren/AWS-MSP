@@ -59,6 +59,10 @@ def registered_engines() -> tuple[str, ...]:
     return tuple(sorted(_ADAPTER_FACTORIES))
 
 
+def is_registered(engine: str) -> bool:
+    return str(engine or "").strip().lower() in _ADAPTER_FACTORIES
+
+
 def get_adapter(engine: str = "terraform") -> EngineAdapter:
     norm = str(engine or "terraform").strip().lower()
     factory = _ADAPTER_FACTORIES.get(norm)
@@ -72,3 +76,10 @@ def detect_all(repo_tree: RepoTree) -> list[DetectedUnit]:
     for engine in registered_engines():
         units.extend(get_adapter(engine).detect(repo_tree))
     return units
+
+
+def discover_all(repo_tree: RepoTree):
+    """Discover all IaC units across registered adapters and detection-only heuristics."""
+    from .detection import discover_repo
+
+    return discover_repo(repo_tree)

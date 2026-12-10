@@ -16,7 +16,7 @@ from .base import AdapterCapabilities, BoundUnit, ConsumerResolution, DetectedUn
 CFN_ENGINES = {"cloudformation", "sam", "cdk"}
 TRANSFORMS = {"AWS::Serverless-2016-10-31", "AWS::LanguageExtensions"}
 RESOURCE_TYPE = r"AWS::[A-Za-z0-9]+::[A-Za-z0-9]+"
-IGNORED = {".git", ".terraform", "node_modules", "cdk.out", ".aws-sam", ".venv", ".aws", ".ssh"}
+IGNORED = {".git", ".github", ".terraform", "node_modules", "cdk.out", ".aws-sam", ".venv", ".aws", ".ssh"}
 UNCHECKED = {"AWS::CloudFormation::Stack", "AWS::CDK::Metadata", "AWS::IAM::Policy", "AWS::IAM::UserToGroupAddition"}
 READ_ACTIONS = {
     "AWS::EC2::Instance": ("ec2:DescribeInstances", "ec2:DescribeInstanceAttribute", "ec2:DescribeTags"),
@@ -222,6 +222,23 @@ def git_tree(repo, revision):
     return RepoTree("", "", revision, frozenset(entries), reader=reader), entries
 
 
+def _unique_unit_names(units: list[DetectedUnit]) -> list[DetectedUnit]:
+    """Give templates that share a directory and file stem distinct unit names (stack.yaml vs stack.json)."""
+    from dataclasses import replace
+
+    counts: dict[tuple[str, str], int] = {}
+    for unit in units:
+        key = (unit.path, unit.suggested_workspace)
+        counts[key] = counts.get(key, 0) + 1
+    out = []
+    for unit in units:
+        if counts[(unit.path, unit.suggested_workspace)] > 1 and unit.evidence_files:
+            name = PurePosixPath(unit.evidence_files[0]).name.replace(".", "-")
+            unit = replace(unit, suggested_workspace=name)
+        out.append(unit)
+    return out
+
+
 class StackInputs:
     engine = "cloudformation"
     _extra_fields = {"template_path"}
@@ -248,7 +265,7 @@ class StackInputs:
                     units.append(self._detected_unit(repo_tree, path, template))
             except (ValueError, OSError, RuntimeError, RecursionError):
                 continue
-        return units
+        return _unique_unit_names(units)
 
     def _detected_unit(self, tree, path, template):
         file = PurePosixPath(path)

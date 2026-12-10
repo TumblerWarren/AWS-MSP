@@ -291,11 +291,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return cleaned
         return auth_actor or cleaned or "engineer"
 
-    from .services import onboarding, onboarding_verification
+    from .services import onboarding, onboarding_prerequisites, onboarding_verification
 
     def require_onboarding_auth(request: Request, _: None = Depends(require_api_token)) -> None:
         if not cfg.api_token.strip():
             raise HTTPException(403, "Configure MSP authentication before onboarding repositories.")
+
+    def require_prerequisites_auth(request: Request) -> None:
+        if cfg.api_token.strip():
+            require_api_token(request, request.headers.get("authorization"), request.headers.get("x-msp-token"))
+
+    app.include_router(
+        onboarding_prerequisites.router(cfg), dependencies=[Depends(require_prerequisites_auth)],
+    )
 
     for registry_router in (onboarding.router, onboarding_verification.router):
         app.include_router(registry_router(cfg, store), dependencies=[Depends(require_onboarding_auth)])

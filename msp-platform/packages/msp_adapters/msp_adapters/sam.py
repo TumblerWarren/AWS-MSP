@@ -32,6 +32,32 @@ class SamAdapter(CloudFormationAdapter):
     def _detect_template(self, template):
         return "AWS::Serverless-2016-10-31" in transforms(template)
 
+    def detect(self, repo_tree):
+        """One unit per samconfig.toml environment, so dev and prod stacks onboard separately."""
+        out = []
+        for unit in super().detect(repo_tree):
+            config_path = unit.prefill.get("samconfig_path")
+            try:
+                document = tomllib.loads(repo_tree.read_text(config_path)) if config_path else {}
+            except (ValueError, OSError):
+                document = {}
+            envs = sorted(k for k, v in document.items() if isinstance(v, dict))
+            if not envs:
+                out.append(unit)
+                continue
+            template_path = unit.prefill["template_path"]
+            for env in envs:
+                try:
+                    config = _config(repo_tree.read_text(config_path), env)
+                except ValueError:
+                    continue
+                prefill = {"template_path": template_path, "samconfig_path": config_path, "config_env": env}
+                for key in ("stack_name", "region"):
+                    if isinstance(config.get(key), str):
+                        prefill[key] = config[key]
+                out.append(DetectedUnit(self.engine, unit.path, env, unit.evidence_files, prefill))
+        return out
+
     def _detected_unit(self, tree, path, template):
         base = super()._detected_unit(tree, path, template)
         config_path = str(PurePosixPath(path).with_name("samconfig.toml"))

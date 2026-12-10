@@ -16,7 +16,16 @@ from .base import (
     StaticCheckResult,
     UnregisteredConsumer,
 )
-from .registry import ENGINE_KINDS, detect_all, get_adapter, register_adapter, registered_engines
+from .detection import ENGINE_LABELS, DiscoveredUnit, discover_repo, unsupported_engine_compatibility
+from .registry import (
+    ENGINE_KINDS,
+    detect_all,
+    discover_all,
+    get_adapter,
+    is_registered,
+    register_adapter,
+    registered_engines,
+)
 
 __version__ = "0.1.0"
 
@@ -26,7 +35,9 @@ __all__ = [
     "BoundUnit",
     "ConsumerResolution",
     "DetectedUnit",
+    "DiscoveredUnit",
     "ENGINE_KINDS",
+    "ENGINE_LABELS",
     "EngineAdapter",
     "ExecutionContext",
     "OpaqueDependency",
@@ -37,7 +48,11 @@ __all__ = [
     "StaticCheckResult",
     "UnregisteredConsumer",
     "detect_all",
+    "discover_all",
+    "discover_repo",
     "get_adapter",
+    "is_registered",
     "register_adapter",
     "registered_engines",
+    "unsupported_engine_compatibility",
 ]
