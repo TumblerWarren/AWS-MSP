@@ -56,9 +56,12 @@ def test_restore_inputs_fail_closed_while_disabled(monkeypatch, outputs):
         runner.cmd_restore_inputs(parsed)
     monkeypatch.setenv("MSP_ENABLE_PULUMI_RESTORE", "true")
     runner.cmd_restore_inputs(parsed)
-    assert {"policy", "apply_policy", "verify_policy"} <= outputs.keys()
+    # The apply session policy is no longer issued at plan time; restore-authorize issues it only after
+    # a valid engineer receipt (safety review C1). Plan-time outputs carry the preview and verify policies.
+    assert {"policy", "verify_policy"} <= outputs.keys() and "apply_policy" not in outputs
+    apply_policy = json.dumps(runner.get_adapter("pulumi").session_policy(runner.target_to_bound_unit(parsed, engine="pulumi"), "apply"))
     allows = [s for s in json.loads(outputs["policy"])["Statement"] if s["Effect"] == "Allow"]
-    assert "s3:PutObject" in outputs["apply_policy"] and "s3:PutObject" not in json.dumps(allows)
+    assert "s3:PutObject" in apply_policy and "s3:PutObject" not in json.dumps(allows)
 
 
 def test_passphrase_is_fetched_by_the_runner_only(monkeypatch):

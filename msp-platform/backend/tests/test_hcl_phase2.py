@@ -320,7 +320,14 @@ terraform {
       key_spec = "AES_256"
     }
     method "aes_gcm" "msp" { keys = key_provider.aws_kms.msp }
-    state { method = method.aes_gcm.msp }
+    state {
+      method = method.aes_gcm.msp
+      enforced = true
+    }
+    plan {
+      method = method.aes_gcm.msp
+      enforced = true
+    }
   }
 }
 '''

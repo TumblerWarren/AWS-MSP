@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import io
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from contextlib import redirect_stdout
 from dataclasses import asdict
 from pathlib import Path
@@ -56,6 +58,7 @@ from msp_adapters.hcl_base import (  # noqa: E402
     check_approved_role,
     check_state as _check_state,
     checked_path,
+    check_saved_plan_encryption,
     copy_config,
     dependency_digest,
     dependency_evidence,
@@ -71,6 +74,7 @@ from msp_adapters.hcl_base import (  # noqa: E402
     parse_target as _parse_hcl_target,
     plan_session_policy,
     require,
+    restore_backend_config,
     run_tf_docker,
     scan_downloaded_modules as _scan_downloaded_modules,
     scan_module_file as _scan_module_file,
@@ -81,6 +85,7 @@ from msp_adapters.hcl_base import (  # noqa: E402
     verify_checkout_revision as _verify_checkout_revision,
     workspace_key_prefix as _workspace_key_prefix,
 )
+from msp_adapters.session_policy import build_apply_session_policy, reviewed_operations  # noqa: E402
 from msp_policy import (  # noqa: E402
     StateSnapshot,
     UnitIdentity,
@@ -1005,7 +1010,8 @@ def cmd_restore_inputs(target: dict[str, Any]) -> None:
     adapter = get_adapter(engine)
     unit = target_to_bound_unit(target, engine=engine)  # type: ignore[arg-type]
     check_approved_role(target["plan_role_arn"], kind="plan")
-    check_approved_role(target["apply_role_arn"], kind="apply")
+    if target.get("apply_role_arn"):
+        check_approved_role(target["apply_role_arn"], kind="apply")
     if engine == _PULUMI:
         require(os.environ.get("MSP_ENABLE_PULUMI_RESTORE", "").lower() == "true",
                 "Pulumi Restore AWS is disabled. Set MSP_ENABLE_PULUMI_RESTORE=true to enable it.")
@@ -1016,9 +1022,8 @@ def cmd_restore_inputs(target: dict[str, Any]) -> None:
             "region": target["region"],
             "account_id": target["account_id"],
             "plan_role_arn": target["plan_role_arn"],
-            "apply_role_arn": target["apply_role_arn"],
-            **({"apply_policy": json.dumps(adapter.session_policy(unit, "apply"), separators=(",", ":")),
-                "verify_policy": json.dumps(adapter.session_policy(unit, "verify"), separators=(",", ":"))}
+            "apply_role_arn": target.get("apply_role_arn") or "",
+            **({"verify_policy": json.dumps(adapter.session_policy(unit, "verify"), separators=(",", ":"))}
                if engine in _NON_HCL_GATED else {}),
             "policy": json.dumps(adapter.session_policy(unit, "preview"), separators=(",", ":")),
         }
@@ -1258,12 +1263,14 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
     require(gate_res["decision"] == "allow", "Restore policy gate blocked.")
 
     saved_plan = preview_res.artifact.local_path if preview_res.artifact and preview_res.artifact.local_path else (_tf_root_in(proj, target) / "restore.tfplan")
+    check_saved_plan_encryption(saved_plan, target)
     sha = preview_res.artifact.artifact_digest if preview_res.artifact else hashlib.sha256(saved_plan.read_bytes()).hexdigest()
     _write_github_outputs(
         {
             "validated_commit": validated_commit,
             "plan_path": str(saved_plan),
             "sha": sha,
+            "operations": json.dumps(reviewed_operations(preview_res.changeset.resource_changes), separators=(",", ":")),
             "dependency_digest": dependency_digest(dependency_evidence(proj)),
             "secret_version_digest": dependency_digest(ctx.metadata.get("secret_versions", {})),
             **({"rendered_sha": str(preview_res.artifact.metadata.get("rendered_config_sha256") or "")}
@@ -1311,8 +1318,88 @@ def _cfn_restore_plan(adapter, unit, repo_dir, temp, commit):
             adapter.discard_review(unit, artifact, ctx)
 
 
+def _canonical_restore_json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _restore_manifest() -> dict[str, Any]:
+    inputs = {
+        "correlation_id": os.environ["MSP_CORRELATION_ID"],
+        "finding_id": os.environ["MSP_FINDING_ID"],
+        "engine": os.environ["MSP_ENGINE"],
+        "target": json.loads(os.environ["MSP_TARGET"]),
+        "allowed_addresses": json.loads(os.environ["ALLOWED_ADDRESSES"]),
+        "expected_drift_hash": os.environ["EXPECTED_DRIFT_HASH"],
+        "expected_commit": os.environ["MSP_DISPATCH_COMMIT"],
+        "expected_lineage": os.environ["EXPECTED_LINEAGE"],
+        "expected_serial": os.environ["EXPECTED_SERIAL"],
+        "targeted": os.environ["TARGETED_RESTORE"],
+    }
+    return {
+        "correlation_id": inputs["correlation_id"],
+        "run_id": os.environ["GITHUB_RUN_ID"],
+        "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+        "inputs_digest": hashlib.sha256(_canonical_restore_json(inputs)).hexdigest(),
+        "revision": os.environ["REVIEWED_COMMIT"],
+        "artifact_sha": os.environ["REVIEWED_SHA"],
+        "plan_key": os.environ["REVIEWED_KEY"],
+        "operations": json.loads(os.environ.get("REVIEWED_OPERATIONS") or "{}"),
+        "dependency_digest": os.environ.get("REVIEWED_DEPENDENCY_DIGEST", ""),
+        "secret_version_digest": os.environ.get("REVIEWED_SECRET_VERSION_DIGEST", ""),
+    }
+
+
+def cmd_restore_manifest(target: dict[str, Any]) -> None:
+    Path("out/review.json").write_bytes(_canonical_restore_json(_restore_manifest()))
+
+
+def _verify_restore_receipt() -> dict[str, Any]:
+    require(os.environ.get("MSP_ENABLE_RESTORE") == "true", "Restore apply is disabled.")
+    secret = os.environ.get("MSP_RESTORE_RECEIPT_KEY", "").strip().encode()
+    require(len(secret) >= 32, "Configure the protected restore receipt verification key.")
+    try:
+        with (Path(os.environ["RUNNER_TEMP"]) / "restore-approval.json").open("rb") as stream:
+            raw = stream.read(65537)
+        require(len(raw) <= 65536, "Restore approval receipt is oversized.")
+        receipt = json.loads(raw)
+        payload = receipt["payload"]
+        signature = receipt["signature"]
+        require(isinstance(signature, str) and re.fullmatch(r"[a-f0-9]{64}", signature),
+                "Invalid engineer restore approval signature.")
+        require(hmac.compare_digest(signature, hmac.new(secret, _canonical_restore_json(payload), hashlib.sha256).hexdigest()),
+                "Invalid engineer restore approval signature.")
+        require(payload["review"] == _restore_manifest() and payload["approved_by"]
+                and type(payload["expires_at"]) is int and payload["expires_at"] > time.time(),
+                "Engineer approval does not match this restore attempt or has expired.")
+    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("Restore apply requires a valid engineer approval receipt.") from exc
+    reviewed = (Path(os.environ["RUNNER_TEMP"]) / "reviewed.tfplan")
+    require(hashlib.sha256(reviewed.read_bytes()).hexdigest() == payload["review"]["artifact_sha"],
+            "Reviewed restore artifact digest mismatch.")
+    return payload["review"]
+
+
+def cmd_restore_authorize(target: dict[str, Any]) -> None:
+    review = _verify_restore_receipt()
+    require(target["plan_role_arn"] != target["apply_role_arn"],
+            "Restore apply requires a distinct target apply role.")
+    os.environ.pop("MSP_RESTORE_RECEIPT_KEY", None)
+    engine = _resolve_engine(target)
+    adapter = get_adapter(engine)
+    if engine in _NON_HCL_GATED:
+        policy = adapter.session_policy(target_to_bound_unit(target, engine=engine), "apply")
+    else:
+        projection = Path(os.environ["RUNNER_TEMP"]) / "msp-restore-apply-projection"
+        root = _tf_root_in(projection, target)
+        policy = build_apply_session_policy(target, review["operations"], backend=restore_backend_config(root))
+        if (root / "msp_provider_session.tf").is_file():
+            # Check the write policy fits before obtaining the primary role.
+            build_apply_session_policy(target, review["operations"], chained=True)
+    _write_github_outputs({"policy": json.dumps(policy, separators=(",", ":"))})
+
+
 def _cfn_restore_apply(adapter, unit, repo_dir, temp, commit):
-    data = Path(os.environ["REVIEWED_PLAN_PATH"]).read_bytes()
+    data = (Path(os.environ["RUNNER_TEMP"]) / "reviewed.tfplan").read_bytes()
     require(hashlib.sha256(data).hexdigest() == os.environ["REVIEWED_SHA"],
             "CloudFormation review receipt hash mismatch.")
     receipt = json.loads(data)
@@ -1329,6 +1416,8 @@ def _cfn_restore_apply(adapter, unit, repo_dir, temp, commit):
 
 
 def cmd_restore_apply(target: dict[str, Any]) -> None:
+    review = _verify_restore_receipt()
+    os.environ.pop("MSP_RESTORE_RECEIPT_KEY", None)
     account = subprocess.check_output(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"], text=True).strip()
     require(account == target["account_id"], "STS apply identity does not match target account.")
     engine = _resolve_engine(target)
@@ -1346,7 +1435,7 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
         _cfn_restore_apply(adapter, unit, repo_dir, temp, commit)
         return
     proj, rvars = _restore_projection(repo_dir, target, "restore-apply")
-    reviewed_path = Path(os.environ["REVIEWED_PLAN_PATH"])
+    reviewed_path = (Path(os.environ["RUNNER_TEMP"]) / "reviewed.tfplan")
     expected_sha = os.environ["REVIEWED_SHA"]
     artifact = ReviewedArtifact(
         engine=engine,  # type: ignore[arg-type]
@@ -1360,7 +1449,8 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
         changeset_signature="",
         artifact_digest=expected_sha,
         local_path=reviewed_path,
-        metadata={"dependency_digest": os.environ.get("REVIEWED_DEPENDENCY_DIGEST"),
+        metadata={"reviewed_operations": review["operations"],
+                  "dependency_digest": os.environ.get("REVIEWED_DEPENDENCY_DIGEST"),
                   "secret_version_digest": os.environ.get("REVIEWED_SECRET_VERSION_DIGEST"),
                   **({"rendered_config_sha256": os.environ.get("REVIEWED_RENDERED_SHA")} if engine == _TG_ENGINE else {})},
     )
@@ -1451,6 +1541,8 @@ def main() -> None:
             "restore-inputs",
             "restore-prepare",
             "restore-plan",
+            "restore-manifest",
+            "restore-authorize",
             "restore-apply",
             "restore-verify",
         ],
@@ -1460,7 +1552,7 @@ def main() -> None:
         cmd_pr_aggregate({})  # reads artifacts only; needs no target
         return
     require_rev = args.phase in ("restore-plan", "restore-prepare", "restore-apply", "restore-verify")
-    require_apply = args.phase in ("restore-inputs", "restore-apply")
+    require_apply = args.phase in ("restore-authorize", "restore-apply")
     raw = json.loads(os.environ["MSP_TARGET"])
     # Unit jobs plan a consumer that may use a different engine than the approved target.
     unit_job = args.phase == "pr-prepare" and bool(os.environ.get("MSP_UNIT_ID", "").strip())
@@ -1482,6 +1574,8 @@ def main() -> None:
         "restore-inputs": cmd_restore_inputs,
         "restore-prepare": cmd_restore_prepare,
         "restore-plan": cmd_restore_plan,
+        "restore-manifest": cmd_restore_manifest,
+        "restore-authorize": cmd_restore_authorize,
         "restore-apply": cmd_restore_apply,
         "restore-verify": cmd_restore_verify,
     }[args.phase](target)

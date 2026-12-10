@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -16,7 +17,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Resp
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field
 
 from .config import BEDROCK_MODELS, PATCHER_MODELS, Settings, get_settings
 
@@ -42,6 +43,8 @@ from .models import (
 from .services.a2ui_compiler import compile_decision_surface
 from .services.aws_session import aws_credential_mode, has_aws_credentials
 from .services.orchestrator import Orchestrator
+from .services.restore_approval import canonical_json, issue_receipt, load_review
+from .services.scan_evidence import normalize_legacy_evidence, normalize_typed_evidence
 from .store import Store
 
 
@@ -175,8 +178,13 @@ def _serialize_finding(
     if full:
         latest_report = _serialize_investigation(fresh_inv)
         report_payload = latest_report["report"] if latest_report else None
-        base["redacted_plan"] = json.loads(f.redacted_plan_json or "{}")
-        base["changeset"] = json.loads(f.changeset_json or "{}")
+        plan = json.loads(f.redacted_plan_json or "{}")
+        typed = json.loads(f.changeset_json or "{}")
+        base["redacted_plan"] = (
+            normalize_typed_evidence(plan, trusted_runner=True).to_dict()
+            if "unit" in plan and "completeness" in plan else normalize_legacy_evidence(plan, trusted_runner=True)
+        )
+        base["changeset"] = normalize_typed_evidence(typed, trusted_runner=True).to_dict() if typed else {}
         base["investigations"] = [_serialize_investigation(i) for i in invs]
         base["remediations"] = [_serialize_remediation(r) for r in rems]
         base["audit_events"] = [_serialize_audit(a) for a in store.list_audit(f.id)]
@@ -187,6 +195,10 @@ def _serialize_finding(
 class LoginRequest(BaseModel):
     username: str
     password: str
+
+
+class ApproveRestoreApply(BaseModel):
+    reviewed_manifest_sha: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -201,6 +213,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "MSP_API_TOKEN must be configured before starting MSP "
                 "(or set MSP_ALLOW_INSECURE_LOCAL=true for local development)."
             )
+        if cfg.agent_token.strip() and hmac.compare_digest(cfg.agent_token.strip().encode(), cfg.api_token.strip().encode()):
+            raise RuntimeError("MSP_AGENT_TOKEN must be distinct from MSP_API_TOKEN.")
         store.init_db()
         yield
 
@@ -284,13 +298,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return cfg.login_username
         raise HTTPException(status_code=401, detail="Sign in to MSP to continue.")
 
-    def _resolve_actor(auth_actor: str | None, supplied: str | None = None) -> str:
-        if auth_actor and auth_actor != "api-token":
-            return auth_actor
-        cleaned = (supplied or "").strip()
-        if cleaned and cleaned != "engineer":
-            return cleaned
-        return auth_actor or cleaned or "engineer"
+    def require_engineer_session(request: Request) -> str:
+        if not cfg.api_token.strip() or not has_session(request):
+            raise HTTPException(401, "Sign in as an engineer to approve restore apply.")
+        if request.method != "GET":
+            check_browser_origin(request)
+        return cfg.login_username
+
+    def require_agent_token(authorization: str | None = Header(default=None)) -> None:
+        expected = cfg.agent_token.strip()
+        if not expected or hmac.compare_digest(expected.encode(), cfg.api_token.strip().encode()):
+            if cfg.allow_insecure_local and not expected and not cfg.api_token.strip():
+                return
+            raise HTTPException(403, "Configure a distinct MSP_AGENT_TOKEN for invocation access. Approvals require an engineer.")
+        supplied = authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else ""
+        if not hmac.compare_digest(supplied.encode(), expected.encode()):
+            raise HTTPException(401, "A valid MSP_AGENT_TOKEN bearer credential is required.")
 
     from .services import onboarding, onboarding_prerequisites, onboarding_verification
 
@@ -353,26 +376,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def agentcore_ping() -> dict[str, str]:
         return {"status": "Healthy"}
 
-    @app.post("/invocations", dependencies=[Depends(require_api_token)])
+    @app.post("/invocations", dependencies=[Depends(require_agent_token)])
     async def agentcore_invocations(
         payload: dict[str, Any] = Body(...),
         o: Orchestrator = Depends(get_orch),
-        s: Store = Depends(get_store),
     ) -> dict[str, Any]:
-        """Bedrock AgentCore Runtime / direct agent invocation endpoint.
+        """Run preparation-only investigation for an existing finding."""
+        def result(finding: Finding) -> dict[str, Any]:
+            investigation = o.latest_fresh_investigation(finding)
+            return {
+                "id": finding.id,
+                "address": finding.address,
+                "status": finding.status,
+                "fingerprint": finding.fingerprint,
+                "report": json.loads(investigation.report_json) if investigation else None,
+            }
 
-        Supports:
-          - {"action": "investigate", "finding_id": "..."}
-          - {"action": "ingest_and_investigate", "plan": {...}, "meta": {...}}
-          - {"action": "update_terraform", "finding_id": "...", "rationale": "..."}
-        """
         action = payload.get("action", "investigate")
+        if action in ("update_terraform", "update_iac", "restore", "approve"):
+            raise HTTPException(403, "Approvals must come from an authenticated engineer.")
         if action == "ingest_and_investigate":
+            if not cfg.allow_insecure_local or cfg.api_token.strip() or cfg.agent_token.strip():
+                raise HTTPException(403, "Use authenticated scan ingestion before requesting investigation.")
             findings = o.ingest_plan(payload.get("plan") or {}, payload.get("meta") or {})
             results = []
-            for f in findings:
-                f = await o.run_investigation(f.id)
-                results.append(_serialize_finding(s, f, full=True, orch=o))
+            for finding in findings:
+                finding = await o.run_investigation(finding.id)
+                results.append(result(finding))
             return {"action": action, "count": len(results), "findings": results}
 
         if action in ("approve_consumers", "approve_collateral") or payload.get("consumer_approvals"):
@@ -381,35 +411,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=403,
                 detail="Collateral consumer approvals must come from an engineer in the MSP console.",
             )
+        if action != "investigate":
+            raise HTTPException(400, "Unsupported invocation action.")
         finding_id = payload.get("finding_id")
         if not finding_id:
-            raise HTTPException(status_code=400, detail="finding_id is required")
-
-        if action in ("update_terraform", "update_iac"):
-            try:
-                decision = DecisionRequest.model_validate({"decided_by": "agentcore", **payload})
-            except ValidationError as exc:
-                raise HTTPException(status_code=422, detail="Invalid IaC adoption request.") from exc
-            if decision.approved_companions or decision.acknowledged_high_risk:
-                # Agents prepare; only an engineer may approve companion or high-risk changes.
-                raise HTTPException(
-                    status_code=403,
-                    detail="Companion and high-risk approvals must come from an engineer in the MSP console.",
-                )
-            fn = o.decide_update_iac if action == "update_iac" else o.decide_update_terraform
-            f = await fn(
-                finding_id,
-                decided_by=decision.decided_by,
-                rationale=decision.rationale,
-                expected_fingerprint=decision.expected_fingerprint,
-                engineer_prompt=decision.engineer_prompt,
-                extra_instructions=decision.extra_instructions,
-                adoption_paths=decision.adoption_paths,
-            )
-            return _serialize_finding(s, f, full=True, orch=o)
+            raise HTTPException(400, "finding_id is required")
 
         f = await o.run_investigation(finding_id)
-        return _serialize_finding(s, f, full=True, orch=o)
+        return result(f)
 
     @app.get("/api/config", dependencies=[Depends(require_api_token)])
     def platform_config() -> dict[str, Any]:
@@ -555,7 +564,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
-        findings = o.ingest_plan(body.plan, body.meta)
+        try:
+            findings = o.ingest_plan(body.plan, body.meta)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(422, "Invalid scan evidence.") from exc
         return {"ingested": len(findings), "findings": [_serialize_finding(s, f, orch=o) for f in findings]}
 
     @app.post("/api/findings/{finding_id}/investigate", dependencies=[Depends(require_api_token)])
@@ -577,7 +589,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         f = await o.decide_restore(
             finding_id,
-            decided_by=_resolve_actor(auth_actor, body.decided_by),
+            decided_by=auth_actor or "local-engineer",
             rationale=body.rationale,
             expected_fingerprint=body.expected_fingerprint,
         )
@@ -596,10 +608,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         findings, remediation = await o.restore_workspace(
             body.selections,
             body.rationale,
-            decided_by=_resolve_actor(auth_actor, body.decided_by),
+            decided_by=auth_actor or "local-engineer",
             targeted=body.targeted,
         )
         return {"finding_ids": [finding.id for finding in findings], "remediation": _serialize_remediation(remediation)}
+
+    @app.get("/api/remediations/{remediation_id}/apply-review")
+    async def restore_apply_review(
+        remediation_id: str,
+        _: str = Depends(require_engineer_session),
+        o: Orchestrator = Depends(get_orch),
+    ) -> dict[str, Any]:
+        rem = await o.refresh_workspace_restore(remediation_id)
+        review = await load_review(o._central_gh(), rem)
+        return {"review": review, "reviewed_manifest_sha": hashlib.sha256(canonical_json(review)).hexdigest()}
+
+    @app.post("/api/remediations/{remediation_id}/approve-apply")
+    async def approve_restore_apply(
+        remediation_id: str,
+        body: ApproveRestoreApply,
+        actor: str = Depends(require_engineer_session),
+        o: Orchestrator = Depends(get_orch),
+        s: Store = Depends(get_store),
+    ) -> dict[str, Any]:
+        rem = await o.refresh_workspace_restore(remediation_id)
+        receipt = await issue_receipt(cfg, o._central_gh(), rem, actor, body.reviewed_manifest_sha)
+        s.record_audit(rem.finding_id, "restore_apply_approved", "Engineer approved the gated restore plan.",
+                       actor=actor, details={"correlation_id": rem.correlation_id,
+                                             "reviewed_manifest_sha": body.reviewed_manifest_sha})
+        return receipt
 
     @app.get("/api/remediations/{remediation_id}/refresh", dependencies=[Depends(require_api_token)])
     async def refresh_workspace_restore(remediation_id: str, o: Orchestrator = Depends(get_orch)) -> dict[str, Any] | None:
@@ -618,7 +655,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
         payload = body.model_dump()
-        payload["decided_by"] = _resolve_actor(auth_actor, body.decided_by)
+        payload["decided_by"] = auth_actor or "local-engineer"
         result = await o.revise_pr(remediation_id, **payload)
         return {**result, "finding": _serialize_finding(s, result["finding"], full=True, orch=o)}
 
@@ -654,7 +691,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         result = await o.reapprove_pr_revision(
             remediation_id,
-            decided_by=_resolve_actor(auth_actor, body.decided_by),
+            decided_by=auth_actor or "local-engineer",
             rationale=body.rationale,
             expected_head_sha=body.expected_head_sha,
             expected_base_sha=body.expected_base_sha,
@@ -676,7 +713,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         f = await o.decide_update_iac(
             finding_id,
-            decided_by=_resolve_actor(auth_actor, body.decided_by),
+            decided_by=auth_actor or "local-engineer",
             rationale=body.rationale,
             expected_fingerprint=body.expected_fingerprint,
             engineer_prompt=body.engineer_prompt,
@@ -698,7 +735,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         f = await o.decide_update_terraform(
             finding_id,
-            decided_by=_resolve_actor(auth_actor, body.decided_by),
+            decided_by=auth_actor or "local-engineer",
             rationale=body.rationale,
             expected_fingerprint=body.expected_fingerprint,
             engineer_prompt=body.engineer_prompt,
@@ -734,7 +771,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
-        actor = _resolve_actor(auth_actor, body.decided_by)
+        actor = auth_actor or "local-engineer"
         result = await o.execute_decision_plan(finding_id, body.model_copy(update={"decided_by": actor}))
         return {**result, "finding": _serialize_finding(s, result["finding"], full=True, orch=o)}
 

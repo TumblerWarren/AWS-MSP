@@ -57,6 +57,9 @@ concurrency:
 
 env:
   MSP_TARGET: ${{ inputs.target }}
+  MSP_CORRELATION_ID: ${{ inputs.correlation_id }}
+  MSP_FINDING_ID: ${{ inputs.finding_id }}
+  MSP_DISPATCH_COMMIT: ${{ inputs.expected_commit }}
   MSP_ENGINE: ${{ inputs.engine || 'terraform' }}
   MSP_SCOPED_SESSIONS: "1"
   MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
@@ -92,7 +95,9 @@ jobs:
     outputs:
       validated_commit: ${{ steps.plan.outputs.validated_commit }}
       key: ${{ steps.save.outputs.key }}
+      apply_enabled: ${{ steps.restore-mode.outputs.apply_enabled }}
       sha: ${{ steps.plan.outputs.sha }}
+      operations: ${{ steps.plan.outputs.operations }}
       dependency_digest: ${{ steps.plan.outputs.dependency_digest }}
       secret_version_digest: ${{ steps.plan.outputs.secret_version_digest }}
       rendered_sha: ${{ steps.plan.outputs.rendered_sha }}
@@ -101,6 +106,17 @@ jobs:
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+
+      - id: restore-mode
+        name: Check explicit apply opt-in
+        env:
+          MSP_ENABLE_RESTORE: ${{ vars.MSP_ENABLE_RESTORE }}
+        run: |
+          if [[ "$MSP_ENABLE_RESTORE" == "true" ]]; then
+            echo "apply_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "apply_enabled=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Validate engine input against allow-list
         run: |
@@ -135,7 +151,7 @@ jobs:
         name: Validate target binding and roles
         env:
           MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
-          MSP_APPROVED_APPLY_ROLE: ${{ secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN || '' }}
+          MSP_APPROVED_APPLY_ROLE: ${{ secrets.AWS_CI_APPLY_ROLE_ARN || '' }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_APPLY_ROLES: ${{ vars.MSP_APPROVED_APPLY_ROLES || vars.MSP_APPROVED_ROLES || '' }}
@@ -192,11 +208,12 @@ jobs:
       - name: Configure central AWS credentials to store reviewed plan
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
-          aws-secret-access-key: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
-          aws-session-token: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
-          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN != '' && secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+          unset-current-credentials: true
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject",
+            "Resource":["arn:aws:s3:::*/restore-plans/*"]}]}
 
       - id: save
         name: Store approved candidate plan in private S3
@@ -213,13 +230,38 @@ jobs:
             --key "$KEY" --body "$PLAN_PATH" --no-cli-pager >/dev/null
           echo "key=$KEY" >> "$GITHUB_OUTPUT"
 
+      - name: Record the gated review manifest
+        env:
+          REVIEWED_KEY: ${{ steps.save.outputs.key }}
+          REVIEWED_SHA: ${{ steps.plan.outputs.sha }}
+          REVIEWED_COMMIT: ${{ steps.plan.outputs.validated_commit }}
+          REVIEWED_OPERATIONS: ${{ steps.plan.outputs.operations }}
+          REVIEWED_DEPENDENCY_DIGEST: ${{ steps.plan.outputs.dependency_digest }}
+          REVIEWED_SECRET_VERSION_DIGEST: ${{ steps.plan.outputs.secret_version_digest }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-manifest
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: central-restore-review-${{ inputs.correlation_id }}-${{ github.run_attempt }}
+          path: out/review.json
+          retention-days: 14
+          if-no-files-found: error
+
   apply:
     name: Apply Approved Restore Plan
     needs: plan-and-gate
-    if: vars.MSP_ENABLE_RESTORE != 'false'
+    if: needs.plan-and-gate.outputs.apply_enabled == 'true'
     runs-on: ${{ inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     environment: sandbox
+    env:
+      MSP_ENABLE_RESTORE: ${{ vars.MSP_ENABLE_RESTORE }}
+      REVIEWED_KEY: ${{ needs.plan-and-gate.outputs.key }}
+      REVIEWED_SHA: ${{ needs.plan-and-gate.outputs.sha }}
+      REVIEWED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
+      REVIEWED_OPERATIONS: ${{ needs.plan-and-gate.outputs.operations }}
+      REVIEWED_DEPENDENCY_DIGEST: ${{ needs.plan-and-gate.outputs.dependency_digest }}
+      REVIEWED_SECRET_VERSION_DIGEST: ${{ needs.plan-and-gate.outputs.secret_version_digest }}
     steps:
       - name: Require the trusted default branch
         env:
@@ -259,7 +301,7 @@ jobs:
         name: Validate target binding and roles
         env:
           MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
-          MSP_APPROVED_APPLY_ROLE: ${{ secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN || '' }}
+          MSP_APPROVED_APPLY_ROLE: ${{ secrets.AWS_CI_APPLY_ROLE_ARN || '' }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_APPLY_ROLES: ${{ vars.MSP_APPROVED_APPLY_ROLES || vars.MSP_APPROVED_ROLES || '' }}
@@ -286,39 +328,50 @@ jobs:
       - name: Configure central AWS credentials to download reviewed plan
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
-          aws-secret-access-key: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
-          aws-session-token: ${{ (secrets.AWS_CI_PLAN_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
-          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN != '' && secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+          unset-current-credentials: true
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject",
+            "Resource":["arn:aws:s3:::*/restore-plans/*","arn:aws:s3:::*/approvals/restore/*"]}]}
 
-      - name: Download reviewed plan from central S3
+      - name: Download the reviewed plan and engineer approval
         env:
-          REVIEWED_KEY: ${{ needs.plan-and-gate.outputs.key }}
           MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
         run: |
           set -euo pipefail
+          test "$MSP_ENABLE_RESTORE" = "true"
+          [[ "$MSP_CORRELATION_ID" =~ ^restore-[0-9a-f]{32}$ ]]
           ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
           BUCKET="${MSP_DRIFT_REPORT_BUCKET:-msp-drift-reports-${ACCOUNT_ID}-${AWS_REGION}}"
           aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
             --key "$REVIEWED_KEY" --no-cli-pager "$RUNNER_TEMP/reviewed.tfplan" >/dev/null
+          RECEIPT_KEY="approvals/restore/$MSP_CORRELATION_ID/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT.json"
+          aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
+            --key "$RECEIPT_KEY" --range bytes=0-65536 --no-cli-pager "$RUNNER_TEMP/restore-approval.json" >/dev/null
+
+      - id: authorization
+        name: Verify engineer approval and scope the apply role
+        env:
+          MSP_RESTORE_RECEIPT_KEY: ${{ secrets.MSP_RESTORE_RECEIPT_KEY }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-authorize
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ steps.inputs.outputs.apply_role_arn }}
           aws-region: ${{ steps.inputs.outputs.region }}
           allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
-          inline-session-policy: ${{ steps.inputs.outputs.apply_policy }}
+          inline-session-policy: ${{ steps.authorization.outputs.policy }}
+          unset-current-credentials: true
           role-session-name: msp-restore-apply-${{ github.run_id }}
 
       - name: Revalidate and apply the reviewed restore
         env:
-          REVIEWED_PLAN_PATH: ${{ runner.temp }}/reviewed.tfplan
-          REVIEWED_SHA: ${{ needs.plan-and-gate.outputs.sha }}
           EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
           REVIEWED_DEPENDENCY_DIGEST: ${{ needs.plan-and-gate.outputs.dependency_digest }}
           REVIEWED_SECRET_VERSION_DIGEST: ${{ needs.plan-and-gate.outputs.secret_version_digest }}
           REVIEWED_RENDERED_SHA: ${{ needs.plan-and-gate.outputs.rendered_sha }}
+          MSP_RESTORE_RECEIPT_KEY: ${{ secrets.MSP_RESTORE_RECEIPT_KEY }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-apply
 
@@ -367,7 +420,7 @@ jobs:
         name: Validate target binding and roles
         env:
           MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
-          MSP_APPROVED_APPLY_ROLE: ${{ secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN || '' }}
+          MSP_APPROVED_APPLY_ROLE: ${{ secrets.AWS_CI_APPLY_ROLE_ARN || '' }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_APPLY_ROLES: ${{ vars.MSP_APPROVED_APPLY_ROLES || vars.MSP_APPROVED_ROLES || '' }}

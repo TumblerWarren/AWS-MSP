@@ -126,6 +126,11 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
   const [banner, setBanner] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const [restoreReview, setRestoreReview] = useState<RestoreReviewState | null>(null);
+  const [applyReview, setApplyReview] = useState<{
+    id: string;
+    result: Awaited<ReturnType<typeof api.restoreApplyReview>>;
+  } | null>(null);
+  const [approvedRestoreIds, setApprovedRestoreIds] = useState<string[]>([]);
   const [activePage, setActivePage] = useState<ConsolePage>(initialRoute.page);
   const [inboxFilters, setInboxFilters] = useState<InboxFilters>({
     query: "",
@@ -472,13 +477,15 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                         dispatching: "Dispatching restore",
                         queued: "Restore queued",
                         running: "Restore in progress",
-                        awaiting_approval: "Restore awaiting approval",
+                        awaiting_approval: "Restore apply requires engineer approval",
                         succeeded: "Restore applied and verified",
                         failed: "Restore failed",
                         blocked: "Restore blocked",
                         lost: "Restore lost",
                         plan_ready: "Restore plan ready",
                       };
+                      const review = applyReview?.id === rem.id ? applyReview.result : null;
+                      const approved = approvedRestoreIds.includes(rem.id);
                       return (
                         <section
                           key={rem.id}
@@ -493,6 +500,42 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                             <a className="underline" href={rem.github_run_url} target="_blank" rel="noreferrer">
                               View GitHub Actions run
                             </a>
+                          )}
+                          {phase === "awaiting_approval" && ci?.runner === "central" && (
+                            <div className="mt-2 space-y-2">
+                              {approved ? (
+                                <p>MSP approval recorded. Complete the sandbox deployment review in GitHub Actions.</p>
+                              ) : review ? (
+                                <>
+                                  <p>Review the gated plan in GitHub Actions before approving this workflow attempt.</p>
+                                  <p>Attempt {review.review.run_attempt} at revision <code>{review.review.revision}</code></p>
+                                  <p className="break-all">Plan SHA-256 <code>{review.review.artifact_sha}</code></p>
+                                  <button
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    className="rounded-md bg-console-primary px-3 py-1.5 text-console-on-primary"
+                                    onClick={() => void runAction("restore-approve", async () => {
+                                      await api.approveRestoreApply(rem.id, review.reviewed_manifest_sha);
+                                      setApplyReview(null);
+                                      setApprovedRestoreIds(ids => [...ids, rem.id]);
+                                    })}
+                                  >
+                                    Approve apply
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busyAction !== null}
+                                  className="rounded-md border border-console-border px-3 py-1.5"
+                                  onClick={() => void runAction("restore-apply-review", async () => {
+                                    setApplyReview({ id: rem.id, result: await api.restoreApplyReview(rem.id) });
+                                  })}
+                                >
+                                  Load apply review
+                                </button>
+                              )}
+                            </div>
                           )}
                         </section>
                       );

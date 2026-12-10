@@ -1,4 +1,5 @@
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,13 +8,19 @@ from app.config import Settings
 from app.models import Finding, Remediation
 from app.services.github_client import GitHubClient
 from app.services.pr_sync import sync_pr_statuses
+from app.services.operations import Operations, scope
 from app.store import Store
 
 
-@pytest.mark.parametrize(("merged", "branch", "expected"), [
-    (True, "fix", "pr_merged"), (False, "fix", "pr_closed"), (True, "different", "pr_open")
+@pytest.mark.parametrize(("merged", "branch", "head", "base", "expected"), [
+    (True, "fix", "a", "b", "pr_merged"),
+    (False, "fix", "a", "b", "pr_closed"),
+    (True, "different", "a", "b", "pr_open"),
+    (True, "fix", "c", "b", "unexpected_merge"),
+    (True, "fix", "a", "c", "unexpected_merge"),
+    (True, "fix", None, "b", "unexpected_merge"),
 ])
-def test_sync_records_pr_lifecycle_separately_from_verification(tmp_path, monkeypatch, merged, branch, expected):
+def test_sync_records_pr_lifecycle_separately_from_verification(tmp_path, monkeypatch, merged, branch, head, base, expected):
     store = Store(f"sqlite:///{tmp_path / 'test.db'}")
     store.init_db()
     cfg = Settings(_env_file=None, github_repo="acme/infra", github_token="test", dry_run_github=False)
@@ -21,11 +28,15 @@ def test_sync_records_pr_lifecycle_separately_from_verification(tmp_path, monkey
                                          fingerprint="123", drift_hash="123", repo="acme/infra", status="remediating"))
     rem = store.save_remediation(Remediation(finding_id=finding.id, direction="update_terraform",
                                              status="pr_open", bound_fingerprint="123", bound_drift_hash="123",
-                                             branch_name="fix", pr_number=2))
+                                             branch_name="fix", pr_number=2,
+                                             approval_record_json=json.dumps({"head_sha": "a", "base_sha": "b"})))
+    operations = Operations(store, cfg)
+    key, operation, _ = operations.claim(finding, "restore-sync", rem)
+    operations.save(key, operation, phase="pr_open")
 
     async def get_pr(self, number):
-        return {"number": number, "state": "closed", "merged": merged, "head": {"ref": branch},
-                "base": {"repo": {"full_name": "acme/infra"}}}
+        return {"number": number, "state": "closed", "merged": merged, "head": {"ref": branch, "sha": head},
+                "base": {"sha": base, "repo": {"full_name": "acme/infra"}}}
 
     monkeypatch.setattr(GitHubClient, "get_pull_request", get_pr)
     verify = AsyncMock()
@@ -36,12 +47,14 @@ def test_sync_records_pr_lifecycle_separately_from_verification(tmp_path, monkey
     else:
         verify.assert_not_awaited()
     assert store.get_remediation(rem.id).status == expected
+    if expected == "unexpected_merge":
+        assert operations.read(scope(finding))[1]["operation"]["phase"] == "pr_open"
+        assert store.list_audit(finding.id)[0].event_type == "unexpected_merge"
     assert store.get_finding(finding.id).status == "remediating"
 
 
 def test_pr_sync_isolates_errors_calls_closed_in_finally_and_syncs_blocked(tmp_path, monkeypatch):
     from app.services.github_client import GitHubError
-    from app.services.operations import Operations, scope
 
     store = Store(f"sqlite:///{tmp_path / 'sync.db'}")
     store.init_db()
@@ -55,6 +68,7 @@ def test_pr_sync_isolates_errors_calls_closed_in_finally_and_syncs_blocked(tmp_p
     r1 = store.save_remediation(Remediation(
         finding_id=f1.id, direction="update_terraform", status="pr_open",
         bound_fingerprint="fp1", bound_drift_hash="dh1", branch_name="fix-1", pr_number=10,
+        approval_record_json=json.dumps({"head_sha": "a", "base_sha": "b"}),
     ))
     k1, op1, _ = ops.claim(f1, "req1", r1)
     ops.save(k1, op1, phase="pr_open")
@@ -66,6 +80,7 @@ def test_pr_sync_isolates_errors_calls_closed_in_finally_and_syncs_blocked(tmp_p
     r2 = store.save_remediation(Remediation(
         finding_id=f2.id, direction="update_terraform", status="blocked",
         bound_fingerprint="fp2", bound_drift_hash="dh2", branch_name="fix-2", pr_number=11,
+        approval_record_json=json.dumps({"head_sha": "a", "base_sha": "b"}),
     ))
 
     async def get_pr(self, number):
@@ -74,8 +89,8 @@ def test_pr_sync_isolates_errors_calls_closed_in_finally_and_syncs_blocked(tmp_p
             "number": number,
             "state": "closed",
             "merged": True,
-            "head": {"ref": branch},
-            "base": {"repo": {"full_name": "acme/infra"}},
+            "head": {"ref": branch, "sha": "a"},
+            "base": {"sha": "b", "repo": {"full_name": "acme/infra"}},
         }
 
     monkeypatch.setattr(GitHubClient, "get_pull_request", get_pr)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ import tempfile
 from contextlib import suppress, asynccontextmanager
 from collections.abc import Collection
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -68,6 +70,8 @@ from ..store import Store
 from . import blast_radius as blast
 from .onboarding_verification import _inputs as _verification_inputs
 from .operations import Operations, digest, revision, scope
+from .restore_approval import approval_storage_error, canonical_json
+from .scan_evidence import normalize_legacy_evidence, normalize_typed_evidence, persisted_restore_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +209,10 @@ class Orchestrator:
         return (target or {}).get("branch")
 
     def _target_payload(self, target: dict[str, Any]) -> dict[str, Any]:
+        if target.get("engine") in {"cloudformation", "sam", "cdk"}:
+            from .onboarding_verification import _inputs
+
+            return {**_inputs(target), "target_id": target.get("id")}
         bucket, _, key = str(target.get("state_locator") or "").removeprefix("s3://").partition("/")
         payload: dict[str, Any] = {
             "target_id": target.get("id"),
@@ -305,7 +313,8 @@ class Orchestrator:
     # ------------------------------------------------------------------
 
     def ingest_plan(
-        self, raw_plan: dict[str, Any], meta: dict[str, Any] | None = None, *, clean_addresses: Collection[str] = ()
+        self, raw_plan: dict[str, Any], meta: dict[str, Any] | None = None, *, clean_addresses: Collection[str] = (),
+        trusted_runner: bool = False,
     ) -> list[Finding]:
         """Redact a plan/ChangeSet, extract drift entries, and upsert Findings."""
         meta = meta or {}
@@ -321,13 +330,13 @@ class Orchestrator:
         state_serial = meta.get("state_serial")
         state_lineage = meta.get("state_lineage")
 
-        if "unit" in raw_plan and "completeness" in raw_plan:
-            cs_obj = ChangeSet.from_dict(raw_plan)
-            cs_redacted = cs_obj if cs_obj.redacted else redact_changeset(cs_obj)
-            plan = raw_plan
+        typed = "unit" in raw_plan and "completeness" in raw_plan
+        if typed:
+            cs_redacted = normalize_typed_evidence(raw_plan, trusted_runner=trusted_runner)
+            plan = cs_redacted.to_dict()
             entries = drift_entries(cs_redacted)
         else:
-            plan = raw_plan if raw_plan.get("msp_redacted") else redact_plan(raw_plan)
+            plan = normalize_legacy_evidence(raw_plan, trusted_runner=trusted_runner)
             entries = drift_entries(plan)
             cs_unit = UnitIdentity(
                 engine=engine,  # type: ignore[arg-type]
@@ -357,7 +366,7 @@ class Orchestrator:
             if entry.address in clean_addresses:
                 continue
             changes_list = [c.to_dict() for c in entry.changes]
-            d_hash = drift_hash(cs_redacted if ("unit" in raw_plan and "completeness" in raw_plan) else plan, [entry.address])
+            d_hash = drift_hash(cs_redacted if typed else plan, [entry.address])
             fp = fingerprint(
                 commit_sha=commit_sha,
                 state_serial=state_serial,
@@ -929,13 +938,13 @@ class Orchestrator:
             and isinstance(plan.get("resource_drift", []), list) and meta.get("state_lineage")
             and type(meta.get("state_serial")) is int
         ):
-            return self.ingest_plan(plan, report_meta)
+            return self.ingest_plan(plan, report_meta, trusted_runner=True)
         try:
             observed = datetime.fromisoformat(plan["timestamp"].replace("Z", "+00:00"))
         except (KeyError, AttributeError, ValueError):
-            return self.ingest_plan(plan, report_meta)
+            return self.ingest_plan(plan, report_meta, trusted_runner=True)
         if observed.tzinfo is None or observed > _utcnow():
-            return self.ingest_plan(plan, report_meta)
+            return self.ingest_plan(plan, report_meta, trusted_runner=True)
         # resource_drift compares saved state to live AWS. After adoption it can
         # lag until an apply, even though refreshed AWS and configuration agree.
         drift_by_address: dict[str, list[dict]] = {}
@@ -973,7 +982,7 @@ class Orchestrator:
             if finding.status != "resolved" and finding.updated_at.replace(tzinfo=timezone.utc) < observed:
                 self.store.resolve_from_report(finding, meta)
                 self.operations.observe(self.store.get_finding(finding.id), timestamp=plan.get("timestamp"), state_serial=meta["state_serial"])
-        return self.ingest_plan(plan, report_meta, clean_addresses=clean.keys())
+        return self.ingest_plan(plan, report_meta, clean_addresses=clean.keys(), trusted_runner=True)
 
     async def sync_latest_drift_run(self, repo: str | None = None) -> dict[str, Any]:
         """Ingest the latest successful drift report(s) per Terraform folder in the repository."""
@@ -1348,32 +1357,8 @@ class Orchestrator:
             )
             return finding
 
-        if self.settings.github_configured:
-            gh = self._gh()
-            try:
-                await gh.dispatch_workflow(
-                    "restore.yml",
-                    inputs={
-                        "finding_id": finding.id,
-                        "correlation_id": rem.correlation_id,
-                        "allowed_addresses": json.dumps([finding.address]),
-                        "expected_drift_hash": finding.drift_hash,
-                        "expected_commit": finding.commit_sha or "",
-                    },
-                )
-                rem.status = "awaiting_approval"
-                rem.github_run_url = f"https://github.com/{self.settings.github_repo}/actions/workflows/restore.yml"
-            except GitHubError as exc:
-                rem.status = "failed"
-                rem.error = f"GitHub dispatch failed (HTTP {exc.status_code})." if exc.status_code else "GitHub dispatch failed."
-                self.store.save_remediation(rem)
-                raise HTTPException(status_code=502, detail=rem.error) from exc
-        else:
-            rem.status = "awaiting_approval"
-            rem.patch_summary = (
-                "Local preview mode: policy gate passed. Connect MSP_GITHUB_REPO & MSP_GITHUB_TOKEN "
-                "to dispatch restore.yml to GitHub Actions for human Environment approval."
-            )
+        rem.status = "awaiting_approval"
+        rem.patch_summary = "Local preview mode: policy gate passed. Onboard a central target to dispatch a restore plan."
 
         self.store.save_remediation(rem)
         finding.status = "remediating"
@@ -1434,6 +1419,9 @@ class Orchestrator:
                 f.state_lineage,
                 f.state_serial,
                 f.commit_sha,
+                f.engine,
+                f.state_digest,
+                f.target_id,
             )
 
         first = findings[0]
@@ -1450,21 +1438,24 @@ class Orchestrator:
             if workspace(f)[:6] == workspace(first)[:6] and self.store.has_active_restore(f.id):
                 raise HTTPException(status_code=409, detail="Refresh the workspace's existing restore before starting another.")
 
-        plan = json.loads(first.redacted_plan_json)
+        plan = persisted_restore_evidence(first)
         addresses = sorted({finding.address for finding in findings})
         if len(addresses) != len(findings) or any(drift_hash(plan, [f.address]) != f.drift_hash for f in findings):
             raise HTTPException(status_code=409, detail="Sync a fresh workspace scan before preparing a restore.")
+
+        cfn = first.engine in {"cloudformation", "sam", "cdk"}
+        if cfn and (targeted or set(addresses) != {entry.address for entry in plan.drift_entries}):
+            raise HTTPException(409, "CloudFormation restore requires selecting every drifted resource in the stack.")
 
         bound_hash = drift_hash(plan, addresses)
         plan_for_gate = plan
         if targeted:
             allowed_set = set(addresses)
-            plan_for_gate = {
-                **plan,
-                "resource_changes": [
-                    rc for rc in plan.get("resource_changes", []) if rc.get("address") in allowed_set
-                ],
-            }
+            plan_for_gate = replace(
+                plan,
+                resource_changes=tuple(change for change in plan.resource_changes if change.address in allowed_set),
+                completeness=replace(plan.completeness, targeted=True),
+            )
         policy = evaluate(plan_for_gate, mode="restore", allowed=addresses, expected_drift_hash=bound_hash)
         if policy["decision"] == "block":
             reasons = [
@@ -1474,49 +1465,31 @@ class Orchestrator:
             raise HTTPException(status_code=409, detail=" ".join(reasons))
 
         central_target = self._verified_target_for(first)
-        use_central = bool(central_target and central_target.get("runner") == "central")
-        if use_central and not (central_target.get("apply_role_arn") or "").strip():
-            raise HTTPException(
-                status_code=409,
-                detail="Configure a restore apply role ARN on the onboarding target before running central Restore AWS.",
-            )
-
-        gh = self._central_gh() if use_central else self._gh(first.repo)
+        if not central_target or central_target.get("runner") != "central":
+            raise HTTPException(409, "Onboard and verify this target with the central runner before preparing a restore.")
+        gh = self._central_gh()
         correlation_id = f"restore-{uuid4().hex}"
-        if use_central:
-            workflow_name = "central-restore.yml"
-            workflow_inputs = {
-                "finding_id": first.id,
-                "correlation_id": correlation_id,
-                "engine": str(central_target.get("engine") or first.engine or "terraform"),
-                "target": json.dumps(self._target_payload(central_target)),
-                "allowed_addresses": json.dumps(addresses),
-                "expected_drift_hash": bound_hash,
-                "expected_commit": first.commit_sha,
-                "expected_lineage": first.state_lineage,
-                "expected_serial": str(first.state_serial),
-                "targeted": "true" if targeted else "false",
-            }
-        else:
-            workflow_name = "restore.yml"
-            workflow_inputs = {
-                "finding_id": first.id,
-                "correlation_id": correlation_id,
-                "allowed_addresses": json.dumps(addresses),
-                "expected_drift_hash": bound_hash,
-                "expected_commit": first.commit_sha,
-                "expected_account": first.account_id,
-                "expected_region": first.region,
-                "expected_root": first.root_dir,
-                "expected_lineage": first.state_lineage,
-                "expected_serial": str(first.state_serial),
-            }
-            if targeted:
-                workflow_inputs["targeted"] = "true"
+        workflow_name = "central-restore.yml"
+        workflow_inputs = {
+            "finding_id": first.id,
+            "correlation_id": correlation_id,
+            "engine": str(central_target.get("engine") or first.engine or "terraform"),
+            "target": json.dumps(self._target_payload(central_target)),
+            "allowed_addresses": json.dumps(addresses),
+            "expected_drift_hash": bound_hash,
+            "expected_commit": first.commit_sha,
+            "expected_lineage": first.state_lineage,
+            "expected_serial": str(first.state_serial),
+            "targeted": "true" if targeted else "false",
+        }
         policy["restore_ci"] = {
             "phase": "dispatching",
             "approved_commit": first.commit_sha,
-            **({"runner": "central"} if use_central else {}),
+            "runner": "central",
+            "inputs_digest": hashlib.sha256(canonical_json({
+                **workflow_inputs, "target": json.loads(workflow_inputs["target"]),
+                "allowed_addresses": addresses,
+            })).hexdigest(),
         }
         default_run_url = f"https://github.com/{gh.repo}/actions/workflows/{workflow_name}"
         remediations = []
@@ -1806,26 +1779,24 @@ class Orchestrator:
                 IfNoneMatch="*",
             )
             return key
-        except ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code")
-            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-            if code == "PreconditionFailed" or status == 412:
-                existing_obj = s3.get_object(Bucket=self.settings.drift_report_bucket, Key=key)
-                with closing(existing_obj["Body"]) as fh:
-                    existing = json.load(fh)
-                transient = {"created_at", "reapproved_at", "reapproved_by", "reapprove_rationale"}
-                norm_existing = {k: v for k, v in existing.items() if k not in transient}
-                norm_new = {k: v for k, v in record.items() if k not in transient}
-                if json.dumps(norm_existing, sort_keys=True, default=str) == json.dumps(
-                    norm_new, sort_keys=True, default=str
-                ):
-                    return key
-                raise HTTPException(status_code=409, detail="Immutable approval record already exists with different terms.") from exc
-            raise HTTPException(
-                status_code=502, detail=f"Could not write immutable S3 approval record ({code or exc})."
-            ) from exc
-        except BotoCoreError as exc:
-            raise HTTPException(status_code=502, detail=f"Could not write S3 approval record: {exc}") from exc
+        except (BotoCoreError, ClientError) as exc:
+            if isinstance(exc, ClientError):
+                code = exc.response.get("Error", {}).get("Code")
+                status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if code == "PreconditionFailed" or status == 412:
+                    try:
+                        existing_obj = s3.get_object(Bucket=self.settings.drift_report_bucket, Key=key)
+                        with closing(existing_obj["Body"]) as fh:
+                            existing = json.load(fh)
+                        transient = {"created_at", "reapproved_at", "reapproved_by", "reapprove_rationale"}
+                        prior = {k: v for k, v in existing.items() if k not in transient}
+                        requested = {k: v for k, v in json.loads(body_bytes).items() if k not in transient}
+                        if canonical_json(prior) == canonical_json(requested):
+                            return key
+                        raise HTTPException(409, "Immutable approval record already exists with different terms.")
+                    except (BotoCoreError, ClientError, ValueError, AttributeError) as read_error:
+                        raise approval_storage_error(read_error) from read_error
+            raise approval_storage_error(exc) from exc
 
     async def decide_update_iac(
         self,
@@ -1888,6 +1859,9 @@ class Orchestrator:
         finding = self.store.get_finding(finding_id)
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found")
+        target = self._verified_target_for(finding) or {}
+        if finding.engine in {"cloudformation", "sam", "cdk"} or target.get("engine") in {"cloudformation", "sam", "cdk"}:
+            raise HTTPException(409, "Update IaC is unavailable for CloudFormation, SAM and CDK until stack-bound approvals are supported.")
         if self.settings.github_configured and not expected_fingerprint:
             raise HTTPException(status_code=422, detail="Review the finding's current evidence fingerprint before opening a PR.")
         self._assert_fresh_fingerprint(finding, expected_fingerprint)

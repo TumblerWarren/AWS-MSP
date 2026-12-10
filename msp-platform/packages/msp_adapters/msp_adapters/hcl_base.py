@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -57,7 +59,9 @@ from .base import (
 from .docker_exec import run_container
 from .runner_credentials import assume_plan_session, fetch_secret_env, module_fetch_env
 from .session_policy import (
+    build_apply_session_policy,
     build_session_policy_bundle,
+    reviewed_operations,
     extract_config_resource_types,
     extract_state_resource_types,
     normalize_remote_state_entries,
@@ -666,7 +670,54 @@ def inject_provider_session_policy(raw: str) -> str:
     return raw
 
 
-def validate_encryption(block: dict[str, Any], target: dict[str, Any]) -> None:
+def requires_encryption(target: dict[str, Any]) -> bool:
+    return target.get("engine") == "opentofu" and bool(
+        target.get("encryption_kms_key_arn") or target.get("encryption_passphrase_secret_ref")
+    )
+
+
+def restore_backend_config(root: Path) -> dict[str, Any]:
+    import hcl2
+
+    suffix = ".tofu" if any(root.glob("*.tofu")) else ".tf"
+    matching = [
+        block["s3"]
+        for path in root.glob(f"*{suffix}")
+        for cfg in hcl2.loads(path.read_text(encoding="utf-8")).get("terraform", [])
+        for block in cfg.get("backend", [])
+    ]
+    # OpenTofu may mix .tf and .tofu files, with .tofu overriding equal basenames.
+    if suffix == ".tofu":
+        matching.extend(
+            block["s3"]
+            for path in root.glob("*.tf") if not path.with_suffix(".tofu").exists()
+            for cfg in hcl2.loads(path.read_text(encoding="utf-8")).get("terraform", [])
+            for block in cfg.get("backend", [])
+        )
+    require(len(matching) == 1, "Expected exactly one reviewed S3 backend for restore apply.")
+    return matching[0]
+
+
+def check_saved_plan_encryption(path: Path, target: dict[str, Any]) -> None:
+    if not requires_encryption(target):
+        return
+    try:
+        envelope = json.loads(path.read_bytes())
+        valid = (
+            isinstance(envelope, dict)
+            and set(envelope) == {"encryption_version", "meta", "encrypted_data"}
+            and envelope["encryption_version"] == "v0"
+            and isinstance(envelope["meta"], dict) and bool(envelope["meta"])
+            and len(base64.b64decode(envelope["encrypted_data"], validate=True)) > 28
+        )
+    except (ValueError, TypeError, binascii.Error):
+        valid = False
+    require(valid, "OpenTofu saved plan is missing its encrypted plan envelope.")
+
+
+def validate_encryption(
+    block: dict[str, Any], target: dict[str, Any], *, targets: tuple[str, ...] = ("state", "plan"),
+) -> None:
     require(target.get("engine") == "opentofu", "Encryption requires OpenTofu")
     providers: set[str] = set()
     for entry in block.get("key_provider", []):
@@ -692,10 +743,15 @@ def validate_encryption(block: dict[str, Any], target: dict[str, Any]) -> None:
         for name, cfg in entry["aes_gcm"].items():
             require(set(cfg) == {"keys"} and cfg["keys"] in providers, "Encryption method key must be pinned")
             methods.add(f"${{method.aes_gcm.{name}}}")
-    for kind in ("plan", "state"):
-        for cfg in block.get(kind, []):
+    for kind in targets:
+        configs = block.get(kind, [])
+        if requires_encryption(target):
+            require(len(configs) == 1 and configs[0].get("enforced") is True,
+                    f"OpenTofu requires explicit {kind} encryption with enforced = true")
+        for cfg in configs:
             require(set(cfg) <= {"method", "enforced"} and cfg.get("method") in methods
                     and type(cfg.get("enforced", True)) is bool, "Unsupported OpenTofu encryption method")
+
 
 
 def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_import_blocks: bool = False) -> list[str]:
@@ -710,6 +766,7 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
     todo = [root]
     seen: set[Path] = set()
     backends: list[dict[str, Any]] = []
+    encryption_blocks = []
     region_vars: set[str] = set()
     secret_names = {entry["name"] for entry in target.get("secret_vars", [])}
     root_variables: dict[str, Any] = {}
@@ -782,12 +839,16 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
                 child = Path(os.path.abspath(module / source))
                 todo.append(checked_path(base, child))
             copy(path)
+            if module == root:
+                encryption_blocks.extend(enc for cfg in doc.get("terraform", []) for enc in cfg.get("encryption", []))
             rewritten = inject_provider_session_policy(raw) if "assume_role" in raw else raw
             if rewritten != raw:
                 provider_rewrites[projection / path.relative_to(base)] = rewritten
         for asset in module.glob("*.tftpl"):
             copy(asset)
 
+    if requires_encryption(target):
+        require(len(encryption_blocks) == 1, "OpenTofu requires one encryption block with enforced state and plan encryption")
     require(len(backends) == 1, "Expected one S3 backend")
     lockfile = root / ".terraform.lock.hcl"
     require(not (has_range or module_range) or lockfile.is_file(), "Version ranges require a committed .terraform.lock.hcl")
@@ -1453,6 +1514,7 @@ class HclPlanAdapter:
         }
         needs_checksums = False
         requires_lock = False
+        encryption_blocks = []
         resource_types: set[str] = set()
         root_variables: dict[str, Any] = {}
         pending = [unit_path]
@@ -1510,6 +1572,8 @@ class HclPlanAdapter:
                     if directory == unit_path and any(set(be) == {"s3"} for be in cfg.get("backend", [])):
                         s3_backend_found = True
                     for enc in cfg.get("encryption", []):
+                        if directory == unit_path:
+                            encryption_blocks.append(enc)
                         try:
                             validate_encryption(enc, target)
                         except (ValueError, TypeError, KeyError):
@@ -1708,6 +1772,32 @@ class HclPlanAdapter:
                 title=title, message=hint if locations else title + " verified.", fix_hint=hint,
                 locations=tuple(locations), affects_capabilities=all_caps,
             ))
+        if self.engine == "opentofu":
+            for kind in ("state", "plan"):
+                valid = False
+                if len(encryption_blocks) == 1:
+                    enc = encryption_blocks[0]
+                    configs = enc.get(kind, [])
+                    if len(configs) == 1 and configs[0].get("enforced") is True:
+                        try:
+                            validate_encryption(enc, target, targets=(kind,))
+                        except (ValueError, TypeError, KeyError):
+                            pass
+                        else:
+                            valid = True
+                required = requires_encryption(target)
+                rules.append(CompatibilityRule(
+                    rule_id=f"OT_{kind.upper()}_ENCRYPTION", category="security",
+                    severity="blocker" if required else "warning",
+                    status="pass" if valid or not required else "fail",
+                    title=f"OpenTofu {kind} encryption",
+                    message=f"{kind.capitalize()} encryption is " + (
+                        "configured and enforced." if valid else
+                        "missing or invalid." if required else "optional for this binding."
+                    ),
+                    fix_hint=f"Configure a pinned AES-GCM {kind} method with enforced = true.",
+                    affects_capabilities=all_caps,
+                ))
         if parse_issues:
             rules.append(CompatibilityRule(
                 rule_id="TF_CONFIG_READABLE", category="security", severity="blocker", status="fail",
@@ -1866,19 +1956,7 @@ class HclPlanAdapter:
         if phase in ("verify", "drift", "preview"):
             return build_session_policy_bundle(target, state_resource_types=state_resource_types,
                                                include_secrets=os.environ.get("MSP_SCOPED_SESSIONS") != "1")[0]
-        # Apply phase uses target apply_role_arn without read-only restriction
-        bucket_arn = f"arn:aws:s3:::{target['state_bucket']}"
-        state_arn = f"{bucket_arn}/{effective_state_key(target)}"
-        return {
-            "Version": "2012-10-17",
-            "Statement": [
-                {
-                    "Effect": "Allow",
-                    "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-                    "Resource": [state_arn, f"{state_arn}.tflock"],
-                }
-            ],
-        }
+        raise ValueError("HCL apply session policy requires the gated plan operations and validated backend.")
 
     def prepare(self, unit: BoundUnit, revision: RevisionSpec, ctx: ExecutionContext) -> dict[str, Any]:
         require(not ctx.aws_credentials_active, "prepare() must run before AWS credentials are active.")
@@ -1917,7 +1995,11 @@ class HclPlanAdapter:
             types = config_types[projection] | state_types
             apply = args[0] == "apply"
             runtime_env = {}
-            if not apply:
+            if apply:
+                for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+                    require(os.environ.get(key), "Restore apply needs a scoped temporary AWS session.")
+                    runtime_env[key] = os.environ[key]
+            else:
                 policy, _ = build_session_policy_bundle(target, state_resource_types=types, include_secrets=False)
                 key = json.dumps(policy, sort_keys=True)
                 if key not in sessions:
@@ -1934,10 +2016,8 @@ class HclPlanAdapter:
                 runtime_env.update({key: value for key, value in (secrets or {}).items() if key.startswith("TF_VAR_")})
                 if (root / "msp_provider_session.tf").is_file():
                     if apply:
-                        chained = {"Version": "2012-10-17", "Statement": [
-                            {"Effect": "Allow", "Action": "*", "Resource": "*"},
-                            {"Effect": "Deny", "Action": "sts:AssumeRole", "Resource": "*"},
-                        ]}
+                        chained = build_apply_session_policy(
+                            target, ctx.metadata["reviewed_operations"], state_resource_types=types, chained=True)
                     else:
                         chained, _ = build_session_policy_bundle(
                             target, state_resource_types=types, include_secrets=False, chained=True)
@@ -2117,6 +2197,7 @@ class HclPlanAdapter:
                 dependency_digest(artifact.metadata["dependencies"]) if artifact.metadata.get("dependencies") else None)
             require(reviewed_dependencies == dependency_digest(actual_dependencies),
                     "Module or provider resolution changed after review")
+        check_saved_plan_encryption(artifact.local_path, target)
         plan_dst = tf_root_in(projection, target) / "restore.tfplan"
         if artifact.local_path.resolve() != plan_dst.resolve():
             shutil.copyfile(artifact.local_path, plan_dst)
@@ -2144,6 +2225,11 @@ class HclPlanAdapter:
         require(not artifact.changeset_signature or artifact.changeset_signature == rev_cs.signature(),
                 "Reviewed change-set signature mismatch")
         require(rev_cs.signature() == fresh_cs.signature(), "Terraform plan changed after review. Prepare a new restore plan.")
+        operations = reviewed_operations(rev_cs.resource_changes)
+        if os.environ.get("MSP_SCOPED_SESSIONS") == "1":
+            require(operations == artifact.metadata.get("reviewed_operations"),
+                    "The scoped apply policy does not match the reviewed plan operations.")
+        ctx.metadata["reviewed_operations"] = operations
         runner(projection, target, "apply", "-input=false", "-lock-timeout=300s", "-no-color", "restore.tfplan")
         post_lin, post_ser = check_state(projection, target, runner=runner)
         applied = tuple(rc.address for rc in rev_cs.resource_changes if not rc.is_noop)

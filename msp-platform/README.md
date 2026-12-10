@@ -19,7 +19,7 @@ The central Drift Check workflow (`central-drift-check.yml`) writes its redacted
 
 When deploying with the bootstrap OIDC role, apply `bootstrap/` to grant the CI roles access to the report bucket. If CI uses AWS access keys, grant their IAM principal the report bucket permissions defined in the bootstrap policy. Run **Deploy Platform AWS Infrastructure** with `host_on_aws_fargate=true` for ECS, using the same AWS account and region as Drift Check. The deploy summary shows the bucket name. Local backend or Docker Compose users can set `MSP_DRIFT_REPORT_BUCKET` in `backend/.env` and use AWS credentials with report read access.
 
-For the hosted UI, sign in as `admin` using the value of the `MSP_API_TOKEN` deployment secret as your password. The browser session lasts 12 hours and survives a page refresh. Local operators can set `MSP_LOGIN_USERNAME` and `MSP_API_TOKEN` in the backend environment. API automation can continue to use the bearer header.
+For the hosted UI, sign in as `admin` using the value of the `MSP_API_TOKEN` deployment secret as your password. The browser session lasts 12 hours and survives a page refresh. Local operators can set `MSP_LOGIN_USERNAME` and `MSP_API_TOKEN` in the backend environment. Give agent clients a separate `MSP_AGENT_TOKEN` bearer credential for `POST /invocations`. It can investigate existing findings. Engineers and authenticated scan ingestion use `MSP_API_TOKEN`.
 
 Use **Destroy Platform AWS Infrastructure** (`destroy-platform-infra.yml`) to tear down the platform stack cleanly: it stops ECS writers, unlocks DynamoDB deletion protection on `msp-platform-operations`, and empties the drift-reports bucket before calling `terraform destroy`.
 
@@ -124,6 +124,7 @@ Use the **Repositories** page to discover any external AWS Terraform repository 
 
 - **Run Drift Scan** dispatches `central-drift-check.yml` per verified target, projecting HCL safely and running read-only Terraform plans in a container.
 - **Sync GitHub** ingests the redacted drift reports from S3 (or workflow artifacts).
-- **Review workspace restore** / **Restore AWS** dispatches `central-restore.yml` with full plan gating, private S3 plan checksum verification, `sandbox` environment human approval, and independent post-apply verification.
+- **Review workspace restore** / **Restore AWS** dispatches `central-restore.yml` for a verified central target. Restore defaults to a gated plan. Enabling apply requires an engineer receipt and a GitHub `sandbox` deployment review. See the [restore apply runbook](docs/restore-apply.md).
+- **CloudFormation, SAM, and CDK** support whole-stack restore when every drifted resource is selected. Update IaC is unavailable for these engines until they have a stack-bound approval format.
 - **Update Terraform** opens a PR in the target repository and validates exact revisions and changed roots via `central-pr-plan.yml`.
 - For mixed update/restore decisions on different fields of the same resource, only the update selections enter the Terraform adoption targets. The restore is held until that PR is merged and a fresh scan is reviewed, so it preserves the newly adopted configuration. Collection fields (such as security-group lists) require approval of the complete field value; overlapping or ambiguous sub-item decisions are rejected.
