@@ -79,7 +79,7 @@ export function RestoreReview({
       });
       await onSubmitted(reviewing.targeted);
     } catch (err) {
-      setFormError(errorMessage(err, "Could not request workspace restore plan."));
+      setFormError(errorMessage(err, "Could not start the restore."));
     } finally {
       setSubmitting(false);
     }
@@ -88,8 +88,12 @@ export function RestoreReview({
   return (
     <section aria-labelledby="restore-review-title" className="console-restore-review console-container p-5 space-y-4">
       <h1 id="restore-review-title" ref={headingRef} tabIndex={-1}>
-        Review workspace restore
+        Restore AWS
       </h1>
+      <p className="text-xs text-console-secondary max-w-prose">
+        Selecting Restore AWS is the approval. MSP plans the restore, runs the deterministic policy gate, applies the plan and
+        verifies it, with no further approval step. The gate still blocks plans that touch anything you did not select.
+      </p>
       <dl className="console-metadata">
         <div>
           <dt>Repository</dt>
@@ -137,7 +141,7 @@ export function RestoreReview({
       </label>
 
       <fieldset className="divide-y divide-console-border">
-        <legend className="mb-2 text-xs text-console-text">Choose resources to restore in this plan</legend>
+        <legend className="mb-2 text-xs text-console-text">Choose resources to restore</legend>
         {workspaceFindings.map(finding => (
           <label key={finding.id} className="flex items-start gap-2 py-2 text-xs text-console-text">
             <input
@@ -160,7 +164,7 @@ export function RestoreReview({
       {unselectedChanges.length > 0 && (
         <div className="space-y-2 text-xs text-console-warning">
           <div>
-            <p>The workspace plan would also change these unselected resources:</p>
+            <p>The workspace plan would also change these unselected resources, so the gate would block a full restore:</p>
             <ul className="mt-1 list-disc space-y-1 pl-4">
               {unselectedChanges.map(({ address }) => (
                 <li key={address} className="break-all font-mono">
@@ -217,8 +221,8 @@ export function RestoreReview({
           onClick={() => void handleSubmit()}
         >
           {submitting
-            ? "Requesting plan…"
-            : `Prepare ${reviewing.targeted ? "targeted " : ""}plan (${checkedFindings.length})`}
+            ? "Starting restore…"
+            : `Restore AWS${reviewing.targeted ? " (targeted)" : ""}: ${checkedFindings.length} resource${checkedFindings.length === 1 ? "" : "s"}`}
         </button>
       </div>
     </section>

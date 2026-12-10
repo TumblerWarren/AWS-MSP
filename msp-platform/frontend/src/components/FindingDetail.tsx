@@ -36,15 +36,10 @@ interface Props {
   onPrStatusChanged?: () => Promise<void> | void;
   onInvestigate: () => void;
   onRestore: (rationale: string) => void;
-  onUpdateTerraform: (
-    rationale: string,
-    adoptionPaths: string[],
-    engineerPrompt: string,
-    acknowledgedHighRisk?: string[],
-  ) => void;
+  onUpdateTerraform: (rationale: string, adoptionPaths: string[], engineerPrompt: string) => void;
   onReconcile: (payload: ReconcileSubmitPayload) => void;
   onRevisionSaved: () => Promise<void>;
-  onReapproveRemediation: (remId: string, expectedHeadSha: string, expectedBaseSha: string, rationale?: string) => void;
+  onRerunGate: (remId: string) => void;
   onVerify: (simulateClean: boolean) => void;
   onInspectTrace?: () => void;
   githubConfigured: boolean;
@@ -67,7 +62,7 @@ export function FindingDetailView({
   onUpdateTerraform,
   onReconcile,
   onRevisionSaved,
-  onReapproveRemediation,
+  onRerunGate,
   onVerify,
   onInspectTrace,
   githubConfigured,
@@ -446,12 +441,12 @@ export function FindingDetailView({
                   <h2 className="text-sm font-semibold text-console-text">
                     {activePr.status === "pr_merged"
                       ? "Pull request merged — awaiting drift verification"
-                      : "IaC pull request awaiting review"}
+                      : "IaC pull request awaiting your review in GitHub"}
                   </h2>
                   {livePr && (
-                    <span className={`font-mono text-xs ${livePr.needs_reapproval ? "text-console-warning" : "text-console-success"}`}>
+                    <span className={`font-mono text-xs ${livePr.needs_gate_rerun ? "text-console-warning" : "text-console-success"}`}>
                       Live PR #{livePr.pr_number} ({livePr.state}) · {livePr.changed_files.length} file(s) ·{" "}
-                      {livePr.needs_reapproval ? "Reapproval needed" : "SHA aligned"}
+                      {livePr.needs_gate_rerun ? "Gate out of date" : "SHA aligned"}
                     </span>
                   )}
                 </div>
@@ -488,14 +483,14 @@ export function FindingDetailView({
                   >
                     {activePr.status === "pr_open" ? "Review" : "View"} PR #{activePr.pr_number}
                   </a>
-                  {livePr && livePr.needs_reapproval && activePr.status === "pr_open" && livePr.state === "open" && (
+                  {livePr && livePr.needs_gate_rerun && activePr.status === "pr_open" && livePr.state === "open" && (
                     <button
                       type="button"
                       disabled={busyAction !== null}
-                      onClick={() => onReapproveRemediation(activePr.id, livePr.head_sha, livePr.base_sha, "Approved latest PR revision")}
+                      onClick={() => onRerunGate(activePr.id)}
                       className="console-button"
                     >
-                      Approve latest commit ({livePr.head_sha.slice(0, 7)})
+                      Re-run policy gate ({livePr.head_sha.slice(0, 7)})
                     </button>
                   )}
                   <button
@@ -548,7 +543,7 @@ export function FindingDetailView({
                       </summary>
                       <RemediationCard
                         rem={rem}
-                        onConfirmReapprove={(headSha, baseSha, note) => onReapproveRemediation(rem.id, headSha, baseSha, note)}
+                        onRerunGate={() => onRerunGate(rem.id)}
                         busy={busyAction !== null}
                       />
                     </details>

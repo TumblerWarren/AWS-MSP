@@ -146,7 +146,9 @@ IMMUTABLE_REVISION_TYPES = frozenset(
 @dataclass
 class Check:
     id: str
-    status: str  # pass | fail | warn
+    # pass | warn | review | fail. ``fail`` blocks. ``review`` never blocks: it marks a change the engineer
+    # should look at before merging (risky but allowed changes, companion updates, other environments).
+    status: str
     message: str
     addresses: list[str] = field(default_factory=list)
 
@@ -436,12 +438,16 @@ def evaluate(
     expected_values: Iterable[dict[str, Any]] = (),
     approved_adoptions: list[dict[str, Any]] | None = None,
     compare_unchanged: bool = False,
-    approved_companions: Iterable[str] = (),
-    approved_outputs: Iterable[str] | None = None,
-    acknowledged_high_risk: Iterable[str] = (),
     commit_revalidated: bool = False,
     targeted: bool = False,
+    collateral: bool = False,
 ) -> dict[str, Any]:
+    """Gate one plan.
+
+    Hard-safety violations return ``fail`` and block. Changes that need human judgement return ``review``,
+    which never blocks and is listed first in the PR output. ``collateral`` gates an environment the engineer
+    did not select: every planned change there is a ``review`` item, except the hard blocks.
+    """
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; expected one of {MODES}")
     cs_mode = "restore_plan" if mode == "restore" else ("verify" if mode == "verify" else "preview")
@@ -455,8 +461,6 @@ def evaluate(
     allowed_set = set(allowed)
     custom_addr_set = set(scoped_custom_addresses)
     approved_replace_set = set(approved_replaces)
-    approved_companion_set = {str(a).strip() for a in approved_companions if str(a).strip()}
-    acknowledged_high_risk_set = {str(a).strip() for a in acknowledged_high_risk if str(a).strip()}
     import_specs = _normalize_import_specs(allowed_imports)
     create_specs = _normalize_create_specs(approved_creates)
     checks: list[Check] = []
@@ -635,17 +639,15 @@ def evaluate(
     elif is_scoped_update:
         if baseline_cs is not None and (baseline_cs.completeness.errored or not baseline_cs.completeness.complete):
             checks.append(Check("BASELINE_VALID", "fail", "A complete baseline plan is required for this comparison."))
-        # Only callers that pass ``approved_outputs`` (the collateral approval lane) opt in. Other scoped
-        # update callers keep their existing output handling.
+        # Output changes never block (a block needs a hard-safety reason) but the merge review should see them.
         head_outputs, base_outputs = _output_signature_map(cs), _output_signature_map(baseline_cs)
-        scoped_outputs = set(approved_outputs or ())
-        unapproved_outputs = [] if approved_outputs is None else [
-            f"output.{name}" for name in sorted((head_outputs.keys() | base_outputs.keys()) - scoped_outputs)
+        changed_outputs = [
+            f"output.{name}" for name in sorted(head_outputs.keys() | base_outputs.keys())
             if head_outputs.get(name) != base_outputs.get(name)
         ]
-        if unapproved_outputs:
-            checks.append(Check("UNAPPROVED_OUTPUT_CHANGES", "fail", "Output changes require explicit approval.",
-                                unapproved_outputs))
+        if changed_outputs:
+            checks.append(Check("OUTPUT_CHANGES", "review", "The PR changes Terraform output(s) other stacks may read.",
+                                changed_outputs))
         expected_val_list = [
             ev for ev in expected_values if isinstance(ev, dict) and str(ev.get("attribute_path") or "").strip()
         ]
@@ -704,23 +706,20 @@ def evaluate(
         stateful_replaces: list[str] = []
         dirty_scoped: list[str] = []
         scoped_custom: list[str] = []
-        approved_companion_updates: list[str] = []
-        unapproved_companion_updates: list[str] = []
-        acked_high_risks: list[str] = []
-        acked_high_risk_addrs: list[str] = []
-        unacked_high_risks: list[str] = []
-        unacked_high_risk_addrs: list[str] = []
+        companion_updates: list[str] = []
+        collateral_changes: list[str] = []
+        high_risk_msgs: list[str] = []
+        high_risk_addrs: list[str] = []
 
         def _record_high_risk(rc: ResourceChange) -> None:
             risk_msgs = _high_risk_reasons(rc)
-            if not risk_msgs:
-                return
-            if rc.address in acknowledged_high_risk_set:
-                acked_high_risks.extend(risk_msgs)
-                acked_high_risk_addrs.append(rc.address)
-            else:
-                unacked_high_risks.extend(risk_msgs)
-                unacked_high_risk_addrs.append(rc.address)
+            if risk_msgs:
+                high_risk_msgs.extend(risk_msgs)
+                high_risk_addrs.append(rc.address)
+
+        def _collateral_label(rc: ResourceChange) -> str:
+            paths = ", ".join(d.path for d in rc.attr_diffs[:6])
+            return f"{rc.address} ({'+'.join(rc.actions)}{': ' + paths if paths else ''})"
 
         for c in pr_introduced:
             if _is_self_tamper_resource(c):
@@ -764,6 +763,11 @@ def evaluate(
                 moved_addrs.append(f"{c.previous_address} -> {c.address}")
                 continue
 
+            if collateral and (c.is_create or c.is_delete or c.is_replace or c.is_update):
+                # An environment the engineer did not select. Hard blocks above still apply. Everything else is shown.
+                collateral_changes.append(_collateral_label(c))
+                continue
+
             if c.is_create:
                 c_idx = _match_create_spec(c, create_specs, used_create_indices)
                 if c_idx is not None:
@@ -796,10 +800,7 @@ def evaluate(
                 else:
                     paths = ", ".join(d.path for d in c.attr_diffs)
                     label = f"{c.address} ({paths or 'update'})"
-                    if c.address in approved_companion_set:
-                        approved_companion_updates.append(label)
-                    else:
-                        unapproved_companion_updates.append(label)
+                    companion_updates.append(label)
 
         # Require every adopted (non-custom) scoped address to reconcile to no-op even if baseline == PR
         handled_special = set(protected_bad) | {a.split(" (")[0] for a in immutable_replaces + approved_replaced + stateful_replaces} | set(unapproved_deletes)
@@ -864,7 +865,7 @@ def evaluate(
             )
         if approved_created:
             checks.append(
-                Check("NEW_RESOURCES_CREATED", "warn", "PR creates engineer-approved new resource(s).", approved_created)
+                Check("NEW_RESOURCES_CREATED", "review", "PR creates engineer-approved new resource(s).", approved_created)
             )
         if unapproved_deletes:
             checks.append(
@@ -878,7 +879,7 @@ def evaluate(
             checks.append(
                 Check(
                     "IMMUTABLE_REVISION",
-                    "warn",
+                    "review",
                     "PR replaces immutable revision resource(s) inside approved scope.",
                     immutable_replaces,
                 )
@@ -887,7 +888,7 @@ def evaluate(
             checks.append(
                 Check(
                     "APPROVED_REPLACE",
-                    "warn",
+                    "review",
                     "PR executes engineer-approved replacement(s).",
                     approved_replaced,
                 )
@@ -914,41 +915,31 @@ def evaluate(
                     scoped_custom,
                 )
             )
-        if unapproved_companion_updates:
+        if companion_updates:
             checks.append(
                 Check(
                     "COMPANION_UPDATES",
-                    "fail",
-                    "PR updates unapproved companion resource(s) outside approved scope; add their addresses to approved_companions or revert those edits.",
-                    unapproved_companion_updates,
+                    "review",
+                    "The PR also updates resource(s) outside the selected scope. Confirm these companion edits are intended.",
+                    companion_updates,
                 )
             )
-        if approved_companion_updates:
+        if collateral_changes:
             checks.append(
                 Check(
-                    "COMPANION_UPDATES" if not unapproved_companion_updates else "APPROVED_COMPANION_UPDATES",
-                    "warn",
-                    "PR introduces engineer-approved companion update(s) on related resources.",
-                    approved_companion_updates,
+                    "ENVIRONMENT_CHANGES",
+                    "review",
+                    "This PR changes the plan of an environment you did not select.",
+                    collateral_changes,
                 )
             )
-        if unacked_high_risks:
+        if high_risk_msgs:
             checks.append(
                 Check(
                     "HIGH_RISK_CHANGE",
-                    "fail",
-                    "; ".join(unacked_high_risks)
-                    + " — acknowledge address(es) in acknowledged_high_risk or remove the high-risk change.",
-                    sorted(set(unacked_high_risk_addrs)),
-                )
-            )
-        if acked_high_risks:
-            checks.append(
-                Check(
-                    "HIGH_RISK_CHANGE" if not unacked_high_risks else "ACKNOWLEDGED_HIGH_RISK_CHANGE",
-                    "warn",
-                    "Acknowledged high-risk change(s): " + "; ".join(acked_high_risks),
-                    sorted(set(acked_high_risk_addrs)),
+                    "review",
+                    "; ".join(dict.fromkeys(high_risk_msgs)),
+                    sorted(set(high_risk_addrs)),
                 )
             )
 
@@ -1093,6 +1084,7 @@ def evaluate(
         "mode": mode,
         "allowed_addresses": sorted(allowed_set),
         "checks": [asdict(c) for c in checks],
+        "needs_review": [asdict(c) for c in checks if c.status == "review"],
         "summary": summary,
         "changes": [
             {
@@ -1110,8 +1102,25 @@ def evaluate(
     }
 
 
+STATUS_ICON = {"pass": "✅", "fail": "❌", "warn": "⚠️", "review": "👀"}
+
+
+def _code(text: Any, limit: int = 160) -> str:
+    """Untrusted text as a one-line inline code span that cannot break out of a table cell."""
+    value = " ".join(str(text).split())
+    value = value.replace("`", "'").replace("|", "\\|")
+    return "`" + (value if len(value) <= limit else value[: limit - 1] + "…") + "`"
+
+
+def _message_cell(text: Any) -> str:
+    """Gate messages keep their inline code. Table breaks, HTML and mentions are neutralised."""
+    value = " ".join(str(text).split())
+    for char in ("|", "<", ">", "@"):
+        value = value.replace(char, "\\" + char)
+    return value
+
+
 def to_markdown(result: dict[str, Any]) -> str:
-    icon = {"pass": "✅", "fail": "❌", "warn": "⚠️"}
     verdict = "ALLOWED" if result["decision"] == "allow" else "BLOCKED"
     s = result["summary"]
     lines = [
@@ -1123,11 +1132,11 @@ def to_markdown(result: dict[str, Any]) -> str:
             f"{s.get('import', 0)} to import, {s.get('move', 0)} moved, {s.get('forget', 0)} forgotten."
         ),
         "",
-        "| Check | Result | Detail |",
-        "|---|---|---|",
     ]
-    for c in result["checks"]:
-        addrs = ", ".join(f"`{a}`" for a in c["addresses"])
-        detail = c["message"] + (f" {addrs}" if addrs else "")
-        lines.append(f"| `{c['id']}` | {icon.get(c['status'], c['status'])} | {detail} |")
+    ordered = sorted(result["checks"], key=lambda c: 0 if c["status"] == "fail" else 1 if c["status"] == "review" else 2)
+    lines += ["| Check | Result | Detail |", "|---|---|---|"]
+    for c in ordered:
+        addrs = ", ".join(_code(a) for a in c["addresses"])
+        detail = _message_cell(c["message"]) + (f" {addrs}" if addrs else "")
+        lines.append(f"| {_code(c['id'])} | {STATUS_ICON.get(c['status'], c['status'])} {c['status']} | {detail} |")
     return "\n".join(lines) + "\n"

@@ -1,8 +1,9 @@
-import { useId, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   ClipboardCheck,
+  Eye,
   ExternalLink,
   GitPullRequest,
   PauseCircle,
@@ -43,6 +44,7 @@ export function PolicyGateBox({ policy }: { policy: PolicyResult }) {
             {chk.status === "pass" && <CheckCircle2 className="w-3.5 h-3.5 text-console-success shrink-0 mt-0.5" aria-hidden="true" />}
             {chk.status === "fail" && <XCircle className="w-3.5 h-3.5 text-console-error shrink-0 mt-0.5" aria-hidden="true" />}
             {chk.status === "warn" && <AlertTriangle className="w-3.5 h-3.5 text-console-warning shrink-0 mt-0.5" aria-hidden="true" />}
+            {chk.status === "review" && <Eye className="w-3.5 h-3.5 text-console-warning shrink-0 mt-0.5" aria-hidden="true" />}
             <span className="font-mono text-xs text-console-text shrink-0">{chk.id}</span>
             <span className="text-console-secondary break-words">{chk.message}</span>
             {chk.addresses.length > 0 && (
@@ -57,18 +59,16 @@ export function PolicyGateBox({ policy }: { policy: PolicyResult }) {
 
 export function RemediationCard({
   rem,
-  onConfirmReapprove,
+  onRerunGate,
   busy,
 }: {
   rem: Remediation;
-  onConfirmReapprove?: (headSha: string, baseSha: string, rationale?: string) => void;
+  onRerunGate?: () => void;
   busy?: boolean;
 }) {
   const [prStatus, setPrStatus] = useState<RemediationPrStatus | null>(null);
   const [loadingPr, setLoadingPr] = useState(false);
   const [prError, setPrError] = useState<string | null>(null);
-  const [reapproveRationale, setReapproveRationale] = useState("");
-  const noteInputId = useId();
   const prPanelRef = useRef<HTMLDivElement>(null);
 
   async function inspectLivePr() {
@@ -133,8 +133,8 @@ export function RemediationCard({
           {rem.head_sha && (
             <CopyableCode
               value={rem.head_sha}
-              label="approved head commit SHA"
-              display={`approved head:${rem.head_sha.slice(0, 7)}${rem.base_sha ? ` base:${rem.base_sha.slice(0, 7)}` : ""}`}
+              label="gated head commit SHA"
+              display={`gated head:${rem.head_sha.slice(0, 7)}${rem.base_sha ? ` base:${rem.base_sha.slice(0, 7)}` : ""}`}
             />
           )}
         </div>
@@ -161,11 +161,11 @@ export function RemediationCard({
           </pre>
         </div>
       )}
-      {rem.direction === "update_terraform" && rem.pr_number && rem.status === "pr_open" && onConfirmReapprove && (
+      {rem.direction === "update_terraform" && rem.pr_number && rem.status === "pr_open" && onRerunGate && (
         <div className="space-y-2 pt-2 border-t border-console-border">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-console-secondary">
-              Inspect live PR diff and bind immutable S3 approval if head or base branch moved.
+              If the PR head or base moved, run the policy gate again. This is not an approval: review the PR in GitHub before merging.
             </span>
             <button
               type="button"
@@ -174,7 +174,7 @@ export function RemediationCard({
               className="inline-flex items-center gap-1.5 rounded-md border border-console-accent bg-console-accent-bg px-2.5 py-1 text-xs font-medium text-console-accent hover:bg-console-accent-bg disabled:opacity-50 cursor-pointer transition"
             >
               <RefreshCw className={`w-3 h-3 ${loadingPr ? "animate-spin" : ""}`} aria-hidden="true" />
-              {loadingPr ? "Loading PR diff..." : prStatus ? "Refresh live PR diff" : "Inspect live PR & reapprove"}
+              {loadingPr ? "Loading PR..." : prStatus ? "Refresh live PR" : "Check live PR"}
             </button>
           </div>
           <FormErrorBanner message={prError} onDismiss={() => setPrError(null)} />
@@ -189,8 +189,8 @@ export function RemediationCard({
                   Live PR #{prStatus.pr_number} ({prStatus.state}) · head: {prStatus.head_sha.slice(0, 8)} · base:{" "}
                   {prStatus.base_sha.slice(0, 8)}
                 </span>
-                <span className={prStatus.needs_reapproval ? "text-console-warning" : "text-console-success"}>
-                  {prStatus.needs_reapproval ? "Revision moved — reapproval needed" : "Matches approved SHAs"}
+                <span className={prStatus.needs_gate_rerun ? "text-console-warning" : "text-console-success"}>
+                  {prStatus.needs_gate_rerun ? "Revision moved: the gate result is out of date" : "The gate ran for this revision"}
                 </span>
               </div>
               {prStatus.changed_files.length > 0 && (
@@ -202,30 +202,17 @@ export function RemediationCard({
                   ))}
                 </ul>
               )}
-              <div className="flex flex-wrap items-end gap-2 pt-1">
-                <div className="flex-1 min-w-[180px] space-y-1">
-                  <label htmlFor={noteInputId} className="block text-xs font-medium text-console-text">
-                    Reapproval note (optional)
-                  </label>
-                  <input
-                    id={noteInputId}
-                    type="text"
-                    value={reapproveRationale}
-                    onChange={e => setReapproveRationale(e.target.value)}
-                    placeholder="Optional reapproval note..."
-                    className="w-full rounded border border-console-border bg-console-inset px-2.5 py-1 text-xs text-console-text"
-                  />
-                </div>
+              <div className="flex justify-end pt-1">
                 <button
                   type="button"
                   disabled={busy || prStatus.state !== "open"}
                   onClick={() => {
-                    onConfirmReapprove(prStatus.head_sha, prStatus.base_sha, reapproveRationale);
+                    onRerunGate();
                     setPrStatus(null);
                   }}
                   className="rounded-md bg-console-primary px-3 py-1 text-xs font-semibold text-console-on-primary hover:bg-console-accent disabled:opacity-50 cursor-pointer transition"
                 >
-                  Confirm approval ({prStatus.head_sha.slice(0, 7)}/{prStatus.base_sha.slice(0, 7)})
+                  Re-run policy gate ({prStatus.head_sha.slice(0, 7)}/{prStatus.base_sha.slice(0, 7)})
                 </button>
               </div>
             </div>

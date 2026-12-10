@@ -1,4 +1,4 @@
-"""Phase 4: approval v2, the consumer view and engineer-only collateral approvals in the backend."""
+"""Phase 4: approval v2 and the read-only consumer view in the backend. Collateral changes need no approval."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from app.models import Finding, Remediation
 from app.services import blast_radius as blast
 from app.services.orchestrator import Orchestrator
 from app.store import Store
-from msp_policy.blast_radius import ROLE_APPROVED, build_approval_v2, unit_id
+from msp_policy.blast_radius import build_approval_v2, unit_id
 from test_central_runner import reviewed_identity
 
 HEAD, BASE = "a" * 40, "b" * 40
@@ -63,32 +63,27 @@ def env(tmp_path, monkeypatch):
     def unit(key, ws, decision, changes=(), digest=None):
         return {"key": key, "unit_id": unit_id(key), "engine": "terraform", "path": "roots/net", "workspace": ws,
                 "account_id": {"dev": "111111111111", "staging": "222222222222", "prod": "333333333333"}[ws], "region": "us-east-1", "role": "collateral", "decision": decision,
-                "missing": False, "summary": list(changes), "counts": {"update": len(changes)}, "plan_digest": digest, "checks": []}
+                "missing": False, "summary": list(changes), "counts": {"update": len(changes)}, "plan_digest": digest, "checks": [],
+                "review": [{"id": "ENVIRONMENT_CHANGES", "status": "review", "message": "This PR changes the plan of an environment you did not select.",
+                            "addresses": ["module.vpc.aws_s3_bucket.logs (update: tags.env)"]}] if changes else []}
 
     change = [{"address": "module.vpc.aws_s3_bucket.logs", "type": "aws_s3_bucket", "actions": ["update"], "paths": ["tags.env"]}]
-    report = {"head_sha": HEAD, "base_sha": BASE, "decision": "block", "reasons": ["CONSUMER_BLOCKED: x"], "unregistered": [],
-              "units": [unit(TARGET_KEY, "dev", "allow"), unit(STAGING_KEY, "staging", "block", change, DIGEST), unit(PROD_KEY, "prod", "allow")]}
+    report = {"head_sha": HEAD, "base_sha": BASE, "decision": "allow", "reasons": [], "unregistered": [],
+              "units": [unit(TARGET_KEY, "dev", "allow"), unit(STAGING_KEY, "staging", "allow", change, DIGEST), unit(PROD_KEY, "prod", "allow")]}
     monkeypatch.setattr(orch, "_gate_report", AsyncMock(return_value=report))
 
     async def get_pr(self, number):
         info = {"repo": {"full_name": "acme/infra"}}
         return {"state": "open", "head": {**info, "ref": "msp/drift-fix-x", "sha": HEAD}, "base": {**info, "ref": "main", "sha": BASE}}
 
-    dispatched, written = [], []
+    dispatched = []
     monkeypatch.setattr("app.services.github_client.GitHubClient.get_pull_request", get_pr)
 
     async def dispatch(self, workflow, inputs, ref=None):
         dispatched.append((workflow, inputs))
 
     monkeypatch.setattr("app.services.github_client.GitHubClient.dispatch_workflow", dispatch)
-    monkeypatch.setattr(orch, "_write_s3_consumer_approvals", lambda *args: written.append(args) or "key")
-    return type("Env", (), {"orch": orch, "store": store, "rem": rem, "finding": finding, "report": report, "dispatched": dispatched, "written": written})
-
-
-def approve(env, rows, **kwargs):
-    args = dict(decided_by="ana", rationale="reviewed", expected_head_sha=HEAD, expected_base_sha=BASE, approvals=rows)
-    args.update(kwargs)
-    return asyncio.run(env.orch.approve_consumers(env.rem.id, **args))
+    return type("Env", (), {"orch": orch, "store": store, "rem": rem, "finding": finding, "report": report, "dispatched": dispatched})
 
 
 def test_gate_report_lookup_requires_both_reviewed_revisions():
@@ -113,101 +108,49 @@ def test_gate_report_lookup_requires_both_reviewed_revisions():
     assert asyncio.run(blast.fetch_gate_report(gh, 7, HEAD, BASE)) is None
 
 
-STAGING_ROW = {"unit_key": STAGING_KEY, "approved_plan_digest": DIGEST, "approved_addresses": ["module.vpc.aws_s3_bucket.logs"]}
-
-
 def test_consumer_view_lists_environment_account_root_change_and_gate_per_consumer(env):
     view = asyncio.run(env.orch.get_remediation_consumers(env.rem.id))
-    assert view["applicable"] is True and view["gate"] == "block"
+    assert view["applicable"] is True and view["gate"] == "allow"
     by_env = {c["environment"]: c for c in view["consumers"]}
     assert set(by_env) == {"dev", "staging", "prod"}
     staging = by_env["staging"]
-    assert (staging["account_id"], staging["path"], staging["gate"]) == ("222222222222", "roots/net", "block")
+    assert (staging["account_id"], staging["path"], staging["gate"]) == ("222222222222", "roots/net", "allow")
     assert staging["planned_changes"][0]["paths"] == ["tags.env"]
-    assert staging["approval"] == "must_be_noop" and staging["needs_approval"] is True
-    assert by_env["prod"]["needs_approval"] is False and by_env["dev"]["approval"] == "approved_target"
+    # A change in another environment is shown with its review note. Nothing asks the engineer to approve it.
+    assert staging["review"][0]["id"] == "ENVIRONMENT_CHANGES"
+    assert by_env["prod"]["review"] == [] and by_env["dev"]["role"] == "approved_target"
+    assert not any(key in staging for key in ("approval", "needs_approval", "approved_plan_digest"))
+    assert "approvals_digest" not in view
 
 
-def test_engineer_approval_is_validated_persisted_and_retriggers_the_gate_with_its_digest(env):
-    result = approve(env, [STAGING_ROW])
-    assert len(env.written) == 1
-    document = env.written[0][4]
-    assert document["unit_approvals"][STAGING_KEY]["role"] == ROLE_APPROVED
-    stored = json.loads(env.store.get_remediation(env.rem.id).approval_record_json)
-    assert stored[blast.AMENDMENT_KEY] == document
-    workflow, inputs = env.dispatched[0]
-    assert workflow == "central-pr-plan.yml"
-    assert inputs["consumer_approvals"] == env.written[0][5]
-    assert {t["workspace"] for t in json.loads(inputs["consumer_targets"])} == {"dev", "staging", "prod"}
-    consumer = {c["environment"]: c for c in result["consumers"]["consumers"]}["staging"]
-    assert consumer["approval"] == "approved" and consumer["needs_approval"] is False
-    events = [e for e in env.store.list_audit(env.finding.id) if e.event_type == "consumer_changes_approved"]
-    assert events and events[0].actor == "ana"
+def test_the_consumer_approval_api_and_orchestrator_methods_are_gone(env):
+    assert not hasattr(env.orch, "approve_consumers") and not hasattr(env.orch, "_write_s3_consumer_approvals")
+    assert not hasattr(blast, "make_amendment") and not hasattr(blast, "AMENDMENT_KEY")
 
 
-@pytest.mark.parametrize(
-    "row,status",
-    [
-        ({**STAGING_ROW, "approved_plan_digest": "d" * 64}, 422),
-        ({**STAGING_ROW, "unit_key": TARGET_KEY}, 422),
-        ({**STAGING_ROW, "unit_key": PROD_KEY}, 422),  # prod has no planned change reported
-        ({**STAGING_ROW, "unit_key": "terraform|elsewhere"}, 422),
-    ],
-)
-def test_invalid_collateral_approvals_are_rejected(env, row, status):
-    with pytest.raises(HTTPException) as err:
-        approve(env, [row])
-    assert err.value.status_code == status
-    assert env.written == [] and env.dispatched == []
-
-
-def test_collateral_approval_requires_the_reviewed_revision_and_a_v2_record(env):
-    with pytest.raises(HTTPException) as err:
-        approve(env, [STAGING_ROW], expected_head_sha="e" * 40)
-    assert err.value.status_code == 409
+def test_a_stored_amendment_from_an_earlier_release_is_ignored(env):
     record = json.loads(env.rem.approval_record_json)
-    legacy = {k: v for k, v in record.items() if k not in ("schema_version", "unit_approvals")}
-    env.rem.approval_record_json = json.dumps(legacy)
+    env.rem.approval_record_json = json.dumps({**record, "_consumer_approvals": {"unit_approvals": {STAGING_KEY: {"role": "collateral_approved"}}}})
     env.store.save_remediation(env.rem)
-    with pytest.raises(HTTPException) as err:
-        approve(env, [STAGING_ROW])
-    assert err.value.status_code == 409
+    view = asyncio.run(env.orch.get_remediation_consumers(env.rem.id))
+    assert {c["environment"] for c in view["consumers"]} == {"dev", "staging", "prod"}
+    assert "_consumer_approvals" not in blast.load_record(env.store.get_remediation(env.rem.id).approval_record_json)
 
 
-def test_reapproval_drops_collateral_approvals_for_the_new_revision(env):
-    approve(env, [STAGING_ROW])
-    record, amendment = blast.split_record(env.store.get_remediation(env.rem.id).approval_record_json)
-    assert amendment is not None and blast.AMENDMENT_KEY not in record
-
-
-def test_the_agent_endpoint_cannot_approve_collateral_consumers(tmp_path):
-    settings = Settings(database_url=f"sqlite:///{tmp_path / 'agent.db'}", github_repo="", github_token="", dry_run_github=True, allow_insecure_local=True)
-    with TestClient(create_app(settings)) as client:
-        for payload in (
-            {"action": "approve_consumers", "finding_id": "x"},
-            {"action": "update_iac", "finding_id": "x", "consumer_approvals": [{"unit_key": "k"}]},
-        ):
-            response = client.post("/invocations", json=payload)
-            assert response.status_code == 403
-            assert "engineer" in response.json()["detail"]
-
-
-def test_consumer_endpoints_validate_input_before_reaching_the_orchestrator(tmp_path):
+def test_the_consumer_approval_endpoint_no_longer_exists(tmp_path):
     settings = Settings(_env_file=None, database_url=f"sqlite:///{tmp_path / 'api.db'}", github_repo="", github_token="",
                         dry_run_github=True, api_token="engineer-test")
     with TestClient(create_app(settings), base_url="https://testserver") as client:
         headers = {"Origin": "https://testserver"}
         assert client.post("/api/auth/login", json={"username": settings.login_username, "password": "engineer-test"},
                            headers=headers).status_code == 200
-        bad = client.post("/api/remediations/rem_x/consumer-approvals", json={
-            "expected_head_sha": HEAD, "expected_base_sha": BASE,
-            "approvals": [{"unit_key": "k", "approved_plan_digest": "short", "approved_addresses": ["a.b"]}],
-        }, headers=headers)
-        assert bad.status_code == 422
-        assert client.get("/api/remediations/rem_x/consumers").status_code == 404
+        body = {"expected_head_sha": HEAD, "expected_base_sha": BASE,
+                "approvals": [{"unit_key": "k", "approved_plan_digest": "d" * 64, "approved_addresses": ["a.b"]}]}
+        assert client.post("/api/remediations/rem_x/consumer-approvals", json=body, headers=headers).status_code in (404, 405)
+        assert client.get("/api/remediations/rem_x/consumers").status_code == 404  # the read-only view stays
 
 
-def test_publication_record_lists_every_consumer_and_defaults_collateral_to_must_be_noop(tmp_path):
+def test_publication_record_lists_every_consumer_as_collateral_without_approvals(tmp_path):
     import subprocess
 
     from test_blast_radius import DEV, PRD, backend, module, payload
@@ -238,7 +181,8 @@ def test_publication_record_lists_every_consumer_and_defaults_collateral_to_must
     assert record["schema_version"] == "2.0" and record["target_unit"] == key
     assert len(record["registered_consumers_snapshot"]) == 2
     (collateral,) = record["unit_approvals"].values()
-    assert collateral["role"] == "collateral_unchanged" and collateral["unit_identity"]["workspace"] == "prod"
+    assert collateral["role"] == "collateral" and collateral["unit_identity"]["workspace"] == "prod"
+    assert set(collateral) == {"role", "unit_identity"}
     assert collateral["unit_identity"]["reviewed_identity"] == scans[prod["target_id"]]
     assert record["unregistered_consumers"] == ["terraform:envs/x"]
     assert "Onboard" in record["unregistered_detail"][0]["howto"]

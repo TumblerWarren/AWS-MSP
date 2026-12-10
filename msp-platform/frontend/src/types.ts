@@ -146,7 +146,8 @@ export interface Investigation {
 
 export interface PolicyCheck {
   id: string;
-  status: "pass" | "fail" | "warn";
+  /** `review` never blocks. It marks a change to look at during the PR review. */
+  status: "pass" | "fail" | "warn" | "review";
   message: string;
   addresses: string[];
 }
@@ -197,7 +198,7 @@ export interface RemediationPrStatus {
   base_sha: string;
   approved_head_sha?: string | null;
   approved_base_sha?: string | null;
-  needs_reapproval: boolean;
+  needs_gate_rerun: boolean;
   changed_files: { filename: string; status: string; additions: number; deletions: number }[];
 }
 
@@ -217,13 +218,12 @@ export interface ConsumerRow {
   region: string;
   path: string;
   engine: string;
-  approval: "approved_target" | "must_be_noop" | "approved";
-  approved_plan_digest: string | null;
   plan_digest: string | null;
   planned_changes: ConsumerPlannedChange[];
   counts: Record<string, number>;
   gate: "allow" | "block" | "missing" | "pending" | "not planned" | string;
-  needs_approval: boolean;
+  /** Changes that need a look during the PR review. They never block the merge. */
+  review: { id: string; message: string; addresses: string[] }[];
   failed_checks: string[];
 }
 
@@ -238,9 +238,6 @@ export interface RemediationConsumers {
   reasons: string[];
   head_sha: string | null;
   base_sha: string | null;
-  approvals_digest: string | null;
-  approved_by?: string | null;
-  approved_at?: string | null;
 }
 export interface AuditEvent {
   id: string;

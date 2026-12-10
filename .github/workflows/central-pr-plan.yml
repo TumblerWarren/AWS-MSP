@@ -2,7 +2,10 @@ name: Central PR Terraform Plan & Policy Gate
 run-name: Central PR Policy Gate (#${{ inputs.pr_number }})
 
 # prepare (no target credentials) -> plan-and-gate matrix (one job per affected onboarded unit,
-# each with its own role, session policy and approval) -> aggregate-gate (one commit status).
+# each with its own role and session policy) -> aggregate-gate. The aggregate job publishes the plan of every
+# environment on the PR as the "MSP Policy Gate" check run, a commit status with the same name (branch protection
+# compatibility) and one PR comment that it updates in place. The engineer's review of that output in GitHub,
+# before merging, is the second and last human checkpoint.
 
 on:
   workflow_dispatch:
@@ -38,15 +41,13 @@ on:
         required: false
         default: ""
         type: string
-      consumer_approvals:
-        description: SHA-256 of the engineer's collateral consumer approval document
-        required: false
-        default: ""
-        type: string
 
 permissions:
   contents: read
   id-token: write
+  # Needed to publish the "MSP Policy Gate" check run. A check run on a different (target) repository needs a
+  # GitHub App installation token with Checks: write in MSP_CHECKS_TOKEN. The default token only reaches this repository.
+  checks: write
 
 jobs:
   approval:
@@ -293,7 +294,6 @@ jobs:
       MSP_ENGINE: ${{ matrix.engine }}
       MSP_UNIT_ID: ${{ matrix.unit_id }}
       MSP_CONSUMER_TARGETS: ${{ inputs.consumer_targets }}
-      MSP_CONSUMER_APPROVALS: ${{ inputs.consumer_approvals }}
       MSP_MAX_CONSUMER_UNITS: ${{ vars.MSP_MAX_CONSUMER_UNITS || '25' }}
       MSP_SCOPED_SESSIONS: "1"
       MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
@@ -404,7 +404,7 @@ jobs:
           role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN != '' && secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Fetch immutable S3 approval (and consumer approvals) & verify DynamoDB operation
+      - name: Fetch immutable S3 approval record & verify DynamoDB operation
         env:
           MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
           REPO_LOWER: ${{ needs.prepare.outputs.owner }}/${{ needs.prepare.outputs.repo }}
@@ -425,12 +425,6 @@ jobs:
             --key "$KEY" --no-cli-pager "$RUNNER_TEMP/msp-intent.json" >/dev/null
           # Every unit gates against the exact record the approval job fetched and the prepare job planned for.
           echo "$MSP_APPROVAL_SHA  $RUNNER_TEMP/msp-intent.json" | sha256sum --check --status
-          if [ -n "${MSP_CONSUMER_APPROVALS:-}" ]; then
-            [[ "$MSP_CONSUMER_APPROVALS" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid consumer approvals digest" >&2; exit 1; }
-            AKEY="approvals/${REPO_LOWER,,}/${PR_BRANCH}/${HEAD_SHA}/${BASE_SHA}.consumers/${MSP_CONSUMER_APPROVALS}.json"
-            aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
-              --key "$AKEY" --no-cli-pager "$RUNNER_TEMP/msp-consumer-approvals.json" >/dev/null
-          fi
           python -I trusted/msp-platform/scripts/central_runner.py pr-op-check
 
       - name: Assume this unit's read-only plan role with restricted session policy
@@ -559,7 +553,8 @@ jobs:
           MSP_APPROVAL_SHA: ${{ needs.approval.outputs.record_sha }}
         run: python -I trusted/msp-platform/scripts/central_runner.py pr-aggregate
 
-      - name: Publish PR comment & the single MSP Policy Gate commit status
+      - name: Publish the MSP Policy Gate commit status and the PR comment
+        id: publish
         if: always()
         uses: actions/github-script@v7
         env:
@@ -581,8 +576,10 @@ jobs:
               core.setFailed('Invalid PR gate status identity.');
               return;
             }
+            const marker = '<!-- msp-policy-gate -->';
             const reportPath = 'out/aggregate.json';
             const summaryPath = 'out/summary.md';
+            const checkPath = 'out/check-run.json';
             let report = {};
             try {
               const candidate = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
@@ -607,13 +604,14 @@ jobs:
               reason = 'PR revision unverified, re-run';
             }
             const ok = passed && !reason;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             try {
               await github.rest.repos.createCommitStatus({
                 owner, repo, sha: headSha,
                 state: ok ? 'success' : 'failure',
                 context: 'MSP Policy Gate',
                 description: `base=${baseSha} | ${reason || (ok ? 'passed' : 'blocked')}`,
-                target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+                target_url: runUrl,
               });
             } catch {
               reason = reason || 'PR status could not be published, re-run';
@@ -628,11 +626,93 @@ jobs:
               core.setFailed(reason || 'MSP Policy Gate blocked this PR.');
             }
             fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
-            const summary = fs.existsSync(summaryPath) ? fs.readFileSync(summaryPath, 'utf8') : '';
-            const body = `Reviewed head: \`${headSha}\`\nReviewed base: \`${baseSha}\`\n\n`
-              + (reason ? `**MSP Policy Gate blocked: ${reason}.**\n\n` : '') + summary;
+            const notice = reason ? `**MSP Policy Gate blocked: ${reason}.**\n\n` : '';
+            const summary = fs.existsSync(summaryPath)
+              ? fs.readFileSync(summaryPath, 'utf8')
+              : `${marker}\n## MSP Policy Gate: **BLOCKED**\n\nReviewed head: \`${headSha}\`  \nReviewed base: \`${baseSha}\`\n\nNo gate report was produced. [Workflow run](${runUrl})\n`;
+            const body = (summary.includes(marker) ? summary.replace(marker, `${marker}\n${notice}`) : `${marker}\n${notice}${summary}`);
             fs.writeFileSync(summaryPath, body);
-            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: body.slice(0, 60000) });
+            // The check run content, with the final decision after the live PR verification.
+            let check = {};
+            try {
+              check = JSON.parse(fs.readFileSync(checkPath, 'utf8'));
+            } catch {
+              check = {};
+            }
+            const checkSummary = `${notice}${check.summary || 'No gate report was produced. See the workflow run.'}`;
+            fs.writeFileSync('out/check-run-final.json', JSON.stringify({
+              conclusion: ok ? 'success' : 'failure',
+              title: (reason ? `Blocked: ${reason}` : (check.title || (ok ? 'Passed' : 'Blocked'))).slice(0, 255),
+              summary: checkSummary.slice(0, 60000),
+              details_url: runUrl,
+            }));
+            // One comment per PR. Update the existing MSP comment instead of adding a new one each run.
+            let me = null;
+            try {
+              me = (await github.rest.users.getAuthenticated()).data.login;
+            } catch {
+              me = null; // App tokens cannot read the authenticated user. Fall back to bot-authored comments.
+            }
+            let existing;
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number: prNumber, per_page: 100,
+              });
+              existing = comments.filter((c) => typeof c.body === 'string' && c.body.includes(marker)
+                && (me ? c.user?.login === me : c.user?.type === 'Bot')).pop();
+            } catch {
+              existing = undefined;
+            }
+            const commentBody = body.slice(0, 60000);
+            let updated = false;
+            if (existing) {
+              try {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body: commentBody });
+                updated = true;
+              } catch {
+                updated = false;
+              }
+            }
+            if (!updated) {
+              await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: commentBody });
+            }
+
+      - name: Publish the MSP Policy Gate check run
+        if: always() && steps.publish.outcome != 'skipped'
+        uses: actions/github-script@v7
+        env:
+          PR_HEAD_SHA: ${{ inputs.head_sha }}
+          MSP_TARGET: ${{ inputs.target }}
+        with:
+          # Check runs can be created only by a GitHub App. Set MSP_CHECKS_TOKEN to an App installation token
+          # with Checks: write on the target repository. Without it this step warns and the commit status
+          # named "MSP Policy Gate" carries the result for branch protection.
+          github-token: ${{ secrets.MSP_CHECKS_TOKEN || github.token }}
+          script: |
+            const fs = require('fs');
+            const target = JSON.parse(process.env.MSP_TARGET);
+            const [owner, repo] = String(target.repo || '').split('/');
+            const headSha = String(process.env.PR_HEAD_SHA || '').trim();
+            let final;
+            try {
+              final = JSON.parse(fs.readFileSync('out/check-run-final.json', 'utf8'));
+            } catch {
+              core.warning('No check run content was produced.');
+              return;
+            }
+            try {
+              await github.rest.checks.create({
+                owner, repo, name: 'MSP Policy Gate', head_sha: headSha,
+                status: 'completed', conclusion: final.conclusion,
+                completed_at: new Date().toISOString(),
+                details_url: final.details_url,
+                output: { title: final.title, summary: final.summary },
+              });
+            } catch (error) {
+              core.warning(`The MSP Policy Gate check run could not be created (${error.status || 'error'}). `
+                + 'Set MSP_CHECKS_TOKEN to a GitHub App installation token with Checks: write on the target repository. '
+                + 'The commit status named MSP Policy Gate still reports the result.');
+            }
 
       - name: Upload aggregate result
         if: always()
@@ -642,6 +722,7 @@ jobs:
           path: |
             out/aggregate.json
             out/summary.md
+            out/check-run.json
           retention-days: 14
           if-no-files-found: ignore
 

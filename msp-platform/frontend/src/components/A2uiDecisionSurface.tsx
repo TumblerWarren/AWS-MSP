@@ -33,8 +33,6 @@ export interface ReconcileSubmitPayload {
   decision_version: string;
   confirm_full_resource_restore: boolean;
   approved_full_fields: string[];
-  approved_companions?: string[];
-  acknowledged_high_risk?: string[];
   selections: SelectedItemDecision[];
 }
 
@@ -95,10 +93,8 @@ export function A2uiDecisionSurfaceView({
   const [reviewed, setReviewed] = useState("");
   const [showProtocol, setShowProtocol] = useState(false);
   const [engineerPrompt, setEngineerPrompt] = useState("");
-  const [companionsText, setCompanionsText] = useState("");
   const [confirmFullRestore, setConfirmFullRestore] = useState(false);
   const [fullFieldApproval, setFullFieldApproval] = useState({ key: "", paths: [] as string[] });
-  const [highRiskAck, setHighRiskAck] = useState({ key: "", checked: false });
   const confirmBoxRef = useRef<HTMLDivElement>(null);
 
   const versionKey = `${surface.surfaceId}:${surface.decisionVersion || surface.boundFingerprint}:${surface.source}`;
@@ -107,12 +103,10 @@ export function A2uiDecisionSurfaceView({
     if (lastVersionRef.current !== versionKey) {
       lastVersionRef.current = versionKey;
       setEngineerPrompt("");
-      setCompanionsText("");
       setDataModel(parsed.initialData);
       setActiveTab(0);
       setConfirmFullRestore(false);
       setFullFieldApproval({ key: "", paths: [] });
-      setHighRiskAck({ key: "", checked: false });
       setReviewed("");
     }
   }, [versionKey, parsed.initialData]);
@@ -134,7 +128,6 @@ export function A2uiDecisionSurfaceView({
     () => (fullFieldApproval.key === selectionKey ? fullFieldApproval.paths : []),
     [fullFieldApproval, selectionKey],
   );
-  const highRiskAcknowledged = highRiskAck.key === selectionKey && highRiskAck.checked;
 
   const {
     itemsState,
@@ -154,17 +147,12 @@ export function A2uiDecisionSurfaceView({
   });
 
   const rationaleText = typeof dataModel.rationale === "string" ? dataModel.rationale : "";
-  const requiresHighRiskAck = previewStats.highRiskItems.length > 0;
-  const highRiskMissingRationale = requiresHighRiskAck && !rationaleText.trim();
-  const highRiskBlocked = requiresHighRiskAck && (!highRiskAcknowledged || highRiskMissingRationale);
 
   const reviewKey = JSON.stringify([
     versionKey,
     dataModel,
     engineerPrompt,
-    companionsText,
     confirmFullRestore,
-    highRiskAcknowledged,
   ]);
 
   useEffect(() => {
@@ -176,7 +164,6 @@ export function A2uiDecisionSurfaceView({
   function applyRecommendations() {
     setConfirmFullRestore(false);
     setFullFieldApproval({ key: "", paths: [] });
-    setHighRiskAck({ key: "", checked: false });
     onClearSubmitError?.();
     setDataModel(prev => {
       const next = structuredClone(prev);
@@ -202,8 +189,7 @@ export function A2uiDecisionSurfaceView({
       previewStats.invalidJson.length > 0 ||
       (previewStats.siblingRestoreConflicts.length > 0 && !confirmFullRestore) ||
       busyAction !== null ||
-      fullFieldBlocked ||
-      highRiskBlocked
+      fullFieldBlocked
     ) {
       return;
     }
@@ -235,16 +221,12 @@ export function A2uiDecisionSurfaceView({
       });
     }
 
-    const approvedCompanions = companionsText.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-
     onSubmit({
       rationale: rationaleText,
       engineer_prompt: previewStats.byKind.terraform_pr ? engineerPrompt.trim() : undefined,
       decision_version: surface.decisionVersion,
       confirm_full_resource_restore: confirmFullRestore,
       approved_full_fields: approvedFullFields.filter(field => fullFields.includes(field)),
-      approved_companions: approvedCompanions.length > 0 ? approvedCompanions : undefined,
-      acknowledged_high_risk: requiresHighRiskAck ? previewStats.highRiskAddresses : undefined,
       selections,
     });
   }
@@ -482,7 +464,6 @@ export function A2uiDecisionSurfaceView({
                 onChange={event => {
                   setConfirmFullRestore(false);
                   setFullFieldApproval({ key: "", paths: [] });
-                  setHighRiskAck({ key: "", checked: false });
                   onClearSubmitError?.();
                   if (pointer) setDataModel(prev => setByPath(prev, pointer, event.target.value));
                 }}
@@ -569,13 +550,7 @@ export function A2uiDecisionSurfaceView({
             conflictingFullFields={conflictingFullFields}
             pendingFullFields={pendingFullFields}
             fullFieldBlocked={fullFieldBlocked}
-            requiresHighRiskAck={requiresHighRiskAck}
-            highRiskAcknowledged={highRiskAcknowledged}
-            highRiskMissingRationale={highRiskMissingRationale}
-            highRiskBlocked={highRiskBlocked}
-            rationaleText={rationaleText}
             engineerPrompt={engineerPrompt}
-            companionsText={companionsText}
             confirmFullRestore={confirmFullRestore}
             isReviewed={reviewed === reviewKey}
             confirmBoxRef={confirmBoxRef}
@@ -589,13 +564,7 @@ export function A2uiDecisionSurfaceView({
                 paths: checked ? [...approvedFullFields, field] : approvedFullFields.filter(path => path !== field),
               });
             }}
-            onToggleHighRiskAck={checked => {
-              setReviewed("");
-              setHighRiskAck({ key: selectionKey, checked });
-            }}
-            onChangeRationale={next => setDataModel(prev => setByPath(prev, "/rationale", next))}
             onChangeEngineerPrompt={setEngineerPrompt}
-            onChangeCompanionsText={setCompanionsText}
             onChangeConfirmFullRestore={setConfirmFullRestore}
             onClearSubmitError={onClearSubmitError}
             onWorkspaceRestore={onWorkspaceRestore}

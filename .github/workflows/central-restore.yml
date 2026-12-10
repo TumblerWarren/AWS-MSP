@@ -46,6 +46,11 @@ on:
         required: false
         type: string
         default: "terraform"
+      authorization:
+        description: Signed engineer restore authorization issued by MSP when Restore AWS was selected
+        required: false
+        type: string
+        default: ""
 
 permissions:
   id-token: write
@@ -84,6 +89,7 @@ env:
   EXPECTED_LINEAGE: ${{ inputs.expected_lineage }}
   EXPECTED_SERIAL: ${{ inputs.expected_serial }}
   TARGETED_RESTORE: ${{ inputs.targeted }}
+  MSP_RESTORE_AUTHORIZATION: ${{ inputs.authorization }}
   AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
 
 jobs:
@@ -97,6 +103,10 @@ jobs:
       key: ${{ steps.save.outputs.key }}
       apply_enabled: ${{ steps.restore-mode.outputs.apply_enabled }}
       sha: ${{ steps.plan.outputs.sha }}
+      plan_addresses: ${{ steps.plan.outputs.plan_addresses }}
+      plan_drift_hash: ${{ steps.plan.outputs.plan_drift_hash }}
+      plan_lineage: ${{ steps.plan.outputs.plan_lineage }}
+      plan_serial: ${{ steps.plan.outputs.plan_serial }}
       operations: ${{ steps.plan.outputs.operations }}
       dependency_digest: ${{ steps.plan.outputs.dependency_digest }}
       secret_version_digest: ${{ steps.plan.outputs.secret_version_digest }}
@@ -107,16 +117,24 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
 
+      # MSP_ENABLE_RESTORE is an operator kill switch. Restore apply is on unless it is set to false. A dispatch
+      # without the engineer's signed authorization can only produce a plan.
       - id: restore-mode
-        name: Check explicit apply opt-in
+        name: Check the operator kill switch and the engineer authorization
         env:
           MSP_ENABLE_RESTORE: ${{ vars.MSP_ENABLE_RESTORE }}
+          HAS_AUTHORIZATION: ${{ inputs.authorization != '' }}
         run: |
-          if [[ "$MSP_ENABLE_RESTORE" == "true" ]]; then
-            echo "apply_enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "apply_enabled=false" >> "$GITHUB_OUTPUT"
-          fi
+          switch="$(printf '%s' "$MSP_ENABLE_RESTORE" | tr '[:upper:]' '[:lower:]')"
+          case "$switch" in
+            false|0|no|off|disabled) echo "apply_enabled=false" >> "$GITHUB_OUTPUT" ;;
+            *)
+              if [[ "$HAS_AUTHORIZATION" == "true" ]]; then
+                echo "apply_enabled=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "apply_enabled=false" >> "$GITHUB_OUTPUT"
+              fi ;;
+          esac
 
       - name: Validate engine input against allow-list
         run: |
@@ -156,6 +174,12 @@ jobs:
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_APPLY_ROLES: ${{ vars.MSP_APPROVED_APPLY_ROLES || vars.MSP_APPROVED_ROLES || '' }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-inputs
+
+      - name: Verify the engineer's restore authorization before planning
+        if: ${{ steps.restore-mode.outputs.apply_enabled == 'true' }}
+        env:
+          MSP_RESTORE_RECEIPT_KEY: ${{ secrets.MSP_RESTORE_RECEIPT_KEY }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-verify-authorization
 
       - uses: actions/checkout@v4
         with:
@@ -230,30 +254,15 @@ jobs:
             --key "$KEY" --body "$PLAN_PATH" --no-cli-pager >/dev/null
           echo "key=$KEY" >> "$GITHUB_OUTPUT"
 
-      - name: Record the gated review manifest
-        env:
-          REVIEWED_KEY: ${{ steps.save.outputs.key }}
-          REVIEWED_SHA: ${{ steps.plan.outputs.sha }}
-          REVIEWED_COMMIT: ${{ steps.plan.outputs.validated_commit }}
-          REVIEWED_OPERATIONS: ${{ steps.plan.outputs.operations }}
-          REVIEWED_DEPENDENCY_DIGEST: ${{ steps.plan.outputs.dependency_digest }}
-          REVIEWED_SECRET_VERSION_DIGEST: ${{ steps.plan.outputs.secret_version_digest }}
-          REVIEWED_RENDERED_SHA: ${{ steps.plan.outputs.rendered_sha }}
-        run: python -I trusted/msp-platform/scripts/central_runner.py restore-manifest
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: central-restore-review-${{ inputs.correlation_id }}-${{ github.run_attempt }}
-          path: out/review.json
-          retention-days: 14
-          if-no-files-found: error
-
   apply:
     name: Apply Approved Restore Plan
     needs: plan-and-gate
     if: needs.plan-and-gate.outputs.apply_enabled == 'true'
     runs-on: ${{ inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
+    # The target apply role's OIDC trust matches the `environment:sandbox` subject claim (see bootstrap/main.tf).
+    # The environment exists only for that claim. It needs no required reviewers and none is checked: the
+    # engineer's selection in MSP is the authorization.
     environment: sandbox
     # The Pulumi preflight preview and Terragrunt render call assume_plan_session in the adapter and need the OIDC token.
     permissions:
@@ -264,6 +273,10 @@ jobs:
       REVIEWED_KEY: ${{ needs.plan-and-gate.outputs.key }}
       REVIEWED_SHA: ${{ needs.plan-and-gate.outputs.sha }}
       REVIEWED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
+      REVIEWED_ADDRESSES: ${{ needs.plan-and-gate.outputs.plan_addresses }}
+      REVIEWED_DRIFT_HASH: ${{ needs.plan-and-gate.outputs.plan_drift_hash }}
+      REVIEWED_LINEAGE: ${{ needs.plan-and-gate.outputs.plan_lineage }}
+      REVIEWED_SERIAL: ${{ needs.plan-and-gate.outputs.plan_serial }}
       REVIEWED_OPERATIONS: ${{ needs.plan-and-gate.outputs.operations }}
       REVIEWED_DEPENDENCY_DIGEST: ${{ needs.plan-and-gate.outputs.dependency_digest }}
       REVIEWED_SECRET_VERSION_DIGEST: ${{ needs.plan-and-gate.outputs.secret_version_digest }}
@@ -339,25 +352,21 @@ jobs:
           unset-current-credentials: true
           inline-session-policy: >-
             {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject",
-            "Resource":["arn:aws:s3:::*/restore-plans/*","arn:aws:s3:::*/approvals/restore/*"]}]}
+            "Resource":["arn:aws:s3:::*/restore-plans/*"]}]}
 
-      - name: Download the reviewed plan and engineer approval
+      - name: Download the reviewed plan
         env:
           MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
         run: |
           set -euo pipefail
-          test "$MSP_ENABLE_RESTORE" = "true"
           [[ "$MSP_CORRELATION_ID" =~ ^restore-[0-9a-f]{32}$ ]]
           ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
           BUCKET="${MSP_DRIFT_REPORT_BUCKET:-msp-drift-reports-${ACCOUNT_ID}-${AWS_REGION}}"
           aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
             --key "$REVIEWED_KEY" --no-cli-pager "$RUNNER_TEMP/reviewed.tfplan" >/dev/null
-          RECEIPT_KEY="approvals/restore/$MSP_CORRELATION_ID/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT.json"
-          aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
-            --key "$RECEIPT_KEY" --range bytes=0-65536 --no-cli-pager "$RUNNER_TEMP/restore-approval.json" >/dev/null
 
       - id: authorization
-        name: Verify engineer approval and scope the apply role
+        name: Verify the engineer's restore authorization and scope the apply role
         env:
           MSP_RESTORE_RECEIPT_KEY: ${{ secrets.MSP_RESTORE_RECEIPT_KEY }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-authorize

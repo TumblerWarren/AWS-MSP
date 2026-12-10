@@ -10,14 +10,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import hmac
 import io
 import json
 import os
 import re
 import subprocess
 import sys
-import time
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import asdict
 from pathlib import Path
@@ -109,9 +107,7 @@ from msp_policy import (  # noqa: E402
 from msp_policy.coverage import adoption_coverage, is_pinned_registry_module  # noqa: E402
 from msp_policy.blast_radius import (  # noqa: E402
     ROLE_TARGET,
-    aggregate_markdown,
     aggregate_verdicts,
-    amendment_digest,
     consumer_summary_counts,
     delta_summary,
     effective_unit_approvals,
@@ -123,6 +119,8 @@ from msp_policy.blast_radius import (  # noqa: E402
     unit_id,
 )
 from msp_policy.operation import validate_current_operation  # noqa: E402
+from msp_policy.pr_report import change_rows, render_pr_report  # noqa: E402
+from msp_policy import restore_authorization as restore_auth  # noqa: E402
 from msp_policy.static_check import run_git_static_check  # noqa: E402
 from msp_policy.workspace import (  # noqa: E402
     _check_workspace as _ws_check_unused,  # noqa: F401
@@ -807,16 +805,9 @@ def _load_unit_info(temp: Path) -> dict[str, Any] | None:
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
-def _load_consumer_approvals(temp: Path, intent: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Merge default per-consumer approvals with the engineer's content-addressed amendment, if any."""
-    digest = os.environ.get("MSP_CONSUMER_APPROVALS", "").strip().lower()
-    amendment = None
-    if digest:
-        path = temp / "msp-consumer-approvals.json"
-        require(path.is_file(), "Consumer approvals were referenced but could not be fetched.")
-        amendment = json.loads(path.read_text(encoding="utf-8"))
-        require(amendment_digest(amendment) == digest, "Consumer approvals do not match their content address.")
-    return effective_unit_approvals(intent, amendment)
+def _load_consumer_approvals(intent: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The collateral entries of the immutable approval record. They bind each unit's identity only."""
+    return effective_unit_approvals(intent)
 
 
 def _prepare_pulumi_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, head_sha, merged_tree, diff):
@@ -892,7 +883,7 @@ def cmd_pr_op_check(target: dict[str, Any]) -> None:
                 "Adoption suppression check failed:\n" + "\n".join(adopt_res["errors"]),
             )
     if is_v2(intent):
-        _load_consumer_approvals(temp, intent)  # validate bindings before any credentialed work
+        _load_consumer_approvals(intent)  # validate bindings before any credentialed work
     (temp / "msp-op-checked.json").write_text(
         json.dumps(intent, sort_keys=True, separators=(",", ":")),
         encoding="utf-8",
@@ -939,10 +930,8 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
     if role == ROLE_TARGET:
         reviewed = intent.get("reviewed_identity")
     elif is_v2(intent):
-        entry = _load_consumer_approvals(temp, intent).get(unit_key) or {}
+        entry = _load_consumer_approvals(intent).get(unit_key) or {}
         reviewed = (entry.get("unit_identity") or {}).get("reviewed_identity")
-        original = intent["unit_approvals"].get(unit_key) or {}
-        require(reviewed == (original.get("unit_identity") or {}).get("reviewed_identity"), REVIEW_CHANGED)
     else:
         reviewed = None
     reviewed_state = require_reviewed_binding(unit, reviewed)
@@ -1019,8 +1008,6 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
             approved_replaces=intent.get("approved_replaces") or [],
             expected_values=intent.get("expected_values") or [],
             approved_adoptions=approved_adoptions,
-            approved_companions=intent.get("approved_companions") or [],
-            acknowledged_high_risk=intent.get("acknowledged_high_risk") or [],
         )
         try:
             result["blast_radius"] = {
@@ -1031,9 +1018,9 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         except (ValueError, KeyError, TypeError):
             result["blast_radius"] = {"role": ROLE_TARGET, "plan_digest": None, "changes": []}
     else:
-        result = evaluate_consumer(entry["role"], entry, eval_target, eval_base)
+        result = evaluate_consumer(eval_target, eval_base)
     (out_dir / "policy.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
-    label = "Approved target" if role == ROLE_TARGET else "Collateral consumer"
+    label = "Selected environment" if role == ROLE_TARGET else "Other environment"
     summary = (
         f"## {label}: `{target['root']}` / `{target.get('workspace', '')}` (`{os.environ['HEAD_SHA'][:8]}` ← `{os.environ['BASE_SHA'][:8]}`)\n"
         + to_markdown(result)
@@ -1050,6 +1037,7 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         "changes": blast.get("changes") or [],
         "counts": blast.get("counts") or consumer_summary_counts(blast.get("changes") or []),
         "checks": [c for c in result["checks"] if c.get("status") == "fail"],
+        "review": [c for c in result["checks"] if c.get("status") == "review"],
         "head_sha": os.environ["HEAD_SHA"],
         "base_sha": os.environ["BASE_SHA"],
         "run_id": os.environ.get("GITHUB_RUN_ID", ""),
@@ -1122,6 +1110,25 @@ def _collect_unit_results(verdict_dir: Path, report: dict[str, Any]) -> tuple[di
     return verdicts, errors
 
 
+def _unit_report_details(verdict_dir: Path, verdicts: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Per-environment gate result and value-safe resource rows, read from each accepted unit artifact."""
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "").strip()
+    details: dict[str, dict[str, Any]] = {}
+    for uid, verdict in verdicts.items():
+        folder = verdict_dir / f"msp-unit-{uid}-{attempt}"
+        policy = _read_json_object(folder / "policy.json")
+        changeset = _read_json_object(folder / "changeset.redacted.json")
+        entry: dict[str, Any] = {"policy": policy}
+        if changeset is not None:
+            try:
+                introduced = {str(row.get("address")) for row in verdict.get("changes") or [] if row.get("address")}
+                entry["rows"] = change_rows(changeset, introduced)
+            except (KeyError, TypeError, ValueError):
+                pass  # the environment section then shows the gate result only
+        details[uid] = entry
+    return details
+
+
 def cmd_pr_aggregate(target: dict[str, Any]) -> None:
     """Aggregate job: one decision across every expected consumer. Holds no AWS credentials."""
     out_dir = Path("out")
@@ -1175,11 +1182,15 @@ def cmd_pr_aggregate(target: dict[str, Any]) -> None:
         approval_sha=report.get("approval_sha"),
     )
     (out_dir / "aggregate.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
-    markdown = aggregate_markdown(result)
-    sections = []
-    for path in sorted(verdict_dir.glob("**/summary.md"))[:25] if verdict_dir.is_dir() else []:
-        sections.append(path.read_text(encoding="utf-8")[:6000])
-    (out_dir / "summary.md").write_text(markdown + ("\n" + "\n".join(sections) if sections else ""), encoding="utf-8")
+    server, repo_slug, run = (os.environ.get(k, "") for k in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"))
+    report_doc = render_pr_report(
+        result, _unit_report_details(verdict_dir, verdicts),
+        head_sha=str(report.get("head_sha") or ""), base_sha=str(report.get("base_sha") or ""),
+        run_url=f"{server}/{repo_slug}/actions/runs/{run}" if server and repo_slug and run else None,
+    )
+    (out_dir / "summary.md").write_text(report_doc["markdown"], encoding="utf-8")
+    # The workflow posts this as the "MSP Policy Gate" check run. It holds redacted plan data only.
+    (out_dir / "check-run.json").write_text(json.dumps({k: report_doc[k] for k in ("name", "conclusion", "title", "summary")}, indent=2), encoding="utf-8")
     if result["decision"] != "allow":
         raise SystemExit(2)
 
@@ -1310,6 +1321,7 @@ def _pulumi_restore_plan(adapter, unit, target, repo_dir, temp, commit):
         data = json.dumps(receipt, separators=(",", ":")).encode()
         path.write_bytes(data)
         _write_github_outputs({"validated_commit": commit, "plan_path": str(path), "sha": hashlib.sha256(data).hexdigest(),
+                               **_plan_binding_outputs(result.changeset, verdict, reviewed_state),
                                "dependency_digest": "", "secret_version_digest": ""})
         saved = True
     finally:
@@ -1483,6 +1495,7 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
             "validated_commit": validated_commit,
             "plan_path": str(saved_plan),
             "sha": sha,
+            **_plan_binding_outputs(preview_res.changeset, gate_res, reviewed_state),
             "operations": json.dumps(reviewed_operations(preview_res.changeset.resource_changes), separators=(",", ":")),
             "dependency_digest": dependency_digest(dependency_evidence(proj)),
             "secret_version_digest": dependency_digest(ctx.metadata.get("secret_versions", {})),
@@ -1527,6 +1540,7 @@ def _cfn_restore_plan(adapter, unit, repo_dir, temp, commit):
         path.write_bytes(data)
         _write_github_outputs({
             "validated_commit": commit, "plan_path": str(path), "sha": hashlib.sha256(data).hexdigest(),
+            **_plan_binding_outputs(result.changeset, verdict, reviewed_state),
         })
         saved = True
     finally:
@@ -1535,11 +1549,48 @@ def _cfn_restore_plan(adapter, unit, repo_dir, temp, commit):
 
 
 def _canonical_restore_json(value: Any) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return restore_auth.canonical_json(value)
+
+
+def _plan_binding_outputs(changeset, verdict: dict[str, Any], reviewed_state: dict[str, Any]) -> dict[str, str]:
+    """What the gated plan covers. The apply job checks it against the engineer's signed authorization."""
+    addresses = sorted({c.address for c in changeset.resource_changes if not c.is_noop})
+    return {
+        "plan_addresses": json.dumps(addresses, separators=(",", ":")),
+        "plan_drift_hash": str(verdict.get("drift_hash") or ""),
+        "plan_lineage": str(reviewed_state["lineage"]),
+        "plan_serial": str(reviewed_state["serial"]),
+    }
 
 
 def _restore_manifest() -> dict[str, Any]:
-    inputs = {
+    """The gated plan, as the plan job reported it. Present in apply stages only."""
+    return {
+        "correlation_id": os.environ["MSP_CORRELATION_ID"],
+        "revision": os.environ["REVIEWED_COMMIT"],
+        "artifact_sha": os.environ["REVIEWED_SHA"],
+        "plan_key": os.environ.get("REVIEWED_KEY", ""),
+        "operations": json.loads(os.environ.get("REVIEWED_OPERATIONS") or "{}"),
+        "plan_addresses": json.loads(os.environ.get("REVIEWED_ADDRESSES") or "[]"),
+        "plan_drift_hash": os.environ.get("REVIEWED_DRIFT_HASH", ""),
+        "plan_lineage": os.environ.get("REVIEWED_LINEAGE", ""),
+        "plan_serial": os.environ.get("REVIEWED_SERIAL", ""),
+        "dependency_digest": os.environ.get("REVIEWED_DEPENDENCY_DIGEST", ""),
+        "secret_version_digest": os.environ.get("REVIEWED_SECRET_VERSION_DIGEST", ""),
+        "rendered_sha": os.environ.get("REVIEWED_RENDERED_SHA", ""),
+    }
+
+
+_RESTORE_OFF = {"false", "0", "no", "off", "disabled"}
+
+
+def restore_apply_enabled() -> bool:
+    """MSP_ENABLE_RESTORE is an operator kill switch. Restore apply is on unless it is set to a false value."""
+    return os.environ.get("MSP_ENABLE_RESTORE", "").strip().lower() not in _RESTORE_OFF
+
+
+def _dispatched_restore_fields() -> dict[str, Any]:
+    return {
         "correlation_id": os.environ["MSP_CORRELATION_ID"],
         "finding_id": os.environ["MSP_FINDING_ID"],
         "engine": os.environ["MSP_ENGINE"],
@@ -1549,51 +1600,45 @@ def _restore_manifest() -> dict[str, Any]:
         "expected_commit": os.environ["MSP_DISPATCH_COMMIT"],
         "expected_lineage": os.environ["EXPECTED_LINEAGE"],
         "expected_serial": os.environ["EXPECTED_SERIAL"],
-        "targeted": os.environ["TARGETED_RESTORE"],
-    }
-    return {
-        "correlation_id": inputs["correlation_id"],
-        "run_id": os.environ["GITHUB_RUN_ID"],
-        "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
-        "inputs_digest": hashlib.sha256(_canonical_restore_json(inputs)).hexdigest(),
-        "revision": os.environ["REVIEWED_COMMIT"],
-        "artifact_sha": os.environ["REVIEWED_SHA"],
-        "plan_key": os.environ["REVIEWED_KEY"],
-        "operations": json.loads(os.environ.get("REVIEWED_OPERATIONS") or "{}"),
-        "dependency_digest": os.environ.get("REVIEWED_DEPENDENCY_DIGEST", ""),
-        "secret_version_digest": os.environ.get("REVIEWED_SECRET_VERSION_DIGEST", ""),
-        "rendered_sha": os.environ.get("REVIEWED_RENDERED_SHA", ""),
+        "targeted": os.environ.get("TARGETED_RESTORE", "false").lower() == "true",
     }
 
 
-def cmd_restore_manifest(target: dict[str, Any]) -> None:
-    Path("out/review.json").write_bytes(_canonical_restore_json(_restore_manifest()))
+def _verify_restore_authorization(*, reviewed_plan: bool) -> dict[str, Any]:
+    """Verify the engineer's signed selection. Returns the gated plan manifest when ``reviewed_plan`` is set.
 
-
-def _verify_restore_receipt() -> dict[str, Any]:
-    require(os.environ.get("MSP_ENABLE_RESTORE") == "true", "Restore apply is disabled.")
+    Before any plan, the signature, expiry and every dispatched input must match the authorization. Before apply
+    credentials are assumed, the gated plan must also match it: only authorized addresses, the authorized drift
+    evidence and state identity, and the artifact digest of the plan file this job downloaded.
+    """
+    require(restore_apply_enabled(), "Restore apply is disabled by the operator (MSP_ENABLE_RESTORE=false).")
     secret = os.environ.get("MSP_RESTORE_RECEIPT_KEY", "").strip().encode()
-    require(len(secret) >= 32, "Configure the protected restore receipt verification key.")
+    require(len(secret) >= 32, "Configure the protected restore authorization verification key.")
     try:
-        with (Path(os.environ["RUNNER_TEMP"]) / "restore-approval.json").open("rb") as stream:
-            raw = stream.read(65537)
-        require(len(raw) <= 65536, "Restore approval receipt is oversized.")
-        receipt = json.loads(raw)
-        payload = receipt["payload"]
-        signature = receipt["signature"]
-        require(isinstance(signature, str) and re.fullmatch(r"[a-f0-9]{64}", signature),
-                "Invalid engineer restore approval signature.")
-        require(hmac.compare_digest(signature, hmac.new(secret, _canonical_restore_json(payload), hashlib.sha256).hexdigest()),
-                "Invalid engineer restore approval signature.")
-        require(payload["review"] == _restore_manifest() and payload["approved_by"]
-                and type(payload["expires_at"]) is int and payload["expires_at"] > time.time(),
-                "Engineer approval does not match this restore attempt or has expired.")
-    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise ValueError("Restore apply requires a valid engineer approval receipt.") from exc
-    reviewed = (Path(os.environ["RUNNER_TEMP"]) / "reviewed.tfplan")
-    require(hashlib.sha256(reviewed.read_bytes()).hexdigest() == payload["review"]["artifact_sha"],
-            "Reviewed restore artifact digest mismatch.")
-    return payload["review"]
+        payload = restore_auth.verify(secret, os.environ.get("MSP_RESTORE_AUTHORIZATION", ""))
+        mismatched = restore_auth.binding_mismatches(payload, **_dispatched_restore_fields())
+        require(not mismatched, "The engineer's restore authorization does not match this restore: " + ", ".join(mismatched))
+        if not reviewed_plan:
+            return {}
+        manifest = _restore_manifest()
+        problems = restore_auth.plan_mismatches(
+            payload, plan_addresses=manifest["plan_addresses"], plan_drift_hash=manifest["plan_drift_hash"],
+            plan_lineage=manifest["plan_lineage"], plan_serial=manifest["plan_serial"], plan_commit=manifest["revision"],
+        )
+        require(not problems, "The gated plan does not match the engineer's authorization: " + "; ".join(problems))
+        reviewed = Path(os.environ["RUNNER_TEMP"]) / "reviewed.tfplan"
+        require(hashlib.sha256(reviewed.read_bytes()).hexdigest() == manifest["artifact_sha"],
+                "Reviewed restore artifact digest mismatch.")
+    except (OSError, KeyError, TypeError, json.JSONDecodeError, restore_auth.AuthorizationError) as exc:
+        raise ValueError(f"Restore apply requires a valid engineer authorization: {exc}") from exc
+    return manifest
+
+
+def cmd_restore_verify_authorization(target: dict[str, Any]) -> None:
+    """Plan job: fail fast when the dispatch is not an engineer's signed selection. Holds no AWS credentials."""
+    _verify_restore_authorization(reviewed_plan=False)
+    os.environ.pop("MSP_RESTORE_RECEIPT_KEY", None)
+    print("Engineer restore authorization verified for " + os.environ["MSP_CORRELATION_ID"])
 
 
 def _check_egress(adapter, engine: str) -> None:
@@ -1610,7 +1655,7 @@ def _restore_authorization_context(adapter, engine, unit, projection, target):
 
 
 def cmd_restore_authorize(target: dict[str, Any]) -> None:
-    review = _verify_restore_receipt()
+    review = _verify_restore_authorization(reviewed_plan=True)
     require(target["plan_role_arn"] != target["apply_role_arn"],
             "Restore apply requires a distinct target apply role.")
     os.environ.pop("MSP_RESTORE_RECEIPT_KEY", None)
@@ -1620,7 +1665,7 @@ def cmd_restore_authorize(target: dict[str, Any]) -> None:
     _restore_reviewed_state(unit)
     _check_egress(adapter, engine)
     if engine == _PULUMI:
-        # The apply policy comes only from the engineer-approved receipt bytes.
+        # The apply policy comes only from the reviewed plan bytes whose digest matches the authorized plan.
         data = (Path(os.environ["RUNNER_TEMP"]) / "reviewed.tfplan").read_bytes()
         policy = adapter.apply_session_policy_from_receipt(unit, data, review["artifact_sha"])
     elif engine in _NON_HCL_GATED:
@@ -1653,7 +1698,7 @@ def _cfn_restore_apply(adapter, unit, repo_dir, temp, commit):
 
 
 def cmd_restore_apply(target: dict[str, Any]) -> None:
-    review = _verify_restore_receipt()
+    review = _verify_restore_authorization(reviewed_plan=True)
     os.environ.pop("MSP_RESTORE_RECEIPT_KEY", None)
     account = subprocess.check_output(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"], text=True).strip()
     require(account == target["account_id"], "STS apply identity does not match target account.")
@@ -1778,7 +1823,7 @@ def main() -> None:
             "restore-inputs",
             "restore-prepare",
             "restore-plan",
-            "restore-manifest",
+            "restore-verify-authorization",
             "restore-authorize",
             "restore-apply",
             "restore-verify",
@@ -1818,7 +1863,7 @@ def main() -> None:
         "restore-inputs": cmd_restore_inputs,
         "restore-prepare": cmd_restore_prepare,
         "restore-plan": cmd_restore_plan,
-        "restore-manifest": cmd_restore_manifest,
+        "restore-verify-authorization": cmd_restore_verify_authorization,
         "restore-authorize": cmd_restore_authorize,
         "restore-apply": cmd_restore_apply,
         "restore-verify": cmd_restore_verify,
