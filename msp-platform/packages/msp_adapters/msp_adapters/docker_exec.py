@@ -59,11 +59,13 @@ def run_container(
         workdir,
     ])
     if pass_aws_creds:
-        cmd.extend([
-            "-e", "AWS_ACCESS_KEY_ID",
-            "-e", "AWS_SECRET_ACCESS_KEY",
-            "-e", "AWS_SESSION_TOKEN",
-        ])
+        aws_keys = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+        supplied = set(aws_keys).intersection(secret_env_vars or {})
+        if supplied and supplied != set(aws_keys):
+            raise ValueError("Container AWS credentials must be a complete temporary session.")
+        if not supplied:
+            for key in aws_keys:
+                cmd.extend(["-e", key])
         if aws_region:
             cmd.extend(["-e", f"AWS_REGION={aws_region}"])
     cmd.extend(["-e", "AWS_EC2_METADATA_DISABLED=true"])

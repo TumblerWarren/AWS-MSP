@@ -7,6 +7,7 @@ import os
 import subprocess
 from io import BytesIO
 from pathlib import Path
+from uuid import uuid4
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -36,6 +37,21 @@ from app.store import Store
 def publication_reads_are_offline(monkeypatch):
     monkeypatch.setattr("app.services.github_client.GitHubClient.find_branch_pull_request", AsyncMock(return_value=None))
     monkeypatch.setattr("app.services.github_client.GitHubClient.get_branch_head", AsyncMock(return_value=None))
+
+
+def _verified_restore_target(settings: Settings, finding: dict) -> str:
+    target_id = "target-" + uuid4().hex
+    account = finding["account_id"]
+    Store(settings.database_url).insert_targets([{
+        "id": target_id, "engine": "terraform", "runner": "central", "status": "verified",
+        "repo": finding["repo"], "root_dir": finding["root_dir"], "workspace": finding["workspace"],
+        "account_id": account, "region": finding["region"], "revision": finding["commit_sha"],
+        "branch": settings.registered_repositories.get(finding["repo"], settings.github_default_branch),
+        "plan_role_arn": f"arn:aws:iam::{account}:role/test-plan",
+        "apply_role_arn": f"arn:aws:iam::{account}:role/test-apply",
+        "state_locator": f"s3://test-state/{target_id}.tfstate",
+    }])
+    return target_id
 
 
 def _make_client(tmp_path: Path, *, demo_mode: bool = False) -> TestClient:
@@ -311,6 +327,11 @@ def test_workspace_restores_group_five_findings_into_two_plans(tmp_path: Path):
         assert a[1]["address"] in blocked.json()["detail"]
         dispatch.assert_not_awaited()
 
+        unavailable = prepare(b)
+        assert unavailable.status_code == 409 and "central runner" in unavailable.text
+        dispatch.assert_not_awaited()
+        _verified_restore_target(settings, a[0])
+        _verified_restore_target(settings, b[0])
         other = prepare(b)
         assert other.status_code == 200
         prepared = prepare(a)
@@ -328,7 +349,7 @@ def test_workspace_restores_group_five_findings_into_two_plans(tmp_path: Path):
             assert response.status_code == 200
             assert client.get(url).json()["latest_remediation"]["direction"] == "defer"
         assert prepare(a).status_code == 409
-        assert [(call.args[0].repo, call.args[0].default_branch) for call in dispatch.await_args_list] == [(secondary, "main"), (primary, "master")]
+        assert [(call.args[0].repo, call.args[0].default_branch) for call in dispatch.await_args_list] == [(primary, "master"), (primary, "master")]
         assert [len(json.loads(call.kwargs["inputs"]["allowed_addresses"])) for call in dispatch.await_args_list] == [3, 2]
 
         remediation = prepared.json()["remediation"]
@@ -632,15 +653,16 @@ def test_multi_folder_scan_sync_and_restore_in_single_repo(tmp_path: Path):
             "msp-sandbox-infra/stacks/ec2",
         }
 
-        # 3. Restoring EC2 folder passes expected_root = msp-sandbox-infra/stacks/ec2 to restore.yml
+        # 3. Restore preserves the EC2 root in the verified central binding.
         dispatch.reset_mock()
         ec2_f = next(f for f in findings if f["root_dir"] == "msp-sandbox-infra/stacks/ec2")
+        _verified_restore_target(settings, ec2_f)
         rem = client.post(
             "/api/remediations/restore-workspace",
             json={"selections": [{"finding_id": ec2_f["id"], "fingerprint": ec2_f["fingerprint"]}], "rationale": "revert ec2"},
         )
         assert rem.status_code == 200
-        assert dispatch.await_args.kwargs["inputs"]["expected_root"] == "msp-sandbox-infra/stacks/ec2"
+        assert json.loads(dispatch.await_args.kwargs["inputs"]["target"])["root"] == "msp-sandbox-infra/stacks/ec2"
 
 
 def test_auto_poll_scan_progress_and_model_traces(tmp_path: Path):
@@ -947,6 +969,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
         ec2 = next(f for f in findings if f["address"] == "aws_instance.app")
         rds = next(f for f in findings if f["address"] == "aws_db_instance.main")
 
+        target_id = _verified_restore_target(settings, ec2)
         # 1. Targeted workspace restore passes targeted="true" when sibling drift exists
         tr = client.post(
             "/api/remediations/restore-workspace",
@@ -954,6 +977,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
         )
         assert tr.status_code == 200
         assert dispatch.await_args.kwargs["inputs"]["targeted"] == "true"
+        Store(settings.database_url).transition_target(target_id, {"status": "verified"}, {"status": "archived"})
 
         # 2. Pure defer sets finding status to deferred
         rds_detail = client.get(f"/api/findings/{rds['id']}").json()
@@ -1340,7 +1364,7 @@ def test_api_token_bearer_auth(tmp_path: Path):
 
         assert client.post("/api/scans/ingest", json={"plan": rds_retention_drift_plan(), "meta": {}}).status_code == 401
         assert client.post("/api/config/credentials", json={"aws_region": "ap-south-1"}).status_code == 401
-        assert client.post("/invocations", json={"action": "status"}).status_code == 401
+        assert client.post("/invocations", json={"action": "status"}).status_code == 403
         assert client.get("/api/findings").status_code == 401
         assert client.get("/api/traces").status_code == 401
         assert client.get("/api/scans").status_code == 401
@@ -1357,7 +1381,7 @@ def test_api_token_bearer_auth(tmp_path: Path):
         assert client.get(f"/api/findings/{fid}/audit", headers=auth_hdr).status_code == 200
         assert client.get("/api/traces", headers=auth_hdr).status_code == 200
         assert client.get("/api/scans", headers=auth_hdr).status_code == 200
-        assert client.post("/invocations", json={"action": "ingest_and_investigate", "plan": {}, "meta": {}}, headers=auth_hdr).status_code == 200
+        assert client.post("/invocations", json={"action": "ingest_and_investigate", "plan": {}, "meta": {}}, headers=auth_hdr).status_code == 403
 
 def test_github_push_reports_denied_access_without_leaking_git_output():
     command = ["git", "push", "origin", "msp/drift-fix"]
@@ -1837,6 +1861,7 @@ def test_restore_persists_dispatching_before_dispatch_paginates_and_expires_to_l
 
     with TestClient(app) as client:
         f = client.post("/api/scans/ingest", json={"plan": short, "meta": baseline}).json()["findings"][0]
+        _verified_restore_target(settings, f)
         store = Store(settings.database_url)
 
         async def fake_dispatch(self, workflow_file, inputs, ref=None):
@@ -1860,7 +1885,7 @@ def test_restore_persists_dispatching_before_dispatch_paginates_and_expires_to_l
 
         # Paginated fallback finds run on page 2
         page1 = [{"id": 1000 + i, "display_title": "other"} for i in range(100)]
-        page2 = [{"id": 9999, "display_title": f"Restore {rem.correlation_id}", "status": "in_progress", "html_url": "https://gh/9999"}]
+        page2 = [{"id": 9999, "display_title": f"Central Restore {rem.correlation_id}", "status": "in_progress", "html_url": "https://gh/9999"}]
 
         async def list_runs(self, wf, per_page=10, page=1):
             return page1 if page == 1 else page2
@@ -1879,6 +1904,7 @@ def test_restore_persists_dispatching_before_dispatch_paginates_and_expires_to_l
             "plan": short,
             "meta": {**baseline, "root_dir": "infra2", "state_lineage": "lin-2"},
         }).json()["findings"][0]
+        _verified_restore_target(settings, f2)
         with patch("app.services.github_client.GitHubClient.dispatch_workflow", new=AsyncMock(return_value=None)):
             r2 = client.post(
                 "/api/remediations/restore-workspace",
@@ -1968,6 +1994,7 @@ def test_restore_workspace_records_actor_from_session_or_token(tmp_path: Path):
     ):
         assert client.post("/api/auth/login", json={"username": "operator-jane", "password": "operator-secret"}, headers=headers).status_code == 200
         f = client.post("/api/scans/ingest", json={"plan": short, "meta": baseline}, headers=headers).json()["findings"][0]
+        _verified_restore_target(settings, f)
         res = client.post(
             "/api/remediations/restore-workspace",
             json={"selections": [{"finding_id": f["id"], "fingerprint": f["fingerprint"]}], "decided_by": "spoofed"},
@@ -1978,15 +2005,16 @@ def test_restore_workspace_records_actor_from_session_or_token(tmp_path: Path):
         audits = client.get(f"/api/findings/{f['id']}/audit").json()
         assert audits[0]["actor"] == "operator-jane"
 
-        # Bearer token caller with explicit decided_by uses explicit decided_by
+        # The engineer bearer is audited as its authenticated principal.
         f2 = client.post("/api/scans/ingest", json={
             "plan": short,
             "meta": {**baseline, "root_dir": "infra2", "state_lineage": "lin-2"},
         }, headers={"Authorization": "Bearer operator-secret"}).json()["findings"][0]
+        _verified_restore_target(settings, f2)
         res2 = client.post(
             "/api/remediations/restore-workspace",
             json={"selections": [{"finding_id": f2["id"], "fingerprint": f2["fingerprint"]}], "decided_by": "alice"},
             headers={"Authorization": "Bearer operator-secret"},
         )
         assert res2.status_code == 200
-        assert res2.json()["remediation"]["decided_by"] == "alice"
+        assert res2.json()["remediation"]["decided_by"] == "api-token"

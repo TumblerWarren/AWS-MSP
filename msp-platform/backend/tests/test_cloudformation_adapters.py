@@ -405,7 +405,8 @@ def test_central_restore_receipt_round_trip(tmp_path, monkeypatch):
     outputs = {}
     monkeypatch.setattr(runner, "_write_github_outputs", outputs.update)
     runner._cfn_restore_plan(adapter, unit, ctx.repo_dir, tmp_path, REV)
-    monkeypatch.setenv("REVIEWED_PLAN_PATH", outputs["plan_path"])
+    Path(outputs["plan_path"]).rename(tmp_path / "reviewed.tfplan")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("REVIEWED_SHA", outputs["sha"])
     runner._cfn_restore_apply(adapter, unit, ctx.repo_dir, tmp_path, REV)
     assert len(fake.executed) == 1

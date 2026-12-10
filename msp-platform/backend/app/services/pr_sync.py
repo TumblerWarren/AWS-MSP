@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 
 import httpx
+import json
 from collections.abc import Awaitable, Callable
 from fastapi import HTTPException
 from sqlalchemy import update
@@ -53,14 +54,32 @@ async def sync_pr_statuses(settings: Settings, store: Store,
                     or not rem.branch_name or head.get("ref") != rem.branch_name):
                 notices.append(f"PR #{rem.pr_number} did not match the recorded remediation.")
                 continue
-            status = "pr_merged" if pr.get("merged") is True else "pr_closed"
+            status, error = "pr_closed", None
+            if pr.get("merged") is True:
+                try:
+                    approval = json.loads(rem.approval_record_json or "{}")
+                except ValueError:
+                    approval = {}
+                base = pr.get("base") or {}
+                if (isinstance(approval, dict) and approval.get("head_sha") and approval.get("base_sha")
+                        and head.get("sha") == approval["head_sha"] and base.get("sha") == approval["base_sha"]):
+                    status = "pr_merged"
+                else:
+                    status = "unexpected_merge"
+                    error = "Merged PR revisions differ from the recorded approval. Reconcile this merge manually."
             with Session(store.engine) as session:
                 changed = session.execute(update(Remediation).where(
                     Remediation.id == rem.id, Remediation.status.in_(("pr_open", "blocked")),
-                    Remediation.pr_number == rem.pr_number, Remediation.branch_name == rem.branch_name
-                ).values(status=status, updated_at=datetime.now(timezone.utc)))
+                    Remediation.pr_number == rem.pr_number, Remediation.branch_name == rem.branch_name,
+                    Remediation.approval_record_json == rem.approval_record_json,
+                ).values(status=status, error=error, updated_at=datetime.now(timezone.utc)))
                 session.commit()
                 changed_rowcount = changed.rowcount or 0
+            if changed_rowcount and status == "unexpected_merge":
+                notices.append(f"PR #{rem.pr_number}: {error}")
+                store.record_audit(rem.finding_id, "unexpected_merge", error,
+                                   details={"pr_number": rem.pr_number, "head_sha": head.get("sha"),
+                                            "base_sha": pr.get("base", {}).get("sha")})
             if changed_rowcount and status == "pr_merged" and verify:
                 finding = store.get_finding(rem.finding_id)
                 if finding and finding.status != "resolved":

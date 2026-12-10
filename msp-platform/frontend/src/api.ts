@@ -178,6 +178,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  restoreApplyReview: (id: string) =>
+    req<{ reviewed_manifest_sha: string; review: { revision: string; artifact_sha: string; run_attempt: string } }>(
+      `/api/remediations/${ id}/apply-review`,
+    ),
+  approveRestoreApply: (id: string, reviewedManifestSha: string) =>
+    req<{ approved_by: string; expires_at: number }>(`/api/remediations/${ id}/approve-apply`, {
+      method: "POST",
+      body: JSON.stringify({ reviewed_manifest_sha: reviewedManifestSha }),
+    }),
   reconcileFinding: (
     id: string,
     payload: {

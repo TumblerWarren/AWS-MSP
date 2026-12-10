@@ -152,7 +152,7 @@ export interface PolicyCheck {
 }
 
 export interface PolicyResult {
-  restore_ci?: { phase: string; step?: string | null; revision_check?: { status: string } };
+  restore_ci?: { phase: string; runner?: string; step?: string | null; revision_check?: { status: string } };
   decision: "allow" | "block";
   mode: string;
   allowed_addresses: string[];

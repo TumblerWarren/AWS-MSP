@@ -74,6 +74,26 @@ async def _roles_check(client: httpx.AsyncClient, repo: str) -> dict[str, str]:
     return _check("plan_role_allowlist", title, "fail", f"No approved plan roles are configured in {repo}.", fix)
 
 
+async def _restore_check(client: httpx.AsyncClient, repo: str) -> dict[str, str]:
+    title = "Sandbox environment required reviewers"
+    fix = "Configure required reviewers in the worker repository's sandbox environment before enabling restore apply."
+    try:
+        response = await client.get(f"/repos/{repo}/environments/sandbox")
+        if response.status_code != 404:
+            response.raise_for_status()
+            rules = response.json().get("protection_rules") or []
+            if any(rule.get("type") == "required_reviewers" and rule.get("reviewers") for rule in rules):
+                return _check("restore_required_reviewers", title, "pass", "The sandbox environment requires reviewers.")
+        return _check("restore_required_reviewers", title, "fail", "The sandbox environment has no confirmed required reviewers.", fix)
+    except (httpx.HTTPError, ValueError):
+        return _check("restore_required_reviewers", title, "warn", "Could not inspect sandbox environment protection.", fix)
+
+
+async def restore_environment_check(repo: str, token: str) -> dict[str, str]:
+    async with httpx.AsyncClient(base_url="https://api.github.com", timeout=8, headers=_github_headers(token)) as client:
+        return await _restore_check(client, repo)
+
+
 def router(settings: Settings) -> APIRouter:
     routes = APIRouter(prefix="/api/onboarding")
 
@@ -91,11 +111,16 @@ def router(settings: Settings) -> APIRouter:
                    "GitHub token configured and dry run is off." if github else "Live GitHub access is unavailable.",
                    "" if github else "Configure MSP_GITHUB_TOKEN and turn off MSP_DRY_RUN_GITHUB."),
         ]
+        restore = _check("restore_required_reviewers", "Sandbox environment required reviewers", "warn",
+                         "Sandbox environment protection could not be verified.")
         if auth and repo and github:
             async with httpx.AsyncClient(
                 base_url="https://api.github.com", timeout=8, headers=_github_headers(settings.github_token),
             ) as client:
-                checks.extend(await asyncio.gather(_workflow_check(client, repo), _roles_check(client, repo)))
+                workflows, roles, restore = await asyncio.gather(
+                    _workflow_check(client, repo), _roles_check(client, repo), _restore_check(client, repo)
+                )
+                checks.extend((workflows, roles))
         else:
             checks.extend([
                 _check("central_runner_workflows", "MSP worker repository and workflows", "warn" if repo or not auth else "fail",
@@ -104,6 +129,10 @@ def router(settings: Settings) -> APIRouter:
                 _check("plan_role_allowlist", "Plan role allow-list", "warn", "Plan role check is pending.",
                        "Set MSP_APPROVED_PLAN_ROLES or MSP_APPROVED_ROLES in the worker repository's GitHub Actions variables."),
             ])
-        return {"ready": all(check["status"] == "pass" for check in checks), "checks": checks}
+        return {
+            "ready": all(check["status"] == "pass" for check in checks),
+            "checks": [*checks, restore],
+            "restore_apply_ready": restore["status"] == "pass",
+        }
 
     return routes

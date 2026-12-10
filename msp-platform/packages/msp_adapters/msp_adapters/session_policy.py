@@ -595,3 +595,119 @@ def build_session_policy_bundle(
         f"Session policy exceeds the AWS STS {STS_INLINE_POLICY_MAX_CHARS}-character inline limit "
         f"({len(packed)} chars); reduce per-target rules."
     )
+
+
+# Explicit restore writes for supported AWS provider types. Unsupported writes
+# require a reviewed mapping before the runner can obtain apply credentials.
+_RESTORE_WRITES = {
+    "aws_instance": {
+        "update": "ec2:ModifyInstanceAttribute ec2:ModifyInstanceMetadataOptions ec2:StartInstances ec2:StopInstances ec2:CreateTags ec2:DeleteTags",
+        "create": "ec2:RunInstances ec2:CreateTags",
+    },
+    "aws_security_group": {
+        "update": "ec2:AuthorizeSecurityGroupIngress ec2:RevokeSecurityGroupIngress ec2:AuthorizeSecurityGroupEgress ec2:RevokeSecurityGroupEgress ec2:CreateTags ec2:DeleteTags",
+        "create": "ec2:CreateSecurityGroup ec2:AuthorizeSecurityGroupIngress ec2:AuthorizeSecurityGroupEgress ec2:RevokeSecurityGroupEgress ec2:CreateTags",
+    },
+    "aws_security_group_rule": {
+        "create": "ec2:AuthorizeSecurityGroupIngress ec2:AuthorizeSecurityGroupEgress",
+    },
+    "aws_vpc_security_group_ingress_rule": {
+        "update": "ec2:ModifySecurityGroupRules ec2:CreateTags ec2:DeleteTags",
+        "create": "ec2:AuthorizeSecurityGroupIngress ec2:CreateTags",
+    },
+    "aws_vpc_security_group_egress_rule": {
+        "update": "ec2:ModifySecurityGroupRules ec2:CreateTags ec2:DeleteTags",
+        "create": "ec2:AuthorizeSecurityGroupEgress ec2:CreateTags",
+    },
+    "aws_db_instance": {"update": "rds:ModifyDBInstance rds:AddTagsToResource rds:RemoveTagsFromResource"},
+    "aws_s3_bucket": {"update": "s3:PutBucketTagging"},
+    "aws_s3_bucket_versioning": {"update": "s3:PutBucketVersioning"},
+    "aws_s3_bucket_public_access_block": {
+        "create": "s3:PutBucketPublicAccessBlock", "update": "s3:PutBucketPublicAccessBlock",
+    },
+    "aws_lambda_function": {
+        "update": "lambda:UpdateFunctionCode lambda:UpdateFunctionConfiguration lambda:TagResource lambda:UntagResource",
+    },
+}
+
+
+def reviewed_operations(changes: Iterable[Any]) -> dict[str, list[str]]:
+    operations: dict[str, set[str]] = {}
+    for change in changes:
+        if not change.is_noop:
+            operations.setdefault(change.resource_type, set()).update(change.actions)
+    return {kind: sorted(actions) for kind, actions in sorted(operations.items())}
+
+
+def build_apply_session_policy(
+    target: dict[str, Any],
+    operations: dict[str, list[str]],
+    *,
+    state_resource_types: Iterable[str] = (),
+    backend: dict[str, Any] | None = None,
+    chained: bool = False,
+) -> dict[str, Any]:
+    actions = set()
+    for kind, operations_for_type in operations.items():
+        for operation in operations_for_type:
+            mapped = _RESTORE_WRITES.get(kind, {}).get(operation)
+            if not mapped:
+                raise ValueError(f"No scoped restore write policy for {operation} on {kind}.")
+            actions.update(mapped.split())
+
+    def allow(action, resource="*", condition=None):
+        statement = {"Effect": "Allow", "Action": action, "Resource": resource}
+        if condition:
+            statement["Condition"] = condition
+        return statement
+
+    regions = sorted({target["region"], *(target.get("allowed_regions") or [])})
+    region = {"aws:RequestedRegion": regions[0] if len(regions) == 1 else regions}
+    account = "${aws:PrincipalAccount}" if chained else target["account_id"]
+    regional_reads, global_reads = set(), set()
+    for kind in set(state_resource_types) | set(operations):
+        reads, is_global = actions_for_resource_type(kind)
+        (global_reads if is_global else regional_reads).update(reads)
+    read_reg, read_global = sorted(regional_reads), sorted(global_reads)
+    statements = []
+    if read_reg:
+        statements.append(allow(read_reg, condition={"StringEquals": region}))
+    if read_global:
+        # Object bytes must only come from exact workspace/remote-state keys.
+        statements.append(allow(read_global))
+    if actions:
+        statements.append(allow(sorted(actions), condition={"StringEquals": {**region, "aws:ResourceAccount": account}}))
+
+    if not chained:
+        backend = backend or {}
+        bucket = target['state_bucket']
+        key = _effective_state_key(target)
+        state = f"arn:aws:s3:::{bucket}/{key}"
+        statements.append(allow(["s3:GetObject", "s3:PutObject"], state))
+        prefix = target.get("workspace_key_prefix") or "env:"
+        statements.append(allow("s3:ListBucket", f"arn:aws:s3:::{bucket}", {"StringEquals": {"s3:prefix": [key, f"{prefix}/"]}}))
+        if backend.get("use_lockfile"):
+            statements.append(allow(["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], f"{state}.tflock"))
+        table = backend.get("dynamodb_table")
+        if table:
+            arn = f"arn:aws:dynamodb:{target['region']}:{account}:table/{table}"
+            statements.extend([
+                allow("dynamodb:DescribeTable", arn),
+                allow(["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"], arn,
+                      {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [f"{bucket}/{key}", f"{bucket}/{key}-md5"]}}),
+            ])
+        kms = {target.get("encryption_kms_key_arn"), backend.get("kms_key_id")} - {"", None}
+        if kms:
+            if any(not _KMS_ARN_RE.fullmatch(arn) or arn.split(":")[4] != account for arn in kms):
+                raise ValueError("Restore requires a pinned KMS key ARN in the target account.")
+            statements.append(allow(["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey", "kms:DescribeKey"], sorted(kms)))
+        if target.get("allowed_assume_roles"):
+            statements.append(allow("sts:AssumeRole", sorted(set(target["allowed_assume_roles"]))))
+
+    if chained:
+        statements.append({"Effect": "Deny", "Action": ["sts:AssumeRole", "s3:GetObject", "s3:GetObjectVersion"], "Resource": "*"})
+    policy = {"Version": "2012-10-17", "Statement": statements}
+    length = len(json.dumps(policy, separators=(",", ":")))
+    if length > STS_INLINE_POLICY_MAX_CHARS:
+        raise ValueError(f"Apply session policy exceeds the AWS STS {STS_INLINE_POLICY_MAX_CHARS}-character inline limit ({length} chars).")
+    return policy
