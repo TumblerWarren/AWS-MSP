@@ -26,7 +26,15 @@ from msp_policy.compatibility import (
     RuleLocation,
     build_compatibility_report,
 )
-from msp_policy.coverage import adoption_coverage, is_pinned_registry_module
+from msp_policy.coverage import (
+    adoption_coverage,
+    extract_git_module_target,
+    extract_private_registry_target,
+    extract_static_file_reads,
+    is_approved_remote_module,
+    is_exact_version_pin,
+    is_valid_version_constraint,
+)
 from msp_policy.static_check import run_git_static_check, scan_pr_security_full
 
 from .base import (
@@ -45,6 +53,16 @@ from .base import (
     UnregisteredConsumer,
 )
 from .docker_exec import run_container
+from .runner_credentials import assume_plan_session, fetch_secret_env, module_fetch_env
+from .session_policy import (
+    build_session_policy_bundle,
+    extract_config_resource_types,
+    extract_state_resource_types,
+    normalize_remote_state_entries,
+    secret_resource_arn,
+    secret_entries,
+    validate_secret_var_allowed,
+)
 
 _SAFE_PROVIDERS = frozenset(
     {
@@ -81,6 +99,15 @@ _IGNORED_DISCOVERY_DIRS = frozenset(
         "build",
     }
 )
+_PHASE2_FIELDS = frozenset({
+    "allowed_assume_roles", "allowed_assume_role_accounts", "allowed_regions",
+    "provider_variables", "remote_state_keys", "secret_vars", "encryption_kms_key_arn",
+    "encryption_passphrase_secret_ref",
+})
+_VAR_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_REGION = r"[a-z]{2}(?:-[a-z]+)+-[0-9]+"
+_PROVIDER_POLICY_VAR = "msp_provider_session_policy"
+
 _ALLOWED_BINDING_KEYS = frozenset(
     {
         "engine",
@@ -108,7 +135,7 @@ _ALLOWED_BINDING_KEYS = frozenset(
         "runner",
         "engine_config",
     }
-)
+) | _PHASE2_FIELDS
 _ALLOWED_ENGINE_CONFIG_KEYS = frozenset(
     {
         "workspace",
@@ -119,9 +146,6 @@ _ALLOWED_ENGINE_CONFIG_KEYS = frozenset(
         "workspace_key_prefix",
         "var_files",
         "variable_files",
-        "allowed_assume_roles",
-        "remote_state_keys",
-        "secret_var_refs",
     }
 )
 
@@ -163,6 +187,15 @@ def parse_target(
     version_label: str = "Terraform",
 ) -> dict[str, Any]:
     target = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    engine_config = target.get("engine_config")
+    if engine_config is not None:
+        require(isinstance(engine_config, dict) and not set(engine_config) - _ALLOWED_ENGINE_CONFIG_KEYS,
+                "Invalid engine_config fields")
+        for key, value in engine_config.items():
+            require(key not in target or target[key] == value, f"Conflicting engine_config field {key}")
+            target.setdefault(key, value)
+    if "engine_version" in target:
+        target.setdefault("terraform_version", target["engine_version"])
     patterns = {
         "repo": r"[\w.-]+/[\w.-]+",
         "workspace": r"[A-Za-z0-9_-]+",
@@ -225,7 +258,137 @@ def parse_target(
         require(relative(name).endswith((".tfvars", ".tfvars.json")), "Expected Terraform variable file")
     if target.get("target_id"):
         require(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(target["target_id"])), "Invalid target_id")
+    if target.get("engine") == "opentofu":
+        require(ver_parts >= (1, 7, 0), "OpenTofu version must be >= 1.7.0")
+        require(target.get("runner", "central") == "central", "OpenTofu requires central runner")
+    if _PHASE2_FIELDS.intersection(target):
+        validate_phase2_binding(target)
     return target
+
+
+def validate_phase2_binding(target: dict[str, Any]) -> None:
+    def string_list(field: str, pattern: str) -> list[str]:
+        values = target.get(field, [])
+        require(isinstance(values, list) and all(
+            isinstance(value, str) and re.fullmatch(pattern, value, re.ASCII) for value in values
+        ), f"Invalid {field}")
+        return values
+
+    accounts = {target["account_id"], *string_list("allowed_assume_role_accounts", r"[0-9]{12}")}
+    for role in string_list("allowed_assume_roles", _ARN_RE.pattern):
+        require(role.split(":")[4] in accounts, "Role account must match account_id or allowed_assume_role_accounts")
+    string_list("allowed_regions", _REGION)
+    variables = target.get("provider_variables", {})
+    require(isinstance(variables, dict) and all(
+        isinstance(name, str) and re.fullmatch(_VAR_NAME, name)
+        and name != _PROVIDER_POLICY_VAR and isinstance(value, str)
+        and (_ARN_RE.fullmatch(value) or re.fullmatch(_REGION, value))
+        for name, value in variables.items()
+    ), "Invalid provider_variables")
+    normalize_remote_state_entries(target.get("remote_state_keys"), default_bucket=target["state_bucket"])
+    secret_vars = target.get("secret_vars", [])
+    require(isinstance(secret_vars, list), "Invalid secret_vars")
+    names = set()
+    for entry in secret_vars:
+        require(isinstance(entry, dict) and set(entry) == {"name", "source", "ref"}
+                and all(isinstance(value, str) for value in entry.values()), "Invalid secret_vars entry")
+        name, source, ref = entry["name"], entry["source"], entry["ref"]
+        require(re.fullmatch(_VAR_NAME, name) and name not in {*names, *variables, _PROVIDER_POLICY_VAR, "TF_ENCRYPTION"},
+                "Invalid or duplicate secret_vars name")
+        secret_resource_arn(source, ref, target)
+        validate_secret_var_allowed(source, ref, target)
+        names.add(name)
+    if "encryption_passphrase_secret_ref" in target:
+        ref = target["encryption_passphrase_secret_ref"]
+        require(target.get("engine") == "opentofu" and isinstance(ref, str) and bool(ref),
+                "encryption_passphrase_secret_ref requires an OpenTofu secret reference")
+        item = secret_entries(target)[-1]
+        secret_resource_arn(item["source"], item["ref"], target)
+        validate_secret_var_allowed(item["source"], item["ref"], target)
+    kms = target.get("encryption_kms_key_arn")
+    if kms is not None:
+        prefix = f"arn:aws:kms:{target['region']}:{target['account_id']}:key/"
+        require(target.get("engine") == "opentofu" and isinstance(kms, str)
+                and re.fullmatch(re.escape(prefix) + r"[a-fA-F0-9-]{36}", kms),
+                "encryption_kms_key_arn must pin an OpenTofu KMS key in the target account and region")
+
+
+def module_source_allowed(source: Any, version: Any, target: dict[str, Any]) -> bool:
+    if not is_approved_remote_module(source, version, allow_version_ranges=True,
+                                     allowed_registries=provider_registries(target)):
+        return False
+    if extract_git_module_target(source) is not None or extract_private_registry_target(source) is not None:
+        return True
+    approved = approved_module_namespaces()
+    return approved is None or module_namespace(source) in approved
+
+
+def provider_registries(target: dict[str, Any]) -> tuple[str, ...]:
+    if target.get("engine") == "opentofu":
+        return ("registry.opentofu.org", "registry.terraform.io")
+    return ("registry.terraform.io",)
+
+
+def _validate_aws_provider(
+    name: str, cfg: dict[str, Any], target: dict[str, Any], *, is_root: bool,
+    region_vars: set[str] | None,
+) -> None:
+    require(set(cfg) <= {"region", "alias", "default_tags", "assume_role"},
+            f"Custom {name} provider identity or endpoints require review")
+    alias = cfg.get("alias")
+    require(alias is None or isinstance(alias, str) and re.fullmatch(_VAR_NAME, alias),
+            "Provider alias must be literal")
+    variables = target.get("provider_variables", {}) if is_root else {}
+    region = cfg.get("region", target.get("region"))
+    ref = re.fullmatch(r"\$\{var\.(" + _VAR_NAME + r")\}", str(region))
+    if ref and is_root:
+        variable = ref.group(1)
+        require(variable not in {item["name"] for item in target.get("secret_vars", [])},
+                "Provider region cannot use secret_vars")
+        region = variables.get(variable, target.get("region"))
+        if region_vars is not None and variable not in variables:
+            region_vars.add(variable)
+    require(region is None or region in [target.get("region"), *target.get("allowed_regions", [])],
+            f"{name} provider region requires allowed_regions")
+    if "assume_role" not in cfg:
+        return
+    roles = cfg["assume_role"]
+    require(is_root and isinstance(roles, list) and len(roles) == 1 and isinstance(roles[0], dict),
+            "Provider assume_role requires one root provider role in allowed_assume_roles")
+    role = roles[0]
+    require(set(role) <= {"role_arn", "session_name", "external_id"},
+            "Unsupported provider assume_role settings")
+    arn = role.get("role_arn")
+    ref = re.fullmatch(r"\$\{var\.(" + _VAR_NAME + r")\}", str(arn))
+    if ref:
+        arn = variables.get(ref.group(1))
+    require(isinstance(arn, str) and arn in target.get("allowed_assume_roles", [])
+            and arn.split(":")[4] in [target.get("account_id"), *target.get("allowed_assume_role_accounts", [])],
+            "Provider role requires allowed_assume_roles and allowed_assume_role_accounts; bind var references in provider_variables")
+    for field in ("session_name", "external_id"):
+        if field in role:
+            require(isinstance(role[field], str) and re.fullmatch(r"[A-Za-z0-9_+=,.@:/-]+", role[field]),
+                    f"Provider assume_role {field} must be literal")
+    require(ephemeral_supported(target), "Provider assume_role requires Terraform >= 1.10 or OpenTofu >= 1.11 for scoped sessions")
+
+
+def ephemeral_supported(target: dict[str, Any]) -> bool:
+    version = tuple(map(int, target.get("terraform_version", "0.0.0").split(".")))
+    return version >= ((1, 11, 0) if target.get("engine") == "opentofu" else (1, 10, 0))
+
+
+def validate_remote_state(instances: dict[str, Any], target: dict[str, Any]) -> None:
+    pairs = normalize_remote_state_entries(target.get("remote_state_keys"), default_bucket=target.get("state_bucket", ""))
+    for props in instances.values():
+        require(set(props) <= {"backend", "config", "workspace", "defaults", "count", "for_each", "depends_on"}
+                and props.get("backend") == "s3" and props.get("workspace", "default") == "default",
+                "terraform_remote_state requires S3 and the default workspace")
+        config = props.get("config")
+        require(isinstance(config, dict) and set(config) <= {"bucket", "key", "region", "encrypt"}
+                and (config.get("bucket"), config.get("key")) in pairs
+                and config.get("region", target.get("region")) in [target.get("region"), *target.get("allowed_regions", [])]
+                and type(config.get("encrypt", True)) is bool,
+                "terraform_remote_state requires literal bucket/key in remote_state_keys and allowed_regions")
 
 
 def check_approved_role(role_arn: str, *, kind: str = "plan") -> None:
@@ -260,78 +423,7 @@ def effective_state_key(target: dict[str, Any]) -> str:
 
 
 def plan_session_policy(target: dict[str, Any]) -> dict[str, Any]:
-    """Build a least-privilege inline session policy that locks S3 object reads to the target state key."""
-    bucket_arn = f"arn:aws:s3:::{target['state_bucket']}"
-    state_arn = f"{bucket_arn}/{effective_state_key(target)}"
-    return {
-        "Version": "2012-10-17",
-        "Statement": [
-            {
-                "Effect": "Allow",
-                "Action": "s3:GetObject",
-                "Resource": state_arn,
-            },
-            {
-                "Effect": "Allow",
-                "Action": [
-                    "ec2:Describe*",
-                    "ec2:Get*",
-                    "rds:Describe*",
-                    "rds:ListTagsForResource",
-                    "elasticloadbalancing:Describe*",
-                    "ecs:Describe*",
-                    "ecs:List*",
-                    "autoscaling:Describe*",
-                    "cloudwatch:Describe*",
-                    "cloudwatch:List*",
-                    "logs:Describe*",
-                    "logs:ListTags*",
-                    "dynamodb:Describe*",
-                    "dynamodb:List*",
-                    "events:Describe*",
-                    "events:List*",
-                    "cloudcontrol:GetResource",
-                    "cloudcontrol:ListResources",
-                    "sns:Get*",
-                    "sns:List*",
-                    "sqs:Get*",
-                    "sqs:List*",
-                    "kms:Decrypt",
-                    "kms:Describe*",
-                    "kms:GetKeyPolicy",
-                    "kms:GetKeyRotationStatus",
-                    "kms:List*",
-                    "lambda:Get*",
-                    "lambda:List*",
-                ],
-                "Resource": "*",
-                "Condition": {"StringEquals": {"aws:RequestedRegion": target["region"]}},
-            },
-            {
-                "Effect": "Allow",
-                "Action": [
-                    "iam:Get*",
-                    "iam:List*",
-                    "route53:Get*",
-                    "route53:List*",
-                    "s3:GetBucket*",
-                    "s3:GetEncryptionConfiguration",
-                    "s3:GetLifecycleConfiguration",
-                    "s3:GetAccelerateConfiguration",
-                    "s3:GetReplicationConfiguration",
-                    "s3:ListBucket",
-                    "s3:ListAllMyBuckets",
-                    "sts:GetCallerIdentity",
-                ],
-                "Resource": "*",
-            },
-            {
-                "Effect": "Deny",
-                "Action": ["s3:GetObject", "s3:GetObjectVersion"],
-                "NotResource": state_arn,
-            },
-        ],
-    }
+    return build_session_policy_bundle(target)[0]
 
 
 def checked_path(base: Path, path: Path) -> Path:
@@ -383,10 +475,15 @@ def inspect_tf_doc(
     """Validate one parsed HCL document; returns True if it references any remote registry module."""
     has_remote = False
     allowed_top = set(_SAFE_TOP_BLOCKS) if allow_import_blocks else set(_SAFE_TOP_BLOCKS) - {"import"}
+    if target.get("engine") == "opentofu":
+        allowed_top.add("ephemeral")
     require(not (set(doc) - allowed_top), "Unsupported Terraform top-level block")
     allowed_tf_keys = {"required_providers", "required_version"} if is_remote_module else {"backend", "required_providers", "required_version"}
     for block in doc.get("terraform", []):
-        require(set(block) <= allowed_tf_keys, "Unsupported Terraform settings")
+        encryption = {"encryption"} if is_root and target.get("engine") == "opentofu" else set()
+        require(set(block) <= allowed_tf_keys | encryption, "Unsupported Terraform settings")
+        for enc in block.get("encryption", []):
+            validate_encryption(enc, target)
         for providers in block.get("required_providers", []):
             require(
                 isinstance(providers, dict)
@@ -398,6 +495,11 @@ def inspect_tf_doc(
                 require(is_root and set(backend) == {"s3"}, "Expected root S3 backend")
                 config = backend["s3"]
                 require(set(config) <= _SAFE_BACKEND_KEYS, "Custom backend routing requires review")
+                for flag in ("encrypt", "use_lockfile"):
+                    require(flag not in config or type(config[flag]) is bool, "Backend flags must be literal")
+                for name in ("kms_key_id", "dynamodb_table"):
+                    require(name not in config or isinstance(config[name], str)
+                            and re.fullmatch(r"[A-Za-z0-9_:/.-]+", config[name]), f"Backend {name} must be literal")
                 for k, field in [("bucket", "state_bucket"), ("key", "state_key"), ("region", "region")]:
                     require(k not in config or config[k] == target[field], f"Registered backend {k} mismatch")
                 if "workspace_key_prefix" in config:
@@ -417,20 +519,10 @@ def inspect_tf_doc(
             for p_cfg in (raw_cfg if isinstance(raw_cfg, list) else [raw_cfg]):
                 require(isinstance(p_cfg, dict), "Invalid provider block structure")
                 if prov_name in ("aws", "awscc"):
-                    require(
-                        set(p_cfg) <= {"region", "default_tags", "alias"},
-                        f"Custom {prov_name} provider identity or endpoints require review",
-                    )
-                    region = p_cfg.get("region", target["region"])
-                    if not is_remote_module and region != target["region"]:
-                        ref = re.fullmatch(r"\$\{var\.([a-zA-Z_][\w]*)\}", str(region))
-                        require(is_root and ref, f"{prov_name} provider region must match target")
-                        if region_vars is not None:
-                            region_vars.add(ref.group(1))
+                    _validate_aws_provider(prov_name, p_cfg, target, is_root=is_root, region_vars=region_vars)
                 else:
                     require(set(p_cfg) <= {"alias"}, f"Unsupported configuration in {prov_name} provider block")
 
-    approved_ns = approved_module_namespaces()
     for block in doc.get("module", []):
         for conf in block.values():
             source = conf.get("source", "")
@@ -439,20 +531,17 @@ def inspect_tf_doc(
                 if local_module_sources is not None:
                     local_module_sources.append(source)
             else:
-                require(
-                    is_pinned_registry_module(source, conf.get("version")),
-                    f"Remote module requires pinned Terraform Registry source and exact version ({source!r})",
-                )
-                if approved_ns is not None:
-                    require(
-                        module_namespace(str(source)) in approved_ns,
-                        f"Remote module namespace is not in MSP_APPROVED_MODULE_NAMESPACES ({source!r})",
-                    )
+                require(module_source_allowed(source, conf.get("version"), target),
+                        "Remote module requires a registry version or an exact pin in MSP_APPROVED_MODULE_SOURCES")
                 has_remote = True
 
-    for kind in ("data", "resource"):
+    for kind in ("data", "resource", "ephemeral"):
         for block in doc.get(kind, []):
-            require(all(is_allowed_tf_type(name) for name in block), "Only AWS-safe resources supported")
+            for name, instances in block.items():
+                if kind == "data" and name == "terraform_remote_state":
+                    validate_remote_state(instances, target)
+                else:
+                    require(is_allowed_tf_type(name), "Only AWS-safe resources supported")
             for instances in block.values():
                 require(all("provisioner" not in props for props in instances.values()), "Provisioner requires review")
 
@@ -462,7 +551,11 @@ def inspect_tf_doc(
                 if not isinstance(body, dict):
                     continue
                 for dblock in body.get("data", []):
-                    require(all(is_allowed_tf_type(name) for name in dblock), "Only AWS-safe resources supported in check blocks")
+                    for name, instances in dblock.items():
+                        if name == "terraform_remote_state":
+                            validate_remote_state(instances, target)
+                        else:
+                            require(is_allowed_tf_type(name), "Only AWS-safe resources supported in check blocks")
                     for instances in dblock.values():
                         require(all("provisioner" not in props for props in instances.values()), "Provisioner requires review")
                 require("provisioner" not in body, "Provisioner requires review")
@@ -470,14 +563,22 @@ def inspect_tf_doc(
     return has_remote
 
 
-def validate_lockfile(lockfile: Path, *, allowed_prefixes: tuple[str, ...] = ("registry.terraform.io/hashicorp/",)) -> None:
+def validate_lockfile(lockfile: Path, *, allowed_prefixes: tuple[str, ...] = ("registry.terraform.io/hashicorp/",),
+                      require_hashes: bool = False) -> None:
     import hcl2
 
     require(not lockfile.is_symlink(), "Provider lockfile may not be a symlink")
     with lockfile.open(encoding="utf-8") as stream:
         lock_doc = hcl2.load(stream)
+    validate_lock_document(lock_doc, allowed_prefixes=allowed_prefixes, require_hashes=require_hashes)
+
+
+def validate_lock_document(lock_doc: dict[str, Any], *, allowed_prefixes: tuple[str, ...],
+                           require_hashes: bool) -> None:
+    require(set(lock_doc) <= {"provider"}, "Unexpected provider lockfile contents")
+    require(not require_hashes or lock_doc.get("provider"), "Provider lockfile has no provider pins")
     for prov_block in lock_doc.get("provider", []):
-        for fqdn in prov_block:
+        for fqdn, pin in prov_block.items():
             matched = False
             if isinstance(fqdn, str):
                 for prefix in allowed_prefixes:
@@ -485,6 +586,108 @@ def validate_lockfile(lockfile: Path, *, allowed_prefixes: tuple[str, ...] = ("r
                         matched = True
                         break
             require(matched, f"Unsupported provider binary in lockfile: {fqdn!r}")
+            if require_hashes:
+                hashes = pin.get("hashes")
+                require(is_exact_version_pin(pin.get("version")) and isinstance(hashes, list) and hashes
+                        and all(isinstance(value, str) and re.fullmatch(r"(?:zh:[0-9a-f]{64}|h1:[A-Za-z0-9+/]{43}=)", value)
+                                for value in hashes), "Provider lockfile requires exact versions and checksums")
+
+
+def file_reads(raw: str) -> list[tuple[str, str, str]]:
+    import hcl2
+
+    refs = []
+    names = {"file", "filebase64", "fileexists", "fileset", "templatefile", "filemd5",
+             "filesha1", "filesha256", "filesha512", "filebase64sha256", "filebase64sha512"}
+    tree = hcl2.parses(raw)
+    for call in tree.find_data("function_call"):
+        name = str(call.children[0].children[0])
+        require(name != "templatestring", "Dynamic templates require review")
+        if name not in names:
+            continue
+        arguments = call.children[1].children
+        require(arguments, "File reads require a literal path.module/path.root path")
+        first = arguments[0]
+        operand = raw[first.meta.start_pos:first.meta.end_pos]
+        parsed, opaque = extract_static_file_reads(f"{name}({operand})")
+        require(parsed and not opaque, "File reads require a literal path.module/path.root path")
+        refs.extend(parsed)
+    for kind in ("heredoc_template", "heredoc_template_trim"):
+        for node in tree.find_data(kind):
+            content = str(node.children[0])
+            require(not re.search(r"\b(?:templatestring|" + "|".join(names) + r")\s*(?:/\*.*?\*/\s*)*\(",
+                                  content, re.DOTALL), "File reads inside heredocs require review")
+    return refs
+
+
+def checked_asset(base: Path, scope: Path, name: str) -> Path:
+    require(all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", part) for part in name.split("/")),
+            "File reads require a repository-relative path")
+    path = scope / name
+    require(not path.name.endswith((".tfplan", ".tfstate", ".tfstate.backup")) and not path.name.startswith("."),
+            "File reads may not reference engine-generated files")
+    checked_path(base, path)
+    require(path.is_file(), f"Missing referenced file {path.name}")
+    return path
+
+
+def validate_template(path: Path) -> None:
+    validate_template_content(path.read_text(encoding="utf-8"))
+
+
+def validate_template_content(template: str) -> None:
+    require(not re.search(
+        r"\b(?:templatestring|templatefile|fileset|file(?:base64(?:sha(?:256|512))?|exists|md5|sha(?:1|256|512))?)"
+        r"\s*(?:/\*.*?\*/\s*)*\(", template, re.DOTALL),
+        "Nested file reads in templatefile require review")
+
+
+def inject_provider_session_policy(raw: str) -> str:
+    import hcl2
+
+    edits = []
+    body = hcl2.parses(raw).children[0]
+    for block in body.children:
+        if getattr(block, "data", None) != "block" or str(block.children[0].children[0]) != "provider":
+            continue
+        for child in block.children[-1].children:
+            if getattr(child, "data", None) == "block" and str(child.children[0].children[0]) == "assume_role":
+                edits.append(child.meta.end_pos - 1)
+    for position in sorted(edits, reverse=True):
+        raw = raw[:position] + f"\n  policy = var.{_PROVIDER_POLICY_VAR}\n" + raw[position:]
+    return raw
+
+
+def validate_encryption(block: dict[str, Any], target: dict[str, Any]) -> None:
+    require(target.get("engine") == "opentofu", "Encryption requires OpenTofu")
+    providers: set[str] = set()
+    for entry in block.get("key_provider", []):
+        for kind, configs in entry.items():
+            require(kind in {"aws_kms", "pbkdf2"}, "Unsupported OpenTofu encryption key_provider")
+            for name, cfg in configs.items():
+                require(re.fullmatch(_VAR_NAME, name), "Encryption key provider name must be literal")
+                if kind == "pbkdf2":
+                    require(not cfg and target.get("encryption_passphrase_secret_ref"),
+                            "Use an empty pbkdf2 key provider with encryption_passphrase_secret_ref")
+                else:
+                    require(set(cfg) == {"kms_key_id", "key_spec", "region"} and bool(target.get("encryption_kms_key_arn"))
+                            and cfg["kms_key_id"] == target["encryption_kms_key_arn"]
+                            and cfg["region"] == target.get("region")
+                            and cfg["key_spec"] in {"AES_256", "AES_128"},
+                            "Pin the OpenTofu key in encryption_kms_key_arn")
+                providers.add(f"${{key_provider.{kind}.{name}}}")
+    require(bool(providers) and set(block) <= {"key_provider", "method", "state", "plan"},
+            "Unsupported OpenTofu encryption settings")
+    methods = set()
+    for entry in block.get("method", []):
+        require(set(entry) == {"aes_gcm"}, "OpenTofu encryption requires aes_gcm")
+        for name, cfg in entry["aes_gcm"].items():
+            require(set(cfg) == {"keys"} and cfg["keys"] in providers, "Encryption method key must be pinned")
+            methods.add(f"${{method.aes_gcm.{name}}}")
+    for kind in ("plan", "state"):
+        for cfg in block.get(kind, []):
+            require(set(cfg) <= {"method", "enforced"} and cfg.get("method") in methods
+                    and type(cfg.get("enforced", True)) is bool, "Unsupported OpenTofu encryption method")
 
 
 def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_import_blocks: bool = False) -> list[str]:
@@ -500,10 +703,20 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
     seen: set[Path] = set()
     backends: list[dict[str, Any]] = []
     region_vars: set[str] = set()
+    secret_names = {entry["name"] for entry in target.get("secret_vars", [])}
+    root_variables: dict[str, Any] = {}
+    provider_rewrites: dict[Path, str] = {}
+    registries = provider_registries(target)
+    has_range = False
+    module_range = False
 
     def copy(path: Path) -> None:
         checked_path(base, path)
         require(path.is_file(), f"Missing referenced file {path.name}")
+        if (base / ".git").exists():
+            rel = path.relative_to(base).as_posix()
+            result = subprocess.check_output(["git", "-C", str(base), "ls-files", "--stage", "--", rel], text=True)
+            require(result.startswith("100644 "), f"Expected committed regular non-executable file {rel}")
         dest = projection / path.resolve().relative_to(base.resolve())
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dest)
@@ -514,13 +727,37 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
             continue
         seen.add(module)
         checked_path(base, module)
+        require(not set(module.relative_to(base).parts).intersection(_IGNORED_DISCOVERY_DIRS), "Unsafe local module path")
         files = sorted(module.glob("*.tf"))
+        if target.get("engine") == "opentofu":
+            files += sorted(module.glob("*.tofu"))
+            require(not list(module.glob("*.tofu.json")), "Expected a plain HCL OpenTofu module")
         require(files and not list(module.glob("*.tf.json")), "Expected a plain HCL Terraform module")
         for path in files:
             checked_path(base, path)
-            require(path.name != "override.tf" and not path.name.endswith("_override.tf"), "Terraform overrides need review")
-            with path.open(encoding="utf-8") as stream:
-                doc = hcl2.load(stream)
+            require(path.stem != "override" and not path.stem.endswith("_override"), "Terraform overrides need review")
+            raw = path.read_text(encoding="utf-8")
+            doc = hcl2.loads(raw)
+            if module == root:
+                for block in doc.get("variable", []):
+                    require(_PROVIDER_POLICY_VAR not in block, "Reserved MSP variable")
+                    root_variables.update(block)
+            for block in doc.get("terraform", []):
+                for providers in block.get("required_providers", []):
+                    for entry in providers.values():
+                        version = entry.get("version") if isinstance(entry, dict) else entry
+                        if version is not None:
+                            require(is_valid_version_constraint(version), "Unsupported provider version constraint")
+                            has_range |= not is_exact_version_pin(version)
+            for block in doc.get("module", []):
+                for cfg in block.values():
+                    version = cfg.get("version")
+                    module_range |= version is not None and not is_exact_version_pin(version)
+            for func, scope, name in file_reads(raw):
+                asset = checked_asset(base, root if scope == "root" else module, name)
+                if func == "templatefile":
+                    validate_template(asset)
+                copy(asset)
             local_sources: list[str] = []
             inspect_tf_doc(
                 doc,
@@ -531,25 +768,63 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
                 region_vars=region_vars,
                 backends=backends,
                 local_module_sources=local_sources,
+                allowed_registries=registries,
             )
             for source in local_sources:
                 child = Path(os.path.abspath(module / source))
                 todo.append(checked_path(base, child))
             copy(path)
+            rewritten = inject_provider_session_policy(raw) if "assume_role" in raw else raw
+            if rewritten != raw:
+                provider_rewrites[projection / path.relative_to(base)] = rewritten
         for asset in module.glob("*.tftpl"):
             copy(asset)
 
     require(len(backends) == 1, "Expected one S3 backend")
     lockfile = root / ".terraform.lock.hcl"
-    if lockfile.is_file():
-        validate_lockfile(lockfile)
+    require(not (has_range or module_range) or lockfile.is_file(), "Version ranges require a committed .terraform.lock.hcl")
+    if lockfile.is_file() or lockfile.is_symlink():
+        if module_range:
+            try:
+                validate_lockfile(lockfile, allowed_prefixes=tuple(f"{r}/hashicorp/" for r in registries), require_hashes=True)
+            except ValueError as exc:
+                raise ValueError("A range for a pinned Terraform Registry module requires a lockfile with provider checksums") from exc
+        else:
+            validate_lockfile(lockfile, allowed_prefixes=tuple(f"{r}/hashicorp/" for r in registries),
+                              require_hashes=(has_range and (base / ".git").exists()) or target.get("engine") == "opentofu")
         copy(lockfile)
+    for path, raw in provider_rewrites.items():
+        path.write_text(raw, encoding="utf-8")
+    if provider_rewrites:
+        (tf_root_in(projection, target) / "msp_provider_session.tf").open("x", encoding="utf-8").write(
+            f'variable "{_PROVIDER_POLICY_VAR}" {{\n  type = string\n  ephemeral = true\n  sensitive = true\n}}\n')
+    require(not secret_names or ephemeral_supported(target),
+            "secret_vars require ephemeral inputs (Terraform >= 1.10 or OpenTofu >= 1.11)")
+    for name in secret_names:
+        variable = root_variables.get(name, {})
+        require(variable.get("ephemeral") is True and variable.get("sensitive") is True and "default" not in variable,
+                "Each secret_vars entry requires a sensitive, ephemeral root variable with no default")
+    if provider_rewrites or secret_names:
+        require(lockfile.is_file(), "Provider assume_role and secret_vars require a committed .terraform.lock.hcl")
     for auto in [*root.glob("terraform.tfvars*"), *root.glob("*.auto.tfvars"), *root.glob("*.auto.tfvars.json")]:
         if auto.name in ("terraform.tfvars", "terraform.tfvars.json") or ".auto.tfvars" in auto.name:
+            validate_tfvars(checked_path(base, auto), secret_names)
             copy(auto)
     for name in target["var_files"]:
-        copy(root / name)
+        path = checked_path(base, root / name)
+        validate_tfvars(path, secret_names)
+        copy(path)
     return sorted(region_vars)
+
+
+def validate_tfvars(path: Path, secret_names: set[str]) -> None:
+    require(not path.is_symlink() and path.is_file(), "Expected regular variable file")
+    import hcl2
+
+    raw = path.read_text(encoding="utf-8")
+    doc = json.loads(raw) if path.name.endswith(".json") else hcl2.loads(raw)
+    require(isinstance(doc, dict) and not set(doc).intersection({*secret_names, _PROVIDER_POLICY_VAR}),
+            "Variable files may not override secret_vars or MSP session policy")
 
 
 def scan_module_file(fpath: Path, modules_resolved: Path, target: dict[str, Any], local_sources: list[str] | None = None) -> None:
@@ -557,13 +832,18 @@ def scan_module_file(fpath: Path, modules_resolved: Path, target: dict[str, Any]
 
     require(not fpath.is_symlink(), f"Symlink detected in downloaded module: {fpath.name}")
     fname = fpath.name
-    if fname.endswith(".tf.json") or fname == "override.tf" or fname.endswith("_override.tf"):
+    if fname.endswith((".tf.json", ".tofu.json")) or fpath.stem == "override" or fpath.stem.endswith("_override"):
         raise ValueError(f"Unsupported file in downloaded module: {fname}")
-    if not fname.endswith(".tf"):
+    if not fname.endswith((".tf", ".tofu") if target.get("engine") == "opentofu" else (".tf",)):
         return
     require(fpath.resolve().is_relative_to(modules_resolved), "Downloaded module file escapes module directory")
-    with fpath.open(encoding="utf-8") as stream:
-        doc = hcl2.load(stream)
+    raw = fpath.read_text(encoding="utf-8")
+    doc = hcl2.loads(raw)
+    for func, scope, name in file_reads(raw):
+        require(scope == "module", "Downloaded modules require path.module for file reads")
+        asset = checked_asset(modules_resolved, fpath.parent, name)
+        if func == "templatefile":
+            validate_template(asset)
     inspect_tf_doc(
         doc,
         is_root=False,
@@ -571,6 +851,7 @@ def scan_module_file(fpath: Path, modules_resolved: Path, target: dict[str, Any]
         target=target,
         allow_import_blocks=False,
         local_module_sources=local_sources,
+        allowed_registries=provider_registries(target),
     )
 
 
@@ -578,12 +859,12 @@ def scan_downloaded_modules(tf_root: Path, target: dict[str, Any]) -> None:
     """AST-validate active downloaded .terraform/modules and .terraform.lock.hcl before passing AWS credentials."""
     lockfile = tf_root / ".terraform.lock.hcl"
     if lockfile.is_file():
-        validate_lockfile(lockfile)
+        validate_lockfile(lockfile, allowed_prefixes=tuple(f"{r}/hashicorp/" for r in provider_registries(target)))
 
     modules_dir = tf_root / ".terraform" / "modules"
     if not modules_dir.exists():
         return
-    require(not modules_dir.is_symlink(), "Downloaded modules directory may not be a symlink")
+    checked_path(tf_root, modules_dir)
     modules_resolved = modules_dir.resolve()
     modules_json = modules_dir / "modules.json"
     if modules_json.is_file():
@@ -609,6 +890,7 @@ def scan_downloaded_modules(tf_root: Path, target: dict[str, Any]) -> None:
                 continue
             seen.add(resolved_cur)
             require(cur_dir.is_dir(), f"Missing downloaded module directory: {cur_dir.name}")
+            require(".git" not in cur_dir.relative_to(modules_dir).parts, "Unsafe downloaded local module path")
             for entry_path in sorted(cur_dir.iterdir()):
                 if entry_path.is_dir() and not entry_path.is_symlink():
                     continue
@@ -636,7 +918,7 @@ def has_remote_modules(projection: Path, target: dict[str, Any]) -> bool:
     import hcl2
 
     tf_root = tf_root_in(projection, target)
-    for path in projection.rglob("*.tf"):
+    for path in sorted([*projection.rglob("*.tf"), *projection.rglob("*.tofu")]):
         if ".terraform" in path.parts or not path.is_file():
             continue
         with path.open(encoding="utf-8") as stream:
@@ -649,6 +931,115 @@ def has_remote_modules(projection: Path, target: dict[str, Any]) -> bool:
     return (tf_root / ".terraform").exists()
 
 
+def _root_hcl_files(root: Path, target: dict[str, Any]) -> list[Path]:
+    return sorted([*root.glob("*.tf"), *(root.glob("*.tofu") if target.get("engine") == "opentofu" else ())])
+
+
+def _without_encryption(raw: str) -> str:
+    import hcl2
+
+    edits = []
+    for block in hcl2.parses(raw).find_data("block"):
+        if str(block.children[0].children[0]) == "encryption":
+            edits.append((block.meta.start_pos, block.meta.end_pos))
+    for start, end in sorted(edits, reverse=True):
+        raw = raw[:start] + raw[end:]
+    return raw
+
+
+def _encryption_env(root: Path, target: dict[str, Any], passphrase: str) -> str:
+    import hcl2
+
+    names = set()
+    for path in _root_hcl_files(root, target):
+        for cfg in hcl2.loads(path.read_text(encoding="utf-8")).get("terraform", []):
+            for enc in cfg.get("encryption", []):
+                for entry in enc.get("key_provider", []):
+                    names.update(entry.get("pbkdf2", {}))
+    require(names and len(passphrase) >= 16 and not any(ord(c) < 32 for c in passphrase),
+            "OpenTofu PBKDF2 requires a matching key provider and a passphrase of at least 16 characters")
+    quoted = json.dumps(passphrase, ensure_ascii=False).replace("${", "$${").replace("%{", "%%{")
+    return "\n".join(f'key_provider "pbkdf2" "{name}" {{ passphrase = {quoted} }}' for name in sorted(names))
+
+
+def prepare_dependencies(
+    projection: Path, target: dict[str, Any], *, runner: Callable[..., subprocess.CompletedProcess[bytes]],
+) -> dict[str, Any]:
+    root = tf_root_in(projection, target)
+    has_remote = has_remote_modules(projection, target)
+    lockfile = root / ".terraform.lock.hcl"
+    lock_hash = hashlib.sha256(lockfile.read_bytes()).hexdigest() if lockfile.is_file() else None
+    if has_remote or lock_hash or os.environ.get("MSP_SCOPED_SESSIONS") == "1":
+        if lock_hash:
+            validate_lockfile(lockfile, allowed_prefixes=tuple(f"{r}/hashicorp/" for r in provider_registries(target)),
+                              require_hashes=True)
+        encryption_sources = {}
+        try:
+            if target.get("engine") == "opentofu":
+                for path in _root_hcl_files(root, target):
+                    raw = path.read_text(encoding="utf-8")
+                    stripped = _without_encryption(raw)
+                    if raw != stripped:
+                        encryption_sources[path] = raw
+                        path.write_text(stripped, encoding="utf-8")
+            runner(projection, target, "init", "-backend=false", "-lockfile=readonly", "-input=false", "-no-color",
+                   pass_aws_creds=False)
+        finally:
+            for path, raw in encryption_sources.items():
+                path.write_text(raw, encoding="utf-8")
+        actual_hash = hashlib.sha256(lockfile.read_bytes()).hexdigest() if lockfile.is_file() else None
+        require(actual_hash == lock_hash, "Provider lockfile changed during initialization")
+        scan_downloaded_modules(root, target)
+    evidence = {
+        "engine_image": engine_image(target),
+        "provider_lock_sha256": lock_hash,
+        "modules": [],
+    }
+    if has_remote:
+        module_dir = root / ".terraform" / "modules"
+        manifest = json.loads((module_dir / "modules.json").read_text(encoding="utf-8"))
+        for entry in manifest["Modules"]:
+            source, key = entry.get("Source"), entry.get("Key")
+            if not key or not source or source.startswith(("./", "../")):
+                continue
+            version = entry.get("Version")
+            git = extract_git_module_target(source)
+            require(git is not None or is_exact_version_pin(version), "Registry module did not resolve to an exact version")
+            require(module_source_allowed(source, version, target), "Resolved module source or version is not approved")
+            directory = checked_path(module_dir, root / entry["Dir"])
+            files = {}
+            for path in sorted(directory.rglob("*")):
+                require(not path.is_symlink(), "Symlink in downloaded module package")
+                if path.is_file() and ".git" not in path.relative_to(directory).parts:
+                    files[path.relative_to(directory).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+            digest = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+            evidence["modules"].append({"key": key, "source": source, "version": version, "sha256": digest})
+        require(evidence["modules"], "Missing remote module resolutions")
+        evidence["modules"].sort(key=lambda item: item["key"])
+    (projection / ".msp-dependencies.json").write_text(json.dumps(evidence, sort_keys=True), encoding="utf-8")
+    return evidence
+
+
+def dependency_evidence(projection: Path) -> dict[str, Any]:
+    path = projection / ".msp-dependencies.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def dependency_digest(evidence: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+
+
+def engine_image(target: dict[str, Any], *, image_prefix: str = "hashicorp/terraform",
+                 version_field: str = "terraform_version") -> str:
+    version = target[version_field]
+    if target.get("engine") != "opentofu":
+        return f"{image_prefix}:{version}"
+    image = os.environ.get("MSP_OPENTOFU_IMAGE", "")
+    require(re.fullmatch(r"ghcr\.io/opentofu/opentofu:" + re.escape(version) + r"-minimal@sha256:[0-9a-f]{64}", image),
+            "Configure MSP_OPENTOFU_IMAGE as ghcr.io/opentofu/opentofu:<engine_version>-minimal@sha256:<digest>")
+    return image
+
+
 def run_tf_docker(
     projection: Path,
     target: dict[str, Any],
@@ -658,18 +1049,26 @@ def run_tf_docker(
     image_prefix: str = "hashicorp/terraform",
     version_field: str = "terraform_version",
     error_prefix: str = "Terraform",
+    runtime_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     workdir = "/source" if target["root"] == "." else f"/source/{target['root']}"
     env_vars = {
         "TF_WORKSPACE": target["workspace"],
         "TF_IN_AUTOMATION": "true",
     }
+    image = engine_image(target, image_prefix=image_prefix, version_field=version_field)
+    if target.get("engine") == "opentofu":
+        error_prefix = "OpenTofu"
+    phase_env = runtime_env or {}
+    if not pass_aws_creds:
+        phase_env = module_fetch_env()
     return run_container(
-        f"{image_prefix}:{target[version_field]}",
+        image,
         workdir,
         projection,
         *args,
         env_vars=env_vars,
+        secret_env_vars=phase_env,
         pass_aws_creds=pass_aws_creds,
         aws_region=target["region"],
         check=check,
@@ -679,7 +1078,9 @@ def run_tf_docker(
 
 def var_args(target: dict[str, Any], region_vars: list[str]) -> list[str]:
     args = [f"-var-file={name}" for name in target["var_files"]]
-    args.extend(f"-var={v}={target['region']}" for v in region_vars)
+    variables = {v: target["region"] for v in region_vars}
+    variables.update(target.get("provider_variables", {}))
+    args.extend(f"-var={name}={value}" for name, value in sorted(variables.items()))
     return args
 
 
@@ -703,23 +1104,22 @@ def init_and_check_state(
 ) -> tuple[str, Any]:
     run_fn = runner or run_tf_docker
     tf_root = tf_root_in(projection, target)
-    has_remote = has_remote_modules(projection, target)
-    if has_remote:
-        run_fn(
-            projection,
-            target,
-            "init",
-            "-backend=false",
-            "-input=false",
-            "-no-color",
-            pass_aws_creds=False,
-        )
-        scan_downloaded_modules(tf_root, target)
+    prepared = dependency_evidence(projection)
+    require(prepared or os.environ.get("MSP_SCOPED_SESSIONS") != "1", "Missing credential-free preparation")
+    if not prepared and has_remote_modules(projection, target):
+        prepared = prepare_dependencies(projection, target, runner=run_fn)
+    lock = tf_root / ".terraform.lock.hcl"
+    if prepared:
+        require(prepared["engine_image"] == engine_image(target), "Prepared engine image changed")
+    if prepared.get("provider_lock_sha256"):
+        require(lock.is_file() and hashlib.sha256(lock.read_bytes()).hexdigest() == prepared["provider_lock_sha256"],
+                "Prepared provider lockfile changed")
     init_args = [
         "init",
         "-input=false",
         "-no-color",
-        *(["-get=false"] if has_remote else []),
+        "-get=false",
+        *(["-lockfile=readonly"] if prepared else []),
         f"-backend-config=bucket={target['state_bucket']}",
         f"-backend-config=key={target['state_key']}",
         f"-backend-config=region={target['region']}",
@@ -787,6 +1187,7 @@ def target_to_bound_unit(target: dict[str, Any], *, engine: EngineKind = "terraf
         "engine_version": parsed["terraform_version"],
         "var_files": list(parsed["var_files"]),
     }
+    engine_cfg.update({key: parsed[key] for key in _PHASE2_FIELDS if key in parsed})
     if target.get("workspace_key_prefix"):
         engine_cfg["workspace_key_prefix"] = workspace_key_prefix(parsed)
     return BoundUnit(
@@ -804,6 +1205,7 @@ def target_to_bound_unit(target: dict[str, Any], *, engine: EngineKind = "terraf
 def bound_unit_to_target(unit: BoundUnit) -> dict[str, Any]:
     cfg = unit.engine_config
     target: dict[str, Any] = {
+        "engine": unit.identity.engine,
         "repo": unit.identity.repo,
         "branch": unit.branch,
         "root": unit.identity.path,
@@ -816,6 +1218,7 @@ def bound_unit_to_target(unit: BoundUnit) -> dict[str, Any]:
         "plan_role_arn": unit.plan_role_arn,
         "terraform_version": cfg.get("engine_version") or unit.identity.engine_version or "1.10.5",
     }
+    target.update({key: cfg[key] for key in _PHASE2_FIELDS if key in cfg})
     if unit.revision:
         target["revision"] = unit.revision
     if unit.apply_role_arn:
@@ -881,7 +1284,7 @@ class HclPlanAdapter:
                     except (OSError, ValueError, FileNotFoundError):
                         continue
                     try:
-                        doc = json.loads(raw) if rel.endswith(".tf.json") else (hcl2.loads(raw) if hcl2 else {})
+                        doc = json.loads(raw) if rel.endswith(".json") else (hcl2.loads(raw) if hcl2 else {})
                     except Exception:
                         continue
                     if not isinstance(doc, dict):
@@ -992,87 +1395,148 @@ class HclPlanAdapter:
         }
         all_caps = ("drift_scan", "update_iac", "restore_aws", "targeted_restore", "attribute_adoption")
 
-        dir_files = [
-            f
-            for f in sorted(repo_tree.files)
-            if (PurePosixPath(f).parent == PurePosixPath(".") if unit_path == "." else str(PurePosixPath(f).parent) == unit_path)
-        ]
-        tf_files = [f for f in dir_files if f.endswith(".tf")]
-        tf_json_files = [f for f in dir_files if f.endswith(".tf.json")]
-        override_files = [f for f in dir_files if PurePosixPath(f).name in ("override.tf", "override.tf.json") or PurePosixPath(f).name.endswith(("_override.tf", "_override.tf.json"))]
-        lockfile = ".terraform.lock.hcl" if unit_path == "." else f"{unit_path}/.terraform.lock.hcl"
-
+        suffixes = (".tf", ".tofu") if self.engine == "opentofu" else (".tf",)
+        tree_files = sorted(repo_tree.files)
+        lockfile = posixpath.join(unit_path, ".terraform.lock.hcl").removeprefix("./")
+        target = bound_unit_to_target(unit) if isinstance(unit, BoundUnit) else {
+            **prefill, "engine": self.engine, "terraform_version": "0.0.0",
+        }
         s3_backend_found = False
         prov_issues: list[RuleLocation] = []
         provider_issues: list[RuleLocation] = []
         module_issues: list[RuleLocation] = []
         file_read_issues: list[RuleLocation] = []
+        tf_json_files: list[str] = []
+        override_files: list[str] = []
+        parse_issues: list[RuleLocation] = []
+        trust_issues: dict[str, list[RuleLocation]] = {
+            "TF_PROVIDER_IDENTITY": [], "TF_REMOTE_STATE": [], "TF_SECRET_VARS": [], "OT_ENCRYPTION": [],
+        }
+        needs_checksums = False
+        root_variables: dict[str, Any] = {}
+        pending = [unit_path]
+        seen = set()
+        import hcl2
 
-        if repo_tree.can_read_text():
-            try:
-                import hcl2
-            except ImportError:
-                hcl2 = None  # type: ignore[assignment]
-
-            for rel in tf_files + tf_json_files:
+        while pending:
+            directory = pending.pop()
+            if directory in seen:
+                continue
+            seen.add(directory)
+            files = [rel for rel in tree_files if str(PurePosixPath(rel).parent) == directory]
+            for rel in files:
+                if rel.endswith(tuple(ext + ".json" for ext in suffixes)):
+                    tf_json_files.append(rel)
+                    continue
+                if not rel.endswith(suffixes):
+                    continue
+                if PurePosixPath(rel).stem == "override" or PurePosixPath(rel).stem.endswith("_override"):
+                    override_files.append(rel)
+                    continue
+                where = RuleLocation(path=rel)
                 try:
                     raw = repo_tree.read_text(rel)
+                    doc = hcl2.loads(raw)
                 except Exception:
+                    parse_issues.append(where)
                     continue
-                if re.search(r"\b(?:file|templatefile)\s*\([^)]*\.\./", raw):
-                    file_read_issues.append(RuleLocation(path=rel))
                 try:
-                    doc = json.loads(raw) if rel.endswith(".tf.json") else (hcl2.loads(raw) if hcl2 else {})
-                except Exception:
-                    continue
-                if not isinstance(doc, dict):
-                    continue
-                for tb in doc.get("terraform") or []:
-                    if isinstance(tb, dict):
-                        for be in tb.get("backend") or []:
-                            if isinstance(be, dict) and set(be) == {"s3"}:
-                                s3_backend_found = True
-                        for reqp in tb.get("required_providers") or []:
-                            if isinstance(reqp, dict):
-                                for pname, pcfg in reqp.items():
-                                    if not is_allowed_provider_source(pname, pcfg, allowed_registries=self.allowed_registries):
-                                        provider_issues.append(RuleLocation(path=rel))
-                for pblk in doc.get("provider") or []:
-                    if isinstance(pblk, dict):
-                        for pname in pblk:
-                            if pname not in _SAFE_PROVIDERS:
-                                provider_issues.append(RuleLocation(path=rel))
-                for mblk in doc.get("module") or []:
-                    if isinstance(mblk, dict):
-                        for mconf in mblk.values():
-                            if isinstance(mconf, dict):
-                                src = str(mconf.get("source") or "")
-                                if src.startswith(("./", "../")):
-                                    target_dir = posixpath.normpath(posixpath.join(unit_path, src))
-                                    if target_dir == ".." or target_dir.startswith("../"):
-                                        module_issues.append(RuleLocation(path=rel))
-                                elif not is_pinned_registry_module(src, mconf.get("version")):
-                                    module_issues.append(RuleLocation(path=rel))
-                for kind in ("data", "resource"):
-                    for blk in doc.get(kind) or []:
-                        if isinstance(blk, dict):
-                            if not all(is_allowed_tf_type(t) for t in blk):
-                                prov_issues.append(RuleLocation(path=rel))
-                            for insts in blk.values():
-                                if isinstance(insts, dict) and any(
-                                    isinstance(p, dict) and "provisioner" in p for p in insts.values()
-                                ):
-                                    prov_issues.append(RuleLocation(path=rel))
+                    for func, scope, name in file_reads(raw):
+                        location = posixpath.join(unit_path if scope == "root" else directory, name).removeprefix("./")
+                        require(location in repo_tree.files, "Referenced file is missing")
+                        if repo_tree.local_dir is not None:
+                            checked_asset(repo_tree.local_dir, repo_tree.local_dir / (unit_path if scope == "root" else directory), name)
+                        if func == "templatefile":
+                            validate_template_content(repo_tree.read_text(location))
+                except (OSError, ValueError, RuntimeError):
+                    file_read_issues.append(where)
+                if directory == unit_path:
+                    for variables in doc.get("variable", []):
+                        root_variables.update(variables)
+                for cfg in doc.get("terraform", []):
+                    if directory == unit_path and any(set(be) == {"s3"} for be in cfg.get("backend", [])):
+                        s3_backend_found = True
+                    for enc in cfg.get("encryption", []):
+                        try:
+                            validate_encryption(enc, target)
+                        except (ValueError, TypeError, KeyError):
+                            trust_issues["OT_ENCRYPTION"].append(where)
+                    for providers in cfg.get("required_providers", []):
+                        for name, entry in providers.items():
+                            if not is_allowed_provider_source(name, entry, allowed_registries=self.allowed_registries):
+                                provider_issues.append(where)
+                            version = entry.get("version") if isinstance(entry, dict) else entry
+                            if version is not None:
+                                needs_checksums |= not is_exact_version_pin(version)
+                                if not is_valid_version_constraint(version):
+                                    provider_issues.append(where)
+                for block in doc.get("provider", []):
+                    for name, cfg in block.items():
+                        if name not in _SAFE_PROVIDERS:
+                            provider_issues.append(where)
+                        elif name in ("aws", "awscc"):
+                            for instance in cfg if isinstance(cfg, list) else [cfg]:
+                                try:
+                                    _validate_aws_provider(name, instance, target, is_root=directory == unit_path, region_vars=None)
+                                except (ValueError, TypeError, KeyError):
+                                    trust_issues["TF_PROVIDER_IDENTITY"].append(where)
+                for block in doc.get("module", []):
+                    for cfg in block.values():
+                        source = cfg.get("source")
+                        version = cfg.get("version")
+                        if isinstance(source, str) and source.startswith(("./", "../")):
+                            child = posixpath.normpath(posixpath.join(directory, source))
+                            if (child == ".." or child.startswith("../") or not re.fullmatch(r"[\w./-]+", source)
+                                    or not any(str(PurePosixPath(file).parent) == child and file.endswith(suffixes)
+                                               for file in tree_files)):
+                                module_issues.append(where)
+                            else:
+                                pending.append(child)
+                        elif not module_source_allowed(source, version, target):
+                            module_issues.append(where)
+                        elif version is not None and not is_exact_version_pin(version):
+                            needs_checksums = True
+                data_blocks = list(doc.get("data", []))
+                for check in doc.get("check", []):
+                    for body in check.values():
+                        data_blocks.extend(body.get("data", []))
+                for kind, blocks in (("data", data_blocks), ("resource", doc.get("resource", [])),
+                                     ("ephemeral", doc.get("ephemeral", []))):
+                    for block in blocks:
+                        for name, instances in block.items():
+                            if kind == "data" and name == "terraform_remote_state":
+                                try:
+                                    validate_remote_state(instances, target)
+                                except (ValueError, TypeError, KeyError):
+                                    trust_issues["TF_REMOTE_STATE"].append(where)
+                            elif not is_allowed_tf_type(name) or any("provisioner" in props for props in instances.values()):
+                                prov_issues.append(where)
+
+        if lockfile in repo_tree.files:
+            try:
+                validate_lock_document(hcl2.loads(repo_tree.read_text(lockfile)),
+                                       allowed_prefixes=self.allowed_lock_prefixes, require_hashes=needs_checksums)
+            except Exception:
+                provider_issues.append(RuleLocation(path=lockfile))
+        elif needs_checksums:
+            provider_issues.append(RuleLocation(path=lockfile))
+        for entry in secret_entries(target):
+            if entry["name"] == "TF_ENCRYPTION":
+                continue
+            variable = root_variables.get(entry["name"], {})
+            if (not ephemeral_supported(target) or variable.get("ephemeral") is not True
+                    or variable.get("sensitive") is not True or "default" in variable):
+                trust_issues["TF_SECRET_VARS"].append(RuleLocation(path=unit_path))
 
         rules: list[CompatibilityRule] = [
             CompatibilityRule(
                 rule_id="TF_S3_BACKEND",
                 category="backend",
                 severity="blocker",
-                status="pass" if (s3_backend_found or not repo_tree.can_read_text()) else "fail",
+                status="pass" if s3_backend_found else "fail",
                 title="S3 backend configured",
                 message="Root module declares an S3 backend."
-                if (s3_backend_found or not repo_tree.can_read_text())
+                if s3_backend_found
                 else "No S3 backend block found in root module.",
                 fix_hint='Configure a terraform { backend "s3" { ... } } block in the root module.',
                 affects_capabilities=all_caps,
@@ -1112,7 +1576,7 @@ class HclPlanAdapter:
                 message="Unpinned or escaping module source detected."
                 if module_issues
                 else "All local and registry module sources are pinned.",
-                fix_hint="Use relative local paths within the repo or exact registry versions.",
+                fix_hint="Use local paths, registry constraints with locked providers, or exact pins in MSP_APPROVED_MODULE_SOURCES.",
                 locations=tuple(module_issues),
                 affects_capabilities=all_caps,
             ),
@@ -1125,11 +1589,36 @@ class HclPlanAdapter:
                 message="file()/templatefile() path traversal detected."
                 if file_read_issues
                 else "All static file references stay within the repository.",
-                fix_hint="Keep file() and templatefile() paths inside the repository root.",
+                fix_hint="Use a literal ${path.module} or ${path.root} path to a checked-in file inside the repo.",
                 locations=tuple(file_read_issues),
                 affects_capabilities=all_caps,
             ),
         ]
+        for rule_id, title, hint in [
+            ("TF_PROVIDER_IDENTITY", "Allow-listed provider identity",
+             "Set allowed_regions, allowed_assume_roles, allowed_assume_role_accounts, and provider_variables."),
+            ("TF_REMOTE_STATE", "Allow-listed S3 remote state",
+             "Set remote_state_keys to exact bucket/key entries and use an S3 remote state with literal values."),
+            ("TF_SECRET_VARS", "Runner-only secret inputs",
+             "Set secret_vars and MSP_APPROVED_SECRET_PREFIXES, and declare sensitive ephemeral variables."),
+            ("OT_ENCRYPTION", "OpenTofu encryption key provider",
+             "Set encryption_kms_key_arn or encryption_passphrase_secret_ref and MSP_APPROVED_SECRET_PREFIXES."),
+        ]:
+            if rule_id == "OT_ENCRYPTION" and self.engine != "opentofu" and not trust_issues[rule_id]:
+                continue
+            locations = trust_issues[rule_id]
+            rules.append(CompatibilityRule(
+                rule_id=rule_id, category="security", severity="blocker", status="fail" if locations else "pass",
+                title=title, message=hint if locations else title + " verified.", fix_hint=hint,
+                locations=tuple(locations), affects_capabilities=all_caps,
+            ))
+        if parse_issues:
+            rules.append(CompatibilityRule(
+                rule_id="TF_CONFIG_READABLE", category="security", severity="blocker", status="fail",
+                title="Configuration must be readable", message="Configuration could not be read or parsed.",
+                fix_hint="Provide the committed HCL files for validation.", locations=tuple(parse_issues),
+                affects_capabilities=all_caps,
+            ))
         if tf_json_files or override_files:
             rules.append(
                 CompatibilityRule(
@@ -1166,7 +1655,8 @@ class HclPlanAdapter:
         protect_adoption: bool,
     ) -> StaticCheckResult:
         if mode == "human":
-            res = scan_pr_security_full(base_rev, head_rev, repo_dir=repo_dir)
+            res = scan_pr_security_full(base_rev, head_rev, repo_dir=repo_dir, allow_version_ranges=True,
+                                        allowed_registries=self.allowed_registries)
         else:
             res = run_git_static_check(
                 base_rev,
@@ -1174,6 +1664,8 @@ class HclPlanAdapter:
                 allowed_roots=[unit.identity.path],
                 repo_dir=repo_dir,
                 protect_adoption=protect_adoption,
+                allow_version_ranges=True,
+                allowed_registries=self.allowed_registries,
             )
         return StaticCheckResult(
             errors=tuple(res.get("errors") or ()),
@@ -1200,6 +1692,9 @@ class HclPlanAdapter:
             registered_paths,
             changed_paths,
             fallback_keys=fallback_keys or None,
+            allow_version_ranges=True,
+            allowed_registries=self.allowed_registries,
+            file_suffixes=(".tf", ".tf.json", ".tofu", ".tofu.json") if self.engine == "opentofu" else (".tf", ".tf.json"),
         )
         hit_paths = {m["root_dir"] for m in matrix}
         affected = tuple(u for u in registered_units if u.identity.path in hit_paths)
@@ -1226,7 +1721,8 @@ class HclPlanAdapter:
     ) -> dict[str, Any]:
         target = bound_unit_to_target(unit)
         if phase in ("verify", "drift", "preview"):
-            return plan_session_policy(target)
+            return build_session_policy_bundle(target, state_resource_types=state_resource_types,
+                                               include_secrets=os.environ.get("MSP_SCOPED_SESSIONS") != "1")[0]
         # Apply phase uses target apply_role_arn without read-only restriction
         bucket_arn = f"arn:aws:s3:::{target['state_bucket']}"
         state_arn = f"{bucket_arn}/{effective_state_key(target)}"
@@ -1244,17 +1740,71 @@ class HclPlanAdapter:
     def prepare(self, unit: BoundUnit, revision: RevisionSpec, ctx: ExecutionContext) -> dict[str, Any]:
         require(not ctx.aws_credentials_active, "prepare() must run before AWS credentials are active.")
         target = bound_unit_to_target(unit)
-        projection = ctx.work_dir / "projection"
+        projection = Path(ctx.metadata.get("projection") or (ctx.work_dir / "projection"))
         region_vars = copy_config(
             ctx.repo_dir,
             projection,
             target,
             allow_import_blocks=revision.allow_import_blocks,
         )
-        return {"projection": str(projection), "region_vars": region_vars}
+        evidence = prepare_dependencies(projection, target, runner=self._runner_from_ctx(ctx))
+        return {"projection": str(projection), "region_vars": region_vars, "dependencies": evidence}
 
     def _runner_from_ctx(self, ctx: ExecutionContext) -> Callable[..., subprocess.CompletedProcess[bytes]]:
-        return ctx.metadata.get("tf_runner") or run_tf_docker
+        run_fn = ctx.metadata.get("tf_runner") or run_tf_docker
+        if not ctx.aws_credentials_active or os.environ.get("MSP_SCOPED_SESSIONS") != "1":
+            return run_fn
+        state_types: set[str] = set()
+        config_types: dict[Path, set[str]] = {}
+        sessions: dict[str, dict[str, str]] = {}
+        secrets: dict[str, str] | None = None
+
+        def run(projection: Path, target: dict[str, Any], *args: str, **kwargs: Any):
+            nonlocal secrets
+            if not kwargs.get("pass_aws_creds", True):
+                return run_fn(projection, target, *args, **kwargs)
+            root = tf_root_in(projection, target)
+            if projection not in config_types:
+                config_types[projection] = extract_config_resource_types(root)
+                manifest = root / ".terraform" / "modules" / "modules.json"
+                if manifest.is_file():
+                    for entry in json.loads(manifest.read_text(encoding="utf-8"))["Modules"]:
+                        if entry.get("Key"):
+                            config_types[projection].update(extract_config_resource_types(root / entry["Dir"]))
+            types = config_types[projection] | state_types
+            apply = args[0] == "apply"
+            runtime_env = {}
+            if not apply:
+                policy, _ = build_session_policy_bundle(target, state_resource_types=types, include_secrets=False)
+                key = json.dumps(policy, sort_keys=True)
+                if key not in sessions:
+                    sessions[key] = assume_plan_session(target, policy)
+                runtime_env.update(sessions[key])
+            if target.get("encryption_passphrase_secret_ref") or args[0] in ("plan", "apply"):
+                if secrets is None:
+                    policy, _ = build_session_policy_bundle(target)
+                    secrets, versions = fetch_secret_env(target, policy)
+                    ctx.metadata["secret_versions"] = versions
+                if "TF_ENCRYPTION" in secrets:
+                    runtime_env["TF_ENCRYPTION"] = _encryption_env(root, target, secrets["TF_ENCRYPTION"])
+            if args[0] in ("plan", "apply"):
+                runtime_env.update({key: value for key, value in (secrets or {}).items() if key.startswith("TF_VAR_")})
+                if (root / "msp_provider_session.tf").is_file():
+                    if apply:
+                        chained = {"Version": "2012-10-17", "Statement": [
+                            {"Effect": "Allow", "Action": "*", "Resource": "*"},
+                            {"Effect": "Deny", "Action": "sts:AssumeRole", "Resource": "*"},
+                        ]}
+                    else:
+                        chained, _ = build_session_policy_bundle(
+                            target, state_resource_types=types, include_secrets=False, chained=True)
+                    runtime_env[f"TF_VAR_{_PROVIDER_POLICY_VAR}"] = json.dumps(chained, separators=(",", ":"))
+            result = run_fn(projection, target, *args, runtime_env=runtime_env, **kwargs)
+            if args[:2] == ("state", "pull") and result.returncode == 0:
+                state_types.update(extract_state_resource_types(json.loads(result.stdout)))
+            return result
+
+        return run
 
     def verify_onboarding(self, unit: BoundUnit, ctx: ExecutionContext) -> StateSnapshot:
         require(ctx.aws_credentials_active, "verify_onboarding() requires active AWS credentials.")
@@ -1274,6 +1824,9 @@ class HclPlanAdapter:
         planned = json.loads(runner(projection, target, "show", "-json", ".msp-verify.tfplan").stdout)
         actions = [x["change"]["actions"] for x in planned.get("resource_changes", []) if x.get("mode") == "managed"]
         require(any(a != ["create"] for a in actions), "Plan contains no existing managed resource; review the target identity")
+        require(not planned.get("errored") and planned.get("complete") is not False, "Onboarding plan is incomplete")
+        require(check_state(projection, target, runner=runner) == (lineage, serial),
+                "State changed during onboarding verification")
         return StateSnapshot(commit_sha=unit.revision or None, lineage=lineage, serial=serial)
 
     def drift(self, unit: BoundUnit, ctx: ExecutionContext) -> ChangeSet:
@@ -1370,6 +1923,8 @@ class HclPlanAdapter:
                     changeset_signature=cs.signature(),
                     artifact_digest=sha,
                     local_path=saved_plan,
+                    metadata={"dependencies": dependency_evidence(projection),
+                              "secret_versions": ctx.metadata.get("secret_versions", {})},
                 )
 
         baseline_cs: ChangeSet | None = None
@@ -1403,11 +1958,22 @@ class HclPlanAdapter:
 
     def apply_reviewed(self, unit: BoundUnit, artifact: ReviewedArtifact, ctx: ExecutionContext) -> ApplyResult:
         require(ctx.aws_credentials_active, "apply_reviewed() requires active AWS credentials.")
+        require(artifact.engine == unit.identity.engine and artifact.unit == unit.identity
+                and artifact.artifact_kind == "tfplan_binary", "Reviewed plan does not match the bound unit")
         require(artifact.local_path is not None and artifact.local_path.is_file(), "Reviewed plan artifact missing.")
         target = bound_unit_to_target(unit)
         runner = self._runner_from_ctx(ctx)
         projection = Path(ctx.metadata.get("projection") or (ctx.work_dir / "projection"))
         region_vars = list(ctx.metadata.get("region_vars") or [])
+        if not dependency_evidence(projection) and has_remote_modules(projection, target):
+            prepare_dependencies(projection, target, runner=runner)
+        actual_dependencies = dependency_evidence(projection)
+        reviewed_dependencies = artifact.metadata.get("dependency_digest")
+        if reviewed_dependencies or actual_dependencies.get("modules"):
+            reviewed_dependencies = reviewed_dependencies or (
+                dependency_digest(artifact.metadata["dependencies"]) if artifact.metadata.get("dependencies") else None)
+            require(reviewed_dependencies == dependency_digest(actual_dependencies),
+                    "Module or provider resolution changed after review")
         plan_dst = tf_root_in(projection, target) / "restore.tfplan"
         if artifact.local_path.resolve() != plan_dst.resolve():
             shutil.copyfile(artifact.local_path, plan_dst)
@@ -1421,11 +1987,19 @@ class HclPlanAdapter:
             )
 
         target_flags = list(ctx.metadata.get("target_flags") or [])
-        runner(projection, target, "plan", "-input=false", "-lock-timeout=60s", "-no-color", *var_args(target, region_vars), *target_flags, "-out=fresh.tfplan")
+        runner(projection, target, "plan", "-input=false", "-lock=false", "-no-color", *var_args(target, region_vars), *target_flags, "-out=fresh.tfplan")
+        secret_versions = ctx.metadata.get("secret_versions", {})
+        if secret_entries(target):
+            reviewed_secrets = artifact.metadata.get("secret_version_digest") or (
+                dependency_digest(artifact.metadata["secret_versions"]) if artifact.metadata.get("secret_versions") else None)
+            require(secret_versions and reviewed_secrets == dependency_digest(secret_versions),
+                    "A secret version changed after review; prepare a new restore plan")
         rev_raw = json.loads(runner(projection, target, "show", "-json", "restore.tfplan").stdout)
         fresh_raw = json.loads(runner(projection, target, "show", "-json", "fresh.tfplan").stdout)
         rev_cs = terraform_plan_to_changeset(rev_raw, unit=unit.identity, state=artifact.state, mode="restore_plan", targeted=bool(target_flags))
         fresh_cs = terraform_plan_to_changeset(fresh_raw, unit=unit.identity, state=artifact.state, mode="restore_plan", targeted=bool(target_flags))
+        require(not artifact.changeset_signature or artifact.changeset_signature == rev_cs.signature(),
+                "Reviewed change-set signature mismatch")
         require(rev_cs.signature() == fresh_cs.signature(), "Terraform plan changed after review. Prepare a new restore plan.")
         runner(projection, target, "apply", "-input=false", "-lock-timeout=300s", "-no-color", "restore.tfplan")
         post_lin, post_ser = check_state(projection, target, runner=runner)
@@ -1452,6 +2026,8 @@ class HclPlanAdapter:
         if pre_state.lineage is not None:
             require(lineage == pre_state.lineage, "Terraform state lineage changed during restore verification.")
         runner(projection, target, "plan", "-input=false", "-lock=false", "-no-color", *var_args(target, region_vars), "-out=verification.tfplan")
+        require(check_state(projection, target, runner=runner) == (lineage, serial),
+                "State changed during restore verification")
         raw_plan = json.loads(runner(projection, target, "show", "-json", "verification.tfplan").stdout)
         ctx.metadata["last_raw_plan"] = raw_plan
         return terraform_plan_to_changeset(

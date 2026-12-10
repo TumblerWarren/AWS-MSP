@@ -15,8 +15,8 @@ on:
       engine:
         description: IaC engine adapter (default terraform)
         required: false
-        default: "terraform"
         type: string
+        default: "terraform"
 
 permissions:
   contents: read
@@ -31,6 +31,10 @@ jobs:
       MSP_VERIFICATION_ID: ${{ inputs.verification_id }}
       MSP_TARGET: ${{ inputs.target }}
       MSP_ENGINE: ${{ inputs.engine || 'terraform' }}
+      MSP_SCOPED_SESSIONS: "1"
+      MSP_APPROVED_MODULE_SOURCES: ${{ vars.MSP_APPROVED_MODULE_SOURCES || '' }}
+      MSP_APPROVED_SECRET_PREFIXES: ${{ vars.MSP_APPROVED_SECRET_PREFIXES || '' }}
+      MSP_OPENTOFU_IMAGE: ${{ vars.MSP_OPENTOFU_IMAGE || '' }}
       MSP_APPROVED_ROLE: ${{ secrets.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
       MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
       MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
@@ -80,6 +84,9 @@ jobs:
           submodules: false
 
       - name: Check exact source and build isolated Terraform workspace
+        env:
+          MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
+          MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
         run: python -I trusted/msp-platform/scripts/verify_target.py prepare
 
       - uses: aws-actions/configure-aws-credentials@v4

@@ -224,6 +224,11 @@ class Orchestrator:
             payload["workspace_key_prefix"] = ws_prefix
         if target.get("apply_role_arn"):
             payload["apply_role_arn"] = target["apply_role_arn"]
+        for field in ("engine", "allowed_regions", "allowed_assume_roles", "allowed_assume_role_accounts",
+                      "provider_variables", "remote_state_keys", "secret_vars", "encryption_kms_key_arn",
+                      "encryption_passphrase_secret_ref"):
+            if field in target:
+                payload[field] = target[field]
         return payload
 
     def _gh(self, repo: str | None = None) -> GitHubClient:

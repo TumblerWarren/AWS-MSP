@@ -23,8 +23,15 @@ def _load_terraform_adapter() -> EngineAdapter:
     return TerraformAdapter()
 
 
+def _load_opentofu_adapter() -> EngineAdapter:
+    from .opentofu import OpenTofuAdapter
+
+    return OpenTofuAdapter()
+
+
 _ADAPTER_FACTORIES: dict[str, Callable[[], EngineAdapter]] = {
     "terraform": _load_terraform_adapter,
+    "opentofu": _load_opentofu_adapter,
 }
 
 

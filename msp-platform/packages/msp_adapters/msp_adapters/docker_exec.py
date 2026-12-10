@@ -22,16 +22,6 @@ def tf_timeout_seconds() -> float:
     return val
 
 
-def _scrub_secret_text(text: str, secrets: dict[str, str] | None) -> str:
-    if not text or not secrets:
-        return text
-    out = text
-    for val in secrets.values():
-        if isinstance(val, str) and len(val) >= 4:
-            out = out.replace(val, "(redacted)")
-    return out
-
-
 def run_container(
     image: str,
     workdir: str,
@@ -51,6 +41,7 @@ def run_container(
         "docker",
         "run",
         "--rm",
+        "--log-driver=none",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--read-only",
@@ -95,7 +86,10 @@ def run_container(
         res = subprocess.run(cmd, capture_output=True, timeout=timeout_s, env=proc_env)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{error_prefix} {action_label} timed out after {timeout_s}s") from exc
+    if secret_env_vars and res.returncode != 0:
+        # Diagnostics can contain escaped, transformed, or split secret values.
+        res.stderr = b"Container diagnostics omitted for a credential-bearing command."
     if check and res.returncode != 0:
-        err = _scrub_secret_text(res.stderr.decode("utf-8", errors="replace").strip(), secret_env_vars)
+        err = res.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"{error_prefix} {action_label} failed: {err[:1500]}")
     return res

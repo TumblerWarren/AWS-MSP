@@ -49,6 +49,9 @@ from msp_adapters.hcl_base import (  # noqa: E402
     check_state as _check_state,
     checked_path,
     copy_config,
+    dependency_digest,
+    dependency_evidence,
+    prepare_dependencies,
     effective_state_key,
     has_remote_modules as _has_remote_modules,
     init_and_check_state as _init_and_check_state,
@@ -86,7 +89,7 @@ from msp_policy.static_check import run_git_static_check  # noqa: E402
 from msp_policy.workspace import (  # noqa: E402
     _check_workspace as _ws_check_unused,  # noqa: F401
     _compare,
-    _compare_revisions,
+    compare_plan_revisions,
     _review,
     _target_args,
     _verify,
@@ -117,7 +120,7 @@ __all__ = [
 
 def _resolve_engine(target: dict[str, Any]) -> str:
     env_engine = os.environ.get("MSP_ENGINE", "").strip().lower()
-    tgt_engine = str(target.get("engine") or "terraform").strip().lower()
+    tgt_engine = str(target.get("engine") or "").strip().lower()
     if env_engine and tgt_engine and env_engine != tgt_engine:
         raise ValueError(f"Workflow engine {env_engine!r} disagrees with target engine {tgt_engine!r}.")
     return env_engine or tgt_engine or "terraform"
@@ -243,6 +246,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
         "terraform_version": redacted.get("terraform_version") or cs.unit.engine_version,
         "drift_count": len(entries),
         "generated_at": redacted.get("timestamp") or cs.timestamp,
+        "dependencies": dependency_evidence(projection),
     }
     drift_list = [e.to_dict() for e in entries]
     (out_dir / "plan.redacted.json").write_text(json.dumps(redacted, separators=(",", ":")), encoding="utf-8")
@@ -291,6 +295,9 @@ def cmd_pr_prepare(target: dict[str, Any]) -> None:
         (target["root"],),
         diff,
         fallback_keys={target["root"]: target["state_key"]},
+        allow_version_ranges=True,
+        allowed_registries=adapter.allowed_registries,
+        file_suffixes=(".tf", ".tf.json", ".tofu", ".tofu.json") if engine == "opentofu" else (".tf", ".tf.json"),
     )
     require(bool(hit), "Drift-fix PR has no affected registered Terraform root.")
     static_res = adapter.static_security_check(
@@ -308,6 +315,10 @@ def cmd_pr_prepare(target: dict[str, Any]) -> None:
     head_proj = temp / "msp-head-projection"
     base_rvars = copy_config(base_wt, base_proj, target, allow_import_blocks=True)
     head_rvars = copy_config(merge_wt, head_proj, target, allow_import_blocks=True)
+    if os.environ.get("MSP_SCOPED_SESSIONS") == "1":
+        base_dependencies = prepare_dependencies(base_proj, target, runner=run_tf_docker)
+        head_dependencies = prepare_dependencies(head_proj, target, runner=run_tf_docker)
+        require(base_dependencies == head_dependencies, "PR dependency resolution differs from the baseline")
     (temp / "pr-meta.json").write_text(
         json.dumps(
             {
@@ -484,6 +495,41 @@ def cmd_restore_inputs(target: dict[str, Any]) -> None:
     )
 
 
+def _restore_projection(source: Path, target: dict[str, Any], name: str) -> tuple[Path, list[str]]:
+    temp = Path(os.environ["RUNNER_TEMP"])
+    projection = temp / f"msp-{name}-projection"
+    if os.environ.get("MSP_SCOPED_SESSIONS") == "1":
+        require(dependency_evidence(projection), "Missing credential-free restore preparation")
+        return projection, json.loads((temp / f"{name}-region-vars.json").read_text(encoding="utf-8"))
+    return projection, copy_config(source, projection, target)
+
+
+def cmd_restore_prepare(target: dict[str, Any]) -> None:
+    kind = os.environ["MSP_RESTORE_STAGE"]
+    require(kind in ("restore", "restore-apply", "restore-verify"), "Invalid restore preparation stage")
+    repo = Path("candidate").resolve()
+    expected = os.environ["EXPECTED_COMMIT"]
+    actual = _verify_checkout_revision(repo, target, expected_commit=expected)
+    temp = Path(os.environ["RUNNER_TEMP"])
+    adapter = get_adapter(_resolve_engine(target))
+    unit = target_to_bound_unit(target, engine=adapter.engine)
+
+    def project(source: Path, name: str, revision: str) -> None:
+        ctx = ExecutionContext(repo_dir=source, work_dir=temp, out_dir=Path("out"), aws_credentials_active=False,
+                               metadata={"projection": str(temp / f"msp-{name}-projection")})
+        result = adapter.prepare(unit, RevisionSpec(commit_sha=revision, mode="restore"), ctx)
+        (temp / f"{name}-region-vars.json").write_text(json.dumps(result["region_vars"]), encoding="utf-8")
+
+    project(repo, kind, actual)
+    if kind == "restore" and actual != expected:
+        require(_is_git_ancestor(repo, expected, actual), "Restore checkout does not descend from the reviewed commit")
+        approved = temp / "approved-wt"
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(approved), expected], check=True)
+        project(approved, "approved", expected)
+        require(dependency_evidence(temp / "msp-approved-projection") == dependency_evidence(temp / "msp-restore-projection"),
+                "Restore dependency resolution differs from the approved revision")
+
+
 def cmd_restore_plan(target: dict[str, Any]) -> None:
     account = subprocess.check_output(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"], text=True).strip()
     require(account == target["account_id"], "STS identity does not match target account.")
@@ -495,8 +541,7 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
     require(bool(re.fullmatch(r"[0-9a-f]{40}", expected_commit)), "Invalid expected_commit")
     head_sha = _verify_checkout_revision(repo_dir, target, expected_commit=expected_commit)
     temp = Path(os.environ["RUNNER_TEMP"])
-    proj = temp / "msp-restore-projection"
-    rvars = copy_config(repo_dir, proj, target)
+    proj, rvars = _restore_projection(repo_dir, target, "restore")
     target_addrs = _restore_target_addresses()
 
     out_dir = Path("out")
@@ -520,9 +565,6 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         ctx,
     )
     plan_raw = ctx.metadata.get("last_raw_plan")
-    plan_file = temp / "plan.raw.json"
-    if isinstance(plan_raw, dict):
-        plan_file.write_text(json.dumps(plan_raw), encoding="utf-8")
 
     validated_commit = expected_commit
     commit_revalidated = False
@@ -532,17 +574,18 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
             f"Checked-out HEAD {head_sha[:8]} does not descend from expected commit {expected_commit[:8]}.",
         )
         approved_wt = temp / "approved-wt"
-        if approved_wt.exists():
-            subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(approved_wt)], check=False)
-        subprocess.run(["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(approved_wt), expected_commit], check=True)
-        app_proj = temp / "msp-approved-projection"
-        app_rvars = copy_config(approved_wt, app_proj, target)
-        _init_and_check_state(app_proj, target, runner=run_tf_docker)
+        if os.environ.get("MSP_SCOPED_SESSIONS") != "1":
+            if approved_wt.exists():
+                subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(approved_wt)], check=False)
+            subprocess.run(["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(approved_wt), expected_commit], check=True)
+        app_proj, app_rvars = _restore_projection(approved_wt, target, "approved")
+        runner = adapter._runner_from_ctx(ctx)
+        _init_and_check_state(app_proj, target, runner=runner)
         t_args = _restore_target_flags()
-        run_tf_docker(app_proj, target, "plan", "-input=false", "-lock=false", "-no-color", *_var_args(target, app_rvars), *t_args, "-out=approved.tfplan")
-        app_json = temp / "approved.json"
-        app_json.write_bytes(run_tf_docker(app_proj, target, "show", "-json", "approved.tfplan").stdout)
-        _compare_revisions(str(app_json), str(plan_file))
+        runner(app_proj, target, "plan", "-input=false", "-lock=false", "-no-color", *_var_args(target, app_rvars), *t_args, "-out=approved.tfplan")
+        approved = json.loads(runner(app_proj, target, "show", "-json", "approved.tfplan").stdout)
+        require(isinstance(plan_raw, dict), "Current engine plan could not be compared")
+        compare_plan_revisions(approved, plan_raw)
         validated_commit = head_sha
         commit_revalidated = True
 
@@ -562,6 +605,7 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         actual_commit=head_sha,
         commit_revalidated=commit_revalidated,
     )
+    gate_res["dependencies"] = dependency_evidence(proj)
     (out_dir / "policy.json").write_text(json.dumps(gate_res, indent=2, default=str), encoding="utf-8")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
@@ -583,6 +627,8 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
             "validated_commit": validated_commit,
             "plan_path": str(saved_plan),
             "sha": sha,
+            "dependency_digest": dependency_digest(dependency_evidence(proj)),
+            "secret_version_digest": dependency_digest(ctx.metadata.get("secret_versions", {})),
         }
     )
 
@@ -596,8 +642,7 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
     temp = Path(os.environ["RUNNER_TEMP"])
     repo_dir = Path("candidate").resolve()
     _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
-    proj = temp / "msp-restore-apply-projection"
-    rvars = copy_config(repo_dir, proj, target)
+    proj, rvars = _restore_projection(repo_dir, target, "restore-apply")
     reviewed_path = Path(os.environ["REVIEWED_PLAN_PATH"])
     expected_sha = os.environ["REVIEWED_SHA"]
     artifact = ReviewedArtifact(
@@ -612,6 +657,8 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
         changeset_signature="",
         artifact_digest=expected_sha,
         local_path=reviewed_path,
+        metadata={"dependency_digest": os.environ.get("REVIEWED_DEPENDENCY_DIGEST"),
+                  "secret_version_digest": os.environ.get("REVIEWED_SECRET_VERSION_DIGEST")},
     )
     ctx = ExecutionContext(
         repo_dir=repo_dir,
@@ -637,8 +684,7 @@ def cmd_restore_verify(target: dict[str, Any]) -> None:
     temp = Path(os.environ["RUNNER_TEMP"])
     repo_dir = Path("candidate").resolve()
     _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
-    proj = temp / "msp-restore-verify-projection"
-    rvars = copy_config(repo_dir, proj, target)
+    proj, rvars = _restore_projection(repo_dir, target, "restore-verify")
     targets = set(json.loads(os.environ["ALLOWED_ADDRESSES"]))
     ctx = ExecutionContext(
         repo_dir=repo_dir,
@@ -689,6 +735,7 @@ def main() -> None:
             "pr-op-check",
             "pr-gate",
             "restore-inputs",
+            "restore-prepare",
             "restore-plan",
             "restore-apply",
             "restore-verify",
@@ -697,7 +744,9 @@ def main() -> None:
     args = parser.parse_args()
     require_rev = args.phase in ("restore-plan", "restore-apply", "restore-verify")
     require_apply = args.phase in ("restore-inputs", "restore-apply")
-    target = parse_target(os.environ["MSP_TARGET"], require_revision=require_rev, require_apply_role=require_apply)
+    raw = json.loads(os.environ["MSP_TARGET"])
+    raw["engine"] = _resolve_engine(raw)
+    target = parse_target(raw, require_revision=require_rev, require_apply_role=require_apply)
     {
         "drift-inputs": cmd_drift_inputs,
         "drift-prepare": cmd_drift_prepare,
@@ -706,6 +755,7 @@ def main() -> None:
         "pr-op-check": cmd_pr_op_check,
         "pr-gate": cmd_pr_gate,
         "restore-inputs": cmd_restore_inputs,
+        "restore-prepare": cmd_restore_prepare,
         "restore-plan": cmd_restore_plan,
         "restore-apply": cmd_restore_apply,
         "restore-verify": cmd_restore_verify,

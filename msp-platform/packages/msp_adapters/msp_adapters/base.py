@@ -27,7 +27,7 @@ class RepoTree:
 
     def read_text(self, rel_path: str, *, max_bytes: int = 524_288) -> str:
         """Bounded safe file read from local_dir or injected reader callback."""
-        norm = rel_path.replace("\\", "/").lstrip("./")
+        norm = rel_path.replace("\\", "/").removeprefix("./")
         posix = PurePosixPath(norm)
         if not norm or posix.is_absolute() or ".." in posix.parts:
             raise ValueError(f"Unsafe repository path: {rel_path!r}")

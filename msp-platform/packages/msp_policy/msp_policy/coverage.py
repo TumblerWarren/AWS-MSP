@@ -124,11 +124,8 @@ def approved_module_sources(override: Iterable[str] | None = None) -> tuple[str,
     patterns: list[str] = []
     for item in raw_items:
         norm = _normalize_module_pattern(item)
-        if not norm or norm in ("*", "*/*") or "/" not in norm:
-            raise ValueError(f"Invalid MSP_APPROVED_MODULE_SOURCES pattern (requires host/org): {item!r}")
-        host = norm.split("/", 1)[0]
-        if "*" in host or "?" in host or ".." in norm:
-            raise ValueError(f"Invalid MSP_APPROVED_MODULE_SOURCES host pattern: {item!r}")
+        if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}/[a-z0-9_.-]+(?:/[a-z0-9_.*?-]+)*", norm) or ".." in norm:
+            raise ValueError("MSP_APPROVED_MODULE_SOURCES requires a literal host and organization")
         patterns.append(norm)
     return tuple(patterns) if patterns else None
 
@@ -137,55 +134,16 @@ def extract_git_module_target(source: str) -> tuple[str, str] | None:
     """Parse git module source, returning (normalized_host_org_repo, 40_hex_ref) or None."""
     if not isinstance(source, str):
         return None
-    src = source.strip()
-    if not src or ".." in src or any(tok in src for tok in ("${", "%{", "\\", "\n", "\r", " ", "\t")):
+    match = re.fullmatch(
+        r"git::https://(?P<host>[a-z0-9.-]+\.[a-z]{2,})/"
+        r"(?P<org>[A-Za-z0-9][A-Za-z0-9_.-]*)/(?P<repo>[A-Za-z0-9][A-Za-z0-9_.-]*)"
+        r"(?://[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)?\?ref=(?P<ref>[0-9a-fA-F]{40})",
+        source,
+    )
+    if not match or ".." in source:
         return None
-    if "?" not in src:
-        return None
-    base_part, query = src.split("?", 1)
-    params = [p for p in query.split("&") if p]
-    if len(params) != 1 or not params[0].startswith("ref="):
-        return None
-    ref = params[0][4:]
-    if not _HEX40_RE.fullmatch(ref):
-        return None
-
-    is_git_scheme = base_part.startswith(("git::https://", "git::ssh://", "github.com/", "git@"))
-    if not is_git_scheme:
-        return None
-    clean = base_part.removeprefix("git::")
-    if clean.startswith("https://"):
-        rest = clean[len("https://") :]
-    elif clean.startswith("ssh://"):
-        rest = clean[len("ssh://") :]
-        if "@" in rest.split("/", 1)[0]:
-            rest = rest.split("@", 1)[1]
-    elif clean.startswith("git@"):
-        host_and_path = clean[len("git@") :]
-        if ":" not in host_and_path:
-            return None
-        rest = host_and_path.replace(":", "/", 1)
-    elif clean.startswith("github.com/"):
-        rest = clean
-    else:
-        return None
-
-    if "//" in rest:
-        repo_part, subdir = rest.split("//", 1)
-        if not subdir or ".." in subdir.split("/"):
-            return None
-    else:
-        repo_part = rest
-    repo_part = repo_part.rstrip("/")
-    if repo_part.endswith(".git"):
-        repo_part = repo_part[:-4]
-    parts = repo_part.split("/")
-    if len(parts) < 3 or any(not p for p in parts):
-        return None
-    host = parts[0].lower()
-    if "." not in host:
-        return None
-    return "/".join([host, *[p.lower() for p in parts[1:]]]), ref.lower()
+    host, org, repo, ref = match.groups()
+    return f"{host}/{org.lower()}/{repo.removesuffix('.git').lower()}", ref.lower()
 
 
 def extract_private_registry_target(source: str) -> str | None:
@@ -319,7 +277,7 @@ def _strip_hcl_comments(content: str) -> str:
 def is_safe_static_relpath(rel: str) -> bool:
     if not isinstance(rel, str) or not rel:
         return False
-    if rel.startswith(("/", "\\")) or ".." in rel.replace("\\", "/").split("/"):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*", rel):
         return False
     if any(tok in rel for tok in ("${", "%{", "\\", "\n", "\r", "\x00", '"')):
         return False

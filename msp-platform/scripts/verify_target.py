@@ -31,7 +31,9 @@ from msp_adapters import ExecutionContext, RevisionSpec, get_adapter  # noqa: E4
 
 
 def inputs():
-    target = parse_target(os.environ["MSP_TARGET"], require_revision=True)
+    raw = json.loads(os.environ["MSP_TARGET"])
+    raw["engine"] = _resolve_engine(raw)
+    target = parse_target(raw, require_revision=True)
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,96}", os.environ["MSP_VERIFICATION_ID"]), "Invalid verification ID")
     check_approved_role(target["plan_role_arn"], kind="plan")
     return target

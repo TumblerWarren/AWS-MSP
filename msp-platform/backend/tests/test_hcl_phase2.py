@@ -1,0 +1,354 @@
+﻿"""Phase 2 HCL adapter trust boundaries and evidence."""
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from msp_adapters import ExecutionContext, RepoTree, RevisionSpec, get_adapter
+from msp_adapters import docker_exec, hcl_base, runner_credentials
+from msp_adapters.hcl_base import (
+    bound_unit_to_target,
+    copy_config,
+    dependency_digest,
+    parse_target,
+    prepare_dependencies,
+)
+from msp_adapters.session_policy import build_session_policy_bundle, extract_state_resource_types
+from msp_policy.coverage import extract_static_file_reads
+
+ACCOUNT = "123456789012"
+ROLE = f"arn:aws:iam::{ACCOUNT}:role/workload"
+OTHER_ROLE = "arn:aws:iam::012345678901:role/workload"
+BACKEND = '''
+terraform {
+  backend "s3" {
+    bucket = "acme-tfstate"
+    key    = "app.tfstate"
+    region = "us-east-1"
+  }
+}
+'''
+
+
+def target(**kwargs):
+    return parse_target({
+        "repo": "acme/infra", "root": ".", "account_id": ACCOUNT, "region": "us-east-1",
+        "state_bucket": "acme-tfstate", "state_key": "app.tfstate",
+        "plan_role_arn": f"arn:aws:iam::{ACCOUNT}:role/plan", **kwargs,
+    })
+
+
+def repo(tmp_path, source, *, lock_registry="registry.terraform.io", lock=True):
+    base = tmp_path / "checkout"
+    base.mkdir(exist_ok=True)
+    (base / "main.tf").write_text(BACKEND + source, encoding="utf-8")
+    if lock:
+        (base / ".terraform.lock.hcl").write_text(
+            f'provider "{lock_registry}/hashicorp/aws" {{\n  version = "5.1.0"\n'
+            f'  hashes = ["zh:{"1" * 64}"]\n}}\n', encoding="utf-8",
+        )
+    return base
+
+
+def test_assume_role_alias_region_and_binding_round_trip(tmp_path):
+    base = repo(tmp_path, '''
+variable "workload_role" { type = string }
+provider "aws" {
+  alias  = "west"
+  region = "us-west-2"
+  assume_role {
+    role_arn     = var.workload_role
+    session_name = "msp"
+    external_id  = "external"
+  }
+}
+provider "awscc" {
+  alias = "east"
+  assume_role { role_arn = "''' + ROLE + '''" }
+}
+''')
+    binding = target(allowed_assume_roles=[ROLE, OTHER_ROLE], allowed_regions=["us-west-2"],
+                     allowed_assume_role_accounts=["012345678901"], provider_variables={"workload_role": OTHER_ROLE})
+    adapter = get_adapter()
+    unit = adapter.validate_binding(binding)
+    flat = bound_unit_to_target(unit)
+    projection = tmp_path / "projection"
+    rvars = copy_config(base, projection, flat)
+    assert f"-var=workload_role={OTHER_ROLE}" in hcl_base.var_args(flat, rvars)
+    assert (projection / "main.tf").read_text().count("policy = var.msp_provider_session_policy") == 2
+    assert "ephemeral = true" in (projection / "msp_provider_session.tf").read_text()
+    policy, _ = build_session_policy_bundle(flat)
+    assert {"us-east-1", "us-west-2"} == set(policy["Statement"][1]["Condition"]["StringEquals"]["aws:RequestedRegion"])
+    assert any(stmt["Resource"] == sorted([ROLE, OTHER_ROLE]) for stmt in policy["Statement"]
+               if stmt["Action"] == "sts:AssumeRole")
+    chained, _ = build_session_policy_bundle(flat, chained=True)
+    assert not any(stmt["Action"] == "sts:AssumeRole" for stmt in chained["Statement"])
+
+
+@pytest.mark.parametrize("config,match", [
+    ('region = "us-west-1"', "allowed_regions"),
+    ('assume_role { role_arn = var.unbound }', "allowed_assume_roles"),
+    ('assume_role { role_arn = "' + ROLE + '" }', "allowed_assume_roles"),
+    ('profile = "default"', "provider identity"),
+    ('skip_credentials_validation = true', "provider identity"),
+    ('assume_role_with_web_identity { role_arn = "' + ROLE + '" }', "provider identity"),
+])
+def test_provider_identity_rejects_unbound_values(tmp_path, config, match):
+    base = repo(tmp_path, 'provider "aws" {\n' + config + '\n}')
+    with pytest.raises(ValueError, match=match):
+        copy_config(base, tmp_path / "projection", target())
+
+
+def test_target_rejects_cross_account_role_without_opt_in():
+    with pytest.raises(ValueError, match="allowed_assume_role_accounts"):
+        target(allowed_assume_roles=[OTHER_ROLE])
+
+
+def test_allowlisted_remote_state_is_exact_and_read_only(tmp_path):
+    base = repo(tmp_path, '''
+data "terraform_remote_state" "network" {
+  backend = "s3"
+  config  = { bucket = "network-state", key = "network/terraform.tfstate", region = "us-east-1" }
+}
+''')
+    with pytest.raises(ValueError, match="remote_state_keys"):
+        copy_config(base, tmp_path / "projection", target())
+    binding = target(remote_state_keys=[{"bucket": "network-state", "key": "network/terraform.tfstate"}])
+    copy_config(base, tmp_path / "projection", binding)
+    statements = build_session_policy_bundle(binding)[0]["Statement"]
+    arn = "arn:aws:s3:::network-state/network/terraform.tfstate"
+    assert arn in statements[0]["Resource"]
+    assert arn in statements[-1]["NotResource"]
+    for bad in ("s3://network-state/network/*", "s3://network-state/network/../tfstate"):
+        with pytest.raises(ValueError, match="remote_state_keys"):
+            target(remote_state_keys=[bad])
+    original = (base / "main.tf").read_text()
+    for replacement in ('bucket = var.bucket', 'bucket = "network-state", profile = "host"',
+                        'bucket = "network-state", endpoint = "https://example.com"'):
+        (base / "main.tf").write_text(original.replace('bucket = "network-state"', replacement))
+        with pytest.raises(ValueError, match="remote_state_keys"):
+            copy_config(base, tmp_path / "projection", binding)
+
+
+def test_projection_and_coverage_of_literal_file_reads(tmp_path):
+    raw = 'output "a" { value = filebase64("${path.root}/scripts/boot.sh") }'
+    base = repo(tmp_path, raw)
+    (base / "scripts").mkdir()
+    (base / "scripts" / "boot.sh").write_bytes(b"script\x00data")
+    (base / "scripts" / "ignored.sh").write_text("don't copy")
+    projection = tmp_path / "projection"
+    copy_config(base, projection, target())
+    assert (projection / "scripts" / "boot.sh").read_bytes() == b"script\x00data"
+    assert not (projection / "scripts" / "ignored.sh").exists()
+    assert extract_static_file_reads(raw) == ([("filebase64", "root", "scripts/boot.sh")], False)
+
+
+@pytest.mark.parametrize("expr", [
+    'file(var.filename)', 'file("/etc/passwd")', 'file("${path.module}/../secret")',
+    'file("${path.module}/${var.filename}")', 'file("${path.module}/C:/foo")',
+    'fileset(path.module, "**")',
+])
+def test_opaque_file_reads_block_projection(tmp_path, expr):
+    raw = f'output "a" {{ value = {expr} }}'
+    assert extract_static_file_reads(raw)[1] is True
+    base = repo(tmp_path, raw)
+    with pytest.raises(ValueError, match="literal"):
+        copy_config(base, tmp_path / "projection", target())
+
+
+def test_symlink_asset_is_never_projected(tmp_path):
+    base = repo(tmp_path, 'output "a" { value = file("${path.module}/link.txt") }')
+    (base / "actual").write_text("value")
+    try:
+        (base / "link.txt").symlink_to(base / "actual")
+    except OSError:
+        pytest.skip("Host cannot create symlinks")
+    with pytest.raises(ValueError, match="link"):
+        copy_config(base, tmp_path / "projection", target())
+
+
+@pytest.mark.parametrize("source,version,resolved,allow", [
+    ("hashicorp/consul/aws", "~> 5.0", "5.2.0", ""),
+    ("private.example/acme/vpc/aws", "5.2.0", "5.2.0", "private.example/acme"),
+    ("git::https://github.com/acme/infra.git?ref=" + "a" * 40, None, None, "github.com/acme"),
+])
+def test_dependency_resolution_evidence_and_content_fence(tmp_path, monkeypatch, source, version, resolved, allow):
+    monkeypatch.setenv("MSP_APPROVED_MODULE_SOURCES", allow)
+    base = repo(tmp_path, f'module "test" {{\n source = "{source}"\n' +
+                (f' version = "{version}"\n' if version is not None else "") + "}\n")
+    projection = tmp_path / "projection"
+    binding = target()
+    copy_config(base, projection, binding)
+    module_source = 'resource "aws_vpc" "test" {}'
+
+    def init(projected, config, *args, **kwargs):
+        assert kwargs["pass_aws_creds"] is False
+        assert "-backend=false" in args and "-lockfile=readonly" in args
+        modules = projected / ".terraform" / "modules"
+        package = modules / "test"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "main.tf").write_text(module_source)
+        manifest = {"Modules": [{"Key": "", "Source": "", "Dir": "."}, {
+            "Key": "test", "Source": source, "Version": resolved, "Dir": ".terraform/modules/test",
+        }]}
+        (modules / "modules.json").write_text(json.dumps(manifest))
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    evidence = prepare_dependencies(projection, binding, runner=init)
+    assert evidence["modules"][0]["version"] == resolved
+    assert evidence["modules"][0]["source"] == source
+    module_source = 'resource "aws_vpc" "changed" {}'
+    assert dependency_digest(prepare_dependencies(projection, binding, runner=init)) != dependency_digest(evidence)
+    module_source = 'resource "aws_vpc" "bad" {\n provisioner "local-exec" { command = "id" }\n}'
+    with pytest.raises(ValueError, match="Provisioner"):
+        prepare_dependencies(projection, binding, runner=init)
+
+
+@pytest.mark.parametrize("source,version", [
+    ("git::https://github.com/acme/infra.git?ref=main", None),
+    ("git::https://github.com/other/infra.git?ref=" + "a" * 40, None),
+    ("git::https://github.com@other.example/acme/infra.git?ref=" + "a" * 40, None),
+    ("private.example/acme/vpc/aws", "~> 5.0"),
+])
+def test_unapproved_module_sources_block_before_init(tmp_path, monkeypatch, source, version):
+    monkeypatch.setenv("MSP_APPROVED_MODULE_SOURCES", "github.com/acme,private.example/acme")
+    base = repo(tmp_path, f'module "test" {{\n source = "{source}"\n' +
+                (f' version = "{version}"\n' if version is not None else "") + "}\n")
+    with pytest.raises(ValueError, match="MSP_APPROVED_MODULE_SOURCES"):
+        copy_config(base, tmp_path / "projection", target())
+
+
+def test_provider_constraint_requires_lockfile(tmp_path):
+    config = '''terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 5.0" }
+  }
+}'''
+    base = repo(tmp_path, config, lock=False)
+    with pytest.raises(ValueError, match="committed .terraform.lock.hcl"):
+        copy_config(base, tmp_path / "projection", target())
+    repo(tmp_path, config)
+    copy_config(base, tmp_path / "projection", target())
+
+
+def test_session_policy_derives_resources_and_fails_on_size():
+    types = extract_state_resource_types({"resources": [{"mode": "managed", "type": "aws_cloudfront_distribution"}]})
+    policy, arns = build_session_policy_bundle(target(), state_resource_types=types, config_resource_types={"aws_eks_cluster"})
+    assert not arns
+    assert "cloudfront:Get*" in policy["Statement"][2]["Action"]
+    assert "eks:Describe*" in policy["Statement"][1]["Action"]
+    assert "ec2:Describe*" in policy["Statement"][1]["Action"]
+    with pytest.raises(ValueError, match="2048-character"):
+        build_session_policy_bundle(target(remote_state_keys=[f"long/{i}/" + "x" * 100 for i in range(20)]))
+
+
+def test_secrets_use_exact_runner_permissions_and_ephemeral_vars(tmp_path, monkeypatch):
+    monkeypatch.setenv("MSP_APPROVED_SECRET_PREFIXES", "ssm:/app/,secretsmanager:app/")
+    secret_arn = f"arn:aws:secretsmanager:us-east-1:{ACCOUNT}:secret:app/token-AbC123"
+    entries = [{"name": "token", "source": "secretsmanager", "ref": secret_arn},
+               {"name": "password", "source": "ssm", "ref": "/app/password"}]
+    binding = target(secret_vars=entries)
+    base = repo(tmp_path, '''
+variable "token" {
+  sensitive = true
+  ephemeral = true
+}
+variable "password" {
+  sensitive = true
+  ephemeral = true
+}
+''')
+    projection = tmp_path / "projection"
+    copy_config(base, projection, binding)
+    policy, _ = build_session_policy_bundle(binding)
+    scoped, _ = build_session_policy_bundle(binding, include_secrets=False)
+    assert {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": secret_arn} in policy["Statement"]
+    assert "ssm:GetParameter" not in json.dumps(scoped)
+    assert "secretsmanager:GetSecretValue" not in json.dumps(scoped)
+    monkeypatch.setattr(runner_credentials, "assume_plan_session", lambda *_: {"AWS_SESSION_TOKEN": "test"})
+    monkeypatch.setattr(runner_credentials, "_aws_json", lambda *args, **kw:
+                        {"SecretString": "example-token", "VersionId": "v1"} if args[0] == "secretsmanager" else
+                        {"Parameter": {"Value": "example-password", "Version": 1, "LastModifiedDate": "today"}})
+    env, versions = runner_credentials.fetch_secret_env(binding, policy)
+    assert env == {"TF_VAR_token": "example-token", "TF_VAR_password": "example-password"}
+    assert "example-token" not in json.dumps(versions)
+    (base / "terraform.tfvars").write_text('token = "override"')
+    with pytest.raises(ValueError, match="may not override secret_vars"):
+        copy_config(base, projection, binding)
+    with pytest.raises(ValueError, match="MSP_APPROVED_SECRET_PREFIXES"):
+        target(secret_vars=[{"name": "token", "source": "ssm", "ref": "/outside/token"}])
+    with pytest.raises(ValueError, match="literal absolute"):
+        target(secret_vars=[{"name": "token", "source": "ssm", "ref": "/app/*"}])
+
+
+def test_secret_docker_env_is_never_on_argv_or_failed_diagnostics(tmp_path, monkeypatch):
+    def run(argv, **options):
+        assert "ultrasensitive" not in " ".join(argv)
+        assert options["env"]["TF_VAR_token"] == "ultrasensitive"
+        assert "--log-driver=none" in argv
+        return subprocess.CompletedProcess(argv, 1, b"", b'error: "ultrasensitive"')
+
+    monkeypatch.setattr(docker_exec.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="diagnostics omitted") as error:
+        docker_exec.run_container("example", "/source", tmp_path, "plan",
+                                  secret_env_vars={"TF_VAR_token": "ultrasensitive"})
+    assert "ultrasensitive" not in str(error.value)
+
+
+def test_opentofu_runtime_oci_pin_and_encryption(tmp_path, monkeypatch):
+    binding = target(engine="opentofu", terraform_version="1.11.0")
+    base = repo(tmp_path, "", lock_registry="registry.opentofu.org")
+    projection = tmp_path / "projection"
+    copy_config(base, projection, binding)
+    with pytest.raises(ValueError, match="MSP_OPENTOFU_IMAGE"):
+        hcl_base.run_tf_docker(projection, binding, "show")
+    image = "ghcr.io/opentofu/opentofu:1.11.0-minimal@sha256:" + "a" * 64
+    monkeypatch.setenv("MSP_OPENTOFU_IMAGE", image)
+    monkeypatch.setattr(hcl_base, "run_container", lambda selected, *_args, **_kwargs: selected)
+    assert hcl_base.run_tf_docker(projection, binding, "show") == image
+    kms = f"arn:aws:kms:us-east-1:{ACCOUNT}:key/12345678-1234-1234-1234-123456789abc"
+    extra = '''
+terraform {
+  encryption {
+    key_provider "aws_kms" "msp" {
+      kms_key_id = "''' + kms + '''"
+      region = "us-east-1"
+      key_spec = "AES_256"
+    }
+    method "aes_gcm" "msp" { keys = key_provider.aws_kms.msp }
+    state { method = method.aes_gcm.msp }
+  }
+}
+'''
+    (base / "main.tf").write_text(BACKEND + extra)
+    binding = {**binding, "encryption_kms_key_arn": kms}
+    copy_config(base, projection, binding)
+    assert any(kms == stmt["Resource"] and "kms:GenerateDataKey" in stmt["Action"]
+               for stmt in build_session_policy_bundle(binding)[0]["Statement"])
+    (base / "main.tf").write_text(BACKEND + extra.replace('"aws_kms"', '"external"'))
+    with pytest.raises(ValueError, match="Unsupported OpenTofu encryption"):
+        copy_config(base, projection, binding)
+
+
+def test_compatibility_names_exact_fix_fields(tmp_path):
+    base = repo(tmp_path, '''
+provider "aws" { region = "us-west-2" }
+data "terraform_remote_state" "network" {
+  backend = "s3"
+  config = { bucket = "net-state", key = "net.tfstate" }
+}
+''')
+    adapter = get_adapter()
+    files = frozenset(path.name for path in base.iterdir())
+    tree = RepoTree("acme/infra", "main", "a" * 40, files, local_dir=base)
+    unit = adapter.validate_binding(target())
+    blocked = {r.rule_id: r for r in adapter.compatibility(unit, tree).rules}
+    assert blocked["TF_PROVIDER_IDENTITY"].status == "fail"
+    assert "allowed_regions" in blocked["TF_PROVIDER_IDENTITY"].fix_hint
+    assert blocked["TF_REMOTE_STATE"].status == "fail"
+    assert "remote_state_keys" in blocked["TF_REMOTE_STATE"].fix_hint
+    unit = adapter.validate_binding(target(allowed_regions=["us-west-2"], remote_state_keys=["s3://net-state/net.tfstate"]))
+    passed = {r.rule_id: r for r in adapter.compatibility(unit, tree).rules}
+    assert passed["TF_PROVIDER_IDENTITY"].status == passed["TF_REMOTE_STATE"].status == "pass"

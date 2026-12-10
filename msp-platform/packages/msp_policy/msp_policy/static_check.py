@@ -386,7 +386,7 @@ def scan_hcl_content(content: str, rel_path: str, *, include_trust_boundary: boo
         errors.append(f"Disallowed file extension in {rel_path}")
         return errors
 
-    if rel_path.endswith(".tf.json"):
+    if rel_path.endswith((".tf.json", ".tofu.json")):
         try:
             data = json.loads(content) if content.strip() else {}
         except ValueError:
@@ -609,7 +609,7 @@ def _list_git_tf_files_in_dirs(
         if err:
             errors.append(err)
         p = PurePosixPath(rel)
-        if not p.name.startswith(".") and rel.endswith((".tf", ".tf.json")):
+        if not p.name.startswith(".") and rel.endswith((".tf", ".tf.json", ".tofu", ".tofu.json")):
             files.append(rel)
     return files, errors
 

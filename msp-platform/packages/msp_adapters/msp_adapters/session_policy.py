@@ -10,7 +10,6 @@ from typing import Any, Iterable
 
 STS_INLINE_POLICY_MAX_CHARS = 2048
 
-_POLICY_ARN_RE = re.compile(r"^arn:aws:iam::(?:[0-9]{12}|aws):policy/[a-zA-Z0-9_+=,.@/-]+$")
 _SSM_ARN_RE = re.compile(r"^arn:aws:ssm:([a-z0-9-]+):([0-9]{12}):parameter/(.+)$")
 _SM_ARN_RE = re.compile(r"^arn:aws:secretsmanager:([a-z0-9-]+):([0-9]{12}):secret:(.+)$")
 _BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
@@ -74,7 +73,7 @@ RESOURCE_TYPE_READ_ACTIONS: dict[str, tuple[tuple[str, ...], bool]] = {
     "aws_wafv2_web_acl": (("wafv2:Get*", "wafv2:List*"), False),
     "aws_wafv2_ip_set": (("wafv2:Get*", "wafv2:List*"), False),
     "aws_wafv2_rule_group": (("wafv2:Get*", "wafv2:List*"), False),
-    "aws_ssm_parameter": (("ssm:DescribeParameters", "ssm:GetParameter", "ssm:GetParameters", "ssm:ListTagsForResource"), False),
+    "aws_ssm_parameter": (("ssm:DescribeParameters", "ssm:ListTagsForResource"), False),
     "aws_secretsmanager_secret": (("secretsmanager:DescribeSecret", "secretsmanager:GetResourcePolicy", "secretsmanager:ListSecrets"), False),
     "aws_secretsmanager_secret_rotation": (("secretsmanager:DescribeSecret",), False),
     "aws_caller_identity": (("sts:GetCallerIdentity",), True),
@@ -193,7 +192,7 @@ SERVICE_PREFIX_READ_ACTIONS: dict[str, tuple[tuple[str, ...], bool]] = {
     "signer": (("signer:Get*", "signer:List*"), False),
     "sns": (("sns:Get*", "sns:List*"), False),
     "sqs": (("sqs:Get*", "sqs:List*"), False),
-    "ssm": (("ssm:DescribeParameters", "ssm:GetParameter", "ssm:GetParameters", "ssm:ListTagsForResource"), False),
+    "ssm": (("ssm:DescribeParameters", "ssm:ListTagsForResource"), False),
     "stepfunctions": (("states:Describe*", "states:List*"), False),
     "subnet": (("ec2:Describe*",), False),
     "synthetics": (("synthetics:Describe*", "synthetics:Get*"), False),
@@ -396,6 +395,8 @@ def validate_secret_var_allowed(
 
 def secret_resource_arn(source: str, ref: str, target: dict[str, Any]) -> str:
     if source == "ssm":
+        if not re.fullmatch(r"(?:arn:aws:ssm:[a-z0-9-]+:[0-9]{12}:parameter/|/)[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", ref):
+            raise ValueError("secret_vars SSM ref must be a literal absolute parameter path or exact ARN")
         if ref.startswith("arn:aws:ssm:"):
             m = _SSM_ARN_RE.fullmatch(ref)
             if not m or m.group(1) != target["region"] or m.group(2) != target["account_id"]:
@@ -403,12 +404,11 @@ def secret_resource_arn(source: str, ref: str, target: dict[str, Any]) -> str:
             return ref
         return f"arn:aws:ssm:{target['region']}:{target['account_id']}:parameter/{ref.lstrip('/')}"
     if source == "secretsmanager":
-        if ref.startswith("arn:aws:secretsmanager:"):
-            m = _SM_ARN_RE.fullmatch(ref)
-            if not m or m.group(1) != target["region"] or m.group(2) != target["account_id"]:
-                raise ValueError(f"Secrets Manager ARN must match target account/region: {ref!r}")
-            return ref if re.search(r"-[A-Za-z0-9?]{6}$", ref) else f"{ref}-??????"
-        return f"arn:aws:secretsmanager:{target['region']}:{target['account_id']}:secret:{ref}-??????"
+        match = _SM_ARN_RE.fullmatch(ref)
+        if (not match or match.group(1) != target["region"] or match.group(2) != target["account_id"]
+                or not re.fullmatch(r"[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}", match.group(3))):
+            raise ValueError("secret_vars requires a full Secrets Manager ARN in the target account and region")
+        return ref
     raise ValueError(f"Unsupported secret source: {source!r}")
 
 
@@ -425,16 +425,14 @@ def normalize_remote_state_entries(
     entries: list[tuple[str, str]] = []
     for item in raw:
         if isinstance(item, dict):
+            if set(item) != {"bucket", "key"} or not all(isinstance(value, str) for value in item.values()):
+                raise ValueError("remote_state_keys entries require literal bucket and key")
             bucket = str(item.get("bucket") or default_bucket).strip()
             key = str(item.get("key") or "").strip()
         elif isinstance(item, str):
             text = item.strip()
             if text.startswith("s3://"):
                 bucket, _, key = text[len("s3://") :].partition("/")
-            elif "/" in text and text.split("/", 1)[0] and _BUCKET_RE.fullmatch(text.split("/", 1)[0]):
-                # Wait: bare key vs bucket/key — only treat prefix as bucket if explicitly s3:// or if bucket matches default_bucket or contains '.'?
-                # Better: allow s3://bucket/key explicitly, or {bucket, key} dict, or bare key under default_bucket!
-                bucket, key = default_bucket, text
             else:
                 bucket, key = default_bucket, text
         else:
@@ -456,31 +454,6 @@ def normalize_remote_state_entries(
     return entries
 
 
-def approved_policy_arns(target: dict[str, Any] | None = None) -> list[str]:
-    raw_list: list[str] = []
-    if target and target.get("session_policy_arns"):
-        val = target["session_policy_arns"]
-        if not isinstance(val, list):
-            raise ValueError("Invalid session_policy_arns")
-        raw_list.extend(str(x).strip() for x in val if str(x).strip())
-    env_raw = os.environ.get("MSP_SESSION_POLICY_ARNS", "").strip()
-    if env_raw:
-        if env_raw.startswith("["):
-            parsed = json.loads(env_raw)
-            if not isinstance(parsed, list):
-                raise ValueError("MSP_SESSION_POLICY_ARNS JSON must be a list")
-            raw_list.extend(str(x).strip() for x in parsed if str(x).strip())
-        else:
-            raw_list.extend(x.strip() for x in env_raw.split(",") if x.strip())
-    out: list[str] = []
-    for arn in raw_list:
-        if not _POLICY_ARN_RE.fullmatch(arn):
-            raise ValueError(f"Invalid IAM managed policy ARN: {arn!r}")
-        if arn not in out:
-            out.append(arn)
-    return out
-
-
 def _effective_state_key(target: dict[str, Any]) -> str:
     key = target["state_key"]
     if target["workspace"] != "default":
@@ -489,12 +462,23 @@ def _effective_state_key(target: dict[str, Any]) -> str:
     return key
 
 
+def secret_entries(target: dict[str, Any]) -> list[dict[str, str]]:
+    items = list(target.get("secret_vars", []))
+    ref = target.get("encryption_passphrase_secret_ref")
+    if ref:
+        source = "secretsmanager" if ref.startswith("arn:aws:secretsmanager:") else "ssm"
+        items.append({"name": "TF_ENCRYPTION", "source": source, "ref": ref})
+    return items
+
+
 def build_session_policy_bundle(
     target: dict[str, Any],
     *,
     state_resource_types: Iterable[str] | None = None,
     config_resource_types: Iterable[str] | None = None,
     prefixes_override: Iterable[str] | None = None,
+    include_secrets: bool = True,
+    chained: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     """Build least-privilege inline session policy + optional managed policy ARNs within 2048 chars."""
     bucket_arn = f"arn:aws:s3:::{target['state_bucket']}"
@@ -542,7 +526,7 @@ def build_session_policy_bundle(
         ]
 
         assume_roles = sorted({str(r).strip() for r in (target.get("allowed_assume_roles") or []) if str(r).strip()})
-        if assume_roles:
+        if assume_roles and not chained:
             stmts.append(
                 {
                     "Effect": "Allow",
@@ -553,17 +537,7 @@ def build_session_policy_bundle(
 
         ssm_arns: list[str] = []
         sm_arns: list[str] = []
-        secret_items = list(target.get("secret_vars") or [])
-        pass_ref = str(target.get("encryption_passphrase_secret_ref") or "").strip()
-        if pass_ref:
-            src_kind = "secretsmanager" if pass_ref.startswith("arn:aws:secretsmanager:") else "ssm"
-            if pass_ref.startswith("secretsmanager:"):
-                src_kind = "secretsmanager"
-                pass_ref = pass_ref[len("secretsmanager:") :]
-            elif pass_ref.startswith("ssm:"):
-                src_kind = "ssm"
-                pass_ref = pass_ref[len("ssm:") :]
-            secret_items.append({"name": "__encryption_passphrase__", "source": src_kind, "ref": pass_ref})
+        secret_items = secret_entries(target) if include_secrets and not chained else []
 
         for item in secret_items:
             src = item["source"]
@@ -598,7 +572,7 @@ def build_session_policy_bundle(
             stmts.append(
                 {
                     "Effect": "Allow",
-                    "Action": ["kms:Decrypt", "kms:DescribeKey"],
+                    "Action": ["kms:Decrypt", "kms:DescribeKey", "kms:GenerateDataKey"],
                     "Resource": kms_arn,
                 }
             )
@@ -617,14 +591,7 @@ def build_session_policy_bundle(
     if len(packed) <= STS_INLINE_POLICY_MAX_CHARS:
         return pol, []
 
-    policy_arns = approved_policy_arns(target)
-    if policy_arns and (extra_reg or extra_glb):
-        pol_trimmed = _assemble(include_extra=False)
-        packed_trimmed = json.dumps(pol_trimmed, separators=(",", ":"))
-        if len(packed_trimmed) <= STS_INLINE_POLICY_MAX_CHARS:
-            return pol_trimmed, policy_arns
-
     raise ValueError(
-        f"Session policy exceeds AWS STS {STS_INLINE_POLICY_MAX_CHARS}-character packed limit "
-        f"({len(packed)} chars); configure session_policy_arns / MSP_SESSION_POLICY_ARNS or reduce per-target rules."
+        f"Session policy exceeds the AWS STS {STS_INLINE_POLICY_MAX_CHARS}-character inline limit "
+        f"({len(packed)} chars); reduce per-target rules."
     )

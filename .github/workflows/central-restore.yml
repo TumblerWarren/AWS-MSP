@@ -44,8 +44,8 @@ on:
       engine:
         description: IaC engine adapter (default terraform)
         required: false
-        default: "terraform"
         type: string
+        default: "terraform"
 
 permissions:
   id-token: write
@@ -58,6 +58,11 @@ concurrency:
 env:
   MSP_TARGET: ${{ inputs.target }}
   MSP_ENGINE: ${{ inputs.engine || 'terraform' }}
+  MSP_SCOPED_SESSIONS: "1"
+  MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
+  MSP_APPROVED_MODULE_SOURCES: ${{ vars.MSP_APPROVED_MODULE_SOURCES || '' }}
+  MSP_APPROVED_SECRET_PREFIXES: ${{ vars.MSP_APPROVED_SECRET_PREFIXES || '' }}
+  MSP_OPENTOFU_IMAGE: ${{ vars.MSP_OPENTOFU_IMAGE || '' }}
   ALLOWED_ADDRESSES: ${{ inputs.allowed_addresses }}
   EXPECTED_DRIFT_HASH: ${{ inputs.expected_drift_hash }}
   EXPECTED_COMMIT: ${{ inputs.expected_commit }}
@@ -76,6 +81,8 @@ jobs:
       validated_commit: ${{ steps.plan.outputs.validated_commit }}
       key: ${{ steps.save.outputs.key }}
       sha: ${{ steps.plan.outputs.sha }}
+      dependency_digest: ${{ steps.plan.outputs.dependency_digest }}
+      secret_version_digest: ${{ steps.plan.outputs.secret_version_digest }}
     steps:
       - name: Require the trusted default branch
         env:
@@ -126,6 +133,13 @@ jobs:
           persist-credentials: false
           lfs: false
           submodules: false
+
+      - name: Prepare pinned dependencies without AWS credentials
+        env:
+          MSP_RESTORE_STAGE: restore
+          MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
+          MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -234,6 +248,14 @@ jobs:
           lfs: false
           submodules: false
 
+      - name: Prepare pinned dependencies without AWS credentials
+        env:
+          EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
+          MSP_RESTORE_STAGE: restore-apply
+          MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
+          MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
+
       - name: Configure central AWS credentials to download reviewed plan
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -265,6 +287,9 @@ jobs:
         env:
           REVIEWED_PLAN_PATH: ${{ runner.temp }}/reviewed.tfplan
           REVIEWED_SHA: ${{ needs.plan-and-gate.outputs.sha }}
+          EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
+          REVIEWED_DEPENDENCY_DIGEST: ${{ needs.plan-and-gate.outputs.dependency_digest }}
+          REVIEWED_SECRET_VERSION_DIGEST: ${{ needs.plan-and-gate.outputs.secret_version_digest }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-apply
 
@@ -323,6 +348,14 @@ jobs:
           persist-credentials: false
           lfs: false
           submodules: false
+
+      - name: Prepare pinned dependencies without AWS credentials
+        env:
+          EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
+          MSP_RESTORE_STAGE: restore-verify
+          MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
+          MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
