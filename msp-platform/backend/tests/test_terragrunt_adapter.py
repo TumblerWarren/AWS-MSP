@@ -794,3 +794,71 @@ def test_runner_uses_hardened_no_network_render_container(monkeypatch, tmp_path)
     assert cmd[cmd.index("--entrypoint") + 1] == "terragrunt"
     assert "AWS_ACCESS_KEY_ID" not in cmd and "TG_TF_PATH=tofu" in cmd
     assert cmd[cmd.index("--format") - 1] == "render" and cmd[cmd.index("--format") + 1] == "json"
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# central_runner dispatch for engine == "terragrunt"
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _load_central_runner():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "central_runner.py"
+    spec = importlib.util.spec_from_file_location("central_runner_tg", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _git_checkout(path: Path) -> str:
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    return git("rev-parse", "HEAD")
+
+
+def test_central_runner_parses_and_binds_terragrunt_targets(monkeypatch):
+    runner = _load_central_runner()
+    raw = binding()
+    parsed = runner.parse_target(raw, require_revision=True, require_apply_role=True)
+    assert parsed["root"] == "live/prod/app" and parsed["workspace"] == "default" and parsed["state_key"] == APP_KEY
+    unit = runner.target_to_bound_unit(parsed, engine="terragrunt")
+    assert unit.identity.engine == "terragrunt" and unit.engine_config["dependency_state_keys"]
+    monkeypatch.setenv("MSP_ENGINE", "terraform")
+    with pytest.raises(ValueError, match="disagrees"):
+        runner.parse_target(raw)
+
+
+def test_central_runner_drift_flow_for_terragrunt(tmp_path, monkeypatch):
+    runner = _load_central_runner()
+    from unittest.mock import patch
+
+    from msp_adapters import hcl_base
+
+    checkout = write_tree(tmp_path / "candidate", standard_files())
+    sha = _git_checkout(checkout)
+    raw = binding()
+    raw["revision"] = sha
+    temp = tmp_path / "runner-temp"
+    temp.mkdir()
+    monkeypatch.chdir(tmp_path)
+    for key, value in {"RUNNER_TEMP": str(temp), "MSP_COMMIT_SHA": sha, "GITHUB_RUN_ID": "1",
+                       "MSP_ENGINE": "terragrunt", "GITHUB_OUTPUT": str(tmp_path / "out.txt")}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(hcl_base, "run_tf_docker", fake_tf)
+    monkeypatch.setattr(ex, "run_terragrunt_docker", FakeTerragrunt())
+    target = runner.parse_target(raw)
+    runner.cmd_drift_prepare(target)
+    assert (temp / "msp-projection" / ex.META_FILE).is_file()
+    with (patch.object(runner.subprocess, "check_output", return_value=f"{ACCOUNT}\n"),
+          patch.object(runner, "run_tf_docker", side_effect=fake_tf)):
+        runner.cmd_drift_plan(target)
+    meta = json.loads((tmp_path / "out" / "meta.json").read_text())
+    assert meta["engine"] == "terragrunt" and meta["root_dir"] == "live/prod/app"
+    assert meta["state_lineage"] == "lin-1" and len(meta["state_digest"]) == 64
+    changeset = json.loads((tmp_path / "out" / "changeset.redacted.json").read_text())
+    assert changeset["unit"]["engine"] == "terragrunt"

@@ -122,11 +122,30 @@ __all__ = [
 
 
 _CFN_ENGINES = {"cloudformation", "sam", "cdk"}
+_TG_ENGINE = "terragrunt"
+
+
+def _tg_meta(engine: str) -> dict[str, Any]:
+    """Terragrunt-only runner hook; empty for every other engine so their behaviour is unchanged."""
+    if engine != _TG_ENGINE:
+        return {}
+    from msp_adapters._tg_exec import run_terragrunt_docker
+
+    return {"tg_runner": run_terragrunt_docker}
 
 
 def parse_target(raw, *, require_revision=False, require_apply_role=False):
     target = json.loads(raw) if isinstance(raw, str) else dict(raw)
     engine = _resolve_engine(target)
+    if engine == _TG_ENGINE:
+        unit = get_adapter(engine).validate_binding(target)
+        require(not require_revision or bool(unit.revision), "Terragrunt target revision is required")
+        require(not require_apply_role or bool(unit.apply_role_arn), "Terragrunt apply role is required")
+        return {
+            **target, "root": unit.identity.path, "workspace": "default", "branch": unit.branch,
+            "repo": unit.identity.repo, "revision": unit.revision, "state_key": unit.engine_config["state_key"],
+            "state_bucket": unit.engine_config["state_bucket"], "terraform_version": unit.identity.engine_version,
+        }
     if engine not in _CFN_ENGINES:
         return _parse_hcl_target(raw, require_revision=require_revision, require_apply_role=require_apply_role)
     unit = get_adapter(engine).validate_binding(target)
@@ -139,6 +158,9 @@ def parse_target(raw, *, require_revision=False, require_apply_role=False):
 
 
 def target_to_bound_unit(target, *, engine="terraform"):
+    if engine == _TG_ENGINE:
+        binding = {key: value for key, value in target.items() if key not in ("terraform_version", "workspace")}
+        return get_adapter(engine).validate_binding(binding)
     if engine in _CFN_ENGINES:
         binding = {key: value for key, value in target.items() if key != "terraform_version"}
         return get_adapter(engine).validate_binding(binding)
@@ -246,6 +268,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
             "region_vars": region_vars,
             "commit_sha": os.environ["MSP_COMMIT_SHA"],
             "tf_runner": run_tf_docker,
+            **_tg_meta(engine),
         },
     )
     cs = adapter.drift(unit, ctx)
@@ -319,6 +342,10 @@ def cmd_pr_prepare(target: dict[str, Any]) -> None:
         _prepare_cfn_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt,
                         base_sha, head_sha, merged_tree, [p for p in diff if p])
         return
+    if engine == _TG_ENGINE:
+        _prepare_tg_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, head_sha, merged_tree,
+                       [p for p in diff if p])
+        return
     hit, allowed = adoption_coverage(
         repo_dir,
         base_sha,
@@ -372,6 +399,44 @@ def cmd_pr_prepare(target: dict[str, Any]) -> None:
             "policy": json.dumps(adapter.session_policy(unit, "preview"), separators=(",", ":")),
         }
     )
+
+
+def _prepare_tg_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, head_sha, merged_tree, diff):
+    """Terragrunt PR prepare (zero credentials): static check, consumer scope, and a rendered projection per side.
+
+    Single-unit gate only. Fan-out over every affected registered unit is the Phase 4 matrix; a change that reaches an
+    unregistered unit or an opaque dependency is blocked here (accepted decision 5, no bypass).
+    """
+    require(bool(diff), "Drift-fix PR has no changes for the bound unit.")
+    static = adapter.static_security_check(
+        unit, repo_dir, base_sha, merged_tree, diff, mode="bot", protect_adoption=False,
+    )
+    require(not static.errors, "Pre-credential security check failed:\n" + "\n".join(static.errors))
+    resolution = adapter.consumers(
+        RepoTree(unit.identity.repo, unit.branch, head_sha, frozenset(), local_dir=repo_dir),
+        base_sha, merged_tree, diff, [unit],
+    )
+    require(any(u.identity.path == unit.identity.path for u in resolution.affected_registered),
+            "Drift-fix PR has no affected registered Terragrunt unit.")
+    require(not resolution.affected_unregistered,
+            "PR affects unregistered Terragrunt units: " + ", ".join(u.path for u in resolution.affected_unregistered))
+    require(not resolution.opaque_dependencies and not resolution.trust_boundary_violations,
+            "PR touches Terragrunt configuration that cannot be resolved statically.")
+    region_vars: dict[str, list[str]] = {}
+    for label, checkout, revision in (("base", base_wt, base_sha), ("head", merge_wt, head_sha)):
+        projection = temp / f"msp-{label}-projection"
+        ctx = ExecutionContext(checkout, temp, Path("out"), False, metadata={"projection": str(projection)})
+        prep = adapter.prepare(unit, RevisionSpec(revision, "update", allow_import_blocks=True), ctx)
+        region_vars[label] = list(prep.get("region_vars") or [])
+    (temp / "pr-meta.json").write_text(json.dumps({
+        "merged_tree": merged_tree, "allowed_roots": [unit.identity.path], "private_edits": True,
+        "base_region_vars": region_vars["base"], "head_region_vars": region_vars["head"],
+    }), encoding="utf-8")
+    _write_github_outputs({
+        "merged_tree": merged_tree, "private_edits": "true", "region": unit.identity.region,
+        "account_id": unit.identity.account_id, "plan_role_arn": unit.plan_role_arn,
+        "policy": json.dumps(adapter.session_policy(unit, "preview"), separators=(",", ":")),
+    })
 
 
 def _prepare_cfn_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, head_sha, merged_tree, diff):
@@ -489,6 +554,7 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
             "expected_lineage": intent.get("state_lineage") if "approved_adoptions" in intent else None,
             "expected_serial": intent.get("state_serial") if "approved_adoptions" in intent else None,
             "tf_runner": run_tf_docker,
+            **_tg_meta(engine),
         },
     )
     try:
@@ -570,7 +636,7 @@ def cmd_restore_inputs(target: dict[str, Any]) -> None:
 def _restore_projection(source: Path, target: dict[str, Any], name: str) -> tuple[Path, list[str]]:
     temp = Path(os.environ["RUNNER_TEMP"])
     projection = temp / f"msp-{name}-projection"
-    if os.environ.get("MSP_SCOPED_SESSIONS") == "1":
+    if os.environ.get("MSP_SCOPED_SESSIONS") == "1" or _resolve_engine(target) == _TG_ENGINE:
         require(dependency_evidence(projection), "Missing credential-free restore preparation")
         return projection, json.loads((temp / f"{name}-region-vars.json").read_text(encoding="utf-8"))
     return projection, copy_config(source, projection, target)
@@ -599,6 +665,9 @@ def cmd_restore_prepare(target: dict[str, Any]) -> None:
         (temp / f"{name}-region-vars.json").write_text(json.dumps(result["region_vars"]), encoding="utf-8")
 
     project(repo, kind, actual)
+    if _resolve_engine(target) == _TG_ENGINE:
+        # The rendered configuration is bound to the reviewed commit; there is no approved-revision re-plan for Terragrunt.
+        require(actual == expected, "Terragrunt restore requires the reviewed commit.")
     if kind == "restore" and actual != expected:
         require(_is_git_ancestor(repo, expected, actual), "Restore checkout does not descend from the reviewed commit")
         approved = temp / "approved-wt"
@@ -624,6 +693,8 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         _cfn_restore_plan(adapter, unit, repo_dir, temp, head_sha)
         return
     proj, rvars = _restore_projection(repo_dir, target, "restore")
+    if engine == _TG_ENGINE:
+        require(head_sha == expected_commit, "Terragrunt restore requires the reviewed commit.")
     target_addrs = _restore_target_addresses()
 
     out_dir = Path("out")
@@ -639,6 +710,7 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
             "expected_lineage": os.environ["EXPECTED_LINEAGE"],
             "expected_serial": os.environ["EXPECTED_SERIAL"],
             "tf_runner": run_tf_docker,
+            **_tg_meta(engine),
         },
     )
     preview_res = adapter.preview(
@@ -711,6 +783,8 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
             "sha": sha,
             "dependency_digest": dependency_digest(dependency_evidence(proj)),
             "secret_version_digest": dependency_digest(ctx.metadata.get("secret_versions", {})),
+            **({"rendered_sha": str(preview_res.artifact.metadata.get("rendered_config_sha256") or "")}
+               if engine == _TG_ENGINE and preview_res.artifact else {}),
         }
     )
 
@@ -789,7 +863,7 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
     expected_sha = os.environ["REVIEWED_SHA"]
     artifact = ReviewedArtifact(
         engine=engine,  # type: ignore[arg-type]
-        artifact_kind="tfplan_binary",
+        artifact_kind="tg_unit_tfplan_binary" if engine == _TG_ENGINE else "tfplan_binary",
         unit=unit.identity,
         state=StateSnapshot(
             commit_sha=os.environ.get("EXPECTED_COMMIT"),
@@ -800,7 +874,8 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
         artifact_digest=expected_sha,
         local_path=reviewed_path,
         metadata={"dependency_digest": os.environ.get("REVIEWED_DEPENDENCY_DIGEST"),
-                  "secret_version_digest": os.environ.get("REVIEWED_SECRET_VERSION_DIGEST")},
+                  "secret_version_digest": os.environ.get("REVIEWED_SECRET_VERSION_DIGEST"),
+                  **({"rendered_config_sha256": os.environ.get("REVIEWED_RENDERED_SHA")} if engine == _TG_ENGINE else {})},
     )
     ctx = ExecutionContext(
         repo_dir=repo_dir,
@@ -812,6 +887,7 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
             "region_vars": rvars,
             "target_flags": _restore_target_flags(),
             "tf_runner": run_tf_docker,
+            **_tg_meta(engine),
         },
     )
     adapter.apply_reviewed(unit, artifact, ctx)
@@ -840,6 +916,7 @@ def cmd_restore_verify(target: dict[str, Any]) -> None:
             "projection": str(proj),
             "region_vars": rvars,
             "tf_runner": run_tf_docker,
+            **_tg_meta(engine),
         },
     )
     pre_state = StateSnapshot(

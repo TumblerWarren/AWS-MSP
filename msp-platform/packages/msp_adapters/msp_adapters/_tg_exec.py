@@ -250,6 +250,8 @@ def copy_source(repo_dir: Path, dest: Path) -> None:
     for current, dirs, names in os.walk(base, followlinks=False):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
         for name in names:
+            if name in _SKIP_DIRS:
+                continue
             src = Path(current, name)
             if src.is_symlink():
                 continue

@@ -534,7 +534,9 @@ class TerragruntAdapter:
 
         runner: Callable[..., Any] = ctx.metadata.get("tg_runner") or ex.run_terragrunt_docker
         target = self._tg_target(unit)
-        tg_src = ctx.work_dir / "msp-tg-src"
+        # One source copy and one rendered snapshot per projection (PR plans prepare base and head side by side).
+        suffix = self._projection(ctx).name
+        tg_src = ctx.work_dir / f"msp-tg-src-{suffix}"
         ex.copy_source(ctx.repo_dir, tg_src)
 
         render = ex.parse_render(runner(tg_src, target, *ex.render_args(unit_dir), pass_aws_creds=False,
@@ -548,7 +550,7 @@ class TerragruntAdapter:
         # Terragrunt downloads terraform.source and writes generate files into its cache. No credentials, no hooks.
         runner(tg_src, target, *ex.init_args(unit_dir), pass_aws_creds=False, network=True)
         base, root = ex.locate_working_dir(tg_src, unit_dir, analysis.effective_source)
-        snapshot = ctx.work_dir / "msp-tg-rendered"
+        snapshot = ctx.work_dir / f"msp-tg-rendered-{suffix}"
         ex.snapshot_rendered(base, snapshot)
         inputs = ex.inputs_of(render)
         inputs_path = snapshot / root / ex.INPUTS_FILE if root != "." else snapshot / ex.INPUTS_FILE
