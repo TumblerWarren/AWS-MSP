@@ -215,11 +215,9 @@ def test_workflows_wire_pulumi_without_changing_other_engines(name):
     text = (REPO_ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
     document = _workflow(name)
     jobs = document["jobs"].values()
-    # No engine allow-list may omit pulumi. central-pr-plan.yml installs the CloudFormation-family client
-    # unconditionally (Phase 4 matrix units can be any engine), so it has no such list at all.
+    # No engine allow-list may omit pulumi. The parser/client requirements are installed unconditionally in
+    # every job (central_runner imports them for every engine), so a workflow may have no such list at all.
     assert '["cloudformation","sam","cdk"]' not in text
-    if name != "central-pr-plan.yml":
-        assert '["cloudformation","sam","cdk","pulumi"]' in text
     for var in ("MSP_PULUMI_IMAGE", "MSP_PULUMI_EGRESS_NETWORK", "MSP_PULUMI_EGRESS_PROXY", "MSP_PULUMI_REGISTRY_PROXY",
                 "MSP_PULUMI_PLUGIN_DIR"):
         assert var in text
