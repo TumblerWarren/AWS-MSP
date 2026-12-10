@@ -47,12 +47,19 @@ def _load_opentofu_adapter() -> EngineAdapter:
     return OpenTofuAdapter()
 
 
+def _load_terragrunt_adapter() -> EngineAdapter:
+    from .terragrunt import TerragruntAdapter
+
+    return TerragruntAdapter()
+
+
 _ADAPTER_FACTORIES: dict[str, Callable[[], EngineAdapter]] = {
     "terraform": _load_terraform_adapter,
     "cloudformation": _load_cloudformation_adapter,
     "sam": _load_sam_adapter,
     "cdk": _load_cdk_adapter,
     "opentofu": _load_opentofu_adapter,
+    "terragrunt": _load_terragrunt_adapter,
 }
 
 

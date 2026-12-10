@@ -63,6 +63,9 @@ env:
   MSP_APPROVED_MODULE_SOURCES: ${{ vars.MSP_APPROVED_MODULE_SOURCES || '' }}
   MSP_APPROVED_SECRET_PREFIXES: ${{ vars.MSP_APPROVED_SECRET_PREFIXES || '' }}
   MSP_OPENTOFU_IMAGE: ${{ vars.MSP_OPENTOFU_IMAGE || '' }}
+  MSP_TERRAGRUNT_IMAGE: ${{ vars.MSP_TERRAGRUNT_IMAGE || '' }}
+  MSP_TERRAGRUNT_ALLOWED_ENV: ${{ vars.MSP_TERRAGRUNT_ALLOWED_ENV || '' }}
+  MSP_TERRAGRUNT_GENERATE_PATTERNS: ${{ vars.MSP_TERRAGRUNT_GENERATE_PATTERNS || '' }}
   ALLOWED_ADDRESSES: ${{ inputs.allowed_addresses }}
   EXPECTED_DRIFT_HASH: ${{ inputs.expected_drift_hash }}
   EXPECTED_COMMIT: ${{ inputs.expected_commit }}
@@ -83,6 +86,7 @@ jobs:
       sha: ${{ steps.plan.outputs.sha }}
       dependency_digest: ${{ steps.plan.outputs.dependency_digest }}
       secret_version_digest: ${{ steps.plan.outputs.secret_version_digest }}
+      rendered_sha: ${{ steps.plan.outputs.rendered_sha }}
     steps:
       - name: Require the trusted default branch
         env:
@@ -305,6 +309,7 @@ jobs:
           EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
           REVIEWED_DEPENDENCY_DIGEST: ${{ needs.plan-and-gate.outputs.dependency_digest }}
           REVIEWED_SECRET_VERSION_DIGEST: ${{ needs.plan-and-gate.outputs.secret_version_digest }}
+          REVIEWED_RENDERED_SHA: ${{ needs.plan-and-gate.outputs.rendered_sha }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-apply
 

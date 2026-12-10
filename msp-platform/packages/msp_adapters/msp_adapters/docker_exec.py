@@ -35,6 +35,7 @@ def run_container(
     check: bool = True,
     network_none: bool = False,
     error_prefix: str = "Terraform",
+    entrypoint: str | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run an engine CLI command inside a hardened, read-only-rootfs Docker container."""
     cmd = [
@@ -50,6 +51,9 @@ def run_container(
     ]
     if network_none:
         cmd.append("--network=none")
+    if entrypoint:
+        # Additive hook for Phase 7: the Terragrunt image is pinned by digest and invoked with an explicit entrypoint.
+        cmd.extend(["--entrypoint", entrypoint])
     if hasattr(os, "getuid") and hasattr(os, "getgid"):
         cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"])
     cmd.extend([
