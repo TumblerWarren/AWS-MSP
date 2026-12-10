@@ -65,6 +65,8 @@ from ..models import (
 from ..services.a2ui_compiler import compile_decision_surface
 from ..services.github_client import GitHubClient, GitHubError
 from ..store import Store
+from . import blast_radius as blast
+from .onboarding_verification import _inputs as _verification_inputs
 from .operations import Operations, digest, revision, scope
 
 logger = logging.getLogger(__name__)
@@ -230,6 +232,40 @@ class Orchestrator:
             if field in target:
                 payload[field] = target[field]
         return payload
+
+    def _unit_payload(self, target: dict[str, Any]) -> dict[str, Any]:
+        """Runner binding for the PR gate. CloudFormation-family units carry engine_config, not Terraform state fields."""
+        if str(target.get("engine") or "terraform") in blast.CFN_FAMILY:
+            return {**_verification_inputs(target), "target_id": target.get("id")}
+        return self._target_payload(target)
+
+    def _consumer_candidates(self, repo: str) -> list[dict[str, Any]]:
+        """Every onboarded central unit in the repository. The runner decides which ones a PR reaches."""
+        repo_key = repo.strip().lower()
+        return [
+            self._unit_payload(t)
+            for t in self.store.list_verified_targets()
+            if (t.get("repo") or "").strip().lower() == repo_key and t.get("runner", "central") == "central"
+        ]
+
+    def _pr_plan_inputs(
+        self, finding: Finding, target: dict[str, Any], pr_number: int, head_sha: str, base_sha: str, branch: str,
+        consumer_approvals: str = "",
+    ) -> dict[str, str]:
+        try:
+            candidates = blast.consumer_targets_input(self._consumer_candidates(finding.repo))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "engine": str(target.get("engine") or finding.engine or "terraform"),
+            "target": json.dumps(self._unit_payload(target)),
+            "pr_number": str(pr_number),
+            "head_sha": head_sha,
+            "base_sha": base_sha,
+            "branch": branch,
+            "consumer_targets": candidates,
+            "consumer_approvals": consumer_approvals,
+        }
 
     def _gh(self, repo: str | None = None) -> GitHubClient:
         repo = repo or self.settings.github_repo
@@ -2322,6 +2358,14 @@ class Orchestrator:
             )
         if self.settings.operation_table:
             approval_record["operation_table"] = self.settings.operation_table
+        verified_target = self._verified_target_for(finding)
+        if verified_target and verified_target.get("runner", "central") == "central":
+            radius, target_key, resolve_error = await run_in_threadpool(
+                blast.resolve_for_publication, work_dir, base_sha, commit_head_sha,
+                self._unit_payload(verified_target), self._consumer_candidates(finding.repo),
+            )
+            if target_key:
+                approval_record = blast.approval_v2(approval_record, radius, target_key, resolve_error)
         if operation:
             key, op = operation
             approval_record.update(operation_key=key, operation_id=op["id"], operation_revision=op["revision"])
@@ -2391,14 +2435,7 @@ class Orchestrator:
             return
         await self._central_gh().dispatch_workflow(
             "central-pr-plan.yml",
-            inputs={
-                "engine": str(target.get("engine") or finding.engine or "terraform"),
-                "target": json.dumps(self._target_payload(target)),
-                "pr_number": str(pr_number),
-                "head_sha": head_sha,
-                "base_sha": base_sha,
-                "branch": branch,
-            },
+            inputs=self._pr_plan_inputs(finding, target, pr_number, head_sha, base_sha, branch),
         )
 
     async def _recover_publication(self, finding, key, op, *, work_dir=None):
@@ -2743,6 +2780,8 @@ class Orchestrator:
                 base_record = json.loads(rem.approval_record_json)
             except json.JSONDecodeError:
                 base_record = {}
+        # Collateral approvals are bound to the reviewed head/base. A new revision starts at must-be-no-op.
+        base_record.pop(blast.AMENDMENT_KEY, None)
         if not any(base_record.get(key) for key in (
             "approved_adoptions", "allowed_imports", "approved_creates", "approved_replaces",
             "expected_values", "allow_create",
@@ -2817,14 +2856,7 @@ class Orchestrator:
                 if use_central:
                     await self._central_gh().dispatch_workflow(
                         "central-pr-plan.yml",
-                        inputs={
-                            "engine": str(target_obj.get("engine") or finding.engine or "terraform"),
-                            "target": json.dumps(self._target_payload(target_obj)),
-                            "pr_number": str(rem.pr_number),
-                            "head_sha": head_sha,
-                            "base_sha": base_sha,
-                            "branch": branch,
-                        },
+                        inputs=self._pr_plan_inputs(finding, target_obj, rem.pr_number, head_sha, base_sha, branch),
                     )
                 else:
                     await gh.dispatch_workflow(
@@ -2855,6 +2887,126 @@ class Orchestrator:
                 "finding": self.store.get_finding(finding.id) or finding,
                 "message": f"Reapproved PR #{rem.pr_number} ({head_sha[:8]}) and retriggered {wf_disp} check.",
             }
+
+    def _consumer_remediation(self, remediation_id: str) -> tuple[Remediation, Finding]:
+        rem = self.store.get_remediation(remediation_id)
+        if not rem or rem.direction not in ("update_terraform", "update_iac") or not rem.pr_number:
+            raise HTTPException(status_code=404, detail="Pull Request remediation not found.")
+        finding = self.store.get_finding(rem.finding_id)
+        if not finding:
+            raise HTTPException(status_code=404, detail="Finding not found.")
+        return rem, finding
+
+    async def _gate_report(self, rem: Remediation, record: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.settings.github_configured or not rem.head_sha or not blast.is_v2(record):
+            return None
+        try:
+            return await blast.fetch_gate_report(self._central_gh(), rem.pr_number, rem.head_sha)
+        except (GitHubError, httpx.RequestError):
+            return None
+
+    async def get_remediation_consumers(self, remediation_id: str) -> dict[str, Any]:
+        """Environments, accounts and roots this PR changes, with each one's planned change and gate result."""
+        rem, _ = self._consumer_remediation(remediation_id)
+        record, amendment = blast.split_record(rem.approval_record_json)
+        report = await self._gate_report(rem, record)
+        view = blast.consumer_view(record, report, amendment, head_sha=rem.head_sha)
+        return {**view, "remediation_id": rem.id, "pr_number": rem.pr_number, "run_url": (report or {}).get("run_url")}
+
+    def _write_s3_consumer_approvals(
+        self, repo: str, branch: str, head_sha: str, base_sha: str, document: dict[str, Any], digest_hex: str
+    ) -> str | None:
+        """Write the engineer's collateral approvals at a content-addressed, write-once key."""
+        if not self.settings.drift_report_bucket:
+            if self.settings.github_configured:
+                raise HTTPException(500, "MSP_DRIFT_REPORT_BUCKET must be configured to store immutable S3 approval records.")
+            return None
+        key = f"approvals/{repo.strip().lower()}/{branch}/{head_sha}/{base_sha}.consumers/{digest_hex}.json"
+        try:
+            boto3.client("s3", region_name=self.settings.aws_region).put_object(
+                Bucket=self.settings.drift_report_bucket, Key=key,
+                Body=json.dumps(document, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8"),
+                ContentType="application/json", IfNoneMatch="*",
+            )
+        except ClientError as exc:
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if exc.response.get("Error", {}).get("Code") != "PreconditionFailed" and status != 412:
+                raise HTTPException(502, "Could not write immutable S3 consumer approvals.") from exc
+            # Same content address means the same document.
+        except BotoCoreError as exc:
+            raise HTTPException(502, f"Could not write S3 consumer approvals: {exc}") from exc
+        return key
+
+    async def approve_consumers(
+        self,
+        remediation_id: str,
+        *,
+        decided_by: str,
+        rationale: str,
+        expected_head_sha: str,
+        expected_base_sha: str,
+        approvals: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Record an engineer's explicit approval of collateral consumer changes and retrigger the PR gate.
+
+        Only an engineer session reaches this. Each approval is bound to the plan digest that CI reported
+        for this exact head/base, so a different plan in any environment is blocked again.
+        """
+        rem, finding = self._consumer_remediation(remediation_id)
+        if finding.status == "resolved" or rem.status not in ("pr_open", "blocked"):
+            raise HTTPException(409, "Collateral approval requires an open remediation on an unresolved finding.")
+        if not rem.head_sha or not rem.base_sha or (expected_head_sha, expected_base_sha) != (rem.head_sha, rem.base_sha):
+            raise HTTPException(409, "The PR revision changed since you reviewed it. Reload the consumers and review again.")
+        gh = self._gh_for_finding(finding)
+        pr = await gh.get_pull_request(rem.pr_number)
+        head_obj, base_obj = pr.get("head") or {}, pr.get("base") or {}
+        if pr.get("state") != "open" or head_obj.get("sha") != rem.head_sha or base_obj.get("sha") != rem.base_sha:
+            raise HTTPException(409, "The live PR no longer matches the approved revision. Reapprove the PR first.")
+        record, _ = blast.split_record(rem.approval_record_json)
+        if not blast.is_v2(record):
+            raise HTTPException(409, "This PR was opened before cross-environment approvals existed. Open a new PR.")
+        report = await self._gate_report(rem, record)
+        digests = blast.reported_digests(report, record, rem.head_sha)
+        try:
+            document, digest_hex = blast.make_amendment(
+                record, approvals, approved_by=decided_by, rationale=rationale,
+                approved_at=_utcnow().isoformat(), reported_digests=digests,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        target_obj = self._verified_target_for(finding)
+        if not target_obj or target_obj.get("runner") != "central":
+            raise HTTPException(409, "Collateral approvals require the central runner.")
+        async with self._approval_owner(finding, rem) as (approval_key, approval_op):
+            if approval_op:
+                self._check_patch_revision(finding, approval_key, approval_op)
+            await run_in_threadpool(
+                self._write_s3_consumer_approvals, finding.repo, record["branch"], rem.head_sha, rem.base_sha, document, digest_hex,
+            )
+            rem.approval_record_json = json.dumps({**record, blast.AMENDMENT_KEY: document}, default=str)
+            rem = self.store.save_remediation(rem)
+            if approval_op:
+                self.operations.save(approval_key, approval_op, phase="pr_open", head_sha=rem.head_sha, base_sha=rem.base_sha,
+                                     remediation=rem.model_dump(mode="json"))
+            try:
+                await self._central_gh().dispatch_workflow(
+                    "central-pr-plan.yml",
+                    inputs=self._pr_plan_inputs(finding, target_obj, rem.pr_number, rem.head_sha, rem.base_sha,
+                                                record["branch"], consumer_approvals=digest_hex),
+                )
+            except (GitHubError, httpx.RequestError) as exc:
+                raise HTTPException(502, "Approvals saved, but retriggering central-pr-plan.yml failed.") from exc
+        self.store.record_audit(
+            finding.id,
+            "consumer_changes_approved",
+            f"Approved collateral changes in {len(document['unit_approvals'])} environment(s) on PR #{rem.pr_number}.",
+            actor=decided_by,
+            details={"remediation_id": rem.id, "units": sorted(document["unit_approvals"]), "approvals_digest": digest_hex,
+                     "rationale": rationale},
+        )
+        view = blast.consumer_view(record, report, document, head_sha=rem.head_sha)
+        return {"remediation": rem, "message": f"Approved {len(document['unit_approvals'])} environment(s) and retriggered the PR gate.",
+                "consumers": {**view, "remediation_id": rem.id}}
 
     @staticmethod
     def _validate_and_coerce_inputs(opt: dict[str, Any], raw_inputs: dict[str, Any], item_title: str) -> dict[str, Any]:

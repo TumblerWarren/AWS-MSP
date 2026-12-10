@@ -11,12 +11,27 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ._cfn_inputs import IGNORED, git_tree, match, read_file, safe_path
-from .base import BoundUnit, ConsumerResolution, DetectedUnit, OpaqueDependency, StaticCheckResult
+from .base import BoundUnit, ConsumerResolution, DetectedUnit, OpaqueDependency, StaticCheckResult, UnregisteredConsumer
 from .cloudformation import CloudFormationAdapter, digest
 
 
 def _project_path(root, file):
     return str(PurePosixPath(root, file))
+
+
+#: Reason carried by OpaqueDependency when only a synthesized base/head comparison can scope a change.
+CDK_ASSEMBLY_COMPARE_REASON = "Shared code outside the CDK apps requires comparing synthesized base and head assemblies."
+_INERT_SUFFIXES = {".md", ".txt", ".rst"}
+_INERT_NAMES = {"LICENSE", ".gitignore", ".editorconfig", ".prettierignore"}
+
+
+def _inert_path(path):
+    file = PurePosixPath(path)
+    return file.suffix.lower() in _INERT_SUFFIXES or file.name in _INERT_NAMES or file.parts[:1] == ("docs",)
+
+
+def _in_app(path, app):
+    return app == "." or path == app or path.startswith(app + "/")
 
 
 def _object(raw):
@@ -173,12 +188,39 @@ class CdkAdapter(CloudFormationAdapter):
         return [], set(cfg.get("resource_types", ()))
 
     def consumers(self, repo_tree, base_rev, head_rev, changed_paths, registered_units):
-        # App code may read any tracked file. Only a synthesized base/head pair
-        # can narrow the set of affected stacks.
+        """Stacks whose app directory contains a change, plus every stack when shared code changed.
+
+        App code can read any tracked file, so a change outside every app directory is reported as
+        an opaque dependency until the runner compares the synthesized base and head assemblies.
+        """
         units = tuple(unit for unit in registered_units if unit.identity.engine == self.engine)
-        opaque = tuple(OpaqueDependency(unit.identity.path, "", "Compare offline base/head cloud assemblies")
-                       for unit in units) if changed_paths else ()
-        return ConsumerResolution(units if changed_paths else (), (), opaque, {}, (), frozenset(changed_paths))
+        changed = [p for p in changed_paths if p and not _inert_path(p)]
+        if not changed:
+            return ConsumerResolution((), (), (), {}, (), frozenset())
+        registered_apps = {unit.engine_config["cdk_app_dir"] for unit in units}
+        unregistered_apps = sorted(
+            {u.path for u in self.detect(repo_tree)} - registered_apps
+        ) if repo_tree.can_read_text() else []
+
+        def owner(path: str) -> str | None:
+            """Most specific app directory (registered or not) that contains the path."""
+            candidates = [a for a in registered_apps | set(unregistered_apps) if _in_app(path, a)]
+            return max(candidates, key=lambda a: (a != ".", len(a)), default=None)
+
+        owners = {path: owner(path) for path in changed}
+        direct = tuple(u for u in units if any(owners[p] == u.engine_config["cdk_app_dir"] for p in changed))
+        unregistered = tuple(
+            UnregisteredConsumer(self.engine, app, "CDK app is not onboarded", tuple(p for p in changed if owners[p] == app))
+            for app in unregistered_apps if any(owners[p] == app for p in changed)
+        )
+        outside = [p for p in changed if owners[p] is None]
+        if outside:
+            affected = units
+            opaque = tuple(OpaqueDependency(u.identity.path, outside[0], CDK_ASSEMBLY_COMPARE_REASON) for u in units)
+        else:
+            affected, opaque = direct, ()
+        return ConsumerResolution(affected, unregistered, opaque, {p: tuple(u.identity.path for u in affected) for p in changed},
+                                  (), frozenset(changed))
 
     def static_security_check(self, unit, repo_dir, base_rev, head_rev, changed_paths, *, mode, protect_adoption):
         tree, entries = git_tree(repo_dir, head_rev)
