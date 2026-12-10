@@ -1,4 +1,4 @@
-# MSP roadmap: onboard and reconcile any IaC repo
+﻿# MSP roadmap: onboard and reconcile any IaC repo
 
 Goal: an engineer connects any AWS IaC repository, MSP reports what it can safely do with it, then detects drift, investigates, and reconciles it (Restore AWS / Update IaC / Defer) under deterministic policy and human approval.
 
@@ -22,7 +22,7 @@ Target repositories must enforce up-to-date branches or evaluate the queued merg
 2. The policy gate evaluates one engine-neutral change model, never raw engine text.
 3. Every gate fails closed on hard-safety violations. Changes that need human judgement (risky but allowed changes, effects on other environments) are surfaced in the PR for the merge review instead of needing a separate approval.
 4. What is applied is bound to what was reviewed (plan/change-set hash, commit, state identity).
-5. Agents never receive credentials, state contents, or mutation rights.
+5. Agents never receive credentials, state contents, or mutation rights. MSP trusts a target repository as much as its own CI does (see the trust model decision in design/engine-adapters.md).
 6. Unsupported repo features are reported at onboarding, not discovered at scan time.
 
 ## Phases
