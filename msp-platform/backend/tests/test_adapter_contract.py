@@ -172,6 +172,10 @@ def _sample_repo_tree(engine: str, tmp_path: Path, *, blocked: bool = False) -> 
                 "node_modules/ignored.tf",
             }
         )
+    if engine == "terragrunt":
+        hcl = ('locals {\n  x = run_cmd("echo", "hi")\n}\n' if blocked else 'inputs = {\n  env = "prod"\n}\n')
+        (repo / "stacks" / "app" / "terragrunt.hcl").write_text(hcl, encoding="utf-8")
+        files = files | {"stacks/app/terragrunt.hcl"}
     if engine == "opentofu":
         # OpenTofu only claims roots with OpenTofu evidence, not every HCL root.
         (repo / "stacks" / "app" / ".opentofu-version").write_text("1.9.0\n", encoding="utf-8")
@@ -198,6 +202,17 @@ def _valid_binding(engine: str) -> dict:
             "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
             "apply_role_arn": "arn:aws:iam::123456789012:role/msp-apply", "runner": "central",
             "engine_config": config,
+        }
+    if engine == "terragrunt":
+        return {
+            "engine": engine, "repo": "acme/infra", "branch": "main", "revision": "a" * 40,
+            "root": "stacks/app", "account_id": "123456789012", "region": "us-east-1",
+            "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+            "apply_role_arn": "arn:aws:iam::123456789012:role/msp-apply", "runner": "central",
+            "engine_config": {
+                "underlying_engine": "terraform", "underlying_version": "1.10.5", "terragrunt_version": "0.93.0",
+                "state_bucket": "acme-tfstate", "state_key": "app.tfstate",
+            },
         }
     return {
         "engine": engine,
@@ -287,6 +302,8 @@ def test_adapter_validate_binding_rejects_invalid_inputs(engine: str):
         bad_ver = {**valid, "engine_config": {**valid["engine_config"], "cdk_version": "1.0.0"}}
     elif engine in CFN_ENGINES:
         bad_ver = {**valid, "engine_config": {**valid["engine_config"], "stack_name": "bad/name"}}
+    elif engine == "terragrunt":
+        bad_ver = {**valid, "engine_config": {**valid["engine_config"], "underlying_version": "0.12.0"}}
     else:
         bad_ver = {**valid, "terraform_version": "0.12.0"}
     with pytest.raises(ValueError):
