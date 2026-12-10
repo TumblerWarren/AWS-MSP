@@ -41,7 +41,7 @@ def test_agent_token_scoped_to_investigation(tmp_path, monkeypatch):
     investigate = AsyncMock()
     monkeypatch.setattr(Orchestrator, "run_investigation", investigate)
     with TestClient(create_app(cfg)) as client:
-        for action in ("update_iac", "update_terraform", "restore", "approve", "ingest_and_investigate"):
+        for action in ("update_iac", "update_terraform", "restore", "approve", "reconcile", "ingest_and_investigate"):
             assert client.post("/invocations", json={"action": action}, headers=agent).status_code == 403
         assert client.post("/invocations", json={"action": "investigate", "finding_id": "x"}, headers=engineer).status_code == 401
         for method, path in (

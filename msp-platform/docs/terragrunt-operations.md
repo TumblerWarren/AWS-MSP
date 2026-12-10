@@ -114,7 +114,7 @@ for everything that authorizes a restore:
   `terragrunt` target the check is skipped, which is how an unencrypted plan used to pass.
 
 The adapter itself still compares the rendered config SHA before the inner apply. The runner should add that
-SHA (`rendered_sha`) to the signed receipt next to the dependency and secret-version digests.
+SHA (`rendered_sha`) to the reviewed plan manifest next to the dependency and secret-version digests.
 
 ## Consumers (Phase 4 input)
 

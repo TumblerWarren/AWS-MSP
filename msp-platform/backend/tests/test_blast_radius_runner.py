@@ -473,7 +473,10 @@ def test_pr_workflow_is_prepare_matrix_aggregate():
     assert text.count("context: 'MSP Policy Gate'") == 1
     assert "MSP_MAX_CONSUMER_UNITS" in text
     # The check run needs checks: write. No consumer approval input or S3 object remains.
-    assert wf["permissions"]["checks"] == "write"
+    # Least privilege: only the aggregate job, which publishes it, can write checks.
+    assert "checks" not in wf["permissions"]
+    assert wf["jobs"]["aggregate-gate"]["permissions"]["checks"] == "write"
+    assert [name for name, job in wf["jobs"].items() if "checks" in (job.get("permissions") or {})] == ["aggregate-gate"]
     assert "consumer_approvals" not in (wf.get(True) or wf["on"])["workflow_dispatch"]["inputs"]
     assert "MSP_CONSUMER_APPROVALS" not in text and ".consumers/" not in text
 

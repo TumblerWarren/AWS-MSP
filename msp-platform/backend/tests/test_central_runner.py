@@ -848,8 +848,9 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
         assert exit_exc.value.code == 2
 
     assert gate_kwargs[0]["approved_adoptions"] == []
-    assert gate_kwargs[0]["approved_companions"] == ["aws_security_group.helper"]
-    assert gate_kwargs[0]["acknowledged_high_risk"] == ["aws_security_group.helper"]
+    # Records written by earlier releases may still carry these fields. They grant nothing now.
+    assert "approved_companions" not in gate_kwargs[0]
+    assert "acknowledged_high_risk" not in gate_kwargs[0]
     policy_out = json.loads((work / "out" / "policy.json").read_text(encoding="utf-8"))
     assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "fail" for c in policy_out["checks"])
 

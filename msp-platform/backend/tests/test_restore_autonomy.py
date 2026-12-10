@@ -259,7 +259,7 @@ def _pulumi_runner(monkeypatch, tmp_path, calls):
 def test_apply_credentials_are_scoped_only_after_the_authorization_and_gated_plan_check_out(monkeypatch, tmp_path):
     calls = _Calls()
     target, outputs = _pulumi_runner(monkeypatch, tmp_path, calls)
-    runner_env(monkeypatch, tmp_path, plan_bytes=b"plan-bytes", MSP_ENGINE="pulumi")
+    runner_env(monkeypatch, tmp_path, plan_bytes=b"plan-bytes", MSP_ENGINE="pulumi", authorization=token(engine="pulumi"))
     # The dispatched target must be the one that was signed.
     monkeypatch.setenv("MSP_TARGET", json.dumps(TARGET))
     central_runner.cmd_restore_authorize(target)
@@ -267,7 +267,8 @@ def test_apply_credentials_are_scoped_only_after_the_authorization_and_gated_pla
 
     calls.clear()
     outputs.clear()
-    runner_env(monkeypatch, tmp_path, plan_bytes=b"plan-bytes", MSP_ENGINE="pulumi", REVIEWED_ADDRESSES=json.dumps(["aws_db_instance.prod"]))
+    runner_env(monkeypatch, tmp_path, plan_bytes=b"plan-bytes", MSP_ENGINE="pulumi", authorization=token(engine="pulumi"),
+               REVIEWED_ADDRESSES=json.dumps(["aws_db_instance.prod"]))
     with pytest.raises(ValueError, match="did not select"):
         central_runner.cmd_restore_authorize(target)
     assert calls == [] and outputs == {}  # no policy is issued, so no apply credentials can be assumed
@@ -277,7 +278,8 @@ def test_apply_runs_end_to_end_from_the_signed_selection_alone(monkeypatch, tmp_
     calls = _Calls()
     runner = central_runner
     target = runner.parse_target({**_valid_binding("terragrunt"), "target_id": "tgt"}, require_apply_role=True, require_revision=True)
-    runner_env(monkeypatch, tmp_path, MSP_ENGINE="terragrunt", MSP_TARGET=json.dumps(TARGET), EXPECTED_COMMIT=REVIEWED,
+    runner_env(monkeypatch, tmp_path, MSP_ENGINE="terragrunt", authorization=token(engine="terragrunt"),
+               MSP_TARGET=json.dumps(TARGET), EXPECTED_COMMIT=REVIEWED,
                REVIEWED_RENDERED_SHA="r" * 64)
     monkeypatch.setattr(runner, "_restore_reviewed_state", lambda unit: {"lineage": "lin", "serial": 4, "digest": "r" * 64})
     monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: target["account_id"])
@@ -324,8 +326,15 @@ def test_the_restore_workflow_runs_plan_gate_apply_and_verify_with_no_human_step
     for removed in ("restore-approval.json", "approvals/restore", "Download the reviewed plan and engineer approval",
                     "Record the gated review manifest", "central-restore-review"):
         assert removed not in text, removed
-    assert "reviewers" not in text.lower()
+    assert "required_reviewers" not in text and "deployment review" not in text.lower()
 
+
+def test_the_job_names_match_the_ones_the_status_refresh_reads():
+    """``refresh_workspace_restore`` finds the jobs by name. A renamed job would leave every restore ``running``."""
+    names = {job["name"] for job in _jobs().values()}
+    source = (Path(__file__).resolve().parents[1] / "app" / "services" / "orchestrator.py").read_text(encoding="utf-8")
+    for name in ("Plan & Deterministic Policy Gate", "Apply Approved Restore Plan", "Verify Restored Resources"):
+        assert name in names and f'"{name}"' in source
 
 def test_the_apply_job_keeps_the_sandbox_environment_only_for_the_oidc_subject_claim():
     apply_job = _jobs()["apply"]
@@ -478,6 +487,19 @@ def test_a_bearer_token_without_a_session_gets_a_plan_but_no_authorization(tmp_p
         assert ci["authorization"] == {"issued": False, "reason": "No signed-in engineer session."}
 
 
+def test_a_cross_origin_request_with_the_session_cookie_cannot_select_restore(tmp_path, monkeypatch):
+    """The cookie alone must not sign an authorization for a page on another origin (CSRF)."""
+    cfg = settings(tmp_path)
+    dispatch = AsyncMock(return_value={"workflow_run_id": 42})
+    monkeypatch.setattr("app.services.github_client.GitHubClient.dispatch_workflow", dispatch)
+    with TestClient(create_app(cfg), base_url="https://testserver") as client:
+        store, findings, _ = seed(cfg)
+        login(client, cfg)
+        response = select_restore(client, findings, headers={"Origin": "https://other.example"})
+        assert response.status_code == 403
+        dispatch.assert_not_awaited()
+        assert store.get_finding(findings[0]["id"]).status == "open"
+
 def test_without_a_signing_key_a_selection_still_plans_but_cannot_apply(tmp_path, monkeypatch):
     cfg = settings(tmp_path, restore_receipt_key="")
     dispatch = AsyncMock(return_value={"workflow_run_id": 42})
@@ -533,7 +555,7 @@ def test_the_approval_endpoints_for_restore_no_longer_exist(tmp_path):
 ])
 def test_only_a_session_reaches_the_orchestrator_as_the_authorizing_engineer(tmp_path, monkeypatch, route, method, target):
     cfg = settings(tmp_path)
-    captured = AsyncMock(return_value=None)
+    captured = AsyncMock(return_value={"finding": None})
     monkeypatch.setattr(Orchestrator, method, captured)
     monkeypatch.setattr("app.main._serialize_finding", lambda *a, **k: {})
     body = {"expected_fingerprint": "f", "rationale": "r", "selections": [{"item_id": "i", "option_id": "o"}]}

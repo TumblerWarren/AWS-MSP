@@ -122,12 +122,8 @@ async def _restore_worker_checks(client: httpx.AsyncClient, repo: str) -> list[d
     async def receipt_secret() -> dict[str, str]:
         title = "Worker restore verification key"
         fix = "Add MSP_RESTORE_RECEIPT_KEY as a secret of the worker repository. The plan and apply jobs both read it."
-        results = await asyncio.gather(
-            *(_worker_secret_names(client, route) for route in (
-                f"/repos/{repo}/actions/secrets", f"/repos/{repo}/environments/msp-onboarding/secrets",
-                f"/repos/{repo}/environments/sandbox/secrets")),
-            return_exceptions=True,
-        )
+        # The plan job has no environment, so only a repository secret reaches both the plan and the apply job.
+        results = await asyncio.gather(_worker_secret_names(client, f"/repos/{repo}/actions/secrets"), return_exceptions=True)
         if any(isinstance(r, set) and _RESTORE_RECEIPT_SECRET in r for r in results):
             return _check("restore_worker_receipt_key", title, "pass", "The worker can verify restore authorizations.")
         if any(isinstance(r, (httpx.HTTPError, ValueError)) for r in results):
@@ -137,12 +133,8 @@ async def _restore_worker_checks(client: httpx.AsyncClient, repo: str) -> list[d
     async def plan_role() -> dict[str, str]:
         title = "Dedicated restore plan role"
         fix = "Set the dedicated AWS_CI_PLAN_ROLE_ARN secret. The legacy AWS_CI_ROLE_ARN secret does not qualify."
-        results = await asyncio.gather(
-            *(_worker_secret_names(client, route) for route in (
-                f"/repos/{repo}/actions/secrets", f"/repos/{repo}/environments/msp-onboarding/secrets",
-                f"/repos/{repo}/environments/sandbox/secrets")),
-            return_exceptions=True,
-        )
+        # The plan job has no environment, so only a repository secret reaches both the plan and the apply job.
+        results = await asyncio.gather(_worker_secret_names(client, f"/repos/{repo}/actions/secrets"), return_exceptions=True)
         if any(isinstance(r, set) and _RESTORE_PLAN_ROLE_SECRET in r for r in results):
             return _check("restore_plan_role", title, "pass", "A dedicated restore plan role secret is configured.")
         if any(isinstance(r, (httpx.HTTPError, ValueError)) for r in results):

@@ -45,9 +45,6 @@ on:
 permissions:
   contents: read
   id-token: write
-  # Needed to publish the "MSP Policy Gate" check run. A check run on a different (target) repository needs a
-  # GitHub App installation token with Checks: write in MSP_CHECKS_TOKEN. The default token only reaches this repository.
-  checks: write
 
 jobs:
   approval:
@@ -479,6 +476,12 @@ jobs:
     needs: [approval, prepare, plan-and-gate]
     if: ${{ always() }}
     environment: msp-onboarding
+    # Only this job publishes the "MSP Policy Gate" check run. A check run on a different (target) repository needs a
+    # GitHub App installation token with Checks: write in MSP_CHECKS_TOKEN. The default token only reaches this repository.
+    permissions:
+      contents: read
+      id-token: write
+      checks: write
     runs-on: ${{ inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:

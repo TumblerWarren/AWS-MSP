@@ -2754,6 +2754,13 @@ class Orchestrator:
             rerun = await self.rerun_pr_gate(rem.id, decided_by)
             message = f"New commit pushed to the same PR. {rerun['message']}"
         except HTTPException as exc:
+            # The revision itself is published. A failed gate re-run must not hold the PR: the new head has no gate
+            # status yet, so branch protection blocks the merge until the engineer re-runs the gate.
+            if revision_operation:
+                with suppress(HTTPException):
+                    held_key, held = self.operations.acquire_revision(finding, rem.id, review=True)
+                    if held:
+                        self.operations.save(held_key, held, phase="pr_open")
             message = ("New commit pushed to the same PR, but the policy gate could not be re-run: "
                        f"{exc.detail} Use Re-run policy gate to retry.")
         return {"finding": latest, "head_sha": new_head, "message": message}

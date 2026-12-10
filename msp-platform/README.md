@@ -55,8 +55,9 @@ New scans fence older proposals. Conditional finding updates preserve newer or r
 Generation leases last five minutes and renew while the worker is active. Uncertain publication
 keeps the resource reserved. Retrying the same decision after lease expiry reconciles the existing
 branch/PR and replays the exact immutable approval, using a persisted Git bundle if the worker
-was replaced before pushing. Human branch changes are never overwritten. Revisions require
-review/reapproval; uncertain revisions are held for manual review. The authenticated GET endpoint
+was replaced before pushing. Human branch changes are never overwritten. A revision requested by
+the engineer is pushed to the same PR and the policy gate runs again for it (no separate approval);
+uncertain revisions are held for manual review. The authenticated GET endpoint
 `/api/findings/{finding_id}/patch-operation` exposes phase, branch and known PR receipt without
 exposing ownership credentials. Older uncoordinated PRs are detected and require review before
 starting a new proposal for that address. This conservative check can also flag the same address
@@ -120,11 +121,13 @@ The task execution role reads the client TLS secret and the app container uses i
 
 ## Central repository onboarding and remediation
 
+Reconciliation is autonomous with exactly two human checkpoints. (1) The engineer selects Restore AWS, Update IaC or Defer in MSP. (2) For Update IaC, the engineer reviews the PR in GitHub before merging and, if unhappy, asks the agent in MSP to revise it. Everything else is deterministic: hard-safety checks block, and changes that need judgement are shown in the PR under **Needs your review** instead of needing a separate approval. Agents prepare and investigate. They cannot select a direction, sign a restore authorization or merge.
+
 Use the **Repositories** page to discover any external AWS Terraform repository and branch, approve a target (`runner: central`, S3 state locator, `plan_role_arn`, `apply_role_arn`, optional `workspace` and `var_files`), and run **Verify** (`verify-target.yml`).
 
 - **Run Drift Scan** dispatches `central-drift-check.yml` per verified target, projecting HCL safely and running read-only Terraform plans in a container.
 - **Sync GitHub** ingests the redacted drift reports from S3 (or workflow artifacts).
-- **Review workspace restore** / **Restore AWS** dispatches `central-restore.yml` for a verified central target. Restore defaults to a gated plan. Enabling apply requires an engineer receipt and a GitHub `sandbox` deployment review. See the [restore apply runbook](docs/restore-apply.md).
+- **Review workspace restore** / **Restore AWS** dispatches `central-restore.yml` for a verified central target. Selecting **Restore AWS** while signed in is the only human step: MSP signs an authorization bound to the finding, drift hash, commit, target and state identity, and the runner plans, gates, applies and verifies without another approval. `MSP_ENABLE_RESTORE=false` on the worker is the operator kill switch. See the [restore apply runbook](docs/restore-apply.md).
 - **CloudFormation, SAM, and CDK** support whole-stack restore when every drifted resource is selected. Update IaC is unavailable for these engines until they have a stack-bound approval format.
-- **Update Terraform** opens a PR in the target repository and validates exact revisions and changed roots via `central-pr-plan.yml`.
+- **Update Terraform** opens a PR in the target repository and validates exact revisions and changed roots via `central-pr-plan.yml`. The gate posts a **MSP Policy Gate** check run and one updating PR comment that start with **Needs your review** (risky changes, other environments affected, creates, deletes and replacements), then show each environment's plan. Only hard-safety violations block. The engineer reviews the PR in GitHub before merging and, if unhappy, asks the agent in MSP to revise it. See [MSP Policy Gate](docs/pr-policy-gate.md).
 - For mixed update/restore decisions on different fields of the same resource, only the update selections enter the Terraform adoption targets. The restore is held until that PR is merged and a fresh scan is reviewed, so it preserves the newly adopted configuration. Collection fields (such as security-group lists) require approval of the complete field value; overlapping or ambiguous sub-item decisions are rejected.

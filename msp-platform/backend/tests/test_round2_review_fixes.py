@@ -374,11 +374,14 @@ def test_restore_is_ready_only_when_every_capability_is_confirmed(tmp_path, monk
     assert engaged["restore_apply_opt_in"]["status"] == "warn" and "kill switch" in engaged["restore_apply_opt_in"]["message"]
 
 
-def test_the_worker_verification_key_may_live_in_any_secret_scope(tmp_path, monkeypatch):
-    for scope in ("repo", "sandbox"):
+def test_the_worker_verification_key_must_be_a_repository_secret(tmp_path, monkeypatch):
+    """The plan job has no environment, so an environment secret never reaches the step that verifies the authorization."""
+    for scope, status in (("repo", "pass"), ("sandbox", "fail")):
         result = _prerequisites(tmp_path, monkeypatch, secrets={"repo": ["AWS_CI_PLAN_ROLE_ARN"], scope: ["MSP_RESTORE_RECEIPT_KEY"]},
                                 variables={}, restore_receipt_key="k" * 40, agent_token="agent-token")
-        assert _by_id(result)["restore_worker_receipt_key"]["status"] == "pass", scope
+        check = _by_id(result)["restore_worker_receipt_key"]
+        assert check["status"] == status, scope
+        assert status == "pass" or "repository" in check["fix_hint"]
 
 
 QUERY = "?target_repo=acme/app&target_branch=main"

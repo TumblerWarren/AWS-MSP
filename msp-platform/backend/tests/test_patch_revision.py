@@ -15,7 +15,8 @@ from app.store import Store
 
 
 @pytest.mark.parametrize("restored_projection", [False, True])
-def test_review_feedback_appends_commits_and_keeps_original_approval(tmp_path, monkeypatch, restored_projection):
+@pytest.mark.parametrize("gate_reruns", [False, True])
+def test_review_feedback_appends_commits_and_keeps_original_approval(tmp_path, monkeypatch, restored_projection, gate_reruns):
     origin = tmp_path / "origin"
     origin.mkdir()
 
@@ -89,7 +90,19 @@ def test_review_feedback_appends_commits_and_keeps_original_approval(tmp_path, m
     def revise(head, comment):
         return asyncio.run(orch.revise_pr(r.id, comment, head, base, f.fingerprint, "Alice"))
 
-    second = revise(first, "Explain size selection")["head_sha"]
+    rerun = AsyncMock(return_value={"message": "The policy gate is re-running."})
+    if gate_reruns:
+        monkeypatch.setattr(orch, "rerun_pr_gate", rerun)
+    asked = revise(first, "Explain size selection")
+    second = asked["head_sha"]
+    if gate_reruns:
+        # The engineer's revision request is the only step: the gate runs again by itself for the new head.
+        rerun.assert_awaited_once_with(r.id, "Alice")
+        assert asked["message"].endswith("The policy gate is re-running.")
+    else:
+        # No S3 bucket is configured here, so the automatic gate re-run cannot store its record. The revision is
+        # still published, the PR is not held, and the engineer is told to re-run the gate.
+        assert "could not be re-run" in asked["message"] and "Re-run policy gate" in asked["message"]
     with pytest.raises(HTTPException) as err:
         revise(first, "Stale tab")
     assert err.value.status_code == 409
@@ -102,8 +115,11 @@ def test_review_feedback_appends_commits_and_keeps_original_approval(tmp_path, m
     assert "Use root overrides" in last_instructions
     assert "Explain size selection" in last_instructions
     assert "Clarify scope" in last_instructions
+    if gate_reruns:
+        assert rerun.await_count == 2
+        monkeypatch.delattr(orch, "rerun_pr_gate")
     f.fingerprint = "different"
     store.save_finding(f)
     with pytest.raises(HTTPException) as stale:
-        asyncio.run(orch.reapprove_pr_revision(r.id, "Alice", "reviewed", expected_base_sha=base, expected_head_sha=third))
+        asyncio.run(orch.rerun_pr_gate(r.id, "Alice"))
     assert stale.value.status_code == 409

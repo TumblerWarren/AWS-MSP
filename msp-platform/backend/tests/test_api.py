@@ -237,7 +237,7 @@ def test_full_restore_and_verify_lifecycle(tmp_path: Path):
         rem = ok_r.json()["latest_remediation"]
         assert rem["direction"] == "restore"
         assert rem["policy_result"]["decision"] == "allow"
-        assert rem["status"] == "awaiting_approval"
+        assert rem["status"] == "plan_ready"  # local preview: gated, nothing dispatched, no approval state
 
         # 5. Client-supplied clean plan is rejected unless demo_mode=True
         rejected_ver = client.post(f"/api/findings/{sg['id']}/verify", json={"plan": clean_plan()})
@@ -1438,7 +1438,7 @@ def test_browser_sign_in_allows_drift_scan_and_sign_out(tmp_path: Path):
         assert client.post("/api/scans/trigger", json={}, headers=browser).status_code == 401
 
 
-def test_s3_approval_record_conditional_write_and_reapprove(tmp_path: Path):
+def test_s3_approval_record_conditional_write_and_gate_rerun(tmp_path: Path):
     import shutil
     import subprocess as real_subproc
 
@@ -1554,57 +1554,38 @@ def test_s3_approval_record_conditional_write_and_reapprove(tmp_path: Path):
         assert initial_record["state_lineage"] == "lineage-1"
         assert initial_record["state_serial"] == 7
 
-        # Inspect live PR status before reapproval
+        # Inspect live PR status: the live head/base moved, so the gate has to run again
         st = client.get(f"/api/remediations/{rem['id']}/pr-status")
         assert st.status_code == 200
         assert st.json()["head_sha"] == new_head
         assert st.json()["base_sha"] == new_base
-        assert st.json()["needs_reapproval"] is True
+        assert st.json()["needs_gate_rerun"] is True
+        assert "needs_reapproval" not in st.json()
         assert st.json()["changed_files"][0]["filename"].endswith("sg.tf")
 
-        # Missing or stale expected SHAs rejected
-        assert client.post(
-            f"/api/remediations/{rem['id']}/reapprove",
-            json={"decided_by": "bob", "rationale": "no sha"},
-        ).status_code == 422
-        assert client.post(
-            f"/api/remediations/{rem['id']}/reapprove",
-            json={"decided_by": "bob", "expected_head_sha": "0" * 40, "expected_base_sha": new_base},
-        ).status_code == 409
+        # The reapprove endpoint is gone: re-running the gate is not an approval
+        assert client.post(f"/api/remediations/{rem['id']}/reapprove", json={}).status_code in (404, 405)
 
-        # Reapprove with reviewed SHAs succeeds
-        reapp = client.post(
-            f"/api/remediations/{rem['id']}/reapprove",
-            json={
-                "decided_by": "bob",
-                "rationale": "base rebased",
-                "expected_head_sha": new_head,
-                "expected_base_sha": new_base,
-            },
-        )
-        assert reapp.status_code == 200
-        assert reapp.json()["remediation"]["head_sha"] == new_head
-        assert reapp.json()["remediation"]["base_sha"] == new_base
+        # Re-running the gate binds the live head/base to the same engineer selection and dispatches the gate
+        rerun = client.post(f"/api/remediations/{rem['id']}/rerun-gate")
+        assert rerun.status_code == 200
+        assert rerun.json()["remediation"]["head_sha"] == new_head
+        assert rerun.json()["remediation"]["base_sha"] == new_base
         rebound_record = json.loads(fake_s3.put_object.call_args.kwargs["Body"])
         assert rebound_record["approved_adoptions"] == initial_record["approved_adoptions"]
+        assert "reapproved_by" not in rebound_record and "reapprove_rationale" not in rebound_record
+        assert "approved_companions" not in rebound_record and "acknowledged_high_risk" not in rebound_record
         dispatch_wf.assert_awaited_once()
         assert dispatch_wf.await_args.args[1] == "pr-plan.yml"
         assert dispatch_wf.await_args.kwargs["inputs"]["head_sha"] == new_head
         assert dispatch_wf.await_args.kwargs["inputs"]["base_sha"] == new_base
 
-        # Closed or cross-fork PRs reject reapprove with 409
+        # Closed or cross-fork PRs cannot be gated again
         live_pr.return_value["state"] = "closed"
-        assert client.post(
-            f"/api/remediations/{rem['id']}/reapprove",
-            json={"expected_head_sha": new_head, "expected_base_sha": new_base},
-        ).status_code == 409
+        assert client.post(f"/api/remediations/{rem['id']}/rerun-gate").status_code == 409
         live_pr.return_value["state"] = "open"
         live_pr.return_value["head"]["repo"]["full_name"] = "evil-fork/AWS-MSP"
-        assert client.post(
-            f"/api/remediations/{rem['id']}/reapprove",
-            json={"expected_head_sha": new_head, "expected_base_sha": new_base},
-        ).status_code == 409
-
+        assert client.post(f"/api/remediations/{rem['id']}/rerun-gate").status_code == 409
 
 def test_unmanaged_missing_import_id_and_fail_closed_s3_bucket(tmp_path: Path):
     import subprocess as real_subproc

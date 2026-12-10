@@ -15,7 +15,7 @@ with npm. Design reference: `design/engine-adapters.md` section 3.6.
 | Update IaC gate: `pulumi preview --refresh --json --diff` on base and head | Yes, in a read-only container | Plan role, egress through the proxy |
 | Restore plan: `pulumi preview --refresh --save-plan` | Yes | Plan role |
 | Restore apply preflight: `pulumi preview --refresh --json` (no `--save-plan`) | Yes | A separate read-only plan-role session obtained inside the adapter. The apply session is never given to this run |
-| Restore apply: `pulumi up --plan --refresh` | Yes | Apply role, narrowed to the reviewed operations (see Apply session policy). Default-branch commit after human approval |
+| Restore apply: `pulumi up --plan --refresh` | Yes | Apply role, narrowed to the reviewed operations (see Apply session policy). Default-branch commit, after the runner verified the engineer's signed restore authorization against the gated plan. Pulumi restore also needs `MSP_ENABLE_PULUMI_RESTORE` |
 
 The AI patcher is not enabled for Pulumi. Keep `pulumi` out of `MSP_PATCHER_ENABLED_ENGINES`.
 
@@ -130,8 +130,8 @@ refresh, is unverified against a live backend. If it refuses, apply fails closed
 ### Apply session policy
 
 The runner obtains the apply session from
-`PulumiAdapter.apply_session_policy_from_receipt(unit, receipt_bytes, expected_sha256)`. Call it only after the
-engineer receipt was verified for these bytes. It rebuilds the policy from the saved plan and
+`PulumiAdapter.apply_session_policy_from_receipt(unit, receipt_bytes, expected_sha256)`. Call it only after the engineer's restore authorization was verified and matched to the gated plan whose
+bytes these are. It rebuilds the policy from the saved plan and
 `apply_operations` inside the receipt, and rejects an expired receipt, a plan whose digest differs from the
 receipt, and a malformed receipt.
 
