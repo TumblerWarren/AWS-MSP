@@ -1412,8 +1412,9 @@ class Orchestrator:
     ) -> tuple[list[Finding], Remediation]:
         """Select Restore AWS for a workspace. ``authorized_by`` is a signed-in engineer session.
 
-        The selection is the authorization: it is signed here and checked by the runner, with no later step.
-        Without an engineer session (no sign-in, or only a bearer token) the restore stops after the plan.
+        The selection is the authorization: its document is written to the approvals bucket here and checked by the
+        runner, with no later step. Without an engineer session (no sign-in, or only a bearer token) nothing is written
+        and the restore stops after the plan.
         """
         async with self._restore_lock:
             return await self._prepare_workspace_restore(
@@ -1522,9 +1523,10 @@ class Orchestrator:
         }
         authorization = None
         if authorized_by:
+            # The document is written (write-once) before the dispatch. The workflow receives only its SHA-256.
             authorization = issue_restore_authorization(
                 self.settings,
-                authorized_by=authorized_by,
+                decided_by=authorized_by,
                 correlation_id=correlation_id,
                 finding_id=first.id,
                 finding_fingerprints=[f.fingerprint for f in findings],
@@ -1537,18 +1539,19 @@ class Orchestrator:
                 expected_serial=first.state_serial,
                 targeted=targeted,
             )
-        workflow_inputs["authorization"] = authorization["token"] if authorization else ""
+        workflow_inputs["authorization_sha256"] = authorization["sha256"] if authorization else ""
         policy["restore_ci"] = {
             "phase": "dispatching",
             "approved_commit": first.commit_sha,
             "runner": "central",
             "reviewed_identity": reviewed,
             "authorization": (
-                {"issued": True, "authorized_by": authorized_by, "expires_at": authorization["expires_at"]}
+                {"issued": True, "decided_by": authorized_by, "expires_at": authorization["expires_at"],
+                 "key": authorization["key"], "sha256": authorization["sha256"]}
                 if authorization else
                 {"issued": False, "reason": (
                     "No signed-in engineer session." if not authorized_by
-                    else "No restore signing key is configured, so the restore stops after the plan.")}
+                    else "No approvals bucket is configured, so the restore stops after the plan.")}
             ),
         }
         default_run_url = f"https://github.com/{gh.repo}/actions/workflows/{workflow_name}"
@@ -1597,10 +1600,12 @@ class Orchestrator:
                 "workspace_restore_requested",
                 f"Restore AWS selected for {len(addresses)} resource(s)"
                 + (f"{' (targeted)' if targeted else ''}: the plan, policy gate, apply and verification run automatically."
-                   if authorization else f"{' (targeted)' if targeted else ''}: plan only. No signed authorization was issued."),
+                   if authorization else f"{' (targeted)' if targeted else ''}: plan only. No authorization was written."),
                 actor=decided_by,
                 details={"correlation_id": correlation_id, "addresses": addresses, "targeted": targeted,
-                         "authorization_issued": bool(authorization), "authorized_by": authorized_by if authorization else None,
+                         "authorization_issued": bool(authorization), "decided_by": authorized_by if authorization else None,
+                         "authorization_key": authorization["key"] if authorization else None,
+                         "authorization_sha256": authorization["sha256"] if authorization else None,
                          "authorization_expires_at": authorization["expires_at"] if authorization else None},
             )
         return findings, remediations[0]

@@ -54,4 +54,4 @@ The workflow runs four jobs. `approval` resolves the open PR and downloads the i
 
 Rerun all jobs of a run. A rerun of only the failed jobs leaves earlier attempts' artifacts unusable, so the gate blocks. Results are structured and tied to the run, but they are not cryptographically signed. A compromised worker could still write them.
 
-Restore readiness (`restore_apply_ready`) needs the signing key on the backend and as a worker repository secret, a distinct `MSP_AGENT_TOKEN`, the dedicated `AWS_CI_PLAN_ROLE_ARN` secret and a `MSP_ENABLE_RESTORE` kill switch that is not engaged. See [Central restore apply](restore-apply.md). Authenticated callers see each capability as its own check.
+Restore readiness (`restore_apply_ready`) needs an approvals bucket the backend can write the authorization prefix of, a distinct `MSP_AGENT_TOKEN`, the dedicated `AWS_CI_PLAN_ROLE_ARN` secret and a `MSP_ENABLE_RESTORE` kill switch that is not engaged. See [Central restore apply](restore-apply.md). Authenticated callers see each capability as its own check.

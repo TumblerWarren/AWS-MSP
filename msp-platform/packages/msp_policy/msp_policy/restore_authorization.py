@@ -1,13 +1,18 @@
-"""Signed restore authorization, issued when an engineer selects Restore AWS.
+"""Restore authorization, written when an engineer selects Restore AWS.
 
-The selection is the authorization. The backend signs a short-lived payload at selection time and passes it
-to the central restore workflow as a dispatch input. The trusted runner verifies the signature, checks the
-payload against the dispatch inputs before it plans, and checks it against the reviewed plan before it assumes
-apply credentials. Nothing after the plan needs a human.
+The selection is the authorization. The backend writes a short-lived JSON document to the approvals bucket at
+``restore-authorizations/<correlation_id>.json`` (write-once, server-side encrypted) and dispatches the central
+restore workflow with only the correlation ID and the document's SHA-256. The runner can read that object and cannot
+write it: the bucket policy denies writes under the prefix to every principal except the backend role. This is the
+same trust model as the PR approval records. There is no shared secret.
 
-The payload binds: the selecting engineer, the finding fingerprint(s), the drift hash, the commit, the
-target and binding identity (a digest over the dispatched target JSON, which carries the reviewed
-identity), the exact resource addresses, and the state lineage and serial. Stdlib only.
+The runner fetches the document, requires its SHA-256 to equal the dispatch input, checks it against the dispatch
+before it plans, and checks it against the reviewed plan before it assumes apply credentials. Nothing after the plan
+needs a human.
+
+The document binds: the selecting engineer, the finding fingerprint(s), the drift hash, the commit, the target and
+binding identity (a digest over the dispatched target JSON, which carries the reviewed identity), the exact resource
+addresses, and the state lineage and serial. Stdlib only.
 """
 
 from __future__ import annotations
@@ -20,18 +25,19 @@ import time
 from typing import Any, Mapping
 
 KIND = "msp-restore-authorization"
-VERSION = 1
+VERSION = 2
 #: Plan, apply and verify jobs have timeouts of 30, 45 and 30 minutes, plus queueing.
 DEFAULT_TTL_SECONDS = 2 * 60 * 60
-MAX_TOKEN_BYTES = 24_576
-MIN_SECRET_BYTES = 32
+MAX_DOCUMENT_BYTES = 24_576
+KEY_PREFIX = "restore-authorizations/"
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_CORRELATION = re.compile(r"^restore-[0-9a-f]{32}$")
 
 
 class AuthorizationError(ValueError):
-    """The restore authorization is missing, malformed, forged, expired or bound to something else."""
+    """The restore authorization is missing, malformed, tampered with, expired or bound to something else."""
 
 
 def canonical_json(value: Any) -> bytes:
@@ -43,12 +49,15 @@ def target_digest(target: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json(dict(target))).hexdigest()
 
 
-def _secret_bytes(secret: str | bytes) -> bytes:
-    raw = secret if isinstance(secret, bytes) else secret.encode()
-    raw = raw.strip()
-    if len(raw) < MIN_SECRET_BYTES:
-        raise AuthorizationError("Configure a restore signing key of at least 32 characters.")
-    return raw
+def document_sha256(document: bytes) -> str:
+    return hashlib.sha256(document).hexdigest()
+
+
+def authorization_key(correlation_id: str) -> str:
+    """The object key of a restore's authorization. Only a well-formed correlation ID maps to a key."""
+    if not _CORRELATION.fullmatch(str(correlation_id)):
+        raise AuthorizationError("The restore correlation ID is malformed.")
+    return f"{KEY_PREFIX}{correlation_id}.json"
 
 
 def bound_fields(
@@ -81,16 +90,17 @@ def bound_fields(
 
 def build_payload(
     *,
-    authorized_by: str,
+    decided_by: str,
     finding_fingerprints: list[str],
     now: float | None = None,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     **fields: Any,
 ) -> dict[str, Any]:
     bound = bound_fields(**fields)
+    authorization_key(bound["correlation_id"])
     if not bound["allowed_addresses"] or not _COMMIT.fullmatch(bound["expected_commit"]):
         raise AuthorizationError("A restore authorization needs the selected addresses and a full commit SHA.")
-    if not authorized_by.strip() or not finding_fingerprints:
+    if not decided_by.strip() or not finding_fingerprints:
         raise AuthorizationError("A restore authorization needs the selecting engineer and finding fingerprint(s).")
     issued = int(time.time() if now is None else now)
     return {
@@ -98,46 +108,49 @@ def build_payload(
         "version": VERSION,
         **bound,
         "finding_fingerprints": sorted({str(f) for f in finding_fingerprints}),
-        "authorized_by": authorized_by.strip(),
+        "decided_by": decided_by.strip(),
         "issued_at": issued,
         "expires_at": issued + int(ttl_seconds),
     }
 
 
-def sign(secret: str | bytes, payload: Mapping[str, Any]) -> str:
-    """Return the dispatch-input token: canonical JSON holding the payload and its HMAC-SHA256."""
-    signature = hmac.new(_secret_bytes(secret), canonical_json(dict(payload)), hashlib.sha256).hexdigest()
-    return canonical_json({"payload": dict(payload), "signature": signature}).decode()
+def serialize(payload: Mapping[str, Any]) -> bytes:
+    """The exact bytes stored in the bucket. Their SHA-256 is the dispatch input."""
+    return canonical_json(dict(payload))
 
 
-def verify(secret: str | bytes, token: str, *, now: float | None = None) -> dict[str, Any]:
-    """Return the payload of a valid, unexpired token. Raises AuthorizationError otherwise."""
-    key = _secret_bytes(secret)
-    raw = (token or "").encode()
-    if not raw or len(raw) > MAX_TOKEN_BYTES:
-        raise AuthorizationError("Restore apply requires an engineer authorization from the MSP selection.")
+def load(document: bytes, expected_sha256: str, *, correlation_id: str | None = None, now: float | None = None) -> dict[str, Any]:
+    """Return the payload of an unmodified, unexpired document whose SHA-256 is the dispatched one.
+
+    Raises AuthorizationError otherwise. ``correlation_id`` is the one the document was fetched for.
+    """
+    expected = str(expected_sha256 or "").strip().lower()
+    if not _HEX64.fullmatch(expected):
+        raise AuthorizationError("Restore apply requires the engineer authorization hash from the MSP selection.")
+    if not document or len(document) > MAX_DOCUMENT_BYTES:
+        raise AuthorizationError("The restore authorization is missing or too large.")
+    if not hmac.compare_digest(document_sha256(document), expected):
+        raise AuthorizationError("The restore authorization does not match the hash MSP dispatched.")
     try:
-        document = json.loads(raw)
-        payload, signature = document["payload"], document["signature"]
-    except (ValueError, KeyError, TypeError) as exc:
+        payload = json.loads(document)
+    except ValueError as exc:
         raise AuthorizationError("The restore authorization is malformed.") from exc
-    if not isinstance(payload, dict) or not isinstance(signature, str) or not _HEX64.fullmatch(signature):
+    if not isinstance(payload, dict):
         raise AuthorizationError("The restore authorization is malformed.")
-    expected = hmac.new(key, canonical_json(payload), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(signature, expected):
-        raise AuthorizationError("The restore authorization signature is invalid.")
     if payload.get("kind") != KIND or payload.get("version") != VERSION:
         raise AuthorizationError("Unsupported restore authorization.")
+    if correlation_id is not None and payload.get("correlation_id") != correlation_id:
+        raise AuthorizationError("The restore authorization belongs to a different restore.")
     expires = payload.get("expires_at")
     if type(expires) is not int or expires <= (time.time() if now is None else now):
         raise AuthorizationError("The restore authorization has expired. Select Restore AWS again.")
-    if not isinstance(payload.get("authorized_by"), str) or not payload["authorized_by"].strip():
+    if not isinstance(payload.get("decided_by"), str) or not payload["decided_by"].strip():
         raise AuthorizationError("The restore authorization does not name an engineer.")
     return payload
 
 
 def binding_mismatches(payload: Mapping[str, Any], **fields: Any) -> list[str]:
-    """Names of the bound fields whose dispatched value differs from the signed one."""
+    """Names of the bound fields whose dispatched value differs from the authorized one."""
     actual = bound_fields(**fields)
     return [name for name, value in actual.items() if payload.get(name) != value]
 

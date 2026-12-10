@@ -476,7 +476,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                         failed: "Restore failed",
                         blocked: "Restore blocked",
                         lost: "Restore lost",
-                        plan_ready: "Restore plan ready. Apply did not run: the operator kill switch is engaged or no signing key is configured",
+                        plan_ready: "Restore plan ready. Apply did not run: the operator kill switch is engaged or no approvals bucket is configured",
                       };
                       return (
                         <section

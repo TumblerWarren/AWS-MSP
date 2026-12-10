@@ -225,10 +225,15 @@ data "aws_iam_policy_document" "platform_task_permissions" {
     resources = ["${aws_s3_bucket.drift_reports.arn}/approvals/*"]
   }
 
+  # The backend is the only principal that may write these prefixes (bucket policy in drift-reports.tf). Restore
+  # authorizations are written when an engineer selects Restore AWS. The CI roles can only read them.
   statement {
-    sid       = "WriteImmutableApprovalRecords"
-    actions   = ["s3:PutObject"]
-    resources = ["${aws_s3_bucket.drift_reports.arn}/approvals/*"]
+    sid     = "WriteImmutableApprovalRecordsAndRestoreAuthorizations"
+    actions = ["s3:PutObject"]
+    resources = [
+      "${aws_s3_bucket.drift_reports.arn}/approvals/*",
+      "${aws_s3_bucket.drift_reports.arn}/restore-authorizations/*",
+    ]
     condition {
       test     = "StringEquals"
       variable = "s3:if-none-match"

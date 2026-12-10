@@ -46,8 +46,8 @@ on:
         required: false
         type: string
         default: "terraform"
-      authorization:
-        description: Signed engineer restore authorization issued by MSP when Restore AWS was selected
+      authorization_sha256:
+        description: SHA-256 of the engineer's restore authorization that MSP wrote to restore-authorizations/<correlation_id>.json when Restore AWS was selected
         required: false
         type: string
         default: ""
@@ -89,7 +89,7 @@ env:
   EXPECTED_LINEAGE: ${{ inputs.expected_lineage }}
   EXPECTED_SERIAL: ${{ inputs.expected_serial }}
   TARGETED_RESTORE: ${{ inputs.targeted }}
-  MSP_RESTORE_AUTHORIZATION: ${{ inputs.authorization }}
+  MSP_RESTORE_AUTHORIZATION_SHA256: ${{ inputs.authorization_sha256 }}
   AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
 
 jobs:
@@ -118,12 +118,12 @@ jobs:
         run: test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
 
       # MSP_ENABLE_RESTORE is an operator kill switch. Restore apply is on unless it is set to false. A dispatch
-      # without the engineer's signed authorization can only produce a plan.
+      # without the engineer's authorization hash can only produce a plan.
       - id: restore-mode
         name: Check the operator kill switch and the engineer authorization
         env:
           MSP_ENABLE_RESTORE: ${{ vars.MSP_ENABLE_RESTORE }}
-          HAS_AUTHORIZATION: ${{ inputs.authorization != '' }}
+          HAS_AUTHORIZATION: ${{ inputs.authorization_sha256 != '' }}
         run: |
           switch="$(printf '%s' "$MSP_ENABLE_RESTORE" | tr '[:upper:]' '[:lower:]')"
           case "$switch" in
@@ -175,10 +175,33 @@ jobs:
           MSP_APPROVED_APPLY_ROLES: ${{ vars.MSP_APPROVED_APPLY_ROLES || vars.MSP_APPROVED_ROLES || '' }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-inputs
 
-      - name: Verify the engineer's restore authorization before planning
+      # The authorization is a write-once object that only the MSP backend can write (bucket policy). The plan role
+      # reads it through a session limited to that one object. The credentials reach the fetch step as step outputs
+      # and never enter the job environment, so the candidate checkout and preparation below hold no AWS credentials.
+      - id: authorization-scope
+        name: Scope a read of the engineer's restore authorization
+        if: ${{ steps.restore-mode.outputs.apply_enabled == 'true' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-authorization-scope
+
+      - id: authorization-read
+        name: Assume the plan role limited to the authorization object
+        if: ${{ steps.restore-mode.outputs.apply_enabled == 'true' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          inline-session-policy: ${{ steps.authorization-scope.outputs.policy }}
+          output-credentials: true
+          output-env-credentials: false
+          role-session-name: msp-restore-authorization-${{ github.run_id }}
+
+      - name: Fetch and verify the engineer's restore authorization before planning
         if: ${{ steps.restore-mode.outputs.apply_enabled == 'true' }}
         env:
-          MSP_RESTORE_RECEIPT_KEY: ${{ secrets.MSP_RESTORE_RECEIPT_KEY }}
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ steps.authorization-read.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.authorization-read.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.authorization-read.outputs.aws-session-token }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-verify-authorization
 
       - uses: actions/checkout@v4
@@ -365,10 +388,30 @@ jobs:
           aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
             --key "$REVIEWED_KEY" --no-cli-pager "$RUNNER_TEMP/reviewed.tfplan" >/dev/null
 
+      # Fetch the authorization again, hash it again and check the gated plan against it before apply credentials exist.
+      - id: authorization-scope
+        name: Scope a read of the engineer's restore authorization
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-authorization-scope
+
+      - id: authorization-read
+        name: Assume the plan role limited to the authorization object
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CI_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          unset-current-credentials: true
+          inline-session-policy: ${{ steps.authorization-scope.outputs.policy }}
+          output-credentials: true
+          output-env-credentials: false
+          role-session-name: msp-restore-authorization-${{ github.run_id }}
+
       - id: authorization
         name: Verify the engineer's restore authorization and scope the apply role
         env:
-          MSP_RESTORE_RECEIPT_KEY: ${{ secrets.MSP_RESTORE_RECEIPT_KEY }}
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ steps.authorization-read.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.authorization-read.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.authorization-read.outputs.aws-session-token }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-authorize
 
       - uses: aws-actions/configure-aws-credentials@v4
@@ -386,7 +429,6 @@ jobs:
           REVIEWED_DEPENDENCY_DIGEST: ${{ needs.plan-and-gate.outputs.dependency_digest }}
           REVIEWED_SECRET_VERSION_DIGEST: ${{ needs.plan-and-gate.outputs.secret_version_digest }}
           REVIEWED_RENDERED_SHA: ${{ needs.plan-and-gate.outputs.rendered_sha }}
-          MSP_RESTORE_RECEIPT_KEY: ${{ secrets.MSP_RESTORE_RECEIPT_KEY }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
           MSP_PLAN_ROLE_ARN: ${{ steps.inputs.outputs.plan_role_arn }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-apply

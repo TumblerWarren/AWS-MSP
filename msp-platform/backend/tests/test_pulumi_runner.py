@@ -229,7 +229,11 @@ def test_workflows_wire_pulumi_without_changing_other_engines(name):
         if "MSP_CDK_RUNNER" in runs_on:
             assert runs_on.index("MSP_CDK_RUNNER") < runs_on.index("MSP_PULUMI_RUNNER")
         for step in job["steps"]:
-            assert "AWS_ACCESS_KEY_ID" not in json.dumps(step.get("env", {})) or "configure" in str(step.get("name", "")).lower()
+            env = step.get("env", {})
+            if "AWS_ACCESS_KEY_ID" in json.dumps(env):
+                # Only a credentials step, or a step handed the object-scoped authorization read session as step outputs.
+                scoped = str(env["AWS_ACCESS_KEY_ID"]) == "${{ steps.authorization-read.outputs.aws-access-key-id }}"
+                assert scoped or "configure" in str(step.get("name", "")).lower()
 
 
 def test_restore_workflow_keeps_the_flag_default_off_and_cdk_runner_scope():
