@@ -558,3 +558,48 @@ def test_local_only_module_pin_then_prepare_is_not_treated_as_remote(tmp_path):
     runner(projection, target, "init", "-backend=false")  # a later init that writes a local-only manifest
     assert has_remote_modules(projection, target) is False
     assert prepare_dependencies(projection, target, runner=runner)["modules"] == []
+
+
+def test_plan_session_reuses_the_workflow_session_for_the_same_plan_role(monkeypatch):
+    # Live failure: verify-target already assumed the plan role (configure-aws-credentials); the adapter's second
+    # web-identity exchange failed and hid the cause. A session for the exact plan role is now reused.
+    from msp_adapters import runner_credentials as rc
+
+    for key, value in (("AWS_ACCESS_KEY_ID", "AKIA"), ("AWS_SECRET_ACCESS_KEY", "s"), ("AWS_SESSION_TOKEN", "t")):
+        monkeypatch.setenv(key, value)
+    calls = []
+
+    def fake(*args, env, document=None):
+        calls.append(args[:2])
+        if args[:2] == ("sts", "get-caller-identity"):
+            return {"Arn": "arn:aws:sts::123456789012:assumed-role/msp-plan/msp-verify-1"}
+        raise AssertionError("must not exchange the OIDC token again")
+
+    monkeypatch.setattr(rc, "_aws_json", fake)
+    target = {"plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan", "account_id": "123456789012", "region": "us-east-1"}
+    assert rc.assume_plan_session(target, {}) == {"AWS_ACCESS_KEY_ID": "AKIA", "AWS_SECRET_ACCESS_KEY": "s", "AWS_SESSION_TOKEN": "t"}
+    assert calls == [("sts", "get-caller-identity")]
+
+
+def test_plan_session_does_not_reuse_a_different_role_or_account(monkeypatch):
+    from msp_adapters import runner_credentials as rc
+
+    for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.setenv(key, "x")
+    for arn in ("arn:aws:sts::123456789012:assumed-role/other-role/s", "arn:aws:sts::999999999999:assumed-role/msp-plan/s",
+                "arn:aws:iam::123456789012:user/someone"):
+        monkeypatch.setattr(rc, "_aws_json", lambda *a, env, document=None, arn=arn: {"Arn": arn})
+        target = {"plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan", "account_id": "123456789012", "region": "us-east-1"}
+        assert rc._ambient_plan_session(target) is None
+
+
+def test_runner_aws_errors_name_only_the_aws_error_code(monkeypatch):
+    import subprocess as sp
+    from msp_adapters import runner_credentials as rc
+
+    stderr = b"\nAn error occurred (AccessDenied) when calling the AssumeRoleWithWebIdentity operation: secret detail arn:aws:iam::1:role/x\n"
+    monkeypatch.setattr(rc.subprocess, "run", lambda *a, **k: sp.CompletedProcess(a, 254, b"", stderr))
+    with pytest.raises(ValueError) as info:
+        rc._aws_json("sts", "assume-role-with-web-identity", env={})
+    assert str(info.value) == "Runner AWS operation failed (sts assume-role-with-web-identity: AccessDenied)"
+    assert "secret detail" not in str(info.value)

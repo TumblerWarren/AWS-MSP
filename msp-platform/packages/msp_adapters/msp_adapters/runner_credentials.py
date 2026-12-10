@@ -49,6 +49,7 @@ def _aws_json(*args: str, env: dict[str, str], document: dict[str, Any] | None =
     argv = ["aws", *args, "--output", "json", "--no-cli-pager"]
     if document is not None:
         argv.extend(["--cli-input-json", "file:///dev/stdin"])
+    code = "no response"
     try:
         result = subprocess.run(
             argv, env=env, input=json.dumps(document).encode() if document is not None else None,
@@ -56,12 +57,42 @@ def _aws_json(*args: str, env: dict[str, str], document: dict[str, Any] | None =
         )
         if result.returncode == 0:
             return json.loads(result.stdout)
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        pass
-    raise ValueError(f"Runner AWS operation failed ({args[0]} {args[1]})")
+        # Only the AWS error code is surfaced (for example AccessDenied); never the message or other output.
+        match = re.search(rb"An error occurred \(([A-Za-z0-9]+)\)", result.stderr or b"")
+        code = match.group(1).decode() if match else f"exit {result.returncode}"
+    except subprocess.TimeoutExpired:
+        code = "timeout"
+    except (OSError, ValueError):
+        code = "client error"
+    raise ValueError(f"Runner AWS operation failed ({args[0]} {args[1]}: {code})")
+
+
+def _ambient_plan_session(target: dict[str, Any]) -> dict[str, str] | None:
+    """Reuse the plan-role session the workflow already assumed (configure-aws-credentials).
+
+    The workflow obtains that session with the same plan role and an inline session policy, so a second web-identity
+    exchange adds nothing under the repository trust model. Only an exact match on the plan role is reused.
+    """
+    keys = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+    if not all(os.environ.get(key) for key in keys):
+        return None
+    role_name = str(target.get("plan_role_arn") or "").rsplit("/", 1)[-1]
+    account = str(target.get("account_id") or "")
+    try:
+        identity = _aws_json("sts", "get-caller-identity", "--region", target["region"], env=dict(os.environ))
+    except ValueError:
+        return None
+    arn = str(identity.get("Arn") or "")
+    match = re.fullmatch(r"arn:aws[a-z-]*:sts::(\d{12}):assumed-role/([^/]+)/[^/]+", arn)
+    if not match or match.group(1) != account or match.group(2) != role_name:
+        return None
+    return {key: os.environ[key] for key in keys}
 
 
 def assume_plan_session(target: dict[str, Any], policy: dict[str, Any]) -> dict[str, str]:
+    ambient = _ambient_plan_session(target)
+    if ambient is not None:
+        return ambient
     url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
     token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
     if not url or not token:
