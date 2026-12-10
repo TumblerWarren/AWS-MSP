@@ -93,8 +93,10 @@ class BlastRadius:
 def bound_unit_from_payload(payload: Mapping[str, Any]) -> BoundUnit:
     """Validate one onboarded target payload with the adapter that owns its engine."""
     engine = str(payload.get("engine") or "terraform").strip().lower()
-    if engine in CFN_FAMILY:
+    if engine not in HCL_ENGINES:
         binding = {k: v for k, v in payload.items() if k != "terraform_version"}
+        if engine == "terragrunt":
+            binding.pop("workspace", None)  # normalized runner payloads echo the implicit default workspace
         return get_adapter(engine).validate_binding(binding)
     from .hcl_base import target_to_bound_unit
 

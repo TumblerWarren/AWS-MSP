@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -13,7 +14,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from msp_adapters.hcl_base import check_saved_plan_encryption, validate_encryption
 from msp_adapters.session_policy import build_apply_session_policy
-from msp_policy import terraform_plan_to_changeset
+from msp_policy import redact_changeset, redact_plan, terraform_plan_to_changeset
 
 from app.config import Settings
 from app.demo_fixtures import ec2_tag_drift_plan
@@ -24,7 +25,7 @@ from app.services.onboarding_prerequisites import _restore_check
 from app.services.orchestrator import Orchestrator
 from app.store import Store
 
-from test_central_runner import central_runner
+from test_central_runner import central_runner, reviewed_identity
 from test_cloudformation_adapters import REV, _prepare
 
 
@@ -61,20 +62,54 @@ def test_agent_token_scoped_to_investigation(tmp_path, monkeypatch):
         investigate.assert_awaited_once_with(finding.id)
 
 
+@pytest.mark.parametrize("operation", ["move", "import", "forget", "output", "none"])
+def test_backend_scan_verification_requires_effective_operations_to_be_clear(tmp_path, operation):
+    cfg = settings(tmp_path, github_repo="acme/infra", github_default_branch="main")
+    store = Store(cfg.database_url)
+    store.init_db()
+    orch = Orchestrator(store, cfg)
+    before = ec2_tag_drift_plan()
+    meta = {"repo": "acme/infra", "root_dir": "infra", "commit_sha": REV, "state_lineage": "lin", "state_serial": 1,
+            "account_id": "123456789012", "region": "us-east-1"}
+    finding = orch.ingest_plan(before, meta)[0]
+    drift = before["resource_drift"][0]
+    value = drift["change"]["after"]
+    sensitive = drift["change"]["after_sensitive"]
+    change = {**drift, "change": {"actions": ["no-op"], "before": value, "after": value,
+                                 "before_sensitive": sensitive, "after_sensitive": sensitive}}
+    outputs = {}
+    if operation == "move":
+        change["previous_address"] = "aws_instance.original"
+    if operation == "import":
+        change["change"]["importing"] = {"id": value["id"]}
+    if operation == "forget":
+        change["change"]["actions"] = ["forget"]
+    if operation == "output":
+        outputs = {"instance": {"actions": ["update"], "before": "old", "after": "new"}}
+    report = redact_plan({**before, "resource_changes": [change], "output_changes": outputs,
+                          "timestamp": datetime.now(timezone.utc).isoformat()})
+    orch._ingest_workflow_report(report, {**meta, "workflow": "drift-check", "ref": "refs/heads/main", "run_id": 7},
+                                 "acme/infra", {"id": 7, "head_sha": REV, "head_branch": "main",
+                                                "status": "completed", "conclusion": "success"})
+    assert store.get_finding(finding.id).status == ("resolved" if operation == "none" else "open")
+
+
 @pytest.mark.parametrize("engine", ["terraform", "cloudformation", "sam", "cdk"])
 def test_ingested_restore_evidence_dispatches_bound_target(engine, tmp_path, monkeypatch):
-    cfg = settings(tmp_path, github_repo="acme/worker", github_token="github", dry_run_github=False)
+    cfg = settings(tmp_path, github_repo="acme/worker", github_token="github",
+                   github_default_branch="main", dry_run_github=False)
     if engine == "terraform":
         evidence = ec2_tag_drift_plan()
         target = {"repo": "acme/infra", "root_dir": ".", "workspace": "default", "account_id": "123456789012",
                   "region": "us-east-1", "plan_role_arn": "arn:aws:iam::123456789012:role/plan",
                   "state_locator": "s3://state-test/app.tfstate", "terraform_version": "1.10.5"}
         lineage, serial = "lineage", 1
+        digest = None
     else:
         adapter, unit, ctx, _ = _prepare(tmp_path, engine, monkeypatch)
         snapshot = adapter.verify_onboarding(unit, ctx)
         ctx.metadata["commit_sha"] = REV
-        evidence = adapter.drift(unit, ctx).to_dict()
+        evidence = redact_changeset(adapter.drift(unit, ctx)).to_dict()
         target = {
             "repo": unit.identity.repo, "root_dir": unit.identity.path, "account_id": unit.identity.account_id,
             "region": unit.identity.region, "workspace": unit.identity.workspace, "environment": unit.identity.environment,
@@ -82,6 +117,7 @@ def test_ingested_restore_evidence_dispatches_bound_target(engine, tmp_path, mon
             "apply_role_arn": unit.apply_role_arn,
         }
         lineage, serial = snapshot.lineage, snapshot.serial
+        digest = snapshot.state_digest
     target.update(id="target", engine=engine, status="verified", runner="central", revision=REV, branch="main")
     auth = {"Authorization": "Bearer engineer-test"}
     dispatch = AsyncMock(return_value={"workflow_run_id": 42})
@@ -89,14 +125,16 @@ def test_ingested_restore_evidence_dispatches_bound_target(engine, tmp_path, mon
     with TestClient(create_app(cfg)) as client:
         store = Store(cfg.database_url)
         store.insert_targets([target])
-        response = client.post("/api/scans/ingest", headers=auth, json={
-            "plan": evidence,
-            "meta": {"engine": engine, "target_id": "target", "repo": target["repo"], "root_dir": target["root_dir"],
-                     "workspace": target["workspace"], "account_id": target["account_id"], "region": target["region"],
-                     "state_lineage": lineage, "state_serial": serial, "commit_sha": REV},
-        })
-        assert response.status_code == 200, response.text
-        findings = response.json()["findings"]
+        orch = Orchestrator(store, cfg)
+        identity = reviewed_identity(orch._target_payload(target), lineage, serial, digest)
+        findings = [finding.model_dump() for finding in orch._ingest_workflow_report(
+            redact_plan(evidence) if engine == "terraform" else evidence,
+            {"engine": engine, "target_id": "target", "repo": target["repo"], "root_dir": target["root_dir"],
+             "workspace": target["workspace"], "account_id": target["account_id"], "region": target["region"],
+             "state_lineage": lineage, "state_serial": serial, "state_digest": digest, "commit_sha": REV,
+             "workflow": "central-drift-check", "run_id": "17", "ref": "refs/heads/main", "reviewed_identity": identity},
+            target["repo"], {"head_branch": "main", "id": 17, "status": "completed", "conclusion": "success"},
+        )]
         assert findings
         selections = [{"finding_id": f["id"], "fingerprint": f["fingerprint"]} for f in findings]
         if engine != "terraform":
@@ -114,7 +152,9 @@ def test_ingested_restore_evidence_dispatches_bound_target(engine, tmp_path, mon
         inputs = dispatch.await_args.kwargs["inputs"]
         assert inputs["engine"] == engine
         assert json.loads(inputs["allowed_addresses"]) == sorted(f["address"] for f in findings)
-        central_runner.parse_target(json.loads(inputs["target"]), require_revision=True)
+        dispatched = json.loads(inputs["target"])
+        assert dispatched.pop("reviewed_identity") == identity
+        central_runner.parse_target(dispatched, require_revision=True)
 
 
 @pytest.mark.parametrize("typed", [False, True])
@@ -221,7 +261,21 @@ def test_restore_readiness_requires_reviewers(rules, status):
 
 def test_restore_apply_endpoint_requires_a_signed_in_engineer(tmp_path, monkeypatch):
     cfg = settings(tmp_path)
-    rem = Remediation(finding_id="finding", direction="restore", status="awaiting_approval")
+    target = {"id": "target", "repo": "acme/infra", "root_dir": ".", "status": "verified", "workspace": "default",
+              "account_id": "123456789012", "region": "us-east-1", "state_locator": "s3://state-test/app.tfstate",
+              "plan_role_arn": "arn:aws:iam::123456789012:role/plan", "runner": "central"}
+    store = Store(cfg.database_url)
+    store.init_db()
+    store.insert_targets([target])
+    orch = Orchestrator(store, cfg)
+    identity = reviewed_identity(orch._target_payload(target))
+    finding = orch.ingest_plan(ec2_tag_drift_plan(), {
+        "target_id": target["id"], "repo": target["repo"], "root_dir": target["root_dir"],
+        "account_id": target["account_id"], "region": target["region"], "state_lineage": "lin-1",
+        "state_serial": 1, "reviewed_identity": identity,
+    }, trusted_runner=True)[0]
+    rem = Remediation(finding_id=finding.id, direction="restore", status="awaiting_approval",
+                      policy_result_json=json.dumps({"restore_ci": {"reviewed_identity": identity}}))
     monkeypatch.setattr(Orchestrator, "refresh_workspace_restore", AsyncMock(return_value=rem))
     issue = AsyncMock(return_value={"approved_by": cfg.login_username})
     monkeypatch.setattr("app.main.issue_receipt", issue)
@@ -237,6 +291,9 @@ def test_restore_apply_endpoint_requires_a_signed_in_engineer(tmp_path, monkeypa
         assert client.post(path, json=body, headers={"Origin": "https://other.example"}).status_code == 403
         assert client.post(path, json=body, headers=headers).status_code == 200
         assert issue.await_args.args[3:] == (cfg.login_username, "b" * 64)
+        store.transition_target(target["id"], target, {"state_locator": "s3://state-test/rebound.tfstate"})
+        assert client.post(path, json=body, headers=headers).status_code == 409
+        assert issue.await_count == 1
 
 
 @pytest.mark.asyncio

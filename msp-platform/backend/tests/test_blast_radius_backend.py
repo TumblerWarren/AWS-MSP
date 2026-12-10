@@ -17,6 +17,7 @@ from app.services import blast_radius as blast
 from app.services.orchestrator import Orchestrator
 from app.store import Store
 from msp_policy.blast_radius import ROLE_APPROVED, build_approval_v2, unit_id
+from test_central_runner import reviewed_identity
 
 HEAD, BASE = "a" * 40, "b" * 40
 TARGET_KEY, STAGING_KEY, PROD_KEY = "terraform|dev", "terraform|staging", "terraform|prod"
@@ -88,6 +89,28 @@ def approve(env, rows, **kwargs):
     args = dict(decided_by="ana", rationale="reviewed", expected_head_sha=HEAD, expected_base_sha=BASE, approvals=rows)
     args.update(kwargs)
     return asyncio.run(env.orch.approve_consumers(env.rem.id, **args))
+
+
+def test_gate_report_lookup_requires_both_reviewed_revisions():
+    from unittest.mock import Mock
+
+    gh = Mock()
+    gh.list_workflow_runs = AsyncMock(return_value=[
+        {"status": "completed", "display_title": "Central PR Policy Gate (#7)", "id": run}
+        for run in (2, 1)
+    ])
+    gh.list_run_artifacts = AsyncMock(side_effect=lambda run: [{"name": "central-pr-plan-7", "id": run}])
+    gh.download_artifact_files = AsyncMock(side_effect=lambda run: {
+        "aggregate.json": {"head_sha": HEAD, "base_sha": BASE if run == 1 else "d" * 40, "schema_version": "2.0",
+                           "run_id": str(run)},
+    })
+    assert asyncio.run(blast.fetch_gate_report(gh, 7, HEAD, BASE))["base_sha"] == BASE
+    assert asyncio.run(blast.fetch_gate_report(gh, 7, HEAD, "e" * 40)) is None
+    # A report copied from another run does not name this run.
+    gh.download_artifact_files = AsyncMock(return_value={
+        "aggregate.json": {"head_sha": HEAD, "base_sha": BASE, "schema_version": "2.0", "run_id": "999"},
+    })
+    assert asyncio.run(blast.fetch_gate_report(gh, 7, HEAD, BASE)) is None
 
 
 STAGING_ROW = {"unit_key": STAGING_KEY, "approved_plan_digest": DIGEST, "approved_addresses": ["module.vpc.aws_s3_bucket.logs"]}
@@ -170,12 +193,16 @@ def test_the_agent_endpoint_cannot_approve_collateral_consumers(tmp_path):
 
 
 def test_consumer_endpoints_validate_input_before_reaching_the_orchestrator(tmp_path):
-    settings = Settings(database_url=f"sqlite:///{tmp_path / 'api.db'}", github_repo="", github_token="", dry_run_github=True, allow_insecure_local=True)
-    with TestClient(create_app(settings)) as client:
+    settings = Settings(_env_file=None, database_url=f"sqlite:///{tmp_path / 'api.db'}", github_repo="", github_token="",
+                        dry_run_github=True, api_token="engineer-test")
+    with TestClient(create_app(settings), base_url="https://testserver") as client:
+        headers = {"Origin": "https://testserver"}
+        assert client.post("/api/auth/login", json={"username": settings.login_username, "password": "engineer-test"},
+                           headers=headers).status_code == 200
         bad = client.post("/api/remediations/rem_x/consumer-approvals", json={
             "expected_head_sha": HEAD, "expected_base_sha": BASE,
             "approvals": [{"unit_key": "k", "approved_plan_digest": "short", "approved_addresses": ["a.b"]}],
-        })
+        }, headers=headers)
         assert bad.status_code == 422
         assert client.get("/api/remediations/rem_x/consumers").status_code == 404
 
@@ -206,11 +233,13 @@ def test_publication_record_lists_every_consumer_and_defaults_collateral_to_must
     dev, prod = payload("roots/net", "dev", DEV), payload("roots/net", "prod", PRD)
     radius, key, error = blast.resolve_for_publication(repo, base, head, dev, [dev, prod])
     assert error is None and key
-    record = blast.approval_v2({"repo": "acme/infra", "approved_addresses": []}, radius, key, error)
+    scans = {prod["target_id"]: reviewed_identity(prod)}
+    record = blast.approval_v2({"repo": "acme/infra", "approved_addresses": []}, radius, key, error, scans)
     assert record["schema_version"] == "2.0" and record["target_unit"] == key
     assert len(record["registered_consumers_snapshot"]) == 2
     (collateral,) = record["unit_approvals"].values()
     assert collateral["role"] == "collateral_unchanged" and collateral["unit_identity"]["workspace"] == "prod"
+    assert collateral["unit_identity"]["reviewed_identity"] == scans[prod["target_id"]]
     assert record["unregistered_consumers"] == ["terraform:envs/x"]
     assert "Onboard" in record["unregistered_detail"][0]["howto"]
 

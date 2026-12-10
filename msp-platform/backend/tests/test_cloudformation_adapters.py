@@ -5,6 +5,7 @@ import copy
 import json
 import shutil
 import subprocess
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -415,14 +416,17 @@ def test_sam_config_prefills_bound_stack(tmp_path):
 
 def test_central_restore_receipt_round_trip(tmp_path, monkeypatch):
     from test_central_runner import central_runner as runner
+    from msp_adapters.review_identity import binding_identity, state_identity
 
     adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    unit = replace(unit, target_id="target", identity=replace(unit.identity, target_id="target"))
     scanned = adapter.drift(unit, ctx)
     monkeypatch.setattr(adapter, "_client", lambda *_: fake)
     monkeypatch.chdir(tmp_path)
     for key, value in {
         "ALLOWED_ADDRESSES": '["Database"]', "EXPECTED_LINEAGE": STACK,
         "EXPECTED_SERIAL": STAMP.isoformat(), "EXPECTED_DRIFT_HASH": scanned.drift_hash(["Database"]),
+        "MSP_TARGET": json.dumps({"reviewed_identity": {**binding_identity(unit), "state": state_identity(scanned.state)}}),
     }.items():
         monkeypatch.setenv(key, value)
     outputs = {}

@@ -14,6 +14,7 @@ from typing import Any, Iterable
 
 from msp_adapters.blast_radius import BlastRadius, key_for_unit, resolve_blast_radius
 from msp_adapters.blast_radius import bound_unit_from_payload
+from msp_adapters.review_identity import require_reviewed_binding
 from msp_policy.blast_radius import (
     ROLE_APPROVED,
     ROLE_TARGET,
@@ -26,7 +27,6 @@ from msp_policy.blast_radius import (
     is_v2,
 )
 
-CFN_FAMILY = frozenset({"cloudformation", "sam", "cdk"})
 #: Reserved key inside Remediation.approval_record_json. Never copied into the immutable S3 record.
 AMENDMENT_KEY = "_consumer_approvals"
 #: GitHub caps all workflow_dispatch inputs at 65,535 characters.
@@ -60,8 +60,18 @@ def resolve_for_publication(
         return None, locals().get("target_key", ""), f"{type(exc).__name__}: {exc}"[:500]
 
 
-def approval_v2(record: dict[str, Any], radius: BlastRadius | None, target_key: str, error: str | None) -> dict[str, Any]:
-    consumers = [{"key": c.key, "identity": c.identity} for c in radius.consumers] if radius else []
+def approval_v2(
+    record: dict[str, Any], radius: BlastRadius | None, target_key: str, error: str | None,
+    reviewed_scans: dict[str, Any],
+) -> dict[str, Any]:
+    consumers = []
+    for consumer in radius.consumers if radius else ():
+        identity = consumer.identity
+        if consumer.key != target_key:
+            reviewed = reviewed_scans.get(consumer.unit.target_id)
+            require_reviewed_binding(consumer.unit, reviewed)
+            identity["reviewed_identity"] = reviewed
+        consumers.append({"key": consumer.key, "identity": identity})
     if not any(c["key"] == target_key for c in consumers):
         consumers.append({"key": target_key, "identity": {}})
     out = build_approval_v2(record, target_key=target_key, consumers=consumers, unregistered=radius.unregistered if radius else [])
@@ -146,6 +156,7 @@ def consumer_view(
                 "engine": unit.get("engine") or identity.get("engine") or "",
                 "approval": approval,
                 "approved_plan_digest": (entry or {}).get("approved_plan_digest"),
+                "approved_outputs": list((entry or {}).get("approved_outputs") or []),
                 "plan_digest": unit.get("plan_digest"),
                 "planned_changes": changes,
                 "counts": unit.get("counts") or {},
@@ -183,7 +194,7 @@ def reported_digests(report: dict[str, Any] | None, record: dict[str, Any], head
     }
 
 
-async def fetch_gate_report(central_gh: Any, pr_number: int, head_sha: str) -> dict[str, Any] | None:
+async def fetch_gate_report(central_gh: Any, pr_number: int, head_sha: str, base_sha: str) -> dict[str, Any] | None:
     """Latest completed central PR gate aggregate for this PR revision, or None."""
     runs = await central_gh.list_workflow_runs("central-pr-plan.yml", per_page=30)
     for run in runs:
@@ -193,7 +204,18 @@ async def fetch_gate_report(central_gh: Any, pr_number: int, head_sha: str) -> d
             if artifact.get("name") == f"central-pr-plan-{pr_number}" and not artifact.get("expired"):
                 files = await central_gh.download_artifact_files(artifact["id"])
                 report = files.get("aggregate.json")
-                if isinstance(report, dict) and report.get("head_sha") == head_sha:
+                if (isinstance(report, dict) and report.get("head_sha") == head_sha
+                        and report.get("base_sha") == base_sha and _run_provenance_matches(report, run)):
                     report["run_url"] = run.get("html_url")
+                    if report.get("decision") == "allow" and run.get("conclusion") != "success":
+                        report = {**report, "decision": "block",
+                                  "reasons": [*(report.get("reasons") or []), "RUN_NOT_SUCCESSFUL: the workflow run did not succeed."]}
                     return report
     return None
+
+
+def _run_provenance_matches(report: dict[str, Any], run: dict[str, Any]) -> bool:
+    """The aggregate names the run and attempt that produced it. A file copied from another run does not match."""
+    attempt = run.get("run_attempt")
+    return (str(report.get("run_id") or "") == str(run.get("id")) and report.get("schema_version") == "2.0"
+            and (attempt is None or str(report.get("run_attempt") or "") == str(attempt)))

@@ -9,6 +9,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from msp_adapters.blast_radius import bound_unit_from_payload
+from msp_adapters.review_identity import binding_identity, state_identity
+from msp_policy import StateSnapshot
 
 from app.config import Settings
 from app.models import Finding, RestoreSelection
@@ -21,6 +24,13 @@ _SPEC = importlib.util.spec_from_file_location("central_runner", _CENTRAL_PATH)
 assert _SPEC and _SPEC.loader
 central_runner = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(central_runner)
+
+
+def reviewed_identity(payload, lineage="lin-1", serial=1, digest=None):
+    return {
+        **binding_identity(bound_unit_from_payload(payload)),
+        "state": state_identity(StateSnapshot(lineage=lineage, serial=serial, state_digest=digest)),
+    }
 
 
 def test_central_runner_parse_target_and_session_policy(monkeypatch):
@@ -238,7 +248,9 @@ async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path)
                 "commit_sha": "c" * 40,
                 "state_serial": 4,
                 "state_lineage": "lin-1",
+                "reviewed_identity": reviewed_identity(target_in, serial=4),
             },
+            trusted_runner=True,
         )[0]
         assert finding.workspace == "staging"
         assert finding.target_id == "tgt_1"
@@ -521,7 +533,8 @@ def test_central_runner_timeouts_and_workflow_timeouts(monkeypatch, tmp_path: Pa
             )
 
 
-def test_central_runner_revision_ancestry_and_restore_plan_no_self_compare(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("reviewed_serial", [1, 2])
+def test_central_runner_revision_ancestry_and_restore_plan_no_self_compare(monkeypatch, tmp_path: Path, reviewed_serial):
     import subprocess
 
     repo = tmp_path / "repo"
@@ -555,6 +568,7 @@ def test_central_runner_revision_ancestry_and_restore_plan_no_self_compare(monke
     target_ok = central_runner.parse_target(
         {
             "repo": "acme/app",
+            "target_id": "target",
             "root": ".",
             "revision": c1,
             "account_id": "123456789012",
@@ -614,7 +628,10 @@ def test_central_runner_revision_ancestry_and_restore_plan_no_self_compare(monke
     monkeypatch.setenv("RUNNER_TEMP", str(temp_dir))
     monkeypatch.setenv("EXPECTED_COMMIT", c1)
     monkeypatch.setenv("EXPECTED_LINEAGE", "lin-1")
-    monkeypatch.setenv("EXPECTED_SERIAL", "1")
+    monkeypatch.setenv("EXPECTED_SERIAL", str(reviewed_serial))
+    monkeypatch.setenv("MSP_TARGET", json.dumps({
+        **target_ok, "reviewed_identity": reviewed_identity(target_ok, serial=reviewed_serial),
+    }))
     monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps(["aws_instance.web"]))
     monkeypatch.setenv("EXPECTED_DRIFT_HASH", expected_dh)
     monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
@@ -652,12 +669,54 @@ def test_central_runner_revision_ancestry_and_restore_plan_no_self_compare(monke
         patch.object(central_runner, "run_tf_docker", side_effect=fake_tf),
         patch.object(central_runner, "evaluate", side_effect=spy_evaluate),
     ):
+        if reviewed_serial != 1:
+            with pytest.raises(ValueError, match="Reviewed binding or state changed"):
+                central_runner.cmd_restore_plan(target_ok)
+            assert not eval_calls
+            return
         central_runner.cmd_restore_plan(target_ok)
 
     assert eval_calls[0]["expected_commit"] == c1
     assert eval_calls[0]["actual_commit"] == c2
     assert eval_calls[0]["commit_revalidated"] is True
     assert f"validated_commit={c2}" in gh_out.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("change", [
+    {"previous_address": "aws_instance.old", "change": {"actions": ["no-op"]}},
+    {"change": {"actions": ["no-op"], "importing": {"id": "i-123"}}},
+    {"change": {"actions": ["forget"]}},
+    None,
+])
+def test_restore_verify_rejects_pending_operations_and_outputs(monkeypatch, tmp_path, change):
+    from msp_policy import terraform_plan_to_changeset
+
+    runner = central_runner
+    target = runner.parse_target({
+        "target_id": "target", "repo": "acme/infra", "root": ".", "account_id": "123456789012",
+        "region": "us-east-1", "state_bucket": "state-test", "state_key": "app.tfstate",
+        "plan_role_arn": "arn:aws:iam::123456789012:role/plan",
+    })
+    address = "aws_instance.web"
+    plan = {"complete": True, "errored": False, "resource_changes": [
+        {"address": address, "type": "aws_instance", "mode": "managed", **change}
+    ] if change else [], "output_changes": {} if change else {"name": {"actions": ["update"]}}}
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps([address]))
+    monkeypatch.setenv("EXPECTED_LINEAGE", "lin-1")
+    monkeypatch.setenv("EXPECTED_SERIAL", "1")
+    monkeypatch.setenv("MSP_TARGET", json.dumps({**target, "reviewed_identity": reviewed_identity(target)}))
+    monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: "123456789012")
+    monkeypatch.setattr(runner, "_verify_checkout_revision", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "_restore_projection", lambda *a: (tmp_path, []))
+
+    def verify(unit, targets, state, ctx):
+        ctx.metadata["last_raw_plan"] = plan
+        return terraform_plan_to_changeset(plan, state=state)
+
+    monkeypatch.setattr(runner, "get_adapter", lambda engine: SimpleNamespace(verify=verify))
+    with pytest.raises(ValueError, match="Verification still sees drift or changes"):
+        runner.cmd_restore_verify(target)
 
 
 def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Path):
@@ -698,6 +757,7 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
     temp_dir.mkdir()
     target = central_runner.parse_target({
         "repo": "acme/app",
+        "target_id": "target",
         "root": ".",
         "revision": base_sha,
         "account_id": "123456789012",
@@ -712,6 +772,21 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
     monkeypatch.setenv("BASE_SHA", base_sha)
     monkeypatch.setenv("HEAD_SHA", head_sha)
     monkeypatch.setenv("PR_BRANCH", "msp/drift-fix-1")
+    # The approval job's immutable record lists exactly this one environment.
+    import hashlib
+
+    from msp_adapters.blast_radius import key_for_unit
+    from msp_policy.blast_radius import build_approval_v2
+
+    key = key_for_unit(bound_unit_from_payload(target))
+    record = build_approval_v2(
+        {"repo": "acme/app", "branch": "msp/drift-fix-1", "head_sha": head_sha, "base_sha": base_sha},
+        target_key=key, consumers=[{"key": key, "identity": {}}],
+    )
+    record_path = temp_dir / "approval.json"
+    record_path.write_bytes(json.dumps(record).encode())
+    monkeypatch.setenv("MSP_APPROVAL_RECORD", str(record_path))
+    monkeypatch.setenv("MSP_APPROVAL_SHA", hashlib.sha256(record_path.read_bytes()).hexdigest())
     with pytest.raises(ValueError, match="ignore_changes"):
         central_runner.cmd_pr_prepare(target)
 
@@ -725,6 +800,7 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
         "region": "us-east-1",
         "root_dir": ".",
         "approved_addresses": ["aws_instance.web"],
+        "reviewed_identity": reviewed_identity(target),
         "approved_companions": ["aws_security_group.helper"],
         "acknowledged_high_risk": ["aws_security_group.helper"],
     }

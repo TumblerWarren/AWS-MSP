@@ -238,6 +238,7 @@ jobs:
           REVIEWED_OPERATIONS: ${{ steps.plan.outputs.operations }}
           REVIEWED_DEPENDENCY_DIGEST: ${{ steps.plan.outputs.dependency_digest }}
           REVIEWED_SECRET_VERSION_DIGEST: ${{ steps.plan.outputs.secret_version_digest }}
+          REVIEWED_RENDERED_SHA: ${{ steps.plan.outputs.rendered_sha }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-manifest
 
       - uses: actions/upload-artifact@v4
@@ -254,6 +255,10 @@ jobs:
     runs-on: ${{ inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     environment: sandbox
+    # The Pulumi preflight preview and Terragrunt render call assume_plan_session in the adapter and need the OIDC token.
+    permissions:
+      id-token: write
+      contents: read
     env:
       MSP_ENABLE_RESTORE: ${{ vars.MSP_ENABLE_RESTORE }}
       REVIEWED_KEY: ${{ needs.plan-and-gate.outputs.key }}
@@ -262,6 +267,7 @@ jobs:
       REVIEWED_OPERATIONS: ${{ needs.plan-and-gate.outputs.operations }}
       REVIEWED_DEPENDENCY_DIGEST: ${{ needs.plan-and-gate.outputs.dependency_digest }}
       REVIEWED_SECRET_VERSION_DIGEST: ${{ needs.plan-and-gate.outputs.secret_version_digest }}
+      REVIEWED_RENDERED_SHA: ${{ needs.plan-and-gate.outputs.rendered_sha }}
     steps:
       - name: Require the trusted default branch
         env:
@@ -373,6 +379,7 @@ jobs:
           REVIEWED_RENDERED_SHA: ${{ needs.plan-and-gate.outputs.rendered_sha }}
           MSP_RESTORE_RECEIPT_KEY: ${{ secrets.MSP_RESTORE_RECEIPT_KEY }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
+          MSP_PLAN_ROLE_ARN: ${{ steps.inputs.outputs.plan_role_arn }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-apply
 
   verify:

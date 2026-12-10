@@ -8,6 +8,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field as PydanticField, field_validator, model_validator
+from sqlalchemy import Integer
 from sqlmodel import Field, SQLModel
 
 _TF_INDEX_RE = r'(?:\[(?:\d+|"(?:[^"\\]|\\.)*")\])?'
@@ -183,9 +184,10 @@ class Finding(SQLModel, table=True):
     workspace: str = "default"
     target_id: str | None = Field(default=None, index=True)
     commit_sha: str | None = None
-    state_serial: int | None = None
+    state_serial: int | str | None = Field(default=None, sa_type=Integer)
     state_lineage: str | None = None
     state_digest: str | None = None
+    reviewed_identity_json: str | None = None
 
     drift_hash: str
     fingerprint: str = Field(index=True)
@@ -410,10 +412,18 @@ class ConsumerApprovalItem(BaseModel):
 
     unit_key: str = PydanticField(min_length=1, max_length=512)
     approved_plan_digest: str = PydanticField(pattern=r"^[0-9a-f]{64}$")
-    approved_addresses: list[str] = PydanticField(min_length=1, max_length=200)
+    approved_addresses: list[str] = PydanticField(default_factory=list, max_length=200)
+    # Output names whose changes the engineer approved. Validated like addresses by the amendment builder.
+    approved_outputs: list[str] = PydanticField(default_factory=list, max_length=200)
     approved_companions: list[str] = PydanticField(default_factory=list, max_length=200)
     acknowledged_high_risk: list[str] = PydanticField(default_factory=list, max_length=200)
     approved_replaces: list[str] = PydanticField(default_factory=list, max_length=200)
+
+    @model_validator(mode="after")
+    def _requires_a_scope(self) -> "ConsumerApprovalItem":
+        if not self.approved_addresses and not self.approved_outputs:
+            raise ValueError("Approve at least one address or output.")
+        return self
 
 
 class ConsumerApprovalsRequest(BaseModel):

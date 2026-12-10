@@ -12,6 +12,28 @@ from app.services.operations import Operations, scope
 from app.store import Store
 
 
+def test_open_pr_with_a_new_base_requires_another_review(tmp_path, monkeypatch):
+    store = Store(f"sqlite:///{tmp_path / 'sync.db'}")
+    store.init_db()
+    cfg = Settings(_env_file=None, github_repo="acme/infra", github_token="test", dry_run_github=False)
+    finding = store.save_finding(Finding(address="aws_instance.app", resource_type="aws_instance", repo="acme/infra",
+                                         fingerprint="fp", drift_hash="dh"))
+    record = json.dumps({"head_sha": "head", "base_sha": "reviewed"})
+    rem = store.save_remediation(Remediation(
+        finding_id=finding.id, direction="update_iac", status="pr_open", branch_name="fix",
+        pr_number=2, approval_record_json=record, bound_fingerprint="fp", bound_drift_hash="dh",
+    ))
+    pr = {"number": 2, "state": "open", "head": {"ref": "fix", "sha": "head"},
+          "base": {"sha": "advanced", "repo": {"full_name": "acme/infra"}}}
+    monkeypatch.setattr(GitHubClient, "get_pull_request", AsyncMock(return_value=pr))
+
+    assert asyncio.run(sync_pr_statuses(cfg, store))
+    saved = store.get_remediation(rem.id)
+    assert saved.status == "pr_open" and "re-run" in saved.error
+    assert saved.approval_record_json == record
+    assert asyncio.run(sync_pr_statuses(cfg, store)) == []
+
+
 @pytest.mark.parametrize(("merged", "branch", "head", "base", "expected"), [
     (True, "fix", "a", "b", "pr_merged"),
     (False, "fix", "a", "b", "pr_closed"),

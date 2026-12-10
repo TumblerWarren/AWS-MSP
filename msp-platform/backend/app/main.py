@@ -17,6 +17,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Resp
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from msp_adapters.review_identity import REVIEW_CHANGED
 from pydantic import BaseModel, Field
 
 from .config import BEDROCK_MODELS, PATCHER_MODELS, Settings, get_settings
@@ -326,7 +327,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             require_api_token(request, request.headers.get("authorization"), request.headers.get("x-msp-token"))
 
     app.include_router(
-        onboarding_prerequisites.router(cfg), dependencies=[Depends(require_prerequisites_auth)],
+        onboarding_prerequisites.router(cfg, store), dependencies=[Depends(require_prerequisites_auth)],
     )
 
     for registry_router in (onboarding.router, onboarding_verification.router):
@@ -632,6 +633,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
         rem = await o.refresh_workspace_restore(remediation_id)
+        finding = s.get_finding(rem.finding_id)
+        target = o._verified_target_for(finding) if finding else None
+        reviewed = json.loads(rem.policy_result_json or "{}").get("restore_ci", {}).get("reviewed_identity")
+        if not finding or not target or o.reviewed_identity(finding, target) != reviewed:
+            raise HTTPException(409, REVIEW_CHANGED)
         receipt = await issue_receipt(cfg, o._central_gh(), rem, actor, body.reviewed_manifest_sha)
         s.record_audit(rem.finding_id, "restore_apply_approved", "Engineer approved the gated restore plan.",
                        actor=actor, details={"correlation_id": rem.correlation_id,
@@ -667,12 +673,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def approve_remediation_consumers(
         remediation_id: str,
         body: ConsumerApprovalsRequest,
-        auth_actor: str | None = Depends(require_api_token),
+        actor: str = Depends(require_engineer_session),
         o: Orchestrator = Depends(get_orch),
     ) -> dict[str, Any]:
         result = await o.approve_consumers(
             remediation_id,
-            decided_by=_resolve_actor(auth_actor, body.decided_by),
+            decided_by=actor,
             rationale=body.rationale,
             expected_head_sha=body.expected_head_sha,
             expected_base_sha=body.expected_base_sha,
