@@ -18,9 +18,9 @@ Out of scope until the above ships: Crossplane, Ansible, non-AWS clouds.
 
 Target repositories must enforce up-to-date branches or evaluate the queued merge tree before merging. See [MSP Policy Gate on target repositories](pr-policy-gate.md).
 
-1. AI investigates and prepares. Deterministic code validates. Humans authorize.
+1. AI investigates and prepares. Deterministic code validates. Humans authorize at exactly two points: choosing a reconciliation direction (Restore AWS, Update IaC, Defer) in MSP, and reviewing the code change before merging the PR. There are no other approval steps.
 2. The policy gate evaluates one engine-neutral change model, never raw engine text.
-3. Every gate fails closed. A warning never stands in for an approval.
+3. Every gate fails closed on hard-safety violations. Changes that need human judgement (risky but allowed changes, effects on other environments) are surfaced in the PR for the merge review instead of needing a separate approval.
 4. What is applied is bound to what was reviewed (plan/change-set hash, commit, state identity).
 5. Agents never receive credentials, state contents, or mutation rights.
 6. Unsupported repo features are reported at onboarding, not discovered at scan time.

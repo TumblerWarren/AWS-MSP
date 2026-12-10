@@ -1235,3 +1235,12 @@ These are the recommended answers to the open questions above. They apply until 
 6. Non-Terraform engines run only on the central runner.
 7. AI patcher starts with declarative engines (Terraform, OpenTofu, Terragrunt, CloudFormation, SAM) via `MSP_PATCHER_ENABLED_ENGINES`. CDK and Pulumi are opt-in later.
 8. Introduce `update_iac` in Phase 1 and keep `update_terraform` as a backward-compatible alias.
+
+## Autonomy decision (product owner, 2026-12-10)
+
+Supersedes the per-step approval designs above.
+
+- **Human checkpoints:** exactly two. (1) The engineer selects Restore AWS, Update IaC or Defer in MSP. (2) For Update IaC, the engineer reviews the PR in GitHub before merging. If the change is not acceptable, the engineer asks the agent in MSP to revise it; there is no other approval step.
+- **Restore AWS** runs end to end after selection: plan, deterministic gate, apply, verify. The selection itself is the authorization: MSP issues a signed receipt at selection time bound to the finding fingerprint, drift hash, commit and state identity, and the runner checks it before apply. No post-plan receipt, no GitHub environment reviewers.
+- **Update IaC:** the PR gate plans every affected environment and posts the plan for each as a PR check and comment. Hard-safety violations block. Risky but allowed changes, companion updates and changes in other environments are shown prominently in the PR for the merge review instead of needing separate approvals.
+- **Hard blocks that no merge can override:** plan errors or incomplete plans, stale evidence or a moved base, environments that are affected but not onboarded or exceed the cap, delete or replace of protected resource types, changes to MSP's own trust and IAM controls, static security violations (provisioners, unapproved sources, suppressed drift), and containment failures.
