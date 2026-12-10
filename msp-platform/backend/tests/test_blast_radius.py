@@ -8,18 +8,17 @@ import pytest
 
 from msp_adapters.blast_radius import bound_unit_from_payload, key_for_unit, resolve_blast_radius
 from msp_policy.blast_radius import (
-    ROLE_APPROVED,
-    ROLE_UNCHANGED,
+    ROLE_COLLATERAL,
     aggregate_markdown,
     aggregate_verdicts,
     build_approval_v2,
-    build_consumer_amendment,
     effective_unit_approvals,
     evaluate_consumer,
     max_consumer_units,
     plan_delta,
     plan_digest,
     unit_id,
+    validate_unit_approval,
 )
 from msp_policy.coverage import adoption_coverage
 
@@ -266,40 +265,55 @@ CLEAN = plan(resource("module.vpc.aws_s3_bucket.logs", ["no-op"], {"tags": {"env
 CHANGED = plan(resource("module.vpc.aws_s3_bucket.logs", ["update"], {"tags": {"env": "dev"}}, {"tags": {"env": "shared"}}))
 
 
-def test_collateral_must_be_noop_allows_identical_plans():
-    result = evaluate_consumer(ROLE_UNCHANGED, None, CLEAN, CLEAN)
+def test_collateral_identical_plan_is_allowed_with_nothing_to_review():
+    result = evaluate_consumer(CLEAN, CLEAN)
     assert result["decision"] == "allow"
     assert result["blast_radius"]["changed"] is False
+    assert not result["needs_review"]
 
 
-def test_collateral_non_noop_under_must_be_noop_blocks():
-    result = evaluate_consumer(ROLE_UNCHANGED, None, CHANGED, CLEAN)
-    assert result["decision"] == "block"
+def test_collateral_change_is_a_review_item_and_does_not_block():
+    """Changed from before: another environment's change no longer needs an engineer's approval."""
+    result = evaluate_consumer(CHANGED, CLEAN)
+    assert result["decision"] == "allow"
+    review = {c["id"]: c for c in result["needs_review"]}
+    assert set(review) == {"ENVIRONMENT_CHANGES"}
+    assert review["ENVIRONMENT_CHANGES"]["status"] == "review"
+    assert "module.vpc.aws_s3_bucket.logs" in review["ENVIRONMENT_CHANGES"]["addresses"][0]
     assert result["blast_radius"]["changes"][0]["address"] == "module.vpc.aws_s3_bucket.logs"
     assert result["blast_radius"]["changes"][0]["paths"] == ["tags.env"]
+    assert result["blast_radius"]["role"] == ROLE_COLLATERAL
 
 
-def approval_for(head, baseline, **extra):
-    return {
-        "role": ROLE_APPROVED,
-        "approved_addresses": ["module.vpc.aws_s3_bucket.logs"],
-        "approved_plan_digest": plan_digest(plan_delta(head, baseline)),
-        **extra,
-    }
+def test_collateral_creates_and_unprotected_replacements_are_review_items():
+    created = plan(resource("module.vpc.aws_sqs_queue.q", ["create"], None, {"name": "q"}, rtype="aws_sqs_queue"))
+    replaced = plan(resource("module.vpc.aws_sqs_queue.q", ["delete", "create"], {"name": "q"}, {"name": "r"}, rtype="aws_sqs_queue"))
+    for head in (created, replaced):
+        result = evaluate_consumer(head, plan())
+        assert result["decision"] == "allow", result["checks"]
+        assert any(c["id"] == "ENVIRONMENT_CHANGES" and c["status"] == "review" for c in result["checks"])
 
 
-def test_collateral_approved_change_passes_only_for_the_reviewed_plan():
-    entry = approval_for(CHANGED, CLEAN)
-    assert evaluate_consumer(ROLE_APPROVED, entry, CHANGED, CLEAN)["decision"] == "allow"
-    other = plan(resource("module.vpc.aws_s3_bucket.logs", ["update"], {"tags": {"env": "dev"}}, {"tags": {"env": "evil"}}))
-    result = evaluate_consumer(ROLE_APPROVED, entry, other, CLEAN)
+@pytest.mark.parametrize("rtype", ["aws_s3_bucket", "aws_db_instance", "aws_kms_key"])
+@pytest.mark.parametrize("actions", [["delete"], ["delete", "create"]])
+def test_collateral_protected_delete_or_replace_still_blocks(rtype, actions):
+    baseline = plan(resource(f"module.vpc.{rtype}.x", ["no-op"], {"id": "x"}, {"id": "x"}, rtype=rtype))
+    head = plan(resource(f"module.vpc.{rtype}.x", actions, {"id": "x"}, None if actions == ["delete"] else {"id": "y"}, rtype=rtype))
+    result = evaluate_consumer(head, baseline)
     assert result["decision"] == "block"
-    assert any(c["id"] == "COLLATERAL_PLAN_MISMATCH" for c in result["checks"])
+    assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "fail" for c in result["checks"])
 
 
-def test_collateral_approval_for_another_address_blocks():
-    entry = approval_for(CHANGED, CLEAN, approved_addresses=["module.vpc.aws_s3_bucket.other"])
-    assert evaluate_consumer(ROLE_APPROVED, entry, CHANGED, CLEAN)["decision"] == "block"
+def test_collateral_self_tamper_and_plan_errors_still_block():
+    tamper = plan(resource("module.iam.aws_iam_role.ci", ["update"], {"name": "msp-ci-plan"}, {"name": "msp-ci-plan", "assume_role_policy": "{}"},
+                           rtype="aws_iam_role"))
+    result = evaluate_consumer(tamper, plan())
+    assert result["decision"] == "block"
+    assert any(c["id"] == "NO_SELF_TAMPER" and c["status"] == "fail" for c in result["checks"])
+    errored = {**CHANGED, "errored": True, "complete": False, "applyable": False}
+    blocked = evaluate_consumer(errored, CLEAN)
+    assert blocked["decision"] == "block"
+    assert any(c["id"] == "PLAN_VALID" and c["status"] == "fail" for c in blocked["checks"])
 
 
 @pytest.mark.parametrize("changed", [
@@ -310,21 +324,16 @@ def test_collateral_approval_for_another_address_blocks():
 def test_collateral_digest_binds_output_values_and_evidence(changed):
     output = {"actions": ["update"], "before": {"host": "old"}, "after": {"host": "new"}}
     reviewed = {**CHANGED, "output_changes": {"endpoint": output}}
-    entry = approval_for(reviewed, CLEAN, approved_outputs=["endpoint"])
-    assert evaluate_consumer(ROLE_APPROVED, entry, reviewed, CLEAN)["decision"] == "allow"
-    assert evaluate_consumer(ROLE_APPROVED, approval_for(reviewed, CLEAN), reviewed, CLEAN)["decision"] == "block"
     modified = {**CHANGED, "output_changes": {"endpoint": {**output, **changed}}}
-    result = evaluate_consumer(ROLE_APPROVED, entry, modified, CLEAN)
-    assert result["decision"] == "block"
-    assert any(check["id"] == "COLLATERAL_PLAN_MISMATCH" for check in result["checks"])
-    assert any(row["address"] == "output.endpoint" for row in result["blast_radius"]["changes"])
+    first, second = evaluate_consumer(reviewed, CLEAN), evaluate_consumer(modified, CLEAN)
+    assert first["decision"] == second["decision"] == "allow"
+    assert first["blast_radius"]["plan_digest"] != second["blast_radius"]["plan_digest"]
+    assert any(row["address"] == "output.endpoint" for row in second["blast_radius"]["changes"])
 
 
-def test_collateral_gate_requires_a_baseline_and_a_known_role():
+def test_collateral_gate_requires_a_baseline():
     with pytest.raises(ValueError, match="baseline"):
-        evaluate_consumer(ROLE_UNCHANGED, None, CLEAN, None)
-    with pytest.raises(ValueError, match="role"):
-        evaluate_consumer("approved_target", None, CLEAN, CLEAN)
+        evaluate_consumer(CLEAN, None)
 
 
 def expected_rows(*names):
@@ -332,7 +341,7 @@ def expected_rows(*names):
     for name in names:
         key = f"terraform|{name}"
         rows.append({"key": key, "unit_id": unit_id(key), "engine": "terraform", "path": "roots/net", "workspace": name,
-                     "account_id": DEV, "region": "us-east-1", "role": "approved_target" if name == "dev" else ROLE_UNCHANGED})
+                     "account_id": DEV, "region": "us-east-1", "role": "approved_target" if name == "dev" else ROLE_COLLATERAL})
     return rows
 
 
@@ -345,6 +354,20 @@ def test_aggregate_allows_when_every_expected_unit_allows():
     result = aggregate_verdicts(rows, {r["unit_id"]: verdict(r) for r in rows})
     assert result["decision"] == "allow" and not result["reasons"]
     assert "ALLOWED" in aggregate_markdown(result)
+    assert "### Needs your review" in aggregate_markdown(result)
+
+
+def test_aggregate_carries_review_items_without_blocking():
+    rows = expected_rows("dev", "prod")
+    review = [{"id": "ENVIRONMENT_CHANGES", "status": "review", "message": "This PR changes the plan of an environment you did not select.",
+               "addresses": ["module.vpc.aws_s3_bucket.logs (update: tags.env)"]}]
+    prod = {**verdict(rows[1]), "review": review, "counts": {"update": 1},
+            "changes": [{"address": "module.vpc.aws_s3_bucket.logs", "type": "aws_s3_bucket", "actions": ["update"], "paths": ["tags.env"]}]}
+    result = aggregate_verdicts(rows, {rows[0]["unit_id"]: verdict(rows[0]), rows[1]["unit_id"]: prod})
+    assert result["decision"] == "allow"
+    assert [u for u in result["units"] if u["workspace"] == "prod"][0]["review"] == review
+    text = aggregate_markdown(result)
+    assert text.index("Needs your review") < text.index("Other environment affected")
 
 
 def test_aggregate_blocks_when_any_unit_blocks():
@@ -399,48 +422,30 @@ def v2_record():
     return build_approval_v2(base, target_key="terraform|dev", consumers=rows, unregistered=[])
 
 
-def test_approval_v2_lists_target_and_defaults_collateral_to_must_be_noop():
+def test_approval_v2_lists_the_target_and_marks_every_other_unit_collateral():
     record = v2_record()
     assert record["schema_version"] == "2.0" and record["target_unit"] == "terraform|dev"
     assert record["registered_consumers_snapshot"] == ["terraform|dev", "terraform|prod"]
-    assert record["unit_approvals"] == {"terraform|prod": {"role": ROLE_UNCHANGED, "unit_identity": {"workspace": "prod"}}}
+    assert record["unit_approvals"] == {"terraform|prod": {"role": ROLE_COLLATERAL, "unit_identity": {"workspace": "prod"}}}
     assert record["approved_addresses"] == ["a.b"]
     assert v2_record() == record  # deterministic: safe for the immutable S3 write
 
 
-def amendment_row(**extra):
-    return {"unit_key": "terraform|prod", "approved_addresses": ["module.vpc.aws_s3_bucket.logs"], "approved_plan_digest": "d" * 64, **extra}
-
-
-def test_amendment_upgrades_only_listed_consumers_and_is_bound_to_the_pr():
+@pytest.mark.parametrize("legacy", ["collateral_unchanged", "collateral_approved"])
+def test_records_written_by_earlier_releases_read_as_collateral_and_grant_nothing(legacy):
     record = v2_record()
-    doc = build_consumer_amendment(record, [amendment_row()], approved_by="ana", rationale="ok", approved_at="2026-01-01T00:00:00Z")
-    merged = effective_unit_approvals(record, doc)
-    assert merged["terraform|prod"]["role"] == ROLE_APPROVED
-    assert merged["terraform|prod"]["unit_identity"] == {"workspace": "prod"}
-    stale = {**doc, "head_sha": "x" * 40}
-    with pytest.raises(ValueError, match="head_sha"):
-        effective_unit_approvals(record, stale)
+    record["unit_approvals"]["terraform|prod"] = {
+        "role": legacy, "unit_identity": {"workspace": "prod"},
+        "approved_addresses": ["a.b"], "approved_plan_digest": "d" * 64,
+    }
+    assert effective_unit_approvals(record)["terraform|prod"] == {"role": ROLE_COLLATERAL, "unit_identity": {"workspace": "prod"}}
 
 
-@pytest.mark.parametrize(
-    "row,message",
-    [
-        (amendment_row(unit_key="terraform|dev"), "approved target"),
-        (amendment_row(unit_key="terraform|qa"), "not affected"),
-        (amendment_row(approved_addresses=[]), "at least one approved address"),
-        (amendment_row(approved_plan_digest="nothex"), "approved_plan_digest"),
-        (amendment_row(acknowledged_high_risk=["a.b"]), "rationale"),
-    ],
-)
-def test_amendment_rejects_invalid_approvals(row, message):
-    with pytest.raises(ValueError, match=message):
-        build_consumer_amendment(v2_record(), [row], approved_by="ana", rationale="", approved_at="now")
-
-
-def test_amendment_requires_a_v2_record():
-    with pytest.raises(ValueError, match="predates"):
-        build_consumer_amendment({"version": "1.0"}, [amendment_row()], approved_by="ana", rationale="", approved_at="now")
+def test_unit_approval_rejects_unknown_roles_and_non_objects():
+    with pytest.raises(ValueError, match="unsupported role"):
+        validate_unit_approval({"role": "approved_target"}, key="k")
+    with pytest.raises(ValueError, match="must be an object"):
+        validate_unit_approval("collateral", key="k")
 
 
 # ---------------------------------------------------------------------------
@@ -535,35 +540,13 @@ def test_cdk_comparison_result_keyed_only_by_stack_still_matches(repo):
     assert {c.unit.identity.path for c in result.consumers} == {"a", "b"}
 
 
-def test_output_only_collateral_change_needs_an_output_scoped_approval():
+def test_output_only_collateral_change_is_a_review_item():
     output = {"actions": ["update"], "before": {"host": "old"}, "after": {"host": "new"}}
     head = {**CLEAN, "output_changes": {"endpoint": output}}
-    assert evaluate_consumer(ROLE_UNCHANGED, None, head, CLEAN)["decision"] == "block"
-    entry = {"role": ROLE_APPROVED, "approved_outputs": ["endpoint"],
-             "approved_plan_digest": plan_digest(plan_delta(head, CLEAN))}
-    assert evaluate_consumer(ROLE_APPROVED, entry, head, CLEAN)["decision"] == "allow"
-    elsewhere = {**entry, "approved_outputs": ["other"]}
-    result = evaluate_consumer(ROLE_APPROVED, elsewhere, head, CLEAN)
-    assert result["decision"] == "block"
-    assert any(c["id"] == "UNAPPROVED_OUTPUT_CHANGES" and c["addresses"] == ["output.endpoint"] for c in result["checks"])
-
-
-def test_output_scope_survives_the_amendment_round_trip():
-    output = {"actions": ["update"], "before": {"host": "old"}, "after": {"host": "new"}}
-    head = {**CLEAN, "output_changes": {"endpoint": output}}
-    record = {
-        "schema_version": "2.0", "target_unit": "target", "registered_consumers_snapshot": ["target", "consumer"],
-        "repo": "acme/infra", "branch": "main", "head_sha": "b" * 40, "base_sha": "a" * 40,
-        "unit_approvals": {"consumer": {"role": ROLE_UNCHANGED, "unit_identity": {}}},
-    }
-    amendment = build_consumer_amendment(
-        record,
-        [{"unit_key": "consumer", "approved_outputs": ["endpoint"], "approved_plan_digest": plan_digest(plan_delta(head, CLEAN))}],
-        approved_by="eng", rationale="", approved_at="2026-12-10T00:00:00Z",
-    )
-    effective = effective_unit_approvals(record, amendment)["consumer"]
-    assert effective["approved_outputs"] == ["endpoint"]
-    assert evaluate_consumer(ROLE_APPROVED, effective, head, CLEAN)["decision"] == "allow"
+    result = evaluate_consumer(head, CLEAN)
+    assert result["decision"] == "allow"
+    assert any(c["id"] == "OUTPUT_CHANGES" and c["status"] == "review" and c["addresses"] == ["output.endpoint"]
+               for c in result["checks"])
 
 
 def test_other_scoped_update_callers_keep_their_output_handling():

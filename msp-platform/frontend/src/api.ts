@@ -179,15 +179,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  restoreApplyReview: (id: string) =>
-    req<{ reviewed_manifest_sha: string; review: { revision: string; artifact_sha: string; run_attempt: string } }>(
-      `/api/remediations/${ id}/apply-review`,
-    ),
-  approveRestoreApply: (id: string, reviewedManifestSha: string) =>
-    req<{ approved_by: string; expires_at: number }>(`/api/remediations/${ id}/approve-apply`, {
-      method: "POST",
-      body: JSON.stringify({ reviewed_manifest_sha: reviewedManifestSha }),
-    }),
   reconcileFinding: (
     id: string,
     payload: {
@@ -198,8 +189,6 @@ export const api = {
       decision_version?: string;
       confirm_full_resource_restore?: boolean;
       approved_full_fields?: string[];
-      approved_companions?: string[];
-      acknowledged_high_risk?: string[];
       selections: SelectedItemDecision[];
       request_id?: string;
     }
@@ -212,39 +201,15 @@ export const api = {
     req<RemediationPrStatus>(`/api/remediations/${remId}/pr-status`),
   getRemediationConsumers: (remId: string) =>
     req<RemediationConsumers>(`/api/remediations/${remId}/consumers`),
-  approveRemediationConsumers: (
-    remId: string,
-    payload: {
-      rationale: string;
-      expected_head_sha: string;
-      expected_base_sha: string;
-      approvals: { unit_key: string; approved_plan_digest: string; approved_addresses: string[] }[];
-    }
-  ) =>
-    req<{ remediation: Remediation; consumers: RemediationConsumers; message: string }>(
-      `/api/remediations/${remId}/consumer-approvals`,
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
   reviseRemediation: (id: string, payload: {
     feedback: string; expected_head_sha: string; expected_base_sha: string; expected_fingerprint: string; decided_by: string;
   }) => req<{ message: string; head_sha: string }>(`/api/remediations/${id}/revise`, {
     method: "POST", body: JSON.stringify(payload),
   }),
-  reapproveRemediation: (
-    remId: string,
-    payload: {
-      decided_by?: string;
-      rationale?: string;
-      expected_head_sha?: string;
-      expected_base_sha?: string;
-    }
-  ) =>
+  rerunRemediationGate: (remId: string) =>
     req<{ remediation: Remediation; finding: FindingDetail | null; message: string }>(
-      `/api/remediations/${remId}/reapprove`,
-      {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }
+      `/api/remediations/${remId}/rerun-gate`,
+      { method: "POST" }
     ),
   remediateUpdateTerraform: (
     id: string,
@@ -255,8 +220,6 @@ export const api = {
       engineer_prompt?: string;
       extra_instructions?: string;
       adoption_paths?: string[];
-      approved_companions?: string[];
-      acknowledged_high_risk?: string[];
       request_id?: string;
     }
   ) =>

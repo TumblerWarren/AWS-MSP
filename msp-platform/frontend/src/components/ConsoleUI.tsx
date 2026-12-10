@@ -129,7 +129,7 @@ function resolveStatusVisual(value: string, severity: boolean): StatusVisual {
     case "fail":
       return { kind: "error", Icon: XCircle, active: false };
     case "needs_input":
-    case "awaiting_approval":
+    case "awaiting_approval": // written by earlier releases only
     case "partial_failure":
     case "detected_unsupported":
     case "warn":

@@ -128,26 +128,9 @@ def test_gate_parity_scoped_update_hardened_rules():
         **kwargs,
     )
     assert _strip_eval_timestamp(res_dict_block) == _strip_eval_timestamp(res_cs_block)
-    assert res_cs_block["decision"] == "block"
-
-    res_dict_allow = evaluate(
-        pr,
-        "update",
-        baseline_plan=baseline,
-        approved_companions=["aws_instance.companion"],
-        acknowledged_high_risk=["aws_security_group.app"],
-        **kwargs,
-    )
-    res_cs_allow = evaluate(
-        terraform_plan_to_changeset(pr),
-        "update",
-        baseline_plan=terraform_plan_to_changeset(baseline),
-        approved_companions=["aws_instance.companion"],
-        acknowledged_high_risk=["aws_security_group.app"],
-        **kwargs,
-    )
-    assert _strip_eval_timestamp(res_dict_allow) == _strip_eval_timestamp(res_cs_allow)
-    assert res_cs_allow["decision"] == "allow"
+    # The companion update and the open-CIDR ingress are review items. Neither blocks, and no approval is needed.
+    assert res_cs_block["decision"] == "allow"
+    assert {c["id"] for c in res_cs_block["checks"] if c["status"] == "review"} == {"COMPANION_UPDATES", "HIGH_RISK_CHANGE"}
 
 
 def test_gate_parity_adoption_dotted_tag_key():
@@ -365,8 +348,9 @@ def test_engine_neutral_changeset_gate_fail_closed_and_signature():
         baseline_plan=cs_risk_base,
     )
     assert res_risk["decision"] == "block"
-    failed_risk = {c["id"] for c in res_risk["checks"] if c["status"] == "fail"}
-    assert {"HIGH_RISK_CHANGE", "NO_SELF_TAMPER", "COMPANION_UPDATES"} <= failed_risk
+    # Self-tamper is a hard block. Risky and companion changes are listed for the review, not blocked.
+    assert {c["id"] for c in res_risk["checks"] if c["status"] == "fail"} == {"NO_SELF_TAMPER"}
+    assert {"HIGH_RISK_CHANGE", "COMPANION_UPDATES"} <= {c["id"] for c in res_risk["checks"] if c["status"] == "review"}
 
     # 4. Signature determinism, unordered sets, volatile stripping, and JSON round-trip
     p1 = sg_ssh_drift_plan()
@@ -489,24 +473,24 @@ def test_redaction_masks_collection_paths_in_full_serialized_resources():
          {"allow_scoped_changes": True}),
     ],
 )
-def test_introduced_replacements_and_nested_iam_require_risk_acknowledgement(
+def test_introduced_replacements_and_nested_iam_are_listed_for_review_without_blocking(
     resource_type, actions, before, after, options
 ):
     plan, _ = _safety_resource(resource_type, actions, before, after)
     address = plan["resource_changes"][0]["address"]
     kwargs = dict(allowed=[address], baseline_plan=clean_plan(), **options)
-    blocked = _safety_gate_parity(plan, "update", **kwargs)
-    assert any(c["id"] == "HIGH_RISK_CHANGE" and c["status"] == "fail" for c in blocked["checks"])
-    assert _safety_gate_parity(plan, "update", acknowledged_high_risk=[address], **kwargs)["decision"] == "allow"
+    result = _safety_gate_parity(plan, "update", **kwargs)
+    assert any(c["id"] == "HIGH_RISK_CHANGE" and c["status"] == "review" for c in result["checks"])
+    assert result["decision"] == "allow"
 
 
-def test_unknown_nested_iam_change_requires_risk_acknowledgement():
+def test_unknown_nested_iam_change_is_listed_for_review():
     before = {"inline_policy": [{"policy": None}], "description": "old"}
     after = {"inline_policy": [{"policy": None}], "description": "new"}
     plan, change = _safety_resource("aws_iam_role", ["update"], before, after)
     change["after_unknown"] = {"inline_policy": [{"policy": True}]}
     result = _safety_gate_parity(plan, "update", allowed=["aws_iam_role.main"], allow_scoped_changes=True)
-    assert any(c["id"] == "HIGH_RISK_CHANGE" and c["status"] == "fail" for c in result["checks"])
+    assert any(c["id"] == "HIGH_RISK_CHANGE" and c["status"] == "review" for c in result["checks"])
 
 
 def test_import_update_requires_exact_values_for_every_changed_path():

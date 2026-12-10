@@ -1,4 +1,4 @@
-"""Tests for engineer-supplied approved_companions and acknowledged_high_risk."""
+"""Companion updates and high-risk changes are review items. No approval field exists for them any more."""
 
 from __future__ import annotations
 
@@ -76,7 +76,16 @@ def test_normalize_terraform_addresses_rejects_invalid(invalid: list[str]):
         normalize_terraform_addresses(invalid, field_name="acknowledged_high_risk")
 
 
-def test_update_and_reconcile_reject_invalid_addresses_and_missing_rationale(tmp_path: Path):
+def test_the_decision_requests_no_longer_carry_approval_fields():
+    from app.models import DecisionRequest, ExecuteDecisionSurfaceRequest
+
+    for model in (DecisionRequest, ExecuteDecisionSurfaceRequest):
+        assert "approved_companions" not in model.model_fields and "acknowledged_high_risk" not in model.model_fields
+    # A high-risk selection needs no rationale any more.
+    ExecuteDecisionSurfaceRequest(expected_fingerprint="f", rationale="", selections=[{"item_id": "i", "option_id": "o"}])
+
+
+def test_stale_clients_that_still_send_risk_approvals_are_ignored_not_honoured(tmp_path: Path):
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'val.db'}",
         github_repo="",
@@ -89,65 +98,29 @@ def test_update_and_reconcile_reject_invalid_addresses_and_missing_rationale(tmp
             "/api/scans/ingest",
             json={"plan": sg_ssh_drift_plan(), "meta": {"account_id": "111122223333"}},
         )
-        assert ingested.status_code == 200
         finding = ingested.json()["findings"][0]
         detail = client.get(f"/api/findings/{finding['id']}").json()
         surface = detail["decision_surface"]
         first_item = surface["compiledItems"][0]
         pr_opt = next(o for o in first_item["options"] if o["execution_kind"] == "terraform_pr")
-
-        # 1. Invalid companion address rejected on update-terraform
-        r1 = client.post(
-            f"/api/findings/{finding['id']}/remediate/update-terraform",
-            json={
-                "rationale": "approved",
-                "expected_fingerprint": detail["fingerprint"],
-                "approved_companions": ["not a valid address"],
-            },
-        )
-        assert r1.status_code == 422
-
-        # 2. acknowledged_high_risk without rationale rejected on update-terraform
-        r2 = client.post(
-            f"/api/findings/{finding['id']}/remediate/update-terraform",
-            json={
-                "rationale": "   ",
-                "expected_fingerprint": detail["fingerprint"],
-                "acknowledged_high_risk": ["aws_security_group.app"],
-            },
-        )
-        assert r2.status_code == 422
-        assert "rationale" in r2.text.lower()
-
-        # 3. Invalid high-risk address rejected on reconcile
-        r3 = client.post(
-            f"/api/findings/{finding['id']}/reconcile",
-            json={
-                "rationale": "intentional public SSH",
-                "expected_fingerprint": detail["fingerprint"],
-                "decision_version": surface["decisionVersion"],
-                "acknowledged_high_risk": ["module.only"],
-                "selections": [{"item_id": first_item["item_id"], "option_id": pr_opt["option_id"], "inputs": {}, "note": ""}],
-            },
-        )
-        assert r3.status_code == 422
-
-        # 4. acknowledged_high_risk without rationale rejected on reconcile
-        r4 = client.post(
+        # The old rejections (invalid address, high risk without rationale) no longer exist.
+        response = client.post(
             f"/api/findings/{finding['id']}/reconcile",
             json={
                 "rationale": "",
                 "expected_fingerprint": detail["fingerprint"],
                 "decision_version": surface["decisionVersion"],
-                "acknowledged_high_risk": ["aws_security_group.app"],
+                "acknowledged_high_risk": ["module.only"],
+                "approved_companions": ["not a valid address"],
                 "selections": [{"item_id": first_item["item_id"], "option_id": pr_opt["option_id"], "inputs": {}, "note": ""}],
             },
         )
-        assert r4.status_code == 422
-        assert "rationale" in r4.text.lower()
+        # Whatever else this request is rejected for, it is not rejected for the removed fields.
+        assert "acknowledged_high_risk" not in response.text and "approved_companions" not in response.text
+        assert "Invalid Terraform resource address" not in response.text and "rationale" not in response.text.lower()
 
 
-def test_reconcile_persists_companions_and_high_risk_into_approval_record_audit_and_reapprove(tmp_path: Path):
+def test_reconcile_records_no_risk_approvals_and_the_gate_reruns_without_a_review_step(tmp_path: Path):
     repo_origin, base_sha = _make_git_repo(tmp_path)
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'ack.db'}",
@@ -250,41 +223,32 @@ def test_reconcile_persists_companions_and_high_risk_into_approval_record_audit_
                 "expected_fingerprint": detail["fingerprint"],
                 "decision_version": surface["decisionVersion"],
                 "approved_full_fields": ["ingress"],
-                "approved_companions": ["aws_security_group_rule.companion", "aws_security_group_rule.companion"],
-                "acknowledged_high_risk": ["aws_security_group.app"],
                 "selections": pr_selections,
             },
         )
         assert rec.status_code == 200, rec.text
         assert len(s3_records) == 1
         approval_record = s3_records[0]
-        assert approval_record["approved_companions"] == ["aws_security_group_rule.companion"]
-        assert approval_record["acknowledged_high_risk"] == ["aws_security_group.app"]
+        # The record still binds what the engineer selected. It holds no human-approval fields for risk or companions.
+        assert "approved_companions" not in approval_record and "acknowledged_high_risk" not in approval_record
+        assert approval_record["approved_addresses"]
 
-        # Verify audit events recorded both fields
         audits = client.get(f"/api/findings/{finding['id']}/audit").json()
         started = next(a for a in audits if a["event_type"] == "update_terraform_started")
         prepared = next(a for a in audits if a["event_type"] == "terraform_patch_prepared")
-        assert started["details"]["approved_companions"] == ["aws_security_group_rule.companion"]
-        assert started["details"]["acknowledged_high_risk"] == ["aws_security_group.app"]
-        assert prepared["details"]["approved_companions"] == ["aws_security_group_rule.companion"]
-        assert prepared["details"]["acknowledged_high_risk"] == ["aws_security_group.app"]
+        assert "approved_companions" not in started["details"] and "acknowledged_high_risk" not in prepared["details"]
 
-        # Verify reapprove preserves approved_companions and acknowledged_high_risk
+        # The gate re-runs against the live head and base with no reviewed SHAs and no rationale. It is not an approval.
         rem_id = rec.json()["finding"]["latest_remediation"]["id"]
-        reapp = client.post(
-            f"/api/remediations/{rem_id}/reapprove",
-            json={
-                "decided_by": "sec-eng",
-                "rationale": "Rebased on main",
-                "expected_head_sha": new_head,
-                "expected_base_sha": new_base,
-            },
-        )
-        assert reapp.status_code == 200, reapp.text
+        rerun = client.post(f"/api/remediations/{rem_id}/rerun-gate")
+        assert rerun.status_code == 200, rerun.text
         assert len(s3_records) == 2
-        assert s3_records[1]["approved_companions"] == ["aws_security_group_rule.companion"]
-        assert s3_records[1]["acknowledged_high_risk"] == ["aws_security_group.app"]
+        assert (s3_records[1]["head_sha"], s3_records[1]["base_sha"]) == (new_head, new_base)
+        assert s3_records[1]["approved_addresses"] == approval_record["approved_addresses"]
+        assert "approved_companions" not in s3_records[1] and "acknowledged_high_risk" not in s3_records[1]
+        assert s3_records[1]["gate_rerun_by"] and "reapproved_by" not in s3_records[1]
+        assert dispatch_wf.await_count >= 1
+        assert client.post(f"/api/remediations/{rem_id}/reapprove", json={}).status_code in (404, 405)
 
     # End-to-end check with real msp_policy.gate.evaluate():
     # Plan introduces a high-risk open ingress update on aws_security_group.app and a companion update on aws_security_group_rule.companion
@@ -320,18 +284,6 @@ def test_reconcile_persists_companions_and_high_risk_into_approval_record_audit_
     }
     base_plan = {"format_version": "1.2", "complete": True, "errored": False, "msp_redacted": True, "resource_changes": []}
 
-    blocked = evaluate(
-        pr_plan,
-        "update",
-        allowed=["aws_security_group.app"],
-        baseline_plan=base_plan,
-        allow_scoped_changes=True,
-        scoped_custom_addresses=["aws_security_group.app"],
-    )
-    assert blocked["decision"] == "block"
-    failed_ids = {c["id"] for c in blocked["checks"] if c["status"] == "fail"}
-    assert {"HIGH_RISK_CHANGE", "COMPANION_UPDATES"} <= failed_ids
-
     allowed = evaluate(
         pr_plan,
         "update",
@@ -339,15 +291,14 @@ def test_reconcile_persists_companions_and_high_risk_into_approval_record_audit_
         baseline_plan=base_plan,
         allow_scoped_changes=True,
         scoped_custom_addresses=["aws_security_group.app"],
-        approved_companions=approval_record["approved_companions"],
-        acknowledged_high_risk=approval_record["acknowledged_high_risk"],
     )
+    # Nothing was approved, and nothing needs to be: both are listed first for the merge review.
     assert allowed["decision"] == "allow"
-    warned_ids = {c["id"] for c in allowed["checks"] if c["status"] == "warn"}
-    assert {"HIGH_RISK_CHANGE", "COMPANION_UPDATES"} <= warned_ids
+    review_ids = {c["id"] for c in allowed["needs_review"]}
+    assert {"HIGH_RISK_CHANGE", "COMPANION_UPDATES"} <= review_ids
 
 
-def test_update_terraform_endpoint_persists_companions_and_high_risk(tmp_path: Path):
+def test_update_terraform_endpoint_persists_no_risk_approval_fields(tmp_path: Path):
     repo_origin, base_sha = _make_git_repo(tmp_path)
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'upd_ack.db'}",
@@ -417,14 +368,11 @@ def test_update_terraform_endpoint_persists_companions_and_high_risk(tmp_path: P
                 "rationale": "Approved open SSH window",
                 "expected_fingerprint": finding["fingerprint"],
                 "adoption_paths": ["ingress"],
-                "approved_companions": ["aws_security_group_rule.extra"],
-                "acknowledged_high_risk": ["aws_security_group.app"],
             },
         )
         assert res.status_code == 200, res.text
         assert len(s3_records) == 1
-        assert s3_records[0]["approved_companions"] == ["aws_security_group_rule.extra"]
-        assert s3_records[0]["acknowledged_high_risk"] == ["aws_security_group.app"]
+        assert "approved_companions" not in s3_records[0] and "acknowledged_high_risk" not in s3_records[0]
 
 
 
@@ -442,38 +390,24 @@ def test_agent_invocation_cannot_self_approve_companion_or_high_risk(tmp_path: P
             json={"plan": sg_ssh_drift_plan(), "meta": {"account_id": "111122223333"}},
         )
         finding = ingested.json()["findings"][0]
-        for field in ("acknowledged_high_risk", "approved_companions"):
+        for action in ("update_terraform", "update_iac", "restore", "reconcile", "approve"):
             resp = client.post(
                 "/invocations",
                 json={
-                    "action": "update_terraform",
+                    "action": action,
                     "finding_id": finding["id"],
                     "rationale": "agent decided",
                     "expected_fingerprint": finding["fingerprint"],
-                    field: [finding["address"]],
                 },
             )
-            assert resp.status_code == 403, resp.text
+            assert resp.status_code == 403, (action, resp.text)
 
 
-@pytest.mark.asyncio
-async def test_update_iac_alias_forwards_engineer_risk_approvals(tmp_path: Path):
+def test_update_iac_alias_takes_no_risk_approvals():
+    import inspect
+
     from app.services.orchestrator import Orchestrator
-    from app.store import Store
 
-    settings = Settings(database_url=f"sqlite:///{tmp_path / 'alias.db'}", allow_insecure_local=True)
-    store = Store(settings.database_url)
-    store.init_db()
-    orch = Orchestrator(store, settings)
-    with patch.object(orch, "decide_update_terraform", new=AsyncMock(return_value="ok")) as inner:
-        await orch.decide_update_iac(
-            "fnd_x",
-            decided_by="admin",
-            rationale="intentional",
-            approved_companions=["aws_instance.a"],
-            acknowledged_high_risk=["aws_security_group.b"],
-        )
-    kwargs = inner.await_args.kwargs
-    assert kwargs["approved_companions"] == ["aws_instance.a"]
-    assert kwargs["acknowledged_high_risk"] == ["aws_security_group.b"]
-    assert kwargs["direction"] == "update_iac"
+    for name in ("decide_update_iac", "decide_update_terraform"):
+        params = inspect.signature(getattr(Orchestrator, name)).parameters
+        assert "approved_companions" not in params and "acknowledged_high_risk" not in params

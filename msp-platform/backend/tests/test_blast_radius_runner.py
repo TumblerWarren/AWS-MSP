@@ -17,15 +17,8 @@ import hashlib
 from msp_adapters.base import PreviewResult
 from msp_adapters.blast_radius import bound_unit_from_payload, key_for_unit
 from msp_policy import StateSnapshot, terraform_plan_to_changeset
-from msp_policy.blast_radius import (
-    ROLE_APPROVED,
-    build_approval_v2,
-    build_consumer_amendment,
-    amendment_digest,
-    plan_delta,
-    plan_digest,
-    unit_id,
-)
+from msp_policy import redact_changeset
+from msp_policy.blast_radius import build_approval_v2, unit_id
 
 from test_blast_radius import CHANGED, CLEAN, DEV, PRD, STG, backend, module, payload, plan, resource
 from test_central_runner import reviewed_identity
@@ -68,12 +61,18 @@ def test_aggregate_rechecks_live_pr_immediately_before_posting(tmp_path, base_re
             }};
           }},
           repos: { createCommitStatus: async status => calls.push(status) },
-          issues: { createComment: async () => calls.push("comment") }
+          users: { getAuthenticated: async () => { throw new Error("app tokens cannot read the user"); } },
+          issues: {
+            listComments: "listComments",
+            createComment: async () => calls.push("comment"),
+            updateComment: async () => calls.push("update-comment")
+          }
         };
         const core = { setFailed: message => calls.push(message) };
         const context = { serverUrl: "https://github.com", repo: {owner: "acme", repo: "worker"}, runId: 1 };
         const execute = new AsyncFunction("require", "github", "context", "core", JSON.parse(fs.readFileSync(0, "utf8")));
-        execute(require, {rest}, context, core).then(() => console.log(JSON.stringify(calls)));
+        const github = {rest, paginate: async () => []};
+        execute(require, github, context, core).then(() => console.log(JSON.stringify(calls)));
     """
     run = subprocess.run([node, "-e", harness], input=json.dumps(script), capture_output=True, text=True, check=True,
                          cwd=tmp_path, env={**os.environ, "PR_BASE_SHA": base, "PR_HEAD_SHA": head, "BASE_RESULT": base_result,
@@ -271,7 +270,7 @@ class FakeAdapter:
         ))
 
 
-def gate_unit(pr, monkeypatch, unit_payload, role, record, head, base, *, amendment=None, key="k", serial=1):
+def gate_unit(pr, monkeypatch, unit_payload, role, record, head, base, *, key="k", serial=1):
     target = runner.parse_target(unit_payload)
     uid = unit_id(key)
     (pr.temp / "pr-unit.json").write_text(
@@ -280,9 +279,6 @@ def gate_unit(pr, monkeypatch, unit_payload, role, record, head, base, *, amendm
     (pr.temp / "msp-intent.json").write_text(json.dumps(record), encoding="utf-8")
     (pr.temp / "msp-op-checked.json").write_text(json.dumps(record, sort_keys=True, separators=(",", ":")), encoding="utf-8")
     (pr.temp / "pr-meta.json").write_text(json.dumps({"private_edits": False, "head_region_vars": [], "base_region_vars": []}), encoding="utf-8")
-    if amendment is not None:
-        (pr.temp / "msp-consumer-approvals.json").write_text(json.dumps(amendment), encoding="utf-8")
-        monkeypatch.setenv("MSP_CONSUMER_APPROVALS", amendment_digest(amendment))
     monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: target["account_id"] + "\n")
     monkeypatch.setattr(runner, "get_adapter", lambda engine: FakeAdapter(head, base, serial))
     code = None
@@ -307,41 +303,27 @@ def v2(pr, **extra):
     return record
 
 
-def test_collateral_dev_without_its_own_approval_blocks(pr, monkeypatch):
+def test_collateral_change_without_any_approval_is_a_review_item_not_a_block(pr, monkeypatch):
     stg = pr.targets(("roots/app", "staging", STG))[0]
     code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", v2(pr), CHANGED, CLEAN)
-    assert code == 2 and verdict["decision"] == "block"
+    assert code is None and verdict["decision"] == "allow"
     assert verdict["changes"][0]["address"] == "module.vpc.aws_s3_bucket.logs"
+    assert [c["id"] for c in verdict["review"]] == ["ENVIRONMENT_CHANGES"] and verdict["checks"] == []
 
 
-def test_collateral_noop_plan_passes_under_must_be_noop(pr, monkeypatch):
+def test_collateral_noop_plan_passes_with_nothing_to_review(pr, monkeypatch):
     stg = pr.targets(("roots/app", "staging", STG))[0]
     code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", v2(pr), CLEAN, CLEAN)
-    assert code is None and verdict["decision"] == "allow"
+    assert code is None and verdict["decision"] == "allow" and verdict["review"] == []
 
 
-def test_collateral_passes_with_the_engineers_amendment_and_blocks_a_different_plan(pr, monkeypatch):
+def test_collateral_protected_delete_still_blocks_the_unit(pr, monkeypatch):
     stg = pr.targets(("roots/app", "staging", STG))[0]
-    record = v2(pr)
-    row = {"unit_key": "k", "approved_addresses": ["module.vpc.aws_s3_bucket.logs"],
-           "approved_plan_digest": plan_digest(plan_delta(CHANGED, CLEAN))}
-    doc = build_consumer_amendment(record, [row], approved_by="ana", rationale="reviewed", approved_at="2026-01-01T00:00:00Z")
-    code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", record, CHANGED, CLEAN, amendment=doc)
-    assert code is None and verdict["decision"] == "allow"
-    other = plan(resource("module.vpc.aws_s3_bucket.logs", ["update"], {"tags": {"env": "dev"}}, {"tags": {"env": "other"}}))
-    code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", record, other, CLEAN, amendment=doc)
+    kept = plan(resource("module.db.aws_db_instance.main", ["no-op"], {"id": "db"}, {"id": "db"}, rtype="aws_db_instance"))
+    gone = plan(resource("module.db.aws_db_instance.main", ["delete"], {"id": "db"}, None, rtype="aws_db_instance"))
+    code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", v2(pr), gone, kept)
     assert code == 2 and verdict["decision"] == "block"
-
-
-def test_collateral_amendment_with_a_wrong_content_address_is_rejected(pr, monkeypatch):
-    stg = pr.targets(("roots/app", "staging", STG))[0]
-    record = v2(pr)
-    row = {"unit_key": "k", "approved_addresses": ["a.b"], "approved_plan_digest": "d" * 64}
-    doc = build_consumer_amendment(record, [row], approved_by="ana", rationale="", approved_at="now")
-    (pr.temp / "msp-consumer-approvals.json").write_text(json.dumps({**doc, "approved_by": "mallory"}), encoding="utf-8")
-    monkeypatch.setenv("MSP_CONSUMER_APPROVALS", amendment_digest(doc))
-    with pytest.raises(ValueError, match="content address"):
-        runner._load_consumer_approvals(pr.temp, record)
+    assert [c["id"] for c in verdict["checks"]] == ["PROTECTED_RESOURCES"]
 
 
 def test_legacy_v1_intent_without_consumer_identity_fails_closed(pr, monkeypatch):
@@ -360,14 +342,10 @@ def test_dedicated_target_approval_rejects_binding_or_state_mismatch(pr, monkeyp
                   key="approved", serial=1 if changes else 2)
 
 
-def test_collateral_approval_rejects_new_state_even_when_plan_digest_is_unchanged(pr, monkeypatch):
+def test_collateral_rejects_a_changed_state_serial(pr, monkeypatch):
     stg = pr.targets(("roots/app", "staging", STG))[0]
-    record = v2(pr)
-    row = {"unit_key": "k", "approved_addresses": ["module.vpc.aws_s3_bucket.logs"],
-           "approved_plan_digest": plan_digest(plan_delta(CHANGED, CLEAN))}
-    doc = build_consumer_amendment(record, [row], approved_by="ana", rationale="reviewed", approved_at="now")
     with pytest.raises(ValueError, match="Reviewed binding or state changed"):
-        gate_unit(pr, monkeypatch, stg, "collateral", record, CHANGED, CLEAN, amendment=doc, serial=2)
+        gate_unit(pr, monkeypatch, stg, "collateral", v2(pr), CHANGED, CLEAN, serial=2)
 
 
 # ---------------------------------------------------------------------------
@@ -445,7 +423,11 @@ def test_aggregate_allows_when_every_matrix_result_is_present_and_allowed(pr, mo
         write_verdict(pr, row)
     code, result = aggregate(pr, monkeypatch)
     assert code is None and result["decision"] == "allow"
-    assert "unit dev" in (pr.work / "out" / "summary.md").read_text(encoding="utf-8")
+    summary = (pr.work / "out" / "summary.md").read_text(encoding="utf-8")
+    assert "<!-- msp-policy-gate -->" in summary and "Selected environment" in summary
+    check = json.loads((pr.work / "out" / "check-run.json").read_text(encoding="utf-8"))
+    assert check["name"] == "MSP Policy Gate" and check["conclusion"] == "success"
+    assert check["summary"].startswith("### Needs your review")
 
 
 def test_aggregate_blocks_when_a_matrix_result_is_missing(pr, monkeypatch):
@@ -490,3 +472,181 @@ def test_pr_workflow_is_prepare_matrix_aggregate():
     text = (Path(__file__).resolve().parents[3] / ".github/workflows/central-pr-plan.yml").read_text(encoding="utf-8")
     assert text.count("context: 'MSP Policy Gate'") == 1
     assert "MSP_MAX_CONSUMER_UNITS" in text
+    # The check run needs checks: write. No consumer approval input or S3 object remains.
+    # Least privilege: only the aggregate job, which publishes it, can write checks.
+    assert "checks" not in wf["permissions"]
+    assert wf["jobs"]["aggregate-gate"]["permissions"]["checks"] == "write"
+    assert [name for name, job in wf["jobs"].items() if "checks" in (job.get("permissions") or {})] == ["aggregate-gate"]
+    assert "consumer_approvals" not in (wf.get(True) or wf["on"])["workflow_dispatch"]["inputs"]
+    assert "MSP_CONSUMER_APPROVALS" not in text and ".consumers/" not in text
+
+
+# ---------------------------------------------------------------------------
+# What the aggregate job publishes: the check run, the status and one updated comment
+# ---------------------------------------------------------------------------
+
+SECRETS = ("hunter2-db-password", "AKIAFAKEKEYMATERIAL1", "s3cr3t-token-value")
+
+
+def _secret_plan():
+    sg_before, sg_after = {"ingress": []}, {"ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}]}
+    db = resource("aws_db_instance.main", ["update"], {"password": SECRETS[0], "allocated_storage": 20},
+                  {"password": SECRETS[0] + "x", "allocated_storage": 40}, rtype="aws_db_instance")
+    db["change"]["before_sensitive"] = {"password": True}
+    db["change"]["after_sensitive"] = {"password": True}
+    cfg = resource("aws_ssm_parameter.cfg", ["update"], {"value": "a", "access_key": SECRETS[1]},
+                   {"value": "b", "access_key": SECRETS[1] + "2", "token": SECRETS[2]}, rtype="aws_ssm_parameter")
+    sg = resource("aws_security_group.app", ["update"], sg_before, sg_after, rtype="aws_security_group")
+    queue = resource("aws_sqs_queue.q", ["create"], None, {"name": "q"}, rtype="aws_sqs_queue")
+    return plan(db, cfg, sg, queue)
+
+
+def _write_unit_artifacts(pr, row, raw_plan, policy, *, decision="allow", changes=(), counts=None):
+    write_verdict(pr, row, decision, changes=list(changes), counts=counts or {}, review=[c for c in policy["checks"] if c["status"] == "review"])
+    folder = pr.work / "units" / f"msp-unit-{row['unit_id']}-{ATTEMPT}"
+    (folder / "policy.json").write_text(json.dumps(policy), encoding="utf-8")
+    (folder / "changeset.redacted.json").write_text(
+        json.dumps(redact_changeset(terraform_plan_to_changeset(raw_plan)).to_dict()), encoding="utf-8")
+
+
+def test_aggregate_check_run_leads_with_review_items_then_one_section_per_environment_without_secrets(pr, monkeypatch):
+    from msp_policy import evaluate
+
+    dev, prod = rows()
+    write_report(pr, rows())
+    head = _secret_plan()
+    baseline = plan(*(dict(r, change={**r["change"], "actions": ["no-op"], "after": r["change"]["before"]}) for r in head["resource_changes"]))
+    policy = evaluate(head, "update", ["aws_db_instance.main"], baseline_plan=baseline, allow_scoped_changes=True,
+                      scoped_custom_addresses=["aws_db_instance.main"], approved_creates=["aws_sqs_queue"])
+    assert policy["decision"] == "allow"
+    _write_unit_artifacts(pr, dev, head, policy, counts={"update": 3, "create": 1},
+                          changes=[{"address": "aws_db_instance.main", "type": "aws_db_instance", "actions": ["update"], "paths": ["allocated_storage"]}])
+    stg_policy = evaluate(CHANGED, "update", [], baseline_plan=CLEAN, collateral=True)
+    _write_unit_artifacts(pr, prod, CHANGED, stg_policy, counts={"update": 1},
+                          changes=[{"address": "module.vpc.aws_s3_bucket.logs", "type": "aws_s3_bucket", "actions": ["update"], "paths": ["tags.env"]}])
+    code, result = aggregate(pr, monkeypatch)
+    assert code is None and result["decision"] == "allow"
+    check = json.loads((pr.work / "out" / "check-run.json").read_text(encoding="utf-8"))
+    summary = check["summary"]
+    assert check["conclusion"] == "success" and summary.startswith("### Needs your review")
+    review_part, _, env_part = summary.partition("### Selected environment")
+    # Risky changes, the other environment, and creates are all in the first section.
+    assert "HIGH_RISK_CHANGE" in review_part and "Other environment affected" in review_part
+    assert "aws_sqs_queue.q" in review_part and "create" in review_part
+    # One section per environment, each with a resource changes table and the gate checks.
+    assert env_part.count("| Resource | Type | Action | Changes |") == 2  # one per environment
+    assert summary.count("### Selected environment") == 1 and summary.count("### Other environment affected by this PR") == 1
+    assert "aws_db_instance.main" in env_part and "allocated_storage" in env_part and "module.vpc.aws_s3_bucket.logs" in env_part
+    assert env_part.count("| Check | Result | Detail |") == 2
+    for secret in SECRETS:
+        assert secret not in summary and secret not in (pr.work / "out" / "summary.md").read_text(encoding="utf-8")
+        assert secret not in json.dumps(check)
+    assert "(sensitive)" in summary
+    comment = (pr.work / "out" / "summary.md").read_text(encoding="utf-8")
+    assert comment.startswith("<!-- msp-policy-gate -->") and summary in comment
+
+
+def test_blocked_aggregate_reports_failure_and_hard_block_reasons_in_the_check_run(pr, monkeypatch):
+    write_report(pr, rows())
+    write_verdict(pr, rows()[0])
+    write_verdict(pr, rows()[1], "block", checks=[{"id": "PROTECTED_RESOURCES", "status": "fail", "message": "m", "addresses": ["aws_db_instance.main"]}])
+    code, _ = aggregate(pr, monkeypatch)
+    check = json.loads((pr.work / "out" / "check-run.json").read_text(encoding="utf-8"))
+    assert code == 2 and check["conclusion"] == "failure" and check["title"].startswith("Blocked")
+    assert "### Blocked by hard-safety checks" in check["summary"] and "CONSUMER_BLOCKED" in check["summary"]
+    assert check["summary"].startswith("### Needs your review")
+
+
+def _run_publish_step(tmp_path, *, comments, final=None, me=None, step_name="comment"):
+    import os
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required to execute the workflow's github-script step")
+    workflow = Path(__file__).resolve().parents[3] / ".github/workflows/central-pr-plan.yml"
+    steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["aggregate-gate"]["steps"]
+    wanted = "Publish the MSP Policy Gate check run" if step_name == "check" else "Publish the MSP Policy Gate commit status and the PR comment"
+    script = next(step["with"]["script"] for step in steps if step.get("name") == wanted)
+    base, head = "b" * 40, "a" * 40
+    (tmp_path / "out").mkdir(exist_ok=True)
+    (tmp_path / "out" / "aggregate.json").write_text(json.dumps({
+        "decision": "allow", "head_sha": head, "base_sha": base, "pr_number": "1", "repo": "acme/infra"}), encoding="utf-8")
+    (tmp_path / "out" / "summary.md").write_text("<!-- msp-policy-gate -->\n## MSP Policy Gate: **ALLOWED**\n", encoding="utf-8")
+    (tmp_path / "out" / "check-run.json").write_text(json.dumps({"title": "Passed: 1 environment(s)", "summary": "### Needs your review\n"}), encoding="utf-8")
+    if final is not None:
+        (tmp_path / "out" / "check-run-final.json").write_text(json.dumps(final), encoding="utf-8")
+    harness = """
+        const calls = [];
+        const fs = require("fs");
+        const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
+        const comments = JSON.parse(process.env.COMMENTS);
+        const rest = {
+          pulls: { get: async () => ({ data: { state: "open", head: {sha: process.env.PR_HEAD_SHA, repo: {full_name: "acme/infra"}},
+                                              base: {sha: process.env.PR_BASE_SHA, ref: "main"} } }) },
+          repos: { createCommitStatus: async status => calls.push(["status", status.state]) },
+          users: { getAuthenticated: async () => { if (!process.env.ME) throw new Error("app"); return { data: { login: process.env.ME } }; } },
+          issues: { listComments: "listComments",
+                    createComment: async args => calls.push(["create", args.body.length > 0]),
+                    updateComment: async args => calls.push(["update", args.comment_id]) },
+          checks: { create: async args => { if (process.env.CHECKS_FAIL) { const e = new Error("nope"); e.status = 403; throw e; }
+                                            calls.push(["check", args.name, args.conclusion, args.head_sha, args.output.title]); } }
+        };
+        const github = {rest, paginate: async () => comments};
+        const core = { setFailed: message => calls.push(["failed", message]), warning: message => calls.push(["warning", message]) };
+        const context = { serverUrl: "https://github.com", repo: {owner: "acme", repo: "worker"}, runId: 1 };
+        const execute = new AsyncFunction("require", "github", "context", "core", JSON.parse(fs.readFileSync(0, "utf8")));
+        execute(require, github, context, core).then(() => console.log(JSON.stringify(calls)));
+    """
+    env = {**os.environ, "PR_BASE_SHA": base, "PR_HEAD_SHA": head, "PR_NUMBER": "1", "MSP_TARGET": '{"repo":"acme/infra"}',
+           "GATE_OUTCOME": "success", "COMMENTS": json.dumps(comments), "ME": me or ""}
+    return json.loads(subprocess.run([node, "-e", harness], input=json.dumps(script), capture_output=True, text=True, check=True,
+                                     cwd=tmp_path, env=env).stdout)
+
+
+MARK = "<!-- msp-policy-gate --> old"
+
+
+def test_the_existing_msp_comment_is_updated_instead_of_adding_a_new_one(tmp_path):
+    comments = [
+        {"id": 5, "body": "unrelated", "user": {"login": "ana", "type": "User"}},
+        {"id": 6, "body": MARK, "user": {"login": "msp-app[bot]", "type": "Bot"}},
+    ]
+    calls = _run_publish_step(tmp_path, comments=comments)
+    assert ["update", 6] in calls and not any(c[0] == "create" for c in calls)
+
+
+def test_a_comment_with_the_marker_from_another_user_is_never_edited(tmp_path):
+    comments = [{"id": 9, "body": MARK, "user": {"login": "mallory", "type": "User"}}]
+    calls = _run_publish_step(tmp_path, comments=comments)
+    assert not any(c[0] == "update" for c in calls) and ["create", True] in calls
+    calls = _run_publish_step(tmp_path, comments=comments, me="mallory")  # the token's own user may update its own comment
+    assert ["update", 9] in calls
+
+
+def test_the_first_run_creates_the_comment(tmp_path):
+    assert ["create", True] in _run_publish_step(tmp_path, comments=[])
+
+
+def test_the_check_run_is_posted_with_the_final_conclusion(tmp_path):
+    final = {"conclusion": "success", "title": "Passed: 2 environment(s)", "summary": "### Needs your review", "details_url": "https://x"}
+    calls = _run_publish_step(tmp_path, comments=[], final=final, step_name="check")
+    assert calls == [["check", "MSP Policy Gate", "success", "a" * 40, "Passed: 2 environment(s)"]]
+
+
+def test_a_missing_checks_app_token_warns_and_leaves_the_commit_status_to_carry_the_gate(tmp_path):
+    import os
+
+    final = {"conclusion": "failure", "title": "Blocked", "summary": "s", "details_url": "https://x"}
+    os.environ["CHECKS_FAIL"] = "1"
+    try:
+        calls = _run_publish_step(tmp_path, comments=[], final=final, step_name="check")
+    finally:
+        del os.environ["CHECKS_FAIL"]
+    assert [c[0] for c in calls] == ["warning"] and "MSP_CHECKS_TOKEN" in calls[0][1]
+
+
+def test_the_publish_step_writes_the_final_check_run_with_the_live_pr_decision(tmp_path):
+    calls = _run_publish_step(tmp_path, comments=[])
+    final = json.loads((tmp_path / "out" / "check-run-final.json").read_text(encoding="utf-8"))
+    assert ["status", "success"] in calls and final["conclusion"] == "success"
+    assert final["summary"].startswith("### Needs your review") and final["title"] == "Passed: 1 environment(s)"

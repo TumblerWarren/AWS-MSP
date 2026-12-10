@@ -21,13 +21,7 @@ export function DecisionSubmitPanel({
   conflictingFullFields,
   pendingFullFields,
   fullFieldBlocked,
-  requiresHighRiskAck,
-  highRiskAcknowledged,
-  highRiskMissingRationale,
-  highRiskBlocked,
-  rationaleText,
   engineerPrompt,
-  companionsText,
   confirmFullRestore,
   isReviewed,
   confirmBoxRef,
@@ -35,10 +29,7 @@ export function DecisionSubmitPanel({
   submitError,
   globalRationaleNode,
   onToggleFullField,
-  onToggleHighRiskAck,
-  onChangeRationale,
   onChangeEngineerPrompt,
-  onChangeCompanionsText,
   onChangeConfirmFullRestore,
   onClearSubmitError,
   onWorkspaceRestore,
@@ -54,13 +45,7 @@ export function DecisionSubmitPanel({
   conflictingFullFields: string[];
   pendingFullFields: string[];
   fullFieldBlocked: boolean;
-  requiresHighRiskAck: boolean;
-  highRiskAcknowledged: boolean;
-  highRiskMissingRationale: boolean;
-  highRiskBlocked: boolean;
-  rationaleText: string;
   engineerPrompt: string;
-  companionsText: string;
   confirmFullRestore: boolean;
   isReviewed: boolean;
   confirmBoxRef: RefObject<HTMLDivElement | null>;
@@ -68,10 +53,7 @@ export function DecisionSubmitPanel({
   submitError?: string | null;
   globalRationaleNode: ReactNode;
   onToggleFullField: (field: string, checked: boolean) => void;
-  onToggleHighRiskAck: (checked: boolean) => void;
-  onChangeRationale: (next: string) => void;
   onChangeEngineerPrompt: (next: string) => void;
-  onChangeCompanionsText: (next: string) => void;
   onChangeConfirmFullRestore: (checked: boolean) => void;
   onClearSubmitError?: () => void;
   onWorkspaceRestore: () => void;
@@ -87,7 +69,6 @@ export function DecisionSubmitPanel({
     importPreview,
     createPreview,
     highRiskItems,
-    highRiskAddresses,
   } = previewStats;
 
   if (!activeCount) return null;
@@ -95,7 +76,6 @@ export function DecisionSubmitPanel({
   const blocked =
     busyAction !== null ||
     fullFieldBlocked ||
-    highRiskBlocked ||
     activeCount === 0 ||
     missingRequired.length > 0 ||
     invalidJson.length > 0 ||
@@ -141,16 +121,16 @@ export function DecisionSubmitPanel({
         </fieldset>
       )}
 
-      {requiresHighRiskAck && (
-        <section aria-labelledby="high-risk-ack-heading" className="console-high-risk-box space-y-2.5 text-xs">
+      {highRiskItems.length > 0 && (
+        <section aria-labelledby="high-risk-notice-heading" className="console-high-risk-box space-y-1.5 text-xs">
           <div className="flex items-start gap-2">
             <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="min-w-0 space-y-1">
-              <h4 id="high-risk-ack-heading" className="text-xs font-semibold">
-                High-risk change acknowledgement required
+              <h4 id="high-risk-notice-heading" className="text-xs font-semibold">
+                These changes will be listed under "Needs your review" in the pull request
               </h4>
               <p className="text-console-text">
-                The policy gate blocks high-risk IaC changes unless you explicitly acknowledge the risk and provide an audit rationale:
+                Nothing here blocks the change. Read it again when you review the PR in GitHub before merging.
               </p>
               <ul className="list-disc pl-4 space-y-1 text-console-text">
                 {highRiskItems.flatMap(entry =>
@@ -162,39 +142,6 @@ export function DecisionSubmitPanel({
                 )}
               </ul>
             </div>
-          </div>
-          <label className="flex items-start gap-2 cursor-pointer text-console-text">
-            <input
-              type="checkbox"
-              checked={highRiskAcknowledged}
-              disabled={busyAction !== null}
-              onChange={e => onToggleHighRiskAck(e.target.checked)}
-              className="mt-0.5 accent-console-accent"
-            />
-            <span>
-              I have reviewed the high-risk change(s) above and explicitly approve updating IaC for{" "}
-              <code className="break-all">{highRiskAddresses.join(", ")}</code>.
-            </span>
-          </label>
-          <div className="space-y-1 text-console-text">
-            <label htmlFor="high-risk-rationale" className="block font-semibold">
-              Audit rationale <span className="text-console-error">*</span>
-            </label>
-            <input
-              id="high-risk-rationale"
-              type="text"
-              required
-              value={rationaleText}
-              disabled={busyAction !== null}
-              placeholder="Explain why this high-risk change is intentionally approved (e.g. incident or ticket reference)."
-              onChange={e => onChangeRationale(e.target.value)}
-              className="w-full rounded border border-console-border bg-console-surface px-2.5 py-1.5 text-xs text-console-text"
-            />
-            {highRiskMissingRationale && (
-              <p role="status" className="text-xs text-console-error">
-                Enter a non-empty rationale to acknowledge high-risk changes.
-              </p>
-            )}
           </div>
         </section>
       )}
@@ -256,8 +203,8 @@ export function DecisionSubmitPanel({
       )}
 
       <details className="decision-notes">
-        <summary>Add instructions, rationale or companion addresses</summary>
-        {!requiresHighRiskAck && globalRationaleNode}
+        <summary>Add instructions or a rationale</summary>
+        {globalRationaleNode}
         {byKind.terraform_pr > 0 && (
           <>
             <label className="block text-xs text-console-text">
@@ -270,18 +217,6 @@ export function DecisionSubmitPanel({
                 placeholder="Describe how to implement the approved change."
                 onChange={event => onChangeEngineerPrompt(event.target.value)}
                 className="mt-1 block w-full rounded border border-console-border bg-console-inset p-2 text-sm"
-              />
-            </label>
-            <label className="block text-xs text-console-text">
-              Approved companion resource addresses (optional, one Terraform address per line)
-              <textarea
-                value={companionsText}
-                rows={2}
-                maxLength={2000}
-                disabled={busyAction !== null}
-                placeholder="e.g. aws_security_group_rule.companion"
-                onChange={event => onChangeCompanionsText(event.target.value)}
-                className="mt-1 block w-full rounded border border-console-border bg-console-inset p-2 font-mono text-xs"
               />
             </label>
           </>

@@ -7,7 +7,7 @@ import re
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field as PydanticField, field_validator, model_validator
+from pydantic import BaseModel, Field as PydanticField
 from sqlalchemy import Integer
 from sqlmodel import Field, SQLModel
 
@@ -323,24 +323,6 @@ class DecisionRequest(BaseModel):
     # Optional custom instruction for the Terraform patcher agent
     extra_instructions: str = PydanticField(default="", max_length=8000)
     adoption_paths: list[str] | None = None
-    approved_companions: list[str] = PydanticField(default_factory=list, max_length=50)
-    acknowledged_high_risk: list[str] = PydanticField(default_factory=list, max_length=50)
-
-    @field_validator("approved_companions")
-    @classmethod
-    def _validate_approved_companions(cls, value: list[str]) -> list[str]:
-        return normalize_terraform_addresses(value, field_name="approved_companions")
-
-    @field_validator("acknowledged_high_risk")
-    @classmethod
-    def _validate_acknowledged_high_risk(cls, value: list[str]) -> list[str]:
-        return normalize_terraform_addresses(value, field_name="acknowledged_high_risk")
-
-    @model_validator(mode="after")
-    def _require_rationale_for_high_risk(self) -> DecisionRequest:
-        if self.acknowledged_high_risk and not self.rationale.strip():
-            raise ValueError("acknowledged_high_risk requires a non-empty rationale.")
-        return self
 
 
 class RestoreSelection(BaseModel):
@@ -371,25 +353,7 @@ class ExecuteDecisionSurfaceRequest(BaseModel):
     decision_version: str | None = None
     confirm_full_resource_restore: bool = False
     approved_full_fields: list[str] = PydanticField(default_factory=list, max_length=50)
-    approved_companions: list[str] = PydanticField(default_factory=list, max_length=50)
-    acknowledged_high_risk: list[str] = PydanticField(default_factory=list, max_length=50)
     selections: list[SelectedItemDecision] = PydanticField(min_length=1, max_length=50)
-
-    @field_validator("approved_companions")
-    @classmethod
-    def _validate_approved_companions(cls, value: list[str]) -> list[str]:
-        return normalize_terraform_addresses(value, field_name="approved_companions")
-
-    @field_validator("acknowledged_high_risk")
-    @classmethod
-    def _validate_acknowledged_high_risk(cls, value: list[str]) -> list[str]:
-        return normalize_terraform_addresses(value, field_name="acknowledged_high_risk")
-
-    @model_validator(mode="after")
-    def _require_rationale_for_high_risk(self) -> ExecuteDecisionSurfaceRequest:
-        if self.acknowledged_high_risk and not self.rationale.strip():
-            raise ValueError("acknowledged_high_risk requires a non-empty rationale.")
-        return self
 
 
 class RevisionRequest(BaseModel):
@@ -398,40 +362,6 @@ class RevisionRequest(BaseModel):
     expected_base_sha: str = PydanticField(pattern=r"^[0-9a-f]{40}$")
     expected_fingerprint: str = PydanticField(min_length=1)
     decided_by: str = "engineer"
-
-
-class ReapproveRequest(BaseModel):
-    decided_by: str = "engineer"
-    rationale: str = ""
-    expected_head_sha: str | None = None
-    expected_base_sha: str | None = None
-
-
-class ConsumerApprovalItem(BaseModel):
-    """An engineer's approval of one collateral consumer's reviewed plan."""
-
-    unit_key: str = PydanticField(min_length=1, max_length=512)
-    approved_plan_digest: str = PydanticField(pattern=r"^[0-9a-f]{64}$")
-    approved_addresses: list[str] = PydanticField(default_factory=list, max_length=200)
-    # Output names whose changes the engineer approved. Validated like addresses by the amendment builder.
-    approved_outputs: list[str] = PydanticField(default_factory=list, max_length=200)
-    approved_companions: list[str] = PydanticField(default_factory=list, max_length=200)
-    acknowledged_high_risk: list[str] = PydanticField(default_factory=list, max_length=200)
-    approved_replaces: list[str] = PydanticField(default_factory=list, max_length=200)
-
-    @model_validator(mode="after")
-    def _requires_a_scope(self) -> "ConsumerApprovalItem":
-        if not self.approved_addresses and not self.approved_outputs:
-            raise ValueError("Approve at least one address or output.")
-        return self
-
-
-class ConsumerApprovalsRequest(BaseModel):
-    decided_by: str = PydanticField(default="engineer", max_length=128)
-    rationale: str = PydanticField(default="", max_length=8000)
-    expected_head_sha: str = PydanticField(pattern=r"^[0-9a-f]{40}$")
-    expected_base_sha: str = PydanticField(pattern=r"^[0-9a-f]{40}$")
-    approvals: list[ConsumerApprovalItem] = PydanticField(min_length=1, max_length=50)
 
 
 class VerifyRequest(BaseModel):

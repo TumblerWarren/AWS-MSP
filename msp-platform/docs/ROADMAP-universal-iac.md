@@ -28,7 +28,7 @@ Target repositories must enforce up-to-date branches or evaluate the queued merg
 ## Phases
 
 ### Phase 0: close safety gaps and fix known bugs (parallel)
-- 0A Policy gate and central runner: fail closed on unapproved companion updates and high-risk changes; runner/CLI parity on `approved_adoptions`; always block newly added `ignore_changes` in bot PRs; typed `approved_creates`; expand protected types; timeouts on Terraform subprocesses; remove self-comparing stale checks.
+- 0A Policy gate and central runner: surface companion updates and high-risk changes for the merge review (originally fail-closed; superseded by the autonomy decision, see the design doc); runner/CLI parity on `approved_adoptions`; always block newly added `ignore_changes` in bot PRs; typed `approved_creates`; expand protected types; timeouts on Terraform subprocesses; remove self-comparing stale checks.
 - 0B Backend and UI bugs: credentials save wipes blank secrets; client-supplied "clean" verify plan only in explicit demo mode; refuse to run without auth unless an explicit local flag is set; restore run-ID capture, deadline and `lost` state; stuck `revising` operations; PR sync error isolation; SQLite WAL/busy timeout; app-level GitHub error handler.
 - 0C Design: engine adapter architecture (see Phase 1). Output is a design doc, no code.
 

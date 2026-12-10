@@ -126,11 +126,6 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
   const [banner, setBanner] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const [restoreReview, setRestoreReview] = useState<RestoreReviewState | null>(null);
-  const [applyReview, setApplyReview] = useState<{
-    id: string;
-    result: Awaited<ReturnType<typeof api.restoreApplyReview>>;
-  } | null>(null);
-  const [approvedRestoreIds, setApprovedRestoreIds] = useState<string[]>([]);
   const [activePage, setActivePage] = useState<ConsolePage>(initialRoute.page);
   const [inboxFilters, setInboxFilters] = useState<InboxFilters>({
     query: "",
@@ -459,8 +454,8 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                         setBanner({
                           kind: "info",
                           text: targeted
-                            ? "Guarded targeted restore plan requested. Next: review the plan in GitHub Actions before authorizing apply."
-                            : "Workspace plan requested. Next: review the plan in GitHub Actions before authorizing apply.",
+                            ? "Targeted restore selected. MSP plans, checks the policy gate, applies and verifies it automatically. No further approval is needed."
+                            : "Restore AWS selected. MSP plans, checks the policy gate, applies and verifies it automatically. No further approval is needed.",
                         });
                         requestAnimationFrame(() => document.getElementById("console-content")?.focus());
                       }}
@@ -477,15 +472,12 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                         dispatching: "Dispatching restore",
                         queued: "Restore queued",
                         running: "Restore in progress",
-                        awaiting_approval: "Restore apply requires engineer approval",
                         succeeded: "Restore applied and verified",
                         failed: "Restore failed",
                         blocked: "Restore blocked",
                         lost: "Restore lost",
-                        plan_ready: "Restore plan ready",
+                        plan_ready: "Restore plan ready. Apply did not run: the operator kill switch is engaged or no signing key is configured",
                       };
-                      const review = applyReview?.id === rem.id ? applyReview.result : null;
-                      const approved = approvedRestoreIds.includes(rem.id);
                       return (
                         <section
                           key={rem.id}
@@ -495,47 +487,11 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                           <strong>{labels[phase] || phase}</strong>
                           {rem.error && <p className="text-console-error">{rem.error}</p>}
                           {ci?.step && !rem.error && <p>{ci.step}</p>}
-                          {ci?.revision_check && <p>Approved revision check: {ci.revision_check.status}</p>}
+                          {ci?.revision_check && <p>Selected revision check: {ci.revision_check.status}</p>}
                           {rem.github_run_url && (
                             <a className="underline" href={rem.github_run_url} target="_blank" rel="noreferrer">
                               View GitHub Actions run
                             </a>
-                          )}
-                          {phase === "awaiting_approval" && ci?.runner === "central" && (
-                            <div className="mt-2 space-y-2">
-                              {approved ? (
-                                <p>MSP approval recorded. Complete the sandbox deployment review in GitHub Actions.</p>
-                              ) : review ? (
-                                <>
-                                  <p>Review the gated plan in GitHub Actions before approving this workflow attempt.</p>
-                                  <p>Attempt {review.review.run_attempt} at revision <code>{review.review.revision}</code></p>
-                                  <p className="break-all">Plan SHA-256 <code>{review.review.artifact_sha}</code></p>
-                                  <button
-                                    type="button"
-                                    disabled={busyAction !== null}
-                                    className="rounded-md bg-console-primary px-3 py-1.5 text-console-on-primary"
-                                    onClick={() => void runAction("restore-approve", async () => {
-                                      await api.approveRestoreApply(rem.id, review.reviewed_manifest_sha);
-                                      setApplyReview(null);
-                                      setApprovedRestoreIds(ids => [...ids, rem.id]);
-                                    })}
-                                  >
-                                    Approve apply
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={busyAction !== null}
-                                  className="rounded-md border border-console-border px-3 py-1.5"
-                                  onClick={() => void runAction("restore-apply-review", async () => {
-                                    setApplyReview({ id: rem.id, result: await api.restoreApplyReview(rem.id) });
-                                  })}
-                                >
-                                  Load apply review
-                                </button>
-                              )}
-                            </div>
                           )}
                         </section>
                       );
@@ -597,7 +553,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                           targeted: false,
                         });
                       }}
-                      onUpdateTerraform={(rationale, adoptionPaths, engineerPrompt, acknowledgedHighRisk) =>
+                      onUpdateTerraform={(rationale, adoptionPaths, engineerPrompt) =>
                         void runAction(
                           "update",
                           async () => {
@@ -608,7 +564,6 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                               expected_fingerprint: detail.fingerprint,
                               adoption_paths: adoptionPaths,
                               engineer_prompt: engineerPrompt,
-                              acknowledged_high_risk: acknowledgedHighRisk,
                             });
                             setDetail(updated);
                             await refreshList(true);
@@ -629,8 +584,6 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                               engineer_prompt: payload.engineer_prompt,
                               confirm_full_resource_restore: payload.confirm_full_resource_restore,
                               approved_full_fields: payload.approved_full_fields,
-                              approved_companions: payload.approved_companions,
-                              acknowledged_high_risk: payload.acknowledged_high_risk,
                               selections: payload.selections,
                             });
                             setDetail(res.finding);
@@ -656,14 +609,9 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                         await loadDetail(detail.id);
                         await refreshList(true);
                       }}
-                      onReapproveRemediation={(remId, headSha, baseSha, note) =>
-                        void runAction("reapprove", async () => {
-                          const res = await api.reapproveRemediation(remId, {
-                            decided_by: "engineer",
-                            rationale: note ?? "",
-                            expected_head_sha: headSha,
-                            expected_base_sha: baseSha,
-                          });
+                      onRerunGate={remId =>
+                        void runAction("rerun-gate", async () => {
+                          const res = await api.rerunRemediationGate(remId);
                           if (res.finding) {
                             setDetail(res.finding);
                           } else {

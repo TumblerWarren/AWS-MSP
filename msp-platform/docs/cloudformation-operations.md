@@ -9,7 +9,7 @@ snapshot between review and apply. Non-Terraform targets use the central runner.
 
 Create separate plan and apply roles in the target account. Trust the central
 GitHub Actions OIDC identity with the approved repository and environment subject;
-the apply job uses the human-approved `sandbox` environment. Add the roles to
+the apply job declares the `sandbox` environment only so its OIDC subject claim matches. The environment needs no required reviewers: the engineer's Restore AWS selection in MSP is the authorization. Add the roles to
 MSP's approved plan/apply role configuration.
 
 The plan role needs, on the bound stack ARN:

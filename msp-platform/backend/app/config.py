@@ -71,7 +71,7 @@ class Settings(BaseSettings):
     drift_report_bucket: str = ""
     api_token: str = ""  # Engineer password and API credential
     agent_token: str = ""  # Preparation-only bearer credential
-    restore_receipt_key: str = ""  # Shared with the protected worker environment
+    restore_receipt_key: str = ""  # Signs restore authorizations. The worker repository holds the same value to verify them
     login_username: str = "admin"
     allow_insecure_local: bool = False  # Must be explicitly enabled to run without MSP_API_TOKEN
     demo_mode: bool = False  # Explicit opt-in for client-supplied verification plans (MSP_DEMO_MODE)

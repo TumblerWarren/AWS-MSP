@@ -47,8 +47,6 @@ def _cmd_gate(a: argparse.Namespace) -> int:
     expected_values = json.loads(a.expected_values) if a.expected_values else []
     scoped_custom = json.loads(a.scoped_custom_addresses) if a.scoped_custom_addresses else []
     approved_replaces = json.loads(a.approved_replaces) if a.approved_replaces else []
-    approved_companions = json.loads(a.approved_companions) if a.approved_companions else []
-    acknowledged_high_risk = json.loads(a.acknowledged_high_risk) if a.acknowledged_high_risk else []
     allow_create = bool(a.allow_create)
     allow_scoped = bool(a.allow_scoped_changes)
     expected_drift_hash = a.expected_drift_hash or ""
@@ -70,10 +68,6 @@ def _cmd_gate(a: argparse.Namespace) -> int:
             scoped_custom = list(intent["scoped_custom_addresses"])
         if not approved_replaces and intent.get("approved_replaces"):
             approved_replaces = list(intent["approved_replaces"])
-        if not approved_companions and intent.get("approved_companions"):
-            approved_companions = list(intent["approved_companions"])
-        if not acknowledged_high_risk and intent.get("acknowledged_high_risk"):
-            acknowledged_high_risk = list(intent["acknowledged_high_risk"])
         if not expected_drift_hash and intent.get("expected_drift_hash"):
             expected_drift_hash = str(intent["expected_drift_hash"])
         allow_create = allow_create or (intent.get("allow_create") is True)
@@ -106,8 +100,6 @@ def _cmd_gate(a: argparse.Namespace) -> int:
         expected_values=expected_values,
         approved_adoptions=approved_adoptions,
         compare_unchanged=a.compare_unchanged,
-        approved_companions=approved_companions,
-        acknowledged_high_risk=acknowledged_high_risk,
         targeted=a.targeted,
     )
     _write(a.out, result)
@@ -191,8 +183,6 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--approved-creates", default="")
     g.add_argument("--approved-replaces", default="")
     g.add_argument("--expected-values", default="")
-    g.add_argument("--approved-companions", default="")
-    g.add_argument("--acknowledged-high-risk", default="")
     g.add_argument("--intent-file", default="")
     g.add_argument("--out")
     g.add_argument("--markdown", help="append markdown summary to this file (e.g. $GITHUB_STEP_SUMMARY)")

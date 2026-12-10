@@ -77,29 +77,11 @@ async def _roles_check(client: httpx.AsyncClient, repo: str) -> dict[str, str]:
     return _check("plan_role_allowlist", title, "fail", f"No approved plan roles are configured in {repo}.", fix)
 
 
-async def _restore_check(client: httpx.AsyncClient, repo: str) -> dict[str, str]:
-    title = "Sandbox environment required reviewers"
-    fix = "Configure required reviewers in the worker repository's sandbox environment before enabling restore apply."
-    try:
-        response = await client.get(f"/repos/{repo}/environments/sandbox")
-        if response.status_code != 404:
-            response.raise_for_status()
-            rules = response.json().get("protection_rules") or []
-            if any(rule.get("type") == "required_reviewers" and rule.get("reviewers") for rule in rules):
-                return _check("restore_required_reviewers", title, "pass", "The sandbox environment requires reviewers.")
-        return _check("restore_required_reviewers", title, "fail", "The sandbox environment has no confirmed required reviewers.", fix)
-    except (httpx.HTTPError, ValueError):
-        return _check("restore_required_reviewers", title, "warn", "Could not inspect sandbox environment protection.", fix)
-
-
-async def restore_environment_check(repo: str, token: str) -> dict[str, str]:
-    async with httpx.AsyncClient(base_url="https://api.github.com", timeout=8, headers=_github_headers(token)) as client:
-        return await _restore_check(client, repo)
-
-
 _RESTORE_RECEIPT_SECRET = "MSP_RESTORE_RECEIPT_KEY"
 _RESTORE_PLAN_ROLE_SECRET = "AWS_CI_PLAN_ROLE_ARN"
 _RESTORE_OPT_IN = "MSP_ENABLE_RESTORE"
+#: Values of MSP_ENABLE_RESTORE that engage the operator kill switch. Unset means restore apply is enabled.
+_KILL_SWITCH_ON = {"false", "0", "no", "off", "disabled"}
 
 
 def _restore_local_checks(settings: Settings) -> list[dict[str, str]]:
@@ -107,10 +89,10 @@ def _restore_local_checks(settings: Settings) -> list[dict[str, str]]:
     signer = len(settings.restore_receipt_key.strip()) >= 32
     agent = bool(settings.agent_token.strip()) and settings.agent_token.strip() != settings.api_token.strip()
     return [
-        _check("restore_receipt_signer", "Restore receipt signing key", "pass" if signer else "fail",
-               "The backend can sign restore approval receipts." if signer
-               else "No restore receipt signing key of at least 32 characters is configured.",
-               "" if signer else "Set MSP_RESTORE_RECEIPT_KEY on the backend and in the worker's sandbox environment secrets."),
+        _check("restore_receipt_signer", "Restore authorization signing key", "pass" if signer else "fail",
+               "The backend can sign the authorization that an engineer's Restore AWS selection represents." if signer
+               else "No restore signing key of at least 32 characters is configured.",
+               "" if signer else "Set MSP_RESTORE_RECEIPT_KEY on the backend and as a secret in the worker repository."),
         _check("restore_agent_token", "Separate agent credential", "pass" if agent else "fail",
                "A distinct agent token limits automation to preparation." if agent
                else "No distinct agent token is configured.",
@@ -138,42 +120,40 @@ async def _worker_variable(client: httpx.AsyncClient, repo: str, name: str) -> s
 
 async def _restore_worker_checks(client: httpx.AsyncClient, repo: str) -> list[dict[str, str]]:
     async def receipt_secret() -> dict[str, str]:
-        title, fix = "Worker restore receipt key", "Add MSP_RESTORE_RECEIPT_KEY to the worker's sandbox environment secrets."
-        try:
-            found = _RESTORE_RECEIPT_SECRET in await _worker_secret_names(client, f"/repos/{repo}/environments/sandbox/secrets")
-        except (httpx.HTTPError, ValueError):
-            return _check("restore_worker_receipt_key", title, "warn", "Could not inspect the sandbox environment secrets.", fix)
-        return _check("restore_worker_receipt_key", title, "pass" if found else "fail",
-                      "The sandbox environment has a receipt verification key." if found
-                      else "The sandbox environment has no receipt verification key.", "" if found else fix)
+        title = "Worker restore verification key"
+        fix = "Add MSP_RESTORE_RECEIPT_KEY as a secret of the worker repository. The plan and apply jobs both read it."
+        # The plan job has no environment, so only a repository secret reaches both the plan and the apply job.
+        results = await asyncio.gather(_worker_secret_names(client, f"/repos/{repo}/actions/secrets"), return_exceptions=True)
+        if any(isinstance(r, set) and _RESTORE_RECEIPT_SECRET in r for r in results):
+            return _check("restore_worker_receipt_key", title, "pass", "The worker can verify restore authorizations.")
+        if any(isinstance(r, (httpx.HTTPError, ValueError)) for r in results):
+            return _check("restore_worker_receipt_key", title, "warn", "Could not inspect the worker secrets.", fix)
+        return _check("restore_worker_receipt_key", title, "fail", "The worker has no restore verification key.", fix)
 
     async def plan_role() -> dict[str, str]:
         title = "Dedicated restore plan role"
         fix = "Set the dedicated AWS_CI_PLAN_ROLE_ARN secret. The legacy AWS_CI_ROLE_ARN secret does not qualify."
-        results = await asyncio.gather(
-            *(_worker_secret_names(client, route) for route in (
-                f"/repos/{repo}/actions/secrets", f"/repos/{repo}/environments/msp-onboarding/secrets",
-                f"/repos/{repo}/environments/sandbox/secrets")),
-            return_exceptions=True,
-        )
+        # The plan job has no environment, so only a repository secret reaches both the plan and the apply job.
+        results = await asyncio.gather(_worker_secret_names(client, f"/repos/{repo}/actions/secrets"), return_exceptions=True)
         if any(isinstance(r, set) and _RESTORE_PLAN_ROLE_SECRET in r for r in results):
             return _check("restore_plan_role", title, "pass", "A dedicated restore plan role secret is configured.")
         if any(isinstance(r, (httpx.HTTPError, ValueError)) for r in results):
             return _check("restore_plan_role", title, "warn", "Could not confirm the dedicated plan role secret.", fix)
         return _check("restore_plan_role", title, "fail", "No dedicated restore plan role secret is configured.", fix)
 
-    async def opt_in() -> dict[str, str]:
-        title = "Restore apply opt-in"
-        fix = "Set the worker Actions variable MSP_ENABLE_RESTORE to true when restore apply is ready."
+    async def kill_switch() -> dict[str, str]:
+        title = "Restore apply kill switch"
+        fix = "Remove the worker Actions variable MSP_ENABLE_RESTORE or set it to true to let restore apply run."
         try:
             value = await _worker_variable(client, repo, _RESTORE_OPT_IN)
         except (httpx.HTTPError, ValueError):
-            return _check("restore_apply_opt_in", title, "warn", "Could not inspect the restore opt-in variable.", fix)
-        if value == "true":
-            return _check("restore_apply_opt_in", title, "pass", "Restore apply is enabled on the worker.")
-        return _check("restore_apply_opt_in", title, "warn", "Restore runs in plan-only mode.", fix)
+            return _check("restore_apply_opt_in", title, "warn", "Could not inspect the restore kill switch variable.", fix)
+        if (value or "").strip().lower() in _KILL_SWITCH_ON:
+            return _check("restore_apply_opt_in", title, "warn",
+                          "The operator kill switch is engaged. Restore stops after the plan.", fix)
+        return _check("restore_apply_opt_in", title, "pass", "Restore apply is enabled on the worker.")
 
-    return list(await asyncio.gather(receipt_secret(), plan_role(), opt_in()))
+    return list(await asyncio.gather(receipt_secret(), plan_role(), kill_switch()))
 
 
 async def _strict_gate_check(client: httpx.AsyncClient | None, repo: str, branch: str) -> dict[str, str]:
@@ -199,6 +179,42 @@ async def _strict_gate_check(client: httpx.AsyncClient | None, repo: str, branch
         return unverified
 
 
+async def _merge_review_check(client: httpx.AsyncClient | None, repo: str, branch: str) -> dict[str, str]:
+    """The PR review before merging is the engineer's second checkpoint. Branch protection must enforce it."""
+    key = f"merge_review_required:{repo}:{branch}"
+    title = f"Merge review required for {repo}:{branch}"
+    fix = ("In GitHub, protect the branch: require the MSP Policy Gate check and at least one approving pull request "
+           "review before merging. That review is where an engineer approves an Update IaC change.")
+    unverified = _check(key, title, "warn", "Unverified. GitHub branch protection could not be read.", fix)
+    if client is None:
+        return unverified
+    try:
+        response = await client.get(f"/repos/{repo}/branches/{quote(branch, safe='')}/protection")
+        if response.status_code == 404 and "not protected" in str(response.json().get("message", "")).lower():
+            return _check(key, title, "warn", "The branch is not protected. Merges need neither the gate nor a review.", fix)
+        response.raise_for_status()
+        protection = response.json()
+        if not isinstance(protection, dict):
+            raise ValueError("Invalid branch protection response")
+        status = protection.get("required_status_checks")
+        status = status if isinstance(status, dict) else {}
+        names = set(status.get("contexts") or [])
+        names.update(item.get("context") for item in status.get("checks") or [] if isinstance(item, dict))
+        reviews = protection.get("required_pull_request_reviews")
+        reviews = reviews if isinstance(reviews, dict) else {}
+        count = reviews.get("required_approving_review_count")
+        missing = []
+        if "MSP Policy Gate" not in names:
+            missing.append("the MSP Policy Gate check")
+        if not isinstance(count, int) or count < 1:
+            missing.append("an approving pull request review")
+        if missing:
+            return _check(key, title, "warn", "Branch protection does not require " + " and ".join(missing) + ".", fix)
+        return _check(key, title, "pass", "Merging requires the MSP Policy Gate and an approving pull request review.")
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        return unverified
+
+
 def router(settings: Settings, store: Store) -> APIRouter:
     routes = APIRouter(prefix="/api/onboarding")
 
@@ -216,8 +232,6 @@ def router(settings: Settings, store: Store) -> APIRouter:
                    "GitHub token configured and dry run is off." if github else "Live GitHub access is unavailable.",
                    "" if github else "Configure MSP_GITHUB_TOKEN and turn off MSP_DRY_RUN_GITHUB."),
         ]
-        restore = _check("restore_required_reviewers", "Sandbox environment required reviewers", "warn",
-                         "Sandbox environment protection could not be verified.")
         targets = set(settings.registered_repositories.items())
         if auth:
             targets.update((target["repo"], target.get("branch") or "main") for target in store.list_targets()
@@ -231,15 +245,19 @@ def router(settings: Settings, store: Store) -> APIRouter:
             async with httpx.AsyncClient(
                 base_url="https://api.github.com", timeout=8, headers=_github_headers(settings.github_token),
             ) as client:
-                workflows, roles, restore, worker_checks, *target_checks = await asyncio.gather(
-                    _workflow_check(client, repo), _roles_check(client, repo), _restore_check(client, repo),
+                workflows, roles, worker_checks, *target_checks = await asyncio.gather(
+                    _workflow_check(client, repo), _roles_check(client, repo),
                     _restore_worker_checks(client, repo),
-                    *(_strict_gate_check(client, name, branch) for name, branch in sorted(targets)),
+                    *(check(client, name, branch) for name, branch in sorted(targets)
+                      for check in (_strict_gate_check, _merge_review_check)),
                 )
                 checks.extend((workflows, roles))
         else:
             worker_checks = []
-            target_checks = [await _strict_gate_check(None, name, branch) for name, branch in sorted(targets)] if auth else []
+            target_checks = [
+                await check(None, name, branch) for name, branch in sorted(targets)
+                for check in (_strict_gate_check, _merge_review_check)
+            ] if auth else []
             checks.extend([
                 _check("central_runner_workflows", "MSP worker repository and workflows", "warn" if repo or not auth else "fail",
                        "Workflow check is pending." if repo or not auth else "No MSP worker repository is configured.",
@@ -249,12 +267,12 @@ def router(settings: Settings, store: Store) -> APIRouter:
             ])
         # The first response stays minimal. Restore capabilities appear only for an authenticated caller.
         capabilities = [*_restore_local_checks(settings), *worker_checks] if auth else []
-        restore_checks = [restore, *capabilities]
         return {
             "ready": all(check["status"] == "pass" for check in checks),
-            "checks": [*checks, *target_checks, *restore_checks],
-            # Reviewers alone are not enough: signer, agent separation, dedicated role and opt-in must all be confirmed.
-            "restore_apply_ready": auth and len(capabilities) == 5 and all(c["status"] == "pass" for c in restore_checks),
+            "checks": [*checks, *target_checks, *capabilities],
+            # Restore apply needs the signer, agent separation, the worker's verification key, a dedicated plan role
+            # and a kill switch that is not engaged. No GitHub environment reviewers are involved.
+            "restore_apply_ready": auth and len(capabilities) == 5 and all(c["status"] == "pass" for c in capabilities),
         }
 
     return routes

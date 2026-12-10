@@ -64,7 +64,6 @@ from ..models import (
     Remediation,
     RestoreSelection,
     SelectedItemDecision,
-    normalize_terraform_addresses,
 )
 from ..services.a2ui_compiler import compile_decision_surface
 from ..services.github_client import GitHubClient, GitHubError
@@ -72,7 +71,8 @@ from ..store import Store
 from . import blast_radius as blast
 from .operations import Operations, digest, revision, scope
 from .pr_sync import STALE_BASE, UNEXPECTED_MERGE, classify_closed_pr
-from .restore_approval import approval_storage_error, canonical_json
+from .approval_storage import approval_storage_error, canonical_json
+from .restore_authorization import issue_restore_authorization
 from .scan_evidence import normalize_legacy_evidence, normalize_typed_evidence, persisted_restore_evidence
 
 logger = logging.getLogger(__name__)
@@ -240,7 +240,6 @@ class Orchestrator:
 
     def _pr_plan_inputs(
         self, finding: Finding, target: dict[str, Any], pr_number: int, head_sha: str, base_sha: str, branch: str,
-        consumer_approvals: str = "",
     ) -> dict[str, str]:
         try:
             candidates = blast.consumer_targets_input(self._consumer_candidates(finding.repo))
@@ -254,7 +253,6 @@ class Orchestrator:
             "base_sha": base_sha,
             "branch": branch,
             "consumer_targets": candidates,
-            "consumer_approvals": consumer_approvals,
         }
 
     def _gh(self, repo: str | None = None) -> GitHubClient:
@@ -1327,6 +1325,7 @@ class Orchestrator:
         decided_by: str,
         rationale: str,
         expected_fingerprint: str | None = None,
+        authorized_by: str | None = None,
     ) -> Finding:
         finding = self.store.get_finding(finding_id)
         if not finding:
@@ -1336,7 +1335,8 @@ class Orchestrator:
             if not expected_fingerprint:
                 raise HTTPException(status_code=422, detail="Review the finding's current evidence before preparing a restore.")
             findings, _ = await self.restore_workspace(
-                [RestoreSelection(finding_id=finding.id, fingerprint=finding.fingerprint)], rationale, decided_by
+                [RestoreSelection(finding_id=finding.id, fingerprint=finding.fingerprint)], rationale, decided_by,
+                authorized_by=authorized_by,
             )
             return findings[0]
 
@@ -1382,7 +1382,7 @@ class Orchestrator:
             )
             return finding
 
-        rem.status = "awaiting_approval"
+        rem.status = "plan_ready"
         rem.patch_summary = "Local preview mode: policy gate passed. Onboard a central target to dispatch a restore plan."
 
         self.store.save_remediation(rem)
@@ -1391,7 +1391,7 @@ class Orchestrator:
         self.store.record_audit(
             finding.id,
             "restore_dispatched",
-            f"Restore AWS approved by {decided_by} (fp={finding.fingerprint[:12]}).",
+            f"Restore AWS selected by {decided_by} (fp={finding.fingerprint[:12]}).",
             actor=decided_by,
             details={"remediation_id": rem.id, "correlation_id": rem.correlation_id, "rationale": rationale},
         )
@@ -1408,9 +1408,17 @@ class Orchestrator:
         decided_by: str = "engineer",
         *,
         targeted: bool = False,
+        authorized_by: str | None = None,
     ) -> tuple[list[Finding], Remediation]:
+        """Select Restore AWS for a workspace. ``authorized_by`` is a signed-in engineer session.
+
+        The selection is the authorization: it is signed here and checked by the runner, with no later step.
+        Without an engineer session (no sign-in, or only a bearer token) the restore stops after the plan.
+        """
         async with self._restore_lock:
-            return await self._prepare_workspace_restore(selections, rationale, decided_by, targeted=targeted)
+            return await self._prepare_workspace_restore(
+                selections, rationale, decided_by, targeted=targeted, authorized_by=authorized_by,
+            )
 
     async def _prepare_workspace_restore(
         self,
@@ -1419,6 +1427,7 @@ class Orchestrator:
         decided_by: str,
         *,
         targeted: bool = False,
+        authorized_by: str | None = None,
     ) -> tuple[list[Finding], Remediation]:
         if not self.settings.github_configured:
             raise HTTPException(status_code=400, detail="Configure GitHub before preparing a workspace plan.")
@@ -1511,15 +1520,36 @@ class Orchestrator:
             "expected_serial": str(first.state_serial),
             "targeted": "true" if targeted else "false",
         }
+        authorization = None
+        if authorized_by:
+            authorization = issue_restore_authorization(
+                self.settings,
+                authorized_by=authorized_by,
+                correlation_id=correlation_id,
+                finding_id=first.id,
+                finding_fingerprints=[f.fingerprint for f in findings],
+                engine=workflow_inputs["engine"],
+                target=json.loads(workflow_inputs["target"]),
+                allowed_addresses=addresses,
+                expected_drift_hash=bound_hash,
+                expected_commit=first.commit_sha,
+                expected_lineage=first.state_lineage,
+                expected_serial=first.state_serial,
+                targeted=targeted,
+            )
+        workflow_inputs["authorization"] = authorization["token"] if authorization else ""
         policy["restore_ci"] = {
             "phase": "dispatching",
             "approved_commit": first.commit_sha,
             "runner": "central",
             "reviewed_identity": reviewed,
-            "inputs_digest": hashlib.sha256(canonical_json({
-                **workflow_inputs, "target": json.loads(workflow_inputs["target"]),
-                "allowed_addresses": addresses,
-            })).hexdigest(),
+            "authorization": (
+                {"issued": True, "authorized_by": authorized_by, "expires_at": authorization["expires_at"]}
+                if authorization else
+                {"issued": False, "reason": (
+                    "No signed-in engineer session." if not authorized_by
+                    else "No restore signing key is configured, so the restore stops after the plan.")}
+            ),
         }
         default_run_url = f"https://github.com/{gh.repo}/actions/workflows/{workflow_name}"
         remediations = []
@@ -1565,9 +1595,13 @@ class Orchestrator:
             self.store.record_audit(
                 finding.id,
                 "workspace_restore_requested",
-                f"Requested {'targeted ' if targeted else ''}workspace restore plan for {len(addresses)} resource(s).",
+                f"Restore AWS selected for {len(addresses)} resource(s)"
+                + (f"{' (targeted)' if targeted else ''}: the plan, policy gate, apply and verification run automatically."
+                   if authorization else f"{' (targeted)' if targeted else ''}: plan only. No signed authorization was issued."),
                 actor=decided_by,
-                details={"correlation_id": correlation_id, "addresses": addresses, "targeted": targeted},
+                details={"correlation_id": correlation_id, "addresses": addresses, "targeted": targeted,
+                         "authorization_issued": bool(authorization), "authorized_by": authorized_by if authorization else None,
+                         "authorization_expires_at": authorization["expires_at"] if authorization else None},
             )
         return findings, remediations[0]
 
@@ -1645,8 +1679,6 @@ class Orchestrator:
                 status = "plan_ready"
             else:
                 status, error = "failed", "Apply or verification did not complete. Review the linked GitHub run."
-        elif apply.get("status") in {"waiting", "pending"}:
-            status = "awaiting_approval"
 
         steps = [step for job in jobs.values() for step in job.get("steps", [])]
         failed_step = next((step.get("name") for step in steps if step.get("conclusion") == "failure"), None)
@@ -1818,7 +1850,7 @@ class Orchestrator:
                         existing_obj = s3.get_object(Bucket=self.settings.drift_report_bucket, Key=key)
                         with closing(existing_obj["Body"]) as fh:
                             existing = json.load(fh)
-                        transient = {"created_at", "reapproved_at", "reapproved_by", "reapprove_rationale"}
+                        transient = {"created_at", "gate_rerun_at", "gate_rerun_by", "reapproved_at", "reapproved_by", "reapprove_rationale"}
                         prior = {k: v for k, v in existing.items() if k not in transient}
                         requested = {k: v for k, v in json.loads(body_bytes).items() if k not in transient}
                         if canonical_json(prior) == canonical_json(requested):
@@ -1842,8 +1874,6 @@ class Orchestrator:
         allow_create: bool = False,
         approval_meta: dict[str, Any] | None = None,
         adoption_paths: list[str] | None = None,
-        approved_companions: list[str] | None = None,
-        acknowledged_high_risk: list[str] | None = None,
         request_id: str | None = None,
         direction: str = "update_iac",
     ) -> Finding:
@@ -1859,8 +1889,6 @@ class Orchestrator:
             allow_create=allow_create,
             approval_meta=approval_meta,
             adoption_paths=adoption_paths,
-            approved_companions=approved_companions,
-            acknowledged_high_risk=acknowledged_high_risk,
             request_id=request_id,
             direction=direction,
         )
@@ -1879,8 +1907,6 @@ class Orchestrator:
         allow_create: bool = False,
         approval_meta: dict[str, Any] | None = None,
         adoption_paths: list[str] | None = None,
-        approved_companions: list[str] | None = None,
-        acknowledged_high_risk: list[str] | None = None,
         request_id: str | None = None,
         direction: str = "update_terraform",
     ) -> Finding:
@@ -1903,21 +1929,6 @@ class Orchestrator:
             self.reviewed_identity(finding, target)
 
         meta = dict(approval_meta or {})
-        try:
-            clean_companions = normalize_terraform_addresses(
-                list(meta.get("approved_companions") or []) + list(approved_companions or []),
-                field_name="approved_companions",
-            )
-            clean_high_risk = normalize_terraform_addresses(
-                list(meta.get("acknowledged_high_risk") or []) + list(acknowledged_high_risk or []),
-                field_name="acknowledged_high_risk",
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if clean_high_risk and not rationale.strip():
-            raise HTTPException(status_code=422, detail="acknowledged_high_risk requires a non-empty rationale.")
-        meta["approved_companions"] = clean_companions
-        meta["acknowledged_high_risk"] = clean_high_risk
         dedicated_approval = allow_create or any(
             meta.get(key) for key in ("allowed_imports", "approved_creates", "approved_replaces", "expected_values")
         )
@@ -2004,8 +2015,6 @@ class Orchestrator:
                 "rationale": rationale,
                 "engineer_prompt": engineer_prompt.strip(),
                 "scoped_addresses": scoped_addresses or [],
-                "approved_companions": clean_companions,
-                "acknowledged_high_risk": clean_high_risk,
             },
         )
 
@@ -2140,8 +2149,6 @@ class Orchestrator:
                         "head_sha": rem.head_sha,
                         "base_sha": rem.base_sha,
                         "scoped_addresses": scoped_addresses or [],
-                        "approved_companions": clean_companions,
-                        "acknowledged_high_risk": clean_high_risk,
                     },
                 )
                 return finding
@@ -2353,8 +2360,6 @@ class Orchestrator:
             "approved_creates": meta.get("approved_creates") or [],
             "approved_replaces": meta.get("approved_replaces") or [],
             "expected_values": meta.get("expected_values") or [],
-            "approved_companions": meta.get("approved_companions") or [],
-            "acknowledged_high_risk": meta.get("acknowledged_high_risk") or [],
             "allow_scoped_changes": bool(allow_scoped_changes),
             "allow_create": bool(allow_create),
             "created_at": _utcnow().isoformat(),
@@ -2424,16 +2429,6 @@ class Orchestrator:
             f"- **Base / Head Revision:** `{base_sha[:8]}` → `{commit_head_sha[:8]}`\n"
             f"- **Approved Scope:** `{scope_summary}`\n"
             + (f"- **Approved Import IDs:** `{', '.join(imp_ids)}`\n" if imp_ids else "")
-            + (
-                f"- **Approved Companion Resources:** `{', '.join(approval_record['approved_companions'])}`\n"
-                if approval_record["approved_companions"]
-                else ""
-            )
-            + (
-                f"- **Acknowledged High-Risk Resources:** `{', '.join(approval_record['acknowledged_high_risk'])}`\n"
-                if approval_record["acknowledged_high_risk"]
-                else ""
-            )
             + f"- **Engineer Rationale:** {rationale or '_none provided_'}\n\n"
             f"### Patch Summary\n{patch_summary}\n\n"
             f"> `pr-plan.yml` validates this PR against trusted `origin` policy and the immutable approval record.\n"
@@ -2555,7 +2550,7 @@ class Orchestrator:
              f"{head}:refs/heads/{branch}"], "push", gh.token)
 
     async def get_remediation_pr_status(self, remediation_id: str) -> dict[str, Any]:
-        """Inspect live PR head/base SHAs and changed files so engineer can review before reapproval."""
+        """Inspect live PR head/base SHAs and changed files, and whether the policy gate ran for them."""
         rem = self.store.get_remediation(remediation_id)
         if not rem or rem.direction not in ("update_terraform", "update_iac") or not rem.pr_number:
             raise HTTPException(status_code=404, detail="Pull Request remediation not found.")
@@ -2580,7 +2575,7 @@ class Orchestrator:
             "base_sha": base_sha,
             "approved_head_sha": rem.head_sha,
             "approved_base_sha": rem.base_sha,
-            "needs_reapproval": bool(
+            "needs_gate_rerun": bool(
                 head_sha and base_sha and (
                     rem.error == STALE_BASE or head_sha != (rem.head_sha or "") or base_sha != (rem.base_sha or "")
                 )
@@ -2600,7 +2595,7 @@ class Orchestrator:
         self, remediation_id: str, feedback: str, expected_head_sha: str, expected_base_sha: str,
         expected_fingerprint: str, decided_by: str,
     ) -> dict[str, Any]:
-        """Prepare another commit on the reviewed branch. Approval remains bound to the old SHA."""
+        """Prepare another commit on the reviewed branch, then re-run the policy gate for the new head."""
         rem = self.store.get_remediation(remediation_id)
         if not rem or rem.direction not in ("update_terraform", "update_iac") or not rem.pr_number:
             raise HTTPException(404, "Patch PR not found.")
@@ -2753,19 +2748,29 @@ class Orchestrator:
         self.store.record_audit(finding.id, "patch_revision_published", patch.summary, actor=decided_by,
                                 details={"remediation_id": rem.id, "previous_head": expected_head_sha,
                                          "head_sha": new_head, "files": sorted(files)})
-        return {"finding": latest, "head_sha": new_head,
-                "message": "New commit pushed to the same PR. Review the updated diff and reapprove this revision."}
+        # The engineer asked for this revision, and the PR review in GitHub is the next human step. The gate re-runs
+        # against the new head by itself: there is no separate approval click.
+        try:
+            rerun = await self.rerun_pr_gate(rem.id, decided_by)
+            message = f"New commit pushed to the same PR. {rerun['message']}"
+        except HTTPException as exc:
+            # The revision itself is published. A failed gate re-run must not hold the PR: the new head has no gate
+            # status yet, so branch protection blocks the merge until the engineer re-runs the gate.
+            if revision_operation:
+                with suppress(HTTPException):
+                    held_key, held = self.operations.acquire_revision(finding, rem.id, review=True)
+                    if held:
+                        self.operations.save(held_key, held, phase="pr_open")
+            message = ("New commit pushed to the same PR, but the policy gate could not be re-run: "
+                       f"{exc.detail} Use Re-run policy gate to retry.")
+        return {"finding": latest, "head_sha": new_head, "message": message}
 
-    async def reapprove_pr_revision(
-        self,
-        remediation_id: str,
-        decided_by: str,
-        rationale: str,
-        *,
-        expected_head_sha: str | None = None,
-        expected_base_sha: str | None = None,
-    ) -> dict[str, Any]:
-        """Bind a new immutable S3 approval record to an engineer-reviewed open head/base SHA tuple and retrigger CI."""
+    async def rerun_pr_gate(self, remediation_id: str, decided_by: str) -> dict[str, Any]:
+        """Bind a new immutable S3 approval record to the live open head/base and run the policy gate again.
+
+        This is not an approval. The record still carries only what the engineer selected when the PR was
+        opened. The gate checks the live head against it, and the engineer reviews the PR in GitHub.
+        """
         rem = self.store.get_remediation(remediation_id)
         if not rem or rem.direction not in ("update_terraform", "update_iac") or not rem.pr_number:
             raise HTTPException(status_code=404, detail="Pull Request remediation not found.")
@@ -2775,7 +2780,7 @@ class Orchestrator:
 
         self._assert_fresh_fingerprint(finding, rem.bound_fingerprint)
         if finding.status == "resolved" or (rem.status != "pr_open" and rem.error != STALE_BASE):
-            raise HTTPException(409, "Reapproval requires an open remediation and unresolved finding.")
+            raise HTTPException(409, "Re-running the gate requires an open remediation and unresolved finding.")
 
         gh = self._gh_for_finding(finding)
         pr = await gh.get_pull_request(rem.pr_number)
@@ -2785,7 +2790,7 @@ class Orchestrator:
         base_obj = pr.get("base") or {}
         head_repo = ((head_obj.get("repo") or {}).get("full_name") or "").strip().lower()
         if head_repo and head_repo != finding.repo.strip().lower():
-            raise HTTPException(status_code=409, detail="Cross-fork PRs cannot be approved for drift reconciliation.")
+            raise HTTPException(status_code=409, detail="Cross-fork PRs cannot be gated for drift reconciliation.")
 
         head_sha = str(head_obj.get("sha") or "").strip()
         base_sha = str(base_obj.get("sha") or "").strip()
@@ -2793,28 +2798,13 @@ class Orchestrator:
         if not head_sha or not base_sha or not branch:
             raise HTTPException(status_code=502, detail="GitHub PR response missing head/base commit metadata.")
 
-        if not expected_head_sha or not expected_base_sha:
-            raise HTTPException(
-                status_code=422,
-                detail="expected_head_sha and expected_base_sha are required after inspecting live PR changes.",
-            )
-        if expected_head_sha != head_sha or expected_base_sha != base_sha:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"PR revision changed before confirmation (reviewed {expected_head_sha[:8]}/{expected_base_sha[:8]}, "
-                    f"live {head_sha[:8]}/{base_sha[:8]}). Inspect the latest PR diff and try again."
-                ),
-            )
-
         base_record: dict[str, Any] = {}
         if rem.approval_record_json:
             try:
                 base_record = json.loads(rem.approval_record_json)
             except json.JSONDecodeError:
                 base_record = {}
-        # Collateral approvals are bound to the reviewed head/base. A new revision starts at must-be-no-op.
-        base_record.pop(blast.AMENDMENT_KEY, None)
+        base_record.pop("_consumer_approvals", None)  # written by earlier releases
         target_obj = self._verified_target_for(finding)
         if finding.target_id and not target_obj:
             raise HTTPException(409, REVIEW_CHANGED)
@@ -2850,13 +2840,10 @@ class Orchestrator:
             "approved_creates": base_record.get("approved_creates") or [],
             "approved_replaces": base_record.get("approved_replaces") or [],
             "expected_values": base_record.get("expected_values") or [],
-            "approved_companions": base_record.get("approved_companions") or [],
-            "acknowledged_high_risk": base_record.get("acknowledged_high_risk") or [],
             "allow_scoped_changes": bool(base_record.get("allow_scoped_changes", False)),
             "allow_create": bool(base_record.get("allow_create", False)),
-            "reapproved_by": decided_by,
-            "reapprove_rationale": rationale,
-            "reapproved_at": _utcnow().isoformat(),
+            "gate_rerun_by": decided_by,
+            "gate_rerun_at": _utcnow().isoformat(),
         }
         async with self._approval_owner(finding, rem) as (approval_key, approval_op):
             if approval_op:
@@ -2913,20 +2900,20 @@ class Orchestrator:
                 suffix = f" (HTTP {exc.status_code})." if isinstance(exc, GitHubError) and exc.status_code else "."
                 raise HTTPException(
                     status_code=502,
-                    detail=f"Approval saved, but retriggering {wf_disp} failed{suffix}",
+                    detail=f"The approval record was saved, but retriggering {wf_disp} failed{suffix}",
                 ) from exc
 
             self.store.record_audit(
                 finding.id,
-                "pr_revision_reapproved",
-                f"Reapproved PR #{rem.pr_number} at head={head_sha[:8]} base={base_sha[:8]} and dispatched {wf_disp}.",
+                "pr_gate_rerun",
+                f"Re-ran the policy gate for PR #{rem.pr_number} at head={head_sha[:8]} base={base_sha[:8]} ({wf_disp}).",
                 actor=decided_by,
-                details={"remediation_id": rem.id, "head_sha": head_sha, "base_sha": base_sha, "rationale": rationale},
+                details={"remediation_id": rem.id, "head_sha": head_sha, "base_sha": base_sha},
             )
             return {
                 "remediation": rem,
                 "finding": self.store.get_finding(finding.id) or finding,
-                "message": f"Reapproved PR #{rem.pr_number} ({head_sha[:8]}) and retriggered {wf_disp} check.",
+                "message": f"The policy gate is re-running for PR #{rem.pr_number} ({head_sha[:8]}) via {wf_disp}.",
             }
 
     def _consumer_remediation(self, remediation_id: str) -> tuple[Remediation, Finding]:
@@ -2950,105 +2937,10 @@ class Orchestrator:
     async def get_remediation_consumers(self, remediation_id: str) -> dict[str, Any]:
         """Environments, accounts and roots this PR changes, with each one's planned change and gate result."""
         rem, _ = self._consumer_remediation(remediation_id)
-        record, amendment = blast.split_record(rem.approval_record_json)
+        record = blast.load_record(rem.approval_record_json)
         report = await self._gate_report(rem, record)
-        view = blast.consumer_view(record, report, amendment, head_sha=rem.head_sha)
+        view = blast.consumer_view(record, report, head_sha=rem.head_sha)
         return {**view, "remediation_id": rem.id, "pr_number": rem.pr_number, "run_url": (report or {}).get("run_url")}
-
-    def _write_s3_consumer_approvals(
-        self, repo: str, branch: str, head_sha: str, base_sha: str, document: dict[str, Any], digest_hex: str
-    ) -> str | None:
-        """Write the engineer's collateral approvals at a content-addressed, write-once key."""
-        if not self.settings.drift_report_bucket:
-            if self.settings.github_configured:
-                raise HTTPException(500, "MSP_DRIFT_REPORT_BUCKET must be configured to store immutable S3 approval records.")
-            return None
-        key = f"approvals/{repo.strip().lower()}/{branch}/{head_sha}/{base_sha}.consumers/{digest_hex}.json"
-        try:
-            boto3.client("s3", region_name=self.settings.aws_region).put_object(
-                Bucket=self.settings.drift_report_bucket, Key=key,
-                Body=json.dumps(document, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8"),
-                ContentType="application/json", IfNoneMatch="*",
-            )
-        except ClientError as exc:
-            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-            if exc.response.get("Error", {}).get("Code") != "PreconditionFailed" and status != 412:
-                raise approval_storage_error(exc) from exc
-            # Same content address means the same document.
-        except BotoCoreError as exc:
-            raise approval_storage_error(exc) from exc
-        return key
-
-    async def approve_consumers(
-        self,
-        remediation_id: str,
-        *,
-        decided_by: str,
-        rationale: str,
-        expected_head_sha: str,
-        expected_base_sha: str,
-        approvals: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        """Record an engineer's explicit approval of collateral consumer changes and retrigger the PR gate.
-
-        Only an engineer session reaches this. Each approval is bound to the plan digest that CI reported
-        for this exact head/base, so a different plan in any environment is blocked again.
-        """
-        rem, finding = self._consumer_remediation(remediation_id)
-        if finding.status == "resolved" or rem.status not in ("pr_open", "blocked"):
-            raise HTTPException(409, "Collateral approval requires an open remediation on an unresolved finding.")
-        if not rem.head_sha or not rem.base_sha or (expected_head_sha, expected_base_sha) != (rem.head_sha, rem.base_sha):
-            raise HTTPException(409, "The PR revision changed since you reviewed it. Reload the consumers and review again.")
-        gh = self._gh_for_finding(finding)
-        pr = await gh.get_pull_request(rem.pr_number)
-        head_obj, base_obj = pr.get("head") or {}, pr.get("base") or {}
-        if pr.get("state") != "open" or head_obj.get("sha") != rem.head_sha or base_obj.get("sha") != rem.base_sha:
-            raise HTTPException(409, "The live PR no longer matches the approved revision. Reapprove the PR first.")
-        record, _ = blast.split_record(rem.approval_record_json)
-        if not blast.is_v2(record):
-            raise HTTPException(409, "This PR was opened before cross-environment approvals existed. Open a new PR.")
-        report = await self._gate_report(rem, record)
-        digests = blast.reported_digests(report, record, rem.head_sha)
-        try:
-            document, digest_hex = blast.make_amendment(
-                record, approvals, approved_by=decided_by, rationale=rationale,
-                approved_at=_utcnow().isoformat(), reported_digests=digests,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        target_obj = self._verified_target_for(finding)
-        if not target_obj or target_obj.get("runner") != "central":
-            raise HTTPException(409, "Collateral approvals require the central runner.")
-        async with self._approval_owner(finding, rem) as (approval_key, approval_op):
-            if approval_op:
-                self._check_patch_revision(finding, approval_key, approval_op)
-            await run_in_threadpool(
-                self._write_s3_consumer_approvals, finding.repo, record["branch"], rem.head_sha, rem.base_sha, document, digest_hex,
-            )
-            rem.approval_record_json = json.dumps({**record, blast.AMENDMENT_KEY: document}, default=str)
-            rem = self.store.save_remediation(rem)
-            if approval_op:
-                self.operations.save(approval_key, approval_op, phase="pr_open", head_sha=rem.head_sha, base_sha=rem.base_sha,
-                                     remediation=rem.model_dump(mode="json"))
-            try:
-                await self._central_gh().dispatch_workflow(
-                    "central-pr-plan.yml",
-                    inputs=self._pr_plan_inputs(finding, target_obj, rem.pr_number, rem.head_sha, rem.base_sha,
-                                                record["branch"], consumer_approvals=digest_hex),
-                )
-            except (GitHubError, httpx.RequestError) as exc:
-                raise HTTPException(502, "Approvals saved, but retriggering central-pr-plan.yml failed.") from exc
-        self.store.record_audit(
-            finding.id,
-            "consumer_changes_approved",
-            f"Approved collateral changes in {len(document['unit_approvals'])} environment(s) on PR #{rem.pr_number}.",
-            actor=decided_by,
-            details={"remediation_id": rem.id, "units": sorted(document["unit_approvals"]), "approvals_digest": digest_hex,
-                     "rationale": rationale},
-        )
-        view = blast.consumer_view(record, report, document, head_sha=rem.head_sha)
-        return {"remediation": rem, "message": f"Approved {len(document['unit_approvals'])} environment(s) and retriggered the PR gate.",
-                "consumers": {**view, "remediation_id": rem.id}}
 
     @staticmethod
     def _validate_and_coerce_inputs(opt: dict[str, Any], raw_inputs: dict[str, Any], item_title: str) -> dict[str, Any]:
@@ -3125,7 +3017,9 @@ class Orchestrator:
                 coerced[name] = str(val)
         return coerced
 
-    async def execute_decision_plan(self, finding_id: str, req: ExecuteDecisionSurfaceRequest) -> dict[str, Any]:
+    async def execute_decision_plan(
+        self, finding_id: str, req: ExecuteDecisionSurfaceRequest, *, authorized_by: str | None = None,
+    ) -> dict[str, Any]:
         """Validate engineer choices against the compiled A2UI surface and dispatch bounded lanes."""
         finding = self.store.get_finding(finding_id)
         if not finding:
@@ -3459,8 +3353,6 @@ class Orchestrator:
                 allow_scoped_changes=allow_scoped_changes,
                 allow_create=allow_create,
                 adoption_paths=adoption_paths,
-                approved_companions=req.approved_companions,
-                acknowledged_high_risk=req.acknowledged_high_risk,
                 request_id=req.request_id,
                 approval_meta={
                     "decision_version": surface["decisionVersion"],
@@ -3545,13 +3437,16 @@ class Orchestrator:
                             ),
                         )
                     selections = [RestoreSelection(finding_id=f.id, fingerprint=f.fingerprint) for f in same_ws_targets]
-                    await self.restore_workspace(selections, restore_rationale, req.decided_by, targeted=targeted)
+                    await self.restore_workspace(
+                selections, restore_rationale, req.decided_by, targeted=targeted, authorized_by=authorized_by,
+            )
                 else:
                     await self.decide_restore(
                         finding.id,
                         decided_by=req.decided_by,
                         rationale=restore_rationale,
                         expected_fingerprint=req.expected_fingerprint,
+                        authorized_by=authorized_by,
                     )
                 executed_lanes.append("restore_aws")
                 summary_parts.append(

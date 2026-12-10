@@ -17,7 +17,7 @@ def _workflow(name: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# M6: the central plan role can read reviewed restore plans and engineer receipts
+# M6: the central plan role can read reviewed restore plans (and nothing for a receipt: the selection is the authorization)
 # ---------------------------------------------------------------------------
 
 def _allowed_resources(statements, action: str, bucket_arn: str) -> list[str]:
@@ -29,7 +29,7 @@ def _allowed_resources(statements, action: str, bucket_arn: str) -> list[str]:
     ]
 
 
-def test_bootstrap_plan_role_reads_the_reviewed_plan_and_receipt_within_the_session_policy():
+def test_bootstrap_plan_role_reads_the_reviewed_plan_within_the_session_policy():
     hcl2 = pytest.importorskip("hcl2")
     with (REPO_ROOT / "msp-platform/bootstrap/main.tf").open(encoding="utf-8") as stream:
         document = hcl2.load(stream)
@@ -50,11 +50,12 @@ def test_bootstrap_plan_role_reads_the_reviewed_plan_and_receipt_within_the_sess
     session_resources = list(session["Resource"])
 
     plan_key = "restore-plans/acme/app/42/1.tfplan"
-    receipt_key = "approvals/restore/restore-" + "a" * 32 + "/42/1.json"
-    for key in (plan_key, receipt_key):
-        arn = f"{bucket}/{key}"
-        assert any(fnmatch.fnmatchcase(arn, pattern) for pattern in granted), key
-        assert any(fnmatch.fnmatchcase(arn, pattern) for pattern in session_resources), key
+    arn = f"{bucket}/{plan_key}"
+    assert any(fnmatch.fnmatchcase(arn, pattern) for pattern in granted), plan_key
+    assert any(fnmatch.fnmatchcase(arn, pattern) for pattern in session_resources), plan_key
+    # No post-plan receipt exists, so the apply session may not read the approvals prefix.
+    receipt_arn = f"{bucket}/approvals/restore/restore-{'a' * 32}/42/1.json"
+    assert not any(fnmatch.fnmatchcase(receipt_arn, pattern) for pattern in session_resources)
     # Exactly the reviewed prefixes: no whole-bucket read and no other prefix.
     assert f"{bucket}/restore-plans/*" in granted
     assert not any(pattern in (f"{bucket}/*", f"{bucket}") for pattern in granted)
@@ -161,7 +162,7 @@ def test_hcl_restore_still_blocks_an_incomplete_plan_that_was_not_targeted(monke
     assert "PLAN_VALID" in _failed(policy)
 
 # ---------------------------------------------------------------------------
-# M5: a valid collateral approval from a signed-in engineer reaches the orchestrator
+# M5: the collateral approval route is gone, for engineers and agents alike
 # ---------------------------------------------------------------------------
 
 from unittest.mock import AsyncMock  # noqa: E402
@@ -183,34 +184,21 @@ def _settings(tmp_path, **overrides) -> Settings:
     )
 
 
-def test_collateral_approval_route_uses_the_signed_in_engineer(tmp_path, monkeypatch):
+def test_the_collateral_approval_route_no_longer_exists_for_a_signed_in_engineer(tmp_path):
     cfg = _settings(tmp_path)
-    rem = Remediation(finding_id="finding", direction="update_iac", status="pr_open")
-    approve = AsyncMock(return_value={"remediation": rem, "consumers": {"consumers": []}, "message": "ok"})
-    monkeypatch.setattr(Orchestrator, "approve_consumers", approve)
     path = "/api/remediations/rem_x/consumer-approvals"
-    body = {
-        "decided_by": "spoofed", "rationale": "reviewed", "expected_head_sha": HEAD, "expected_base_sha": BASE,
-        "approvals": [{"unit_key": "k", "approved_plan_digest": "c" * 64, "approved_addresses": ["a.b"]}],
-    }
+    body = {"rationale": "reviewed", "expected_head_sha": HEAD, "expected_base_sha": BASE,
+            "approvals": [{"unit_key": "k", "approved_plan_digest": "c" * 64, "approved_addresses": ["a.b"]}]}
+    assert not hasattr(Orchestrator, "approve_consumers")
     with TestClient(create_app(cfg), base_url="https://testserver") as client:
-        # The engineer API bearer and the agent token are not browser sessions.
-        for token in ("engineer-test", "agent-test"):
-            assert client.post(path, json=body, headers={"Authorization": f"Bearer {token}"}).status_code == 401
-        approve.assert_not_awaited()
         headers = {"Origin": "https://testserver"}
         login = client.post("/api/auth/login", json={"username": cfg.login_username, "password": "engineer-test"}, headers=headers)
         assert login.status_code == 200
-        assert client.post(path, json=body, headers={"Origin": "https://other.example"}).status_code == 403
-        response = client.post(path, json=body, headers=headers)
-        assert response.status_code == 200, response.text
-    approve.assert_awaited_once()
-    assert approve.await_args.kwargs["decided_by"] == cfg.login_username
-    assert approve.await_args.kwargs["expected_head_sha"] == HEAD
+        assert client.post(path, json=body, headers=headers).status_code in (404, 405)
 
 
 # ---------------------------------------------------------------------------
-# L1: consumer approval storage errors return a stable code, never SDK detail
+# L1: approval record storage errors return a stable code, never SDK detail
 # ---------------------------------------------------------------------------
 
 from botocore.exceptions import ClientError, EndpointConnectionError  # noqa: E402
@@ -224,7 +212,7 @@ from app.store import Store  # noqa: E402
     ClientError({"Error": {"Code": "AccessDenied", "Message": "arn:aws:iam::123456789012:role/secret denied"},
                  "ResponseMetadata": {"HTTPStatusCode": 403}}, "PutObject"),
 ])
-def test_consumer_approval_storage_failures_return_a_stable_code(tmp_path, monkeypatch, error):
+def test_approval_record_storage_failures_return_a_stable_code(tmp_path, monkeypatch, error):
     cfg = _settings(tmp_path, drift_report_bucket="approvals-test")
     store = Store(cfg.database_url)
     store.init_db()
@@ -232,7 +220,7 @@ def test_consumer_approval_storage_failures_return_a_stable_code(tmp_path, monke
     client = type("S3", (), {"put_object": lambda self, **kwargs: (_ for _ in ()).throw(error)})()
     monkeypatch.setattr("app.services.orchestrator.boto3.client", lambda *a, **k: client)
     with pytest.raises(HTTPException) as caught:
-        orchestrator._write_s3_consumer_approvals("acme/app", "msp/drift-fix-1", HEAD, BASE, {"unit_approvals": {}}, "d" * 64)
+        orchestrator._write_s3_approval_record("acme/app", "msp/drift-fix-1", HEAD, BASE, {"unit_approvals": {}})
     assert caught.value.status_code == 502
     assert caught.value.detail == {"code": "approval_storage_failed", "message": "Could not access approval storage."}
     assert "secret" not in json.dumps(caught.value.detail) and "9000" not in json.dumps(caught.value.detail)
@@ -288,7 +276,7 @@ def test_recovery_of_a_pr_merged_at_the_approved_revisions_is_still_a_merge(regi
     assert not [e for e in store.list_audit(finding.id) if e.event_type == "unexpected_merge"]
 
 # ---------------------------------------------------------------------------
-# L2: a legacy setup is never reported as restore-ready
+# L2: a legacy setup is never reported as restore-ready. There is no environment reviewer check.
 # ---------------------------------------------------------------------------
 
 import httpx  # noqa: E402
@@ -296,24 +284,28 @@ from fastapi import FastAPI  # noqa: E402
 
 from app.services import onboarding_prerequisites  # noqa: E402
 
-RESTORE_REVIEWERS = {"protection_rules": [{"type": "required_reviewers", "reviewers": [{"type": "User"}]}]}
+FULL_PROTECTION = {
+    "required_status_checks": {"strict": True, "contexts": ["MSP Policy Gate"], "checks": []},
+    "required_pull_request_reviews": {"required_approving_review_count": 1},
+}
 
 
-def _prerequisites(tmp_path, monkeypatch, *, secrets: dict[str, list[str]], variables: dict[str, str], **overrides):
+def _prerequisites(tmp_path, monkeypatch, *, secrets: dict[str, list[str]], variables: dict[str, str],
+                   protection=None, protection_status: int = 200, query: str = "", **overrides):
     cfg = Settings(_env_file=None, api_token="engineer-test", github_repo="example/worker", github_token="gh-token",
                    github_default_branch="main", dry_run_github=False, **overrides)
     store = Store(f"sqlite:///{tmp_path / 'prereq.db'}")
     store.init_db()
     app = FastAPI()
     app.include_router(onboarding_prerequisites.router(cfg, store))
+    requested: list[str] = []
 
     async def github_get(self, route, **kwargs):
+        requested.append(route)
         request = httpx.Request("GET", f"https://api.github.com{route}")
         if route.endswith("/actions/workflows"):
             payload = {"workflows": [{"path": f".github/workflows/{name}", "state": "active"}
                                      for name in onboarding_prerequisites._WORKFLOWS]}
-        elif route.endswith("/environments/sandbox"):
-            payload = RESTORE_REVIEWERS
         elif "/variables/" in route:
             name = route.rsplit("/", 1)[1]
             scope = "sandbox" if "/environments/sandbox/" in route else "repo"
@@ -325,13 +317,20 @@ def _prerequisites(tmp_path, monkeypatch, *, secrets: dict[str, list[str]], vari
         elif route.endswith("/secrets"):
             scope = "sandbox" if "/environments/sandbox/" in route else "repo"
             payload = {"secrets": [{"name": name} for name in secrets.get(scope, [])]}
-        else:
+        elif route.endswith("/protection/required_status_checks"):
             payload = {"strict": True, "contexts": ["MSP Policy Gate"]}
+        elif route.endswith("/protection"):
+            body = {"message": "Branch not protected"} if protection_status == 404 else (protection if protection is not None else FULL_PROTECTION)
+            return httpx.Response(protection_status, json=body, request=request)
+        else:
+            payload = {}
         return httpx.Response(200, json=payload, request=request)
 
     monkeypatch.setattr(httpx.AsyncClient, "get", github_get)
     with TestClient(app) as client:
-        return client.get("/api/onboarding/prerequisites").json()
+        result = client.get("/api/onboarding/prerequisites" + query).json()
+    result["_requested"] = requested
+    return result
 
 
 def _by_id(result: dict) -> dict:
@@ -339,29 +338,91 @@ def _by_id(result: dict) -> dict:
 
 
 def test_legacy_restore_setup_is_not_restore_ready(tmp_path, monkeypatch):
-    # Reviewers exist, but there is no receipt key, no agent token, only the legacy role secret, and no opt-in.
+    # No receipt key, no agent token and only the legacy role secret. The kill switch is not engaged.
     result = _prerequisites(tmp_path, monkeypatch, secrets={"repo": ["AWS_CI_ROLE_ARN"]}, variables={})
     checks = _by_id(result)
-    assert checks["restore_required_reviewers"]["status"] == "pass"
     assert result["restore_apply_ready"] is False
     for capability in ("restore_receipt_signer", "restore_agent_token", "restore_worker_receipt_key", "restore_plan_role"):
         assert checks[capability]["status"] == "fail", capability
-    assert checks["restore_apply_opt_in"]["status"] == "warn" and "plan-only" in checks["restore_apply_opt_in"]["message"]
+    assert checks["restore_apply_opt_in"]["status"] == "pass"  # unset means enabled
     assert result["ready"] is True  # onboarding itself is unaffected
 
 
+def test_there_is_no_environment_reviewer_prerequisite_and_the_sandbox_environment_is_never_inspected(tmp_path, monkeypatch):
+    result = _prerequisites(tmp_path, monkeypatch, secrets={"repo": ["AWS_CI_PLAN_ROLE_ARN", "MSP_RESTORE_RECEIPT_KEY"]},
+                            variables={}, restore_receipt_key="k" * 40, agent_token="agent-token")
+    assert "restore_required_reviewers" not in _by_id(result)
+    assert not any(route.endswith("/environments/sandbox") for route in result["_requested"])
+    assert result["restore_apply_ready"] is True
+
+
 def test_restore_is_ready_only_when_every_capability_is_confirmed(tmp_path, monkeypatch):
-    full = {"secrets": {"repo": ["AWS_CI_PLAN_ROLE_ARN"], "sandbox": ["MSP_RESTORE_RECEIPT_KEY"]},
-            "variables": {"MSP_ENABLE_RESTORE": "true"}, "restore_receipt_key": "k" * 40, "agent_token": "agent-token"}
+    full = {"secrets": {"repo": ["AWS_CI_PLAN_ROLE_ARN", "MSP_RESTORE_RECEIPT_KEY"]},
+            "variables": {}, "restore_receipt_key": "k" * 40, "agent_token": "agent-token"}
     ready = _prerequisites(tmp_path, monkeypatch, **full)
     assert ready["restore_apply_ready"] is True
     assert "k" * 40 not in json.dumps(ready) and "agent-token" not in json.dumps(ready)
+    explicitly_on = _prerequisites(tmp_path, monkeypatch, **{**full, "variables": {"MSP_ENABLE_RESTORE": "true"}})
+    assert explicitly_on["restore_apply_ready"] is True
     for removal in ({"restore_receipt_key": ""}, {"agent_token": ""}, {"agent_token": "engineer-test"},
-                    {"restore_receipt_key": "short"}, {"secrets": {"repo": ["AWS_CI_ROLE_ARN"], "sandbox": ["MSP_RESTORE_RECEIPT_KEY"]}},
-                    {"secrets": {"repo": ["AWS_CI_PLAN_ROLE_ARN"], "sandbox": []}},
-                    {"variables": {"MSP_ENABLE_RESTORE": "false"}}, {"variables": {}}):
+                    {"restore_receipt_key": "short"}, {"secrets": {"repo": ["AWS_CI_ROLE_ARN", "MSP_RESTORE_RECEIPT_KEY"]}},
+                    {"secrets": {"repo": ["AWS_CI_PLAN_ROLE_ARN"]}},
+                    {"variables": {"MSP_ENABLE_RESTORE": "false"}}):
         result = _prerequisites(tmp_path, monkeypatch, **{**full, **removal})
         assert result["restore_apply_ready"] is False, removal
+    engaged = _by_id(_prerequisites(tmp_path, monkeypatch, **{**full, "variables": {"MSP_ENABLE_RESTORE": "false"}}))
+    assert engaged["restore_apply_opt_in"]["status"] == "warn" and "kill switch" in engaged["restore_apply_opt_in"]["message"]
+
+
+def test_the_worker_verification_key_must_be_a_repository_secret(tmp_path, monkeypatch):
+    """The plan job has no environment, so an environment secret never reaches the step that verifies the authorization."""
+    for scope, status in (("repo", "pass"), ("sandbox", "fail")):
+        result = _prerequisites(tmp_path, monkeypatch, secrets={"repo": ["AWS_CI_PLAN_ROLE_ARN"], scope: ["MSP_RESTORE_RECEIPT_KEY"]},
+                                variables={}, restore_receipt_key="k" * 40, agent_token="agent-token")
+        check = _by_id(result)["restore_worker_receipt_key"]
+        assert check["status"] == status, scope
+        assert status == "pass" or "repository" in check["fix_hint"]
+
+
+QUERY = "?target_repo=acme/app&target_branch=main"
+
+
+def test_merge_review_check_passes_when_the_gate_and_an_approving_review_are_required(tmp_path, monkeypatch):
+    result = _prerequisites(tmp_path, monkeypatch, secrets={}, variables={}, query=QUERY)
+    check = _by_id(result)["merge_review_required:acme/app:main"]
+    assert check["status"] == "pass" and check["fix_hint"] == ""
+
+
+@pytest.mark.parametrize("protection, missing", [
+    ({"required_status_checks": {"strict": True, "contexts": ["MSP Policy Gate"]}}, "approving pull request review"),
+    ({"required_status_checks": {"strict": True, "contexts": ["MSP Policy Gate"]},
+      "required_pull_request_reviews": {"required_approving_review_count": 0}}, "approving pull request review"),
+    ({"required_pull_request_reviews": {"required_approving_review_count": 1}}, "MSP Policy Gate check"),
+    ({"required_status_checks": {"contexts": ["other"]}, "required_pull_request_reviews": {"required_approving_review_count": 2}},
+     "MSP Policy Gate check"),
+])
+def test_merge_review_check_warns_with_a_fix_hint_when_either_requirement_is_missing(tmp_path, monkeypatch, protection, missing):
+    result = _prerequisites(tmp_path, monkeypatch, secrets={}, variables={}, protection=protection, query=QUERY)
+    check = _by_id(result)["merge_review_required:acme/app:main"]
+    assert check["status"] == "warn" and missing in check["message"] and "approving pull request review" in check["fix_hint"]
+    assert result["ready"] is True  # a warning never blocks onboarding
+
+
+def test_merge_review_check_reads_a_check_context_object_as_well_as_a_plain_context(tmp_path, monkeypatch):
+    protection = {"required_status_checks": {"strict": True, "contexts": [], "checks": [{"context": "MSP Policy Gate", "app_id": 1}]},
+                  "required_pull_request_reviews": {"required_approving_review_count": 1}}
+    result = _prerequisites(tmp_path, monkeypatch, secrets={}, variables={}, protection=protection, query=QUERY)
+    assert _by_id(result)["merge_review_required:acme/app:main"]["status"] == "pass"
+
+
+def test_an_unprotected_branch_is_reported_and_an_unreadable_one_is_unverified(tmp_path, monkeypatch):
+    result = _prerequisites(tmp_path, monkeypatch, secrets={}, variables={}, protection_status=404, query=QUERY)
+    check = _by_id(result)["merge_review_required:acme/app:main"]
+    assert check["status"] == "warn" and "not protected" in check["message"] and check["fix_hint"]
+    for status in (403, 500):
+        result = _prerequisites(tmp_path, monkeypatch, secrets={}, variables={}, protection_status=status, query=QUERY)
+        check = _by_id(result)["merge_review_required:acme/app:main"]
+        assert check["status"] == "warn" and check["message"].startswith("Unverified") and check["fix_hint"]
 
 
 def test_unauthenticated_prerequisites_stay_minimal(tmp_path):
@@ -718,8 +779,6 @@ def test_restore_verify_uses_the_shared_verification_policy_for_every_engine(mon
 
 from pathlib import Path as _Path  # noqa: E402
 
-from test_blast_radius_backend import PROD_KEY, STAGING_KEY, STAGING_ROW, approve, env  # noqa: E402,F401
-from app.models import ConsumerApprovalItem  # noqa: E402
 
 
 class _Overlay:
@@ -747,14 +806,14 @@ def _authorize_env(monkeypatch, tmp_path, engine, review, target):
     runner = central_runner
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("MSP_ENGINE", engine)
-    monkeypatch.setattr(runner, "_verify_restore_receipt", lambda: review)
+    monkeypatch.setattr(runner, "_verify_restore_authorization", lambda *, reviewed_plan: review)
     monkeypatch.setattr(runner, "_restore_reviewed_state", lambda unit: {"lineage": "l", "serial": 1, "digest": "r" * 64})
     outputs = {}
     monkeypatch.setattr(runner, "_write_github_outputs", outputs.update)
     return runner, outputs
 
 
-def test_pulumi_authorize_checks_egress_then_authorizes_only_from_the_verified_receipt(monkeypatch, tmp_path):
+def test_pulumi_authorize_checks_egress_then_authorizes_only_from_the_verified_authorization(monkeypatch, tmp_path):
     from test_adapter_contract import pulumi_binding
 
     calls = _Calls()
@@ -824,7 +883,7 @@ def test_terragrunt_apply_rechecks_the_plan_envelope_against_the_inner_unit(monk
     monkeypatch.setenv("REVIEWED_SHA", "b" * 64)
     monkeypatch.setenv("REVIEWED_RENDERED_SHA", "r" * 64)
     monkeypatch.setenv("ALLOWED_ADDRESSES", "[]")
-    monkeypatch.setattr(runner, "_verify_restore_receipt", lambda: review)
+    monkeypatch.setattr(runner, "_verify_restore_authorization", lambda *, reviewed_plan: review)
     monkeypatch.setattr(runner, "_restore_reviewed_state", lambda unit: {"lineage": "l", "serial": 1, "digest": "r" * 64})
     monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: target["account_id"])
     monkeypatch.setattr(runner, "_verify_checkout_revision", lambda *a, **k: "a" * 40)
@@ -856,7 +915,7 @@ def test_pulumi_apply_checks_egress_and_requires_the_validated_plan_role(monkeyp
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("MSP_ENGINE", "pulumi")
     monkeypatch.setenv("EXPECTED_COMMIT", "a" * 40)
-    monkeypatch.setattr(runner, "_verify_restore_receipt", lambda: {"operations": {}})
+    monkeypatch.setattr(runner, "_verify_restore_authorization", lambda *, reviewed_plan: {"operations": {}})
     monkeypatch.setattr(runner, "_restore_reviewed_state", lambda unit: {"lineage": "l", "serial": 1, "digest": "r" * 64})
     monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: target["account_id"])
     monkeypatch.setattr(runner, "_verify_checkout_revision", lambda *a, **k: "a" * 40)
@@ -876,7 +935,7 @@ def test_pulumi_apply_checks_egress_and_requires_the_validated_plan_role(monkeyp
     assert calls[-1] == ("apply",)
 
 
-def test_signed_restore_manifest_binds_the_rendered_sha(monkeypatch, tmp_path):
+def test_gated_restore_manifest_binds_the_rendered_sha(monkeypatch, tmp_path):
     env_values = {
         "MSP_CORRELATION_ID": "restore-" + "a" * 32, "MSP_FINDING_ID": "finding", "MSP_ENGINE": "terragrunt",
         "MSP_TARGET": "{}", "ALLOWED_ADDRESSES": "[]", "EXPECTED_DRIFT_HASH": "drift", "MSP_DISPATCH_COMMIT": "b" * 40,
@@ -890,8 +949,8 @@ def test_signed_restore_manifest_binds_the_rendered_sha(monkeypatch, tmp_path):
     assert first["rendered_sha"] == "e" * 64
     monkeypatch.setenv("REVIEWED_RENDERED_SHA", "f" * 64)
     second = central_runner._restore_manifest()
-    assert second["rendered_sha"] == "f" * 64 and first["inputs_digest"] == second["inputs_digest"]
-    assert first != second  # a different rendered configuration cannot satisfy a receipt signed for the first
+    assert second["rendered_sha"] == "f" * 64
+    assert first != second  # a different rendered configuration is a different gated plan
 
 
 def test_cdk_assembly_diff_keys_changed_stacks_by_app(monkeypatch, tmp_path):
@@ -925,31 +984,8 @@ def test_every_workflow_job_that_runs_adapter_credentials_can_mint_the_oidc_toke
     step = next(s for s in apply_job["steps"] if s.get("name") == "Revalidate and apply the reviewed restore")
     assert step["env"]["MSP_PLAN_ROLE_ARN"] == "${{ steps.inputs.outputs.plan_role_arn }}"
     assert "REVIEWED_RENDERED_SHA" in apply_job["env"]
-    manifest = next(s for s in _workflow("central-restore.yml")["jobs"]["plan-and-gate"]["steps"]
-                    if s.get("name") == "Record the gated review manifest")
-    assert "REVIEWED_RENDERED_SHA" in manifest["env"]
-
-
-def test_collateral_approval_carries_approved_outputs_into_the_amendment(env):
-    approve(env, [{**STAGING_ROW, "approved_outputs": ["vpc_cidr"]}])
-    entry = env.written[0][4]["unit_approvals"][STAGING_KEY]
-    assert entry["approved_outputs"] == ["vpc_cidr"]
-    stored = json.loads(env.store.get_remediation(env.rem.id).approval_record_json)
-    assert stored["_consumer_approvals"]["unit_approvals"][STAGING_KEY]["approved_outputs"] == ["vpc_cidr"]
-    view = asyncio.run(env.orch.get_remediation_consumers(env.rem.id))
-    staging = next(c for c in view["consumers"] if c["environment"] == "staging")
-    assert staging["approved_outputs"] == ["vpc_cidr"]
-
-
-@pytest.mark.parametrize("outputs", [[""], ["bad\nname"], ["x" * 600], "not-a-list"])
-def test_invalid_approved_outputs_are_rejected_before_anything_is_written(env, outputs):
-    with pytest.raises(HTTPException) as err:
-        approve(env, [{**STAGING_ROW, "approved_outputs": outputs}])
-    assert err.value.status_code == 422 and env.written == [] and env.dispatched == []
-
-
-def test_the_approval_model_accepts_outputs_and_still_requires_a_scope():
-    item = ConsumerApprovalItem(unit_key="k", approved_plan_digest="c" * 64, approved_addresses=[], approved_outputs=["o"])
-    assert item.model_dump()["approved_outputs"] == ["o"]
-    with pytest.raises(ValueError):
-        ConsumerApprovalItem(unit_key="k", approved_plan_digest="c" * 64)
+    # No review manifest artifact or post-plan receipt exists. The plan job's outputs carry what the apply job checks.
+    names = [s.get("name") for s in _workflow("central-restore.yml")["jobs"]["plan-and-gate"]["steps"]]
+    assert "Record the gated review manifest" not in names
+    for name in ("REVIEWED_ADDRESSES", "REVIEWED_DRIFT_HASH", "REVIEWED_LINEAGE", "REVIEWED_SERIAL"):
+        assert name in apply_job["env"]

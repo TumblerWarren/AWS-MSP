@@ -824,76 +824,40 @@ def test_baseline_aware_scoped_update_gate():
     assert any(c["id"] == "SCOPED_RECONCILED" and c["status"] == "pass" for c in res_ok["checks"])
     assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "pass" for c in res_ok["checks"])
 
-    # 2. Companion in-place update on an unselected non-protected resource -> fail unless approved_companions
+    # 2. Companion in-place update on an unselected non-protected resource -> allowed, listed for the merge review
     pr_companion = copy.deepcopy(pr_clean_scope)
     sg_rc = next(rc for rc in pr_companion["resource_changes"] if rc["address"] == "aws_security_group.app")
     sg_rc["change"]["before"]["description"] = "mutated-unselected"
-    res_comp_blk = evaluate(
-        pr_companion,
-        mode="update",
-        allowed=["aws_instance.app"],
-        baseline_plan=baseline,
-    )
-    assert res_comp_blk["decision"] == "block"
-    comp_blk = next(c for c in res_comp_blk["checks"] if c["id"] == "COMPANION_UPDATES")
-    assert comp_blk["status"] == "fail"
-    assert any("aws_security_group.app" in addr for addr in comp_blk["addresses"])
-    assert "approved_companions" in comp_blk["message"]
-
     res_comp = evaluate(
         pr_companion,
         mode="update",
         allowed=["aws_instance.app"],
         baseline_plan=baseline,
-        approved_companions=["aws_security_group.app"],
     )
     assert res_comp["decision"] == "allow"
     comp_chk = next(c for c in res_comp["checks"] if c["id"] == "COMPANION_UPDATES")
-    assert comp_chk["status"] == "warn"
+    assert comp_chk["status"] == "review"
     assert any("aws_security_group.app" in addr for addr in comp_chk["addresses"])
+    assert comp_chk in res_comp["needs_review"]
 
-    # 3. High-risk companion change (0.0.0.0/0 ingress) -> fail unless companion & high-risk both approved
+    # 3. High-risk companion change (0.0.0.0/0 ingress) -> still allowed. Both are review items, no acknowledgement.
     pr_high_risk = copy.deepcopy(pr_clean_scope)
     sg_hr = next(rc for rc in pr_high_risk["resource_changes"] if rc["address"] == "aws_security_group.app")
     sg_hr["change"]["after"]["ingress"].append(
         {"from_port": 3389, "to_port": 3389, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}
     )
-    res_hr_blk = evaluate(
-        pr_high_risk,
-        mode="update",
-        allowed=["aws_instance.app"],
-        baseline_plan=baseline,
-    )
-    assert res_hr_blk["decision"] == "block"
-    assert any(c["id"] == "COMPANION_UPDATES" and c["status"] == "fail" for c in res_hr_blk["checks"])
-    hr_blk = next(c for c in res_hr_blk["checks"] if c["id"] == "HIGH_RISK_CHANGE")
-    assert hr_blk["status"] == "fail"
-    assert "aws_security_group.app" in hr_blk["addresses"]
-    assert "acknowledged_high_risk" in hr_blk["message"]
-
-    # Companion approved alone still fails HIGH_RISK_CHANGE until acknowledged
-    res_hr_partial = evaluate(
-        pr_high_risk,
-        mode="update",
-        allowed=["aws_instance.app"],
-        baseline_plan=baseline,
-        approved_companions=["aws_security_group.app"],
-    )
-    assert res_hr_partial["decision"] == "block"
-    assert any(c["id"] == "HIGH_RISK_CHANGE" and c["status"] == "fail" for c in res_hr_partial["checks"])
-
     res_hr = evaluate(
         pr_high_risk,
         mode="update",
         allowed=["aws_instance.app"],
         baseline_plan=baseline,
-        approved_companions=["aws_security_group.app"],
-        acknowledged_high_risk=["aws_security_group.app"],
     )
     assert res_hr["decision"] == "allow"
+    assert any(c["id"] == "COMPANION_UPDATES" and c["status"] == "review" for c in res_hr["checks"])
     hr_chk = next(c for c in res_hr["checks"] if c["id"] == "HIGH_RISK_CHANGE")
-    assert hr_chk["status"] == "warn"
+    assert hr_chk["status"] == "review"
     assert "aws_security_group.app" in hr_chk["addresses"]
+    assert not any(c["status"] == "fail" for c in res_hr["checks"])
 
     # 4. Partial / custom edit on SG with allow_scoped_changes=True -> SCOPED_CUSTOM_UPDATES warn
     pr_custom = copy.deepcopy(baseline)
@@ -989,25 +953,15 @@ def test_ecs_immutable_revision_replace_and_companion_update():
         "before": {"task_definition": "web:1"},
         "after": {"task_definition": "web:2"},
     }
-    res_blk = evaluate(
-        pr,
-        mode="update",
-        allowed=["aws_ecs_task_definition.web"],
-        baseline_plan=baseline,
-    )
-    assert res_blk["decision"] == "block"
-    assert any(c["id"] == "COMPANION_UPDATES" and c["status"] == "fail" for c in res_blk["checks"])
-
     res = evaluate(
         pr,
         mode="update",
         allowed=["aws_ecs_task_definition.web"],
         baseline_plan=baseline,
-        approved_companions=["aws_ecs_service.web"],
     )
     assert res["decision"] == "allow"
-    assert any(c["id"] == "IMMUTABLE_REVISION" and c["status"] == "warn" for c in res["checks"])
-    assert any(c["id"] == "COMPANION_UPDATES" and c["status"] == "warn" for c in res["checks"])
+    assert any(c["id"] == "IMMUTABLE_REVISION" and c["status"] == "review" for c in res["checks"])
+    assert any(c["id"] == "COMPANION_UPDATES" and c["status"] == "review" for c in res["checks"])
 
 
 def test_redaction_json_strings_ecs_env_and_ordered_lists():
@@ -1119,7 +1073,7 @@ def test_approved_creates_forget_moves_and_unrecognized_actions():
     baseline = redact_plan(clean_plan())
     creates = [{"resource_type": "aws_volume_attachment", "address": "aws_volume_attachment.extra"}]
 
-    # 1. 1-to-1 approved create -> allow + NEW_RESOURCES_CREATED warn
+    # 1. 1-to-1 approved create -> allow + NEW_RESOURCES_CREATED review
     p_one = copy.deepcopy(baseline)
     p_one["resource_changes"].append(
         {
@@ -1132,7 +1086,7 @@ def test_approved_creates_forget_moves_and_unrecognized_actions():
     )
     r_one = evaluate(p_one, mode="update", approved_creates=creates, baseline_plan=baseline)
     assert r_one["decision"] == "allow"
-    assert any(c["id"] == "NEW_RESOURCES_CREATED" and c["status"] == "warn" for c in r_one["checks"])
+    assert any(c["id"] == "NEW_RESOURCES_CREATED" and c["status"] == "review" for c in r_one["checks"])
 
     # 2. Extra second create beyond 1-to-1 budget -> block UNAPPROVED_CREATE
     p_two = copy.deepcopy(p_one)
@@ -1453,7 +1407,7 @@ def test_round1_policy_hardening_regressions(tmp_path: Path):
         baseline_plan=redact_plan(clean_plan()),
     )
     assert r_rep_ok["decision"] == "allow"
-    assert any(c["id"] == "APPROVED_REPLACE" and c["status"] == "warn" for c in r_rep_ok["checks"])
+    assert any(c["id"] == "APPROVED_REPLACE" and c["status"] == "review" for c in r_rep_ok["checks"])
 
     p_apply_f = redact_plan(clean_plan())
     p_apply_f["resource_changes"] = [
@@ -1839,7 +1793,7 @@ def test_phase0a_resolve_approved_adoptions_and_cli_parity(tmp_path: Path):
     assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "fail" for c in pol["checks"])
 
 
-def test_phase0a_high_risk_and_companion_cli_approvals(tmp_path: Path):
+def test_phase0a_high_risk_and_companion_updates_are_review_items(tmp_path: Path):
     baseline = redact_plan(clean_plan())
     baseline["resource_changes"] = [
         {
@@ -1877,8 +1831,8 @@ def test_phase0a_high_risk_and_companion_cli_approvals(tmp_path: Path):
         "after": {"tags": {"Env": "prod"}},
     }
 
-    # Unapproved in-scope high-risk + unapproved companion -> fails both
-    res_fail = evaluate(
+    # In-scope high-risk change and a companion update need no approval. Both are listed for the merge review.
+    res_review = evaluate(
         pr,
         mode="update",
         allowed=["aws_security_group.app"],
@@ -1886,11 +1840,11 @@ def test_phase0a_high_risk_and_companion_cli_approvals(tmp_path: Path):
         expected_values=[{"address": "aws_security_group.app", "attribute_path": "ingress", "desired_value": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}]}],
         baseline_plan=baseline,
     )
-    assert res_fail["decision"] == "block"
-    failed_ids = {c["id"] for c in res_fail["checks"] if c["status"] == "fail"}
-    assert failed_ids == {"COMPANION_UPDATES", "HIGH_RISK_CHANGE"}
+    assert res_review["decision"] == "allow"
+    review_ids = {c["id"] for c in res_review["checks"] if c["status"] == "review"}
+    assert review_ids == {"COMPANION_UPDATES", "HIGH_RISK_CHANGE"}
 
-    # CLI with intent carrying approved_companions and acknowledged_high_risk -> allows with warnings
+    # The CLI gives the same verdict from an intent file without any approval fields
     base_f = tmp_path / "base.json"
     pr_f = tmp_path / "pr.json"
     intent_f = tmp_path / "intent.json"
@@ -1909,8 +1863,6 @@ def test_phase0a_high_risk_and_companion_cli_approvals(tmp_path: Path):
                         "desired_value": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}],
                     }
                 ],
-                "approved_companions": ["aws_instance.companion"],
-                "acknowledged_high_risk": ["aws_security_group.app"],
             }
         ),
         encoding="utf-8",
@@ -1931,8 +1883,8 @@ def test_phase0a_high_risk_and_companion_cli_approvals(tmp_path: Path):
     assert proc.returncode == 0
     pol = json.loads(pol_f.read_text(encoding="utf-8"))
     assert pol["decision"] == "allow"
-    assert any(c["id"] == "COMPANION_UPDATES" and c["status"] == "warn" for c in pol["checks"])
-    assert any(c["id"] == "HIGH_RISK_CHANGE" and c["status"] == "warn" for c in pol["checks"])
+    assert any(c["id"] == "COMPANION_UPDATES" and c["status"] == "review" for c in pol["checks"])
+    assert any(c["id"] == "HIGH_RISK_CHANGE" and c["status"] == "review" for c in pol["checks"])
 
 
 def test_phase0a_ast_ignore_changes_and_prevent_destroy(tmp_path: Path):
@@ -2066,7 +2018,7 @@ def test_phase0a_typed_creates_and_expanded_protected_types():
         baseline_plan=baseline,
     )
     assert res_typed["decision"] == "allow"
-    assert any(c["id"] == "NEW_RESOURCES_CREATED" and c["status"] == "warn" for c in res_typed["checks"])
+    assert any(c["id"] == "NEW_RESOURCES_CREATED" and c["status"] == "review" for c in res_typed["checks"])
 
     # Expanded PROTECTED_TYPES + prefix patterns + awscc_ equivalents
     expected_protected = [
