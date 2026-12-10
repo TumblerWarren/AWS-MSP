@@ -525,3 +525,36 @@ def test_the_agent_token_cannot_repin(tmp_path):
         assert client.post(path, headers={"Authorization": "Bearer agent-test"}).status_code == 401
         assert client.post(path).status_code == 401
         assert client.post(path, headers={"Authorization": "Bearer engineer-test"}).status_code == 404
+
+
+
+def test_local_only_module_pin_then_prepare_is_not_treated_as_remote(tmp_path):
+    # Regression (live run): pinning left .terraform/ in the projection, so has_remote_modules() returned True for a
+    # repo whose only module is local (../../modules/network), and prepare failed "Missing remote module resolutions".
+    from msp_adapters.hcl_base import has_remote_modules
+
+    projection = tmp_path / "proj"
+    (projection / "modules" / "network").mkdir(parents=True)
+    (projection / "modules" / "network" / "main.tf").write_text('resource "aws_vpc" "this" {}\n', encoding="utf-8")
+    root = projection / "envs" / "prod"
+    root.mkdir(parents=True)
+    (root / "main.tf").write_text(RANGES + 'module "network" {\n  source = "../../modules/network"\n}\n', encoding="utf-8")
+    target = binding(root="envs/prod")
+
+    def runner(proj, tgt, *args, **kwargs):
+        if args[:2] == ("providers", "lock"):
+            (root / ".terraform.lock.hcl").write_text(lock_text(), encoding="utf-8")
+        if args and args[0] == "init":
+            # Terraform creates .terraform/ and records local modules in the manifest even with no remote modules.
+            mods = root / ".terraform" / "modules"
+            mods.mkdir(parents=True, exist_ok=True)
+            (mods / "modules.json").write_text(
+                '{"Modules":[{"Key":"","Source":"","Dir":"."},'
+                '{"Key":"network","Source":"../../modules/network","Dir":"../../modules/network"}]}', encoding="utf-8")
+        return subprocess.CompletedProcess(list(args), 0, b"", b"")
+
+    pin = pin_managed_lockfile(projection, target, runner=runner)
+    assert pin and not (root / ".terraform").exists(), "pinning must not leave .terraform/ behind"
+    runner(projection, target, "init", "-backend=false")  # a later init that writes a local-only manifest
+    assert has_remote_modules(projection, target) is False
+    assert prepare_dependencies(projection, target, runner=runner)["modules"] == []

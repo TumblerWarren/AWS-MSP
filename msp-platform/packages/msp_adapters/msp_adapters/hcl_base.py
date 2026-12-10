@@ -1083,7 +1083,20 @@ def has_remote_modules(projection: Path, target: dict[str, Any]) -> bool:
                 source = conf.get("source", "")
                 if not (isinstance(source, str) and source.startswith(("./", "../"))):
                     return True
-    return (tf_root / ".terraform").exists()
+    # A .terraform directory alone (for example from credential-free provider pinning) does not mean remote
+    # modules. Only a downloaded non-local module in the manifest does.
+    manifest = tf_root / ".terraform" / "modules" / "modules.json"
+    if not manifest.is_file():
+        return False
+    try:
+        entries = json.loads(manifest.read_text(encoding="utf-8")).get("Modules") or []
+    except (OSError, ValueError, AttributeError):
+        return True  # unreadable manifest: treat as remote so the strict path validates it
+    return any(
+        isinstance(entry, dict) and entry.get("Key") and entry.get("Source")
+        and not str(entry["Source"]).startswith(("./", "../"))
+        for entry in entries
+    )
 
 
 def _root_hcl_files(root: Path, target: dict[str, Any]) -> list[Path]:
@@ -1153,6 +1166,12 @@ def pin_managed_lockfile(
             runner(projection, target, "providers", "lock", f"-platform={LOCK_PLATFORM}", pass_aws_creds=False)
     except (RuntimeError, subprocess.SubprocessError) as exc:
         raise ValueError("Provider pinning failed") from exc
+    finally:
+        # Keep only the lockfile. The downloaded providers and module manifest from this pinning init must not
+        # leak into the later prepare stage, which runs its own readonly init against the pin.
+        work = root / ".terraform"
+        if work.is_dir() and not work.is_symlink():
+            shutil.rmtree(work)
     if not lockfile.is_file():
         return None
     validate_lockfile(lockfile, allowed_prefixes=_lock_prefixes(target), require_hashes=True)
