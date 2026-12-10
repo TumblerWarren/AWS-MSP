@@ -519,3 +519,25 @@ def test_onboarding_advisory_accepts_fenced_json():
     assert _parse_notes('{"envs/prod": "note"}') == {"envs/prod": "note"}
     assert _parse_notes('```json\n{"envs/prod": "note"}\n```') == {"envs/prod": "note"}
     assert _parse_notes('```\n{"a": "b"}\n```') == {"a": "b"}
+
+
+def test_every_job_that_runs_the_runner_installs_its_imports_first():
+    # Regression: central_runner imports msp_adapters.blast_radius -> _cfn_inputs -> yaml for every engine, but the
+    # parser requirements were installed only for CloudFormation-family engines, so Terraform verification crashed.
+    import yaml as _yaml
+
+    root = Path(__file__).resolve().parents[3] / ".github" / "workflows"
+    for path in sorted(root.glob("*.yml")):
+        document = _yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_id, job in (document.get("jobs") or {}).items():
+            steps = job.get("steps") or []
+            install_index = None
+            for index, step in enumerate(steps):
+                run = str(step.get("run") or "")
+                if "cloudformation-ci-requirements.txt" in run:
+                    assert "if" not in step, f"{path.name}:{job_id} installs the runner imports conditionally"
+                    install_index = index if install_index is None else install_index
+                if "central_runner.py" in run or "verify_target.py" in run:
+                    assert install_index is not None and install_index < index, (
+                        f"{path.name}:{job_id} runs the runner before installing cloudformation-ci-requirements.txt"
+                    )

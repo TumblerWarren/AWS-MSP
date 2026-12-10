@@ -161,7 +161,6 @@ jobs:
           REQ
 
       - name: Install pinned CloudFormation client and parser
-        if: ${{ contains(fromJSON('["cloudformation","sam","cdk","pulumi"]'), inputs.engine) }}
         run: |
           python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 
@@ -335,7 +334,6 @@ jobs:
           REQ
 
       - name: Install pinned CloudFormation client and parser
-        if: ${{ contains(fromJSON('["cloudformation","sam","cdk","pulumi"]'), inputs.engine) }}
         run: |
           python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 
@@ -470,7 +468,6 @@ jobs:
           REQ
 
       - name: Install pinned CloudFormation client and parser
-        if: ${{ contains(fromJSON('["cloudformation","sam","cdk","pulumi"]'), inputs.engine) }}
         run: |
           python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 
