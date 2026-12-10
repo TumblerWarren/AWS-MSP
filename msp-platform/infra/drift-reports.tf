@@ -91,8 +91,14 @@ resource "aws_s3_bucket_lifecycle_configuration" "drift_reports" {
 
 locals {
   # The only principals that may write approvals/* and restore-authorizations/*. The runner and the CI roles are not
-  # among them: they read these objects and cannot create, replace or delete them.
+  # among them: they read these objects and cannot create or replace them.
   approval_writer_arns = distinct(concat([aws_iam_role.platform_task.arn], var.approval_writer_principal_arns))
+  # Roles that run destroy-platform-infra.yml (bootstrap creates both). They may delete these records so the bucket can
+  # be emptied and destroyed. Deleting a record can only make a gate or restore fail closed; it cannot authorize anything.
+  approval_teardown_arns = [
+    "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/msp-ci-apply",
+    "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/msp-ci-terraform",
+  ]
   approval_protected_resources = [
     "${aws_s3_bucket.drift_reports.arn}/approvals/*",
     "${aws_s3_bucket.drift_reports.arn}/restore-authorizations/*",
@@ -112,6 +118,23 @@ data "aws_iam_policy_document" "drift_reports_bucket_policy" {
       "s3:PutObject",
       "s3:PutObjectAcl",
       "s3:PutObjectVersionAcl",
+    ]
+    resources = local.approval_protected_resources
+    condition {
+      test     = "ArnNotLike"
+      variable = "aws:PrincipalArn"
+      values   = local.approval_writer_arns
+    }
+  }
+
+  statement {
+    sid    = "DenyApprovalPrefixDeletesExceptTeardown"
+    effect = "Deny"
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    actions = [
       "s3:DeleteObject",
       "s3:DeleteObjectVersion",
     ]
@@ -119,7 +142,7 @@ data "aws_iam_policy_document" "drift_reports_bucket_policy" {
     condition {
       test     = "ArnNotLike"
       variable = "aws:PrincipalArn"
-      values   = local.approval_writer_arns
+      values   = local.approval_teardown_arns
     }
   }
 

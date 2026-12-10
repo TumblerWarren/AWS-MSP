@@ -595,12 +595,13 @@ def test_the_workflow_takes_only_the_authorization_hash_as_a_dispatch_input_and_
         assert name in workflow["jobs"]["plan-and-gate"]["outputs"]
 
 
-def test_the_destroy_workflow_never_tries_to_delete_the_write_once_record_prefixes():
+def test_the_destroy_workflow_empties_every_prefix_including_the_record_prefixes():
+    # Product decision: teardown must remove everything so a sandbox stops costing money.
     text = (WORKFLOWS / "destroy-platform-infra.yml").read_text(encoding="utf-8")
     yaml.safe_load(text)
-    assert "protected='^(approvals|restore-authorizations)/'" in text
-    assert text.count("test($protected) | not") == 2
-    assert "for prefix in approvals/ restore-authorizations/" in text
+    assert "test($protected)" not in text and "protected=" not in text
+    assert "still holds records that CI cannot delete" not in text
+    assert "(.Versions // []) + (.DeleteMarkers // []) | map({Key, VersionId})" in text
 
 
 def test_the_workflow_kill_switch_matches_the_runner_and_a_dispatch_without_authorization_only_plans():

@@ -100,34 +100,25 @@ jobs:
             printf '%s\n' "$config" >&2
             exit 1
           fi
-          # approvals/ and restore-authorizations/ are write-once and writable only by the MSP backend role. The apply role
-          # cannot delete them, so they are left to the bucket's lifecycle rules (see docs/restore-apply.md).
-          protected='^(approvals|restore-authorizations)/'
+          # Full teardown: delete every object version, including approval records and restore authorizations.
           if [[ "$(jq -r '.Status // empty' <<<"$config")" == "" ]]; then
             list=(list-objects-v2)
-            objects='.Contents // [] | map(select(.Key | test($protected) | not)) | map({Key})'
+            objects='.Contents // [] | map({Key})'
           else
             list=(list-object-versions)
-            objects='((.Versions // []) + (.DeleteMarkers // [])) | map(select(.Key | test($protected) | not)) | map({Key, VersionId})'
+            objects='(.Versions // []) + (.DeleteMarkers // []) | map({Key, VersionId})'
           fi
           echo "Emptying s3://$bucket"
           batch_file=$(mktemp)
           trap 'rm -f -- "$batch_file"' EXIT
           while true; do
             page=$(aws s3api "${list[@]}" "${args[@]}" --no-paginate --output json)
-            jq -c --arg protected "$protected" "{Objects: ($objects), Quiet: true}" <<<"$page" >"$batch_file"
+            jq -c "{Objects: ($objects), Quiet: true}" <<<"$page" >"$batch_file"
             if [[ "$(jq '.Objects | length' "$batch_file")" == 0 ]]; then break; fi
             result=$(aws s3api delete-objects "${args[@]}" --delete "file://$batch_file" --output json)
             if ! jq -e '(.Errors // []) | length == 0' <<<"$result" >/dev/null; then
               echo "S3 could not delete some report objects." >&2
               jq -r '.Errors[] | .Code' <<<"$result" >&2
-              exit 1
-            fi
-          done
-          for prefix in approvals/ restore-authorizations/; do
-            remaining=$(aws s3api list-objects-v2 "${args[@]}" --prefix "$prefix" --max-items 1 --query 'length(Contents || `[]`)' --output text)
-            if [[ "$remaining" != "0" ]]; then
-              echo "s3://$bucket/$prefix still holds records that CI cannot delete. They expire by lifecycle rule (at most 14 days). Run the destroy again after they expire." >&2
               exit 1
             fi
           done

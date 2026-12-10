@@ -22,7 +22,7 @@ If the engineer's authorization is missing, tampered with, expired or bound to s
 | CI plan, apply and legacy roles (`bootstrap/`) | `s3:GetObject` only. |
 | Everyone else | Denied by the bucket policy. |
 
-The drift report bucket policy (`infra/drift-reports.tf`) denies `s3:PutObject`, `s3:PutObjectAcl`, `s3:PutObjectVersionAcl`, `s3:DeleteObject` and `s3:DeleteObjectVersion` on both prefixes to every principal whose `aws:PrincipalArn` is not in the allow-list. The allow-list is the platform task role plus the `approval_writer_principal_arns` variable of the `infra/` stack. Records expire through a 14 day lifecycle rule, which S3 applies without a principal. Whoever can change the bucket policy (`s3:PutBucketPolicy`, held by the infrastructure deploy role) can change this rule, so protect that role like the backend role.
+The drift report bucket policy (`infra/drift-reports.tf`) denies `s3:PutObject`, `s3:PutObjectAcl` and `s3:PutObjectVersionAcl` on both prefixes to every principal whose `aws:PrincipalArn` is not in the writer allow-list: the platform task role plus the `approval_writer_principal_arns` variable of the `infra/` stack. A second statement denies `s3:DeleteObject` and `s3:DeleteObjectVersion` on both prefixes to everyone except the two roles that run the destroy workflow (`msp-ci-apply` and the legacy `msp-ci-terraform`). Deleting a record cannot authorize anything; it only makes the gate or the restore stop. The backend role can never delete records. Records also expire through a 14 day lifecycle rule. Whoever can change the bucket policy (`s3:PutBucketPolicy`, held by the infrastructure deploy role) can change these rules, so protect that role like the backend role.
 
 ## Provision the worker
 
@@ -33,7 +33,7 @@ The drift report bucket policy (`infra/drift-reports.tf`) denies `s3:PutObject`,
 
 ### Destroying the platform
 
-CI roles cannot delete `approvals/*` or `restore-authorizations/*`. The destroy workflow empties every other prefix and then stops with a message if either record prefix still holds objects. Those records expire after at most 14 days by lifecycle rule. Run the destroy again after they expire.
+The destroy workflow (`destroy-platform-infra.yml`) empties the whole drift report bucket, including `approvals/*` and `restore-authorizations/*`, and then destroys the platform stack, so nothing keeps costing money. Only the destroy roles may delete those two prefixes; no CI role may write them.
 
 ### Migrating from the shared secret
 

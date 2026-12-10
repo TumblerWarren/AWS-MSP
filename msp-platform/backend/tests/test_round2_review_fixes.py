@@ -80,19 +80,35 @@ def test_ci_roles_read_but_never_write_the_approval_prefixes_and_the_bucket_poli
         for arn in protected:
             reads = _allowed_resources(granted, "s3:GetObject", bucket)
             assert any(fnmatch.fnmatchcase(arn, pattern) for pattern in reads), (name, arn)
-            for action in ("s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutObjectAcl", "s3:*"):
+            # No CI role may ever write these records.
+            for action in ("s3:PutObject", "s3:PutObjectAcl", "s3:*"):
                 writes = _allowed_resources(granted, action, bucket)
                 assert not any(fnmatch.fnmatchcase(arn, pattern) for pattern in writes), (name, action, arn)
+            # Only the destroy roles (legacy and apply) may delete them, for full teardown; never the plan role.
+            for action in ("s3:DeleteObject", "s3:DeleteObjectVersion"):
+                deletes = _allowed_resources(granted, action, bucket)
+                allowed = any(fnmatch.fnmatchcase(arn, pattern) for pattern in deletes)
+                assert allowed == (name == "ci_terraform_permissions"), (name, action, arn)
 
     policy = statements("msp-platform/infra/drift-reports.tf", "drift_reports_bucket_policy")
     deny = next(s for s in policy if s["sid"] == "DenyApprovalPrefixWritesExceptBackend")
     assert deny["effect"] == "Deny"
-    assert {"s3:PutObject", "s3:DeleteObject", "s3:PutObjectAcl"} <= set(deny["actions"])
+    assert {"s3:PutObject", "s3:PutObjectAcl"} <= set(deny["actions"])
+    assert not {"s3:DeleteObject", "s3:DeleteObjectVersion"} & set(deny["actions"])
     assert deny["principals"] == [{"type": "*", "identifiers": ["*"]}]
     condition = deny["condition"][0]
     assert (condition["test"], condition["variable"]) == ("ArnNotLike", "aws:PrincipalArn")
     assert condition["values"] == "${local.approval_writer_arns}"
+    delete_deny = next(s for s in policy if s["sid"] == "DenyApprovalPrefixDeletesExceptTeardown")
+    assert delete_deny["effect"] == "Deny" and {"s3:DeleteObject", "s3:DeleteObjectVersion"} <= set(delete_deny["actions"])
+    assert delete_deny["principals"] == [{"type": "*", "identifiers": ["*"]}]
+    assert delete_deny["condition"][0]["values"] == "${local.approval_teardown_arns}"
+    # The backend role still can never delete records.
+    backend_deny = next(s for s in policy if s["sid"] == "DenyDeleteApprovals")
+    assert backend_deny["principals"][0]["identifiers"] == ["${aws_iam_role.platform_task.arn}"]
     infra = (REPO_ROOT / "msp-platform/infra/drift-reports.tf").read_text(encoding="utf-8")
+    teardown = infra.split("approval_teardown_arns = [")[1].split("]")[0]
+    assert "role/msp-ci-apply" in teardown and "role/msp-ci-terraform" in teardown and "plan" not in teardown
     assert "aws_iam_role.platform_task.arn" in infra.split("approval_writer_arns = ")[1].split("\n")[0]
     assert '"${aws_s3_bucket.drift_reports.arn}/approvals/*"' in infra and '"${aws_s3_bucket.drift_reports.arn}/restore-authorizations/*"' in infra
     # The backend role may create restore authorizations, write-once.

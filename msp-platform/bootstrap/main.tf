@@ -240,6 +240,10 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
       "${local.drift_report_bucket_arn}/restore-plans/*",
       "${local.drift_report_bucket_arn}/deploy-plans/*",
       "${local.drift_report_bucket_arn}/operations/*",
+      # Full teardown also removes PR approval records and restore authorizations. These roles can delete
+      # them but never write them; the infra bucket policy keeps writes backend-only.
+      "${local.drift_report_bucket_arn}/approvals/*",
+      "${local.drift_report_bucket_arn}/restore-authorizations/*",
     ]
   }
 
