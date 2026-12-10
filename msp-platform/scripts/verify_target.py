@@ -83,6 +83,10 @@ def verify(adapter, unit, projection, result_dir):
     prepared = projection.parent / "adapter-preparation.json"
     if unit.identity.engine not in {"terraform", "opentofu"} and prepared.is_file():
         ctx.metadata.update(json.loads(prepared.read_text()))
+    if unit.identity.engine == "pulumi":
+        from central_runner import _pulumi_runtime
+
+        ctx.metadata.update(_pulumi_runtime(adapter, unit, json.loads(os.environ["MSP_TARGET"])))
     snap = adapter.verify_onboarding(unit, ctx)
     raw_target = json.loads(os.environ["MSP_TARGET"])
     result_dir.mkdir(parents=True, exist_ok=True)

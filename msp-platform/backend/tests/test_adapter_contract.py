@@ -26,6 +26,7 @@ from msp_policy import (
 from msp_policy.redact import contains_unredacted_secret
 
 CFN_ENGINES = {"cloudformation", "sam", "cdk"}
+PULUMI_ENGINES = {"pulumi"}
 ENGINE_FIXTURES = Path(__file__).parent / "fixtures/engines"
 
 COMPATIBILITY_REPORT_SCHEMA = {
@@ -132,6 +133,15 @@ def _sample_repo_tree(engine: str, tmp_path: Path, *, blocked: bool = False) -> 
             p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file()
         ), local_dir=repo)
 
+    if engine in PULUMI_ENGINES:
+        root = repo / "stacks/app"
+        shutil.copytree(ENGINE_FIXTURES / "pulumi", root, dirs_exist_ok=True)
+        if blocked:
+            (root / "Pulumi.yaml").write_text("name: app\nruntime: nodejs\nbackend:\n  url: file:///tmp/state\n", encoding="utf-8")
+        return RepoTree("acme/infra", "main", "a" * 40, frozenset(
+            p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file()
+        ), local_dir=repo)
+
     if blocked:
         (repo / "stacks" / "app" / "main.tf").write_text(
             'resource "null_resource" "bad" {\n  provisioner "local-exec" { command = "id" }\n}\n',
@@ -185,6 +195,22 @@ def _sample_repo_tree(engine: str, tmp_path: Path, *, blocked: bool = False) -> 
     )
 
 
+def pulumi_binding() -> dict:
+    return {
+        "engine": "pulumi", "repo": "acme/infra", "branch": "main", "revision": "a" * 40,
+        "root": "stacks/app", "account_id": "123456789012", "region": "us-east-1",
+        "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+        "apply_role_arn": "arn:aws:iam::123456789012:role/msp-apply", "runner": "central",
+        "engine_config": {
+            "project_path": "stacks/app", "project_name": "app", "stack_name": "dev", "backend_type": "s3",
+            "backend_url": "s3://acme-pulumi-state/infra?region=us-east-1",
+            "secrets_provider": "awskms://arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab?region=us-east-1",
+            "pulumi_version": "3.150.0", "runtime": "nodejs",
+            "resource_types": ["aws:ec2/securityGroup:SecurityGroup", "aws:rds/instance:Instance"],
+        },
+    }
+
+
 def _valid_binding(engine: str) -> dict:
     if engine in CFN_ENGINES:
         config = {"stack_name": "app", "resource_types": ["AWS::RDS::DBInstance", "AWS::EC2::SecurityGroup"]}
@@ -199,6 +225,8 @@ def _valid_binding(engine: str) -> dict:
             "apply_role_arn": "arn:aws:iam::123456789012:role/msp-apply", "runner": "central",
             "engine_config": config,
         }
+    if engine in PULUMI_ENGINES:
+        return pulumi_binding()
     return {
         "engine": engine,
         "repo": "acme/infra",
@@ -246,6 +274,10 @@ def test_adapter_compatibility_schema_and_fail_closed(engine: str, tmp_path: Pat
         assert ok_report.capabilities["drift_scan"]
         assert ok_report.capabilities["update_iac"]
         assert not ok_report.capabilities["targeted_restore"]
+    elif engine in PULUMI_ENGINES:
+        assert ok_report.overall_status == "compatible"
+        assert ok_report.capabilities["drift_scan"] and ok_report.capabilities["update_iac"]
+        assert not ok_report.capabilities["attribute_adoption"]
     else:
         assert ok_report.overall_status == "compatible"
         assert all(ok_report.capabilities.values())
@@ -287,6 +319,8 @@ def test_adapter_validate_binding_rejects_invalid_inputs(engine: str):
         bad_ver = {**valid, "engine_config": {**valid["engine_config"], "cdk_version": "1.0.0"}}
     elif engine in CFN_ENGINES:
         bad_ver = {**valid, "engine_config": {**valid["engine_config"], "stack_name": "bad/name"}}
+    elif engine in PULUMI_ENGINES:
+        bad_ver = {**valid, "engine_config": {**valid["engine_config"], "pulumi_version": "latest"}}
     else:
         bad_ver = {**valid, "terraform_version": "0.12.0"}
     with pytest.raises(ValueError):

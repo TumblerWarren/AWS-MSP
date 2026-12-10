@@ -1,0 +1,223 @@
+"""Central runner and workflow wiring for the Pulumi engine. No AWS, Docker or Pulumi service is used."""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from msp_adapters import get_adapter
+from msp_adapters import _pulumi_sandbox as sandbox
+from msp_adapters import pulumi as pulumi_mod
+from msp_adapters import runner_credentials
+
+from test_adapter_contract import pulumi_binding
+from test_central_runner import central_runner as runner
+from test_pulumi_adapter import DB, REV, SG, FakePulumi, _commit, _git_repo, load
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+WORKFLOWS = ("central-drift-check.yml", "central-pr-plan.yml", "central-restore.yml", "verify-target.yml")
+
+
+def target(**config):
+    raw = pulumi_binding()
+    raw["engine_config"] = {**raw["engine_config"], **config}
+    return raw
+
+
+@pytest.fixture
+def outputs(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(runner, "_write_github_outputs", captured.update)
+    return captured
+
+
+def test_parse_target_validates_with_the_adapter():
+    parsed = runner.parse_target(target(), require_revision=True, require_apply_role=True)
+    assert (parsed["root"], parsed["workspace"], parsed["terraform_version"]) == ("stacks/app", "dev", "")
+    assert runner.target_to_bound_unit(parsed, engine="pulumi").identity.engine == "pulumi"
+    bad = target(backend_type="pulumi_cloud")
+    with pytest.raises(ValueError, match="Pulumi Cloud"):
+        runner.parse_target(bad)
+    no_apply = target()
+    no_apply.pop("apply_role_arn")
+    with pytest.raises(ValueError, match="apply role"):
+        runner.parse_target(no_apply, require_apply_role=True)
+
+
+def test_restore_inputs_fail_closed_while_disabled(monkeypatch, outputs):
+    monkeypatch.setenv("MSP_ENGINE", "pulumi")
+    monkeypatch.setenv("MSP_APPROVED_ROLES", "*")
+    parsed = runner.parse_target(target(), require_apply_role=True)
+    with pytest.raises(ValueError, match="MSP_ENABLE_PULUMI_RESTORE"):
+        runner.cmd_restore_inputs(parsed)
+    monkeypatch.setenv("MSP_ENABLE_PULUMI_RESTORE", "true")
+    runner.cmd_restore_inputs(parsed)
+    assert {"policy", "apply_policy", "verify_policy"} <= outputs.keys()
+    allows = [s for s in json.loads(outputs["policy"])["Statement"] if s["Effect"] == "Allow"]
+    assert "s3:PutObject" in outputs["apply_policy"] and "s3:PutObject" not in json.dumps(allows)
+
+
+def test_passphrase_is_fetched_by_the_runner_only(monkeypatch):
+    ref = "arn:aws:secretsmanager:us-east-1:123456789012:secret:pass-abcdef"
+    unit = get_adapter("pulumi").validate_binding(target(secrets_provider="passphrase", passphrase_secret_ref=ref))
+    adapter = get_adapter("pulumi")
+    monkeypatch.setenv("MSP_APPROVED_SECRET_PREFIXES", "secretsmanager:arn:aws:secretsmanager:us-east-1:123456789012:secret:pass-")
+    seen = {}
+
+    def fetch(scope, policy):
+        seen.update(scope=scope, policy=policy)
+        return {"TF_VAR_PULUMI_CONFIG_PASSPHRASE": "s3cret"}, {}
+
+    monkeypatch.setattr(runner_credentials, "fetch_secret_env", fetch)
+    assert runner._pulumi_runtime(adapter, unit, {}) == {"secret_env": {"PULUMI_CONFIG_PASSPHRASE": "s3cret"}}
+    assert seen["policy"]["Statement"][0]["Resource"] == ref and "kms" not in json.dumps(seen["policy"])
+    monkeypatch.setenv("MSP_APPROVED_SECRET_PREFIXES", "ssm:/other/")
+    with pytest.raises(ValueError, match="MSP_APPROVED_SECRET_PREFIXES"):
+        runner._pulumi_runtime(adapter, unit, {})
+    plain = get_adapter("pulumi").validate_binding(target())
+    assert runner._pulumi_runtime(adapter, plain, {}) == {}
+
+
+@pytest.fixture
+def restore_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("MSP_ENABLE_PULUMI_RESTORE", "true")
+    monkeypatch.chdir(tmp_path)
+    fake = FakePulumi()
+    adapter = get_adapter("pulumi")
+    adapter._docker_runner = fake
+    for name in ("msp-restore-projection", "msp-restore-apply-projection"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "pulumi-input.json").write_text(json.dumps({"executes_program": True}))
+    unit = adapter.validate_binding(target())
+    scan = adapter.drift(unit, SimpleNamespace(
+        aws_credentials_active=True, timeout_seconds=60, metadata={"pulumi_runner": fake, "projection": str(tmp_path / "msp-restore-projection")},
+        repo_dir=tmp_path, work_dir=tmp_path, out_dir=tmp_path / "out"))
+    for key, value in {
+        "ALLOWED_ADDRESSES": json.dumps([SG, DB]), "EXPECTED_LINEAGE": scan.state.lineage,
+        "EXPECTED_SERIAL": str(scan.state.serial), "EXPECTED_DRIFT_HASH": scan.drift_hash([SG, DB]),
+    }.items():
+        monkeypatch.setenv(key, value)
+    return adapter, unit, fake, tmp_path
+
+
+def test_restore_plan_and_apply_round_trip_through_a_receipt(restore_env, outputs, monkeypatch):
+    adapter, unit, fake, tmp_path = restore_env
+    runner._pulumi_restore_plan(adapter, unit, {}, tmp_path, tmp_path, REV)
+    assert json.loads((tmp_path / "out/policy.json").read_text())["decision"] == "allow"
+    assert "restore.plan.json" not in (tmp_path / "out/changeset.redacted.json").read_text()
+    receipt = Path(outputs["plan_path"])
+    monkeypatch.setenv("REVIEWED_PLAN_PATH", str(receipt))
+    monkeypatch.setenv("REVIEWED_SHA", outputs["sha"])
+    runner._pulumi_restore_apply(adapter, unit, {}, tmp_path, tmp_path, REV)
+    assert fake.verbs.count("up") == 1
+
+
+@pytest.mark.parametrize("tamper", ["receipt", "plan", "selection", "serial"])
+def test_receipt_tampering_blocks_apply(restore_env, outputs, monkeypatch, tamper):
+    import base64
+
+    adapter, unit, fake, tmp_path = restore_env
+    runner._pulumi_restore_plan(adapter, unit, {}, tmp_path, tmp_path, REV)
+    receipt = Path(outputs["plan_path"])
+    sha = outputs["sha"]
+    if tamper == "receipt":
+        receipt.write_bytes(receipt.read_bytes() + b" ")
+    elif tamper == "plan":
+        data = json.loads(receipt.read_bytes())
+        data["plan_b64"] = base64.b64encode(b'{"resourcePlans":{}}').decode()
+        receipt.write_bytes(json.dumps(data).encode())
+        sha = __import__("hashlib").sha256(receipt.read_bytes()).hexdigest()
+    elif tamper == "selection":
+        monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps([SG]))
+    else:
+        monkeypatch.setenv("EXPECTED_SERIAL", "different")
+    monkeypatch.setenv("REVIEWED_PLAN_PATH", str(receipt))
+    monkeypatch.setenv("REVIEWED_SHA", sha)
+    with pytest.raises(ValueError):
+        runner._pulumi_restore_apply(adapter, unit, {}, tmp_path, tmp_path, REV)
+    assert "up" not in fake.verbs
+
+
+def test_restore_plan_blocks_when_gate_denies(restore_env, outputs):
+    adapter, unit, fake, tmp_path = restore_env
+    import os
+
+    os.environ["ALLOWED_ADDRESSES"] = json.dumps([SG])
+    with pytest.raises(ValueError, match="policy gate blocked"):
+        runner._pulumi_restore_plan(adapter, unit, {}, tmp_path, tmp_path, REV)
+    assert "plan_path" not in outputs
+    assert not list(tmp_path.glob("pulumi-plan-*/restore.plan.json"))
+
+
+def _pr(tmp_path, monkeypatch, edit):
+    for name in pulumi_mod._ENV_CREDENTIALS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MSP_SANDBOX_OFFLINE_ONLY", "true")
+    monkeypatch.setenv("MSP_PULUMI_IMAGE", "pulumi@sha256:" + "a" * 64)
+    monkeypatch.setattr(sandbox, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    repo = _git_repo(tmp_path)
+    base = _commit(repo, "base")
+    edit(repo / "stacks/app")
+    head = _commit(repo, "head")
+    changed = subprocess.check_output(["git", "-C", str(repo), "diff", "--name-only", base, head], text=True).split()
+    adapter = get_adapter("pulumi")
+    unit = adapter.validate_binding(target())
+    return adapter, unit, repo, base, head, changed
+
+
+def test_pr_prepare_installs_both_trees_and_scopes_the_policy(tmp_path, monkeypatch, outputs):
+    adapter, unit, repo, base, head, changed = _pr(
+        tmp_path, monkeypatch, lambda p: (p / "index.ts").write_text((p / "index.ts").read_text() + "\nexport const n = 1;\n"))
+    work = tmp_path / "runner"
+    work.mkdir()
+    runner._prepare_pulumi_pr(adapter, unit, repo, work, repo, repo, base, head, head, changed)
+    assert (work / "msp-base-projection/pulumi-input.json").is_file() and (work / "msp-head-projection/pulumi-input.json").is_file()
+    assert json.loads((work / "pr-meta.json").read_text())["allowed_roots"] == ["stacks/app"]
+    assert "ec2:DescribeSecurityGroups" in outputs["policy"] and outputs["plan_role_arn"] == unit.plan_role_arn
+
+
+@pytest.mark.parametrize(("edit", "message"), [
+    (lambda p: (p / "index.ts").write_text("new aws.s3.Bucket('x', {}, { ignoreChanges: ['acl'] });\n"), "security check failed"),
+    (lambda p: (p / "package-lock.json").write_text((p / "package-lock.json").read_text() + " "), "security check failed"),
+    (lambda p: (p / "Pulumi.prod.yaml").write_text("config:\n  aws:region: us-east-1\n"), "does not change the bound Pulumi stack"),
+])
+def test_pr_prepare_blocks_before_credentials(tmp_path, monkeypatch, outputs, edit, message):
+    adapter, unit, repo, base, head, changed = _pr(tmp_path, monkeypatch, edit)
+    with pytest.raises(ValueError, match=message):
+        runner._prepare_pulumi_pr(adapter, unit, repo, tmp_path, repo, repo, base, head, head, changed)
+    assert "policy" not in outputs
+
+
+# ------------------------------------------------------------------ workflows
+def _workflow(name):
+    return yaml.safe_load((REPO_ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("name", WORKFLOWS)
+def test_workflows_wire_pulumi_without_changing_other_engines(name):
+    text = (REPO_ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+    document = _workflow(name)
+    jobs = document["jobs"].values()
+    assert '["cloudformation","sam","cdk","pulumi"]' in text and '["cloudformation","sam","cdk"]' not in text
+    for var in ("MSP_PULUMI_IMAGE", "MSP_PULUMI_EGRESS_NETWORK", "MSP_PULUMI_EGRESS_PROXY", "MSP_PULUMI_REGISTRY_PROXY",
+                "MSP_PULUMI_PLUGIN_DIR"):
+        assert var in text
+    for job in jobs:
+        runs_on = job["runs-on"]
+        assert "MSP_PULUMI_RUNNER" in runs_on and runs_on.endswith("'ubuntu-latest' }}")
+        if "MSP_CDK_RUNNER" in runs_on:
+            assert runs_on.index("MSP_CDK_RUNNER") < runs_on.index("MSP_PULUMI_RUNNER")
+        for step in job["steps"]:
+            assert "AWS_ACCESS_KEY_ID" not in json.dumps(step.get("env", {})) or "configure" in str(step.get("name", "")).lower()
+
+
+def test_restore_workflow_keeps_the_flag_default_off_and_cdk_runner_scope():
+    document = _workflow("central-restore.yml")
+    assert document["env"]["MSP_ENABLE_PULUMI_RESTORE"] == "${{ vars.MSP_ENABLE_PULUMI_RESTORE || 'false' }}"
+    assert document["jobs"]["plan-and-gate"]["runs-on"].count("MSP_CDK_RUNNER") == 1
+    for job in ("apply", "verify"):
+        assert "MSP_CDK_RUNNER" not in document["jobs"][job]["runs-on"]

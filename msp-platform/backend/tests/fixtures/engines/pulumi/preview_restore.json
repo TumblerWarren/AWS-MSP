@@ -1,0 +1,320 @@
+{
+ "changeSummary": {
+  "refresh": 2,
+  "same": 1,
+  "update": 2
+ },
+ "duration": 3400,
+ "steps": [
+  {
+   "detailedDiff": {
+    "ingress[0].cidrBlocks[0]": {
+     "kind": "update"
+    }
+   },
+   "newState": {
+    "custom": true,
+    "id": "sg-0123456789abcdef0",
+    "inputs": {
+     "description": "web",
+     "ingress": [
+      {
+       "cidrBlocks": [
+        "0.0.0.0/0"
+       ],
+       "fromPort": 22,
+       "protocol": "tcp",
+       "toPort": 22
+      }
+     ],
+     "tags": {
+      "team": "platform"
+     }
+    },
+    "outputs": {
+     "arn": "arn:aws:ec2:us-east-1:123456789012:security-group/sg-0123456789abcdef0",
+     "description": "web",
+     "id": "sg-0123456789abcdef0",
+     "ingress": [
+      {
+       "cidrBlocks": [
+        "0.0.0.0/0"
+       ],
+       "fromPort": 22,
+       "protocol": "tcp",
+       "toPort": 22
+      }
+     ],
+     "tags": {
+      "team": "platform"
+     }
+    },
+    "parent": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev",
+    "provider": "urn:pulumi:dev::app::pulumi:providers:aws::default_6_60_0::uuid",
+    "type": "aws:ec2/securityGroup:SecurityGroup",
+    "urn": "urn:pulumi:dev::app::aws:ec2/securityGroup:SecurityGroup::web"
+   },
+   "oldState": {
+    "custom": true,
+    "id": "sg-0123456789abcdef0",
+    "inputs": {
+     "description": "web",
+     "ingress": [
+      {
+       "cidrBlocks": [
+        "10.0.0.0/8"
+       ],
+       "fromPort": 22,
+       "protocol": "tcp",
+       "toPort": 22
+      }
+     ],
+     "tags": {
+      "team": "platform"
+     }
+    },
+    "outputs": {
+     "arn": "arn:aws:ec2:us-east-1:123456789012:security-group/sg-0123456789abcdef0",
+     "description": "web",
+     "id": "sg-0123456789abcdef0",
+     "ingress": [
+      {
+       "cidrBlocks": [
+        "10.0.0.0/8"
+       ],
+       "fromPort": 22,
+       "protocol": "tcp",
+       "toPort": 22
+      }
+     ],
+     "tags": {
+      "team": "platform"
+     }
+    },
+    "parent": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev",
+    "provider": "urn:pulumi:dev::app::pulumi:providers:aws::default_6_60_0::uuid",
+    "type": "aws:ec2/securityGroup:SecurityGroup",
+    "urn": "urn:pulumi:dev::app::aws:ec2/securityGroup:SecurityGroup::web"
+   },
+   "op": "refresh",
+   "urn": "urn:pulumi:dev::app::aws:ec2/securityGroup:SecurityGroup::web"
+  },
+  {
+   "detailedDiff": {
+    "backupRetentionPeriod": {
+     "kind": "update"
+    }
+   },
+   "newState": {
+    "custom": true,
+    "id": "db-ABCDEFG",
+    "inputs": {
+     "backupRetentionPeriod": 1,
+     "engine": "postgres",
+     "instanceClass": "db.t3.micro",
+     "password": "[secret]"
+    },
+    "outputs": {
+     "arn": "arn:aws:rds:us-east-1:123456789012:db:db-ABCDEFG",
+     "backupRetentionPeriod": 1,
+     "engine": "postgres",
+     "id": "db-ABCDEFG",
+     "instanceClass": "db.t3.micro",
+     "password": "[secret]"
+    },
+    "parent": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev",
+    "provider": "urn:pulumi:dev::app::pulumi:providers:aws::default_6_60_0::uuid",
+    "type": "aws:rds/instance:Instance",
+    "urn": "urn:pulumi:dev::app::aws:rds/instance:Instance::db"
+   },
+   "oldState": {
+    "custom": true,
+    "id": "db-ABCDEFG",
+    "inputs": {
+     "backupRetentionPeriod": 7,
+     "engine": "postgres",
+     "instanceClass": "db.t3.micro",
+     "password": "[secret]"
+    },
+    "outputs": {
+     "arn": "arn:aws:rds:us-east-1:123456789012:db:db-ABCDEFG",
+     "backupRetentionPeriod": 7,
+     "engine": "postgres",
+     "id": "db-ABCDEFG",
+     "instanceClass": "db.t3.micro",
+     "password": "[secret]"
+    },
+    "parent": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev",
+    "provider": "urn:pulumi:dev::app::pulumi:providers:aws::default_6_60_0::uuid",
+    "type": "aws:rds/instance:Instance",
+    "urn": "urn:pulumi:dev::app::aws:rds/instance:Instance::db"
+   },
+   "op": "refresh",
+   "urn": "urn:pulumi:dev::app::aws:rds/instance:Instance::db"
+  },
+  {
+   "detailedDiff": {
+    "ingress[0].cidrBlocks[0]": {
+     "inputDiff": true,
+     "kind": "update"
+    }
+   },
+   "newState": {
+    "custom": true,
+    "id": "sg-0123456789abcdef0",
+    "inputs": {
+     "description": "web",
+     "ingress": [
+      {
+       "cidrBlocks": [
+        "10.0.0.0/8"
+       ],
+       "fromPort": 22,
+       "protocol": "tcp",
+       "toPort": 22
+      }
+     ],
+     "tags": {
+      "team": "platform"
+     }
+    },
+    "outputs": {
+     "arn": "arn:aws:ec2:us-east-1:123456789012:security-group/sg-0123456789abcdef0",
+     "description": "web",
+     "id": "sg-0123456789abcdef0",
+     "ingress": [
+      {
+       "cidrBlocks": [
+        "10.0.0.0/8"
+       ],
+       "fromPort": 22,
+       "protocol": "tcp",
+       "toPort": 22
+      }
+     ],
+     "tags": {
+      "team": "platform"
+     }
+    },
+    "parent": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev",
+    "provider": "urn:pulumi:dev::app::pulumi:providers:aws::default_6_60_0::uuid",
+    "type": "aws:ec2/securityGroup:SecurityGroup",
+    "urn": "urn:pulumi:dev::app::aws:ec2/securityGroup:SecurityGroup::web"
+   },
+   "oldState": {
+    "custom": true,
+    "id": "sg-0123456789abcdef0",
+    "inputs": {
+     "description": "web",
+     "ingress": [
+      {
+       "cidrBlocks": [
+        "0.0.0.0/0"
+       ],
+       "fromPort": 22,
+       "protocol": "tcp",
+       "toPort": 22
+      }
+     ],
+     "tags": {
+      "team": "platform"
+     }
+    },
+    "outputs": {
+     "arn": "arn:aws:ec2:us-east-1:123456789012:security-group/sg-0123456789abcdef0",
+     "description": "web",
+     "id": "sg-0123456789abcdef0",
+     "ingress": [
+      {
+       "cidrBlocks": [
+        "0.0.0.0/0"
+       ],
+       "fromPort": 22,
+       "protocol": "tcp",
+       "toPort": 22
+      }
+     ],
+     "tags": {
+      "team": "platform"
+     }
+    },
+    "parent": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev",
+    "provider": "urn:pulumi:dev::app::pulumi:providers:aws::default_6_60_0::uuid",
+    "type": "aws:ec2/securityGroup:SecurityGroup",
+    "urn": "urn:pulumi:dev::app::aws:ec2/securityGroup:SecurityGroup::web"
+   },
+   "op": "update",
+   "urn": "urn:pulumi:dev::app::aws:ec2/securityGroup:SecurityGroup::web"
+  },
+  {
+   "detailedDiff": {
+    "backupRetentionPeriod": {
+     "inputDiff": true,
+     "kind": "update"
+    }
+   },
+   "newState": {
+    "custom": true,
+    "id": "db-ABCDEFG",
+    "inputs": {
+     "backupRetentionPeriod": 7,
+     "engine": "postgres",
+     "instanceClass": "db.t3.micro",
+     "password": "[secret]"
+    },
+    "outputs": {
+     "arn": "arn:aws:rds:us-east-1:123456789012:db:db-ABCDEFG",
+     "backupRetentionPeriod": 7,
+     "engine": "postgres",
+     "id": "db-ABCDEFG",
+     "instanceClass": "db.t3.micro",
+     "password": "[secret]"
+    },
+    "parent": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev",
+    "provider": "urn:pulumi:dev::app::pulumi:providers:aws::default_6_60_0::uuid",
+    "type": "aws:rds/instance:Instance",
+    "urn": "urn:pulumi:dev::app::aws:rds/instance:Instance::db"
+   },
+   "oldState": {
+    "custom": true,
+    "id": "db-ABCDEFG",
+    "inputs": {
+     "backupRetentionPeriod": 1,
+     "engine": "postgres",
+     "instanceClass": "db.t3.micro",
+     "password": "[secret]"
+    },
+    "outputs": {
+     "arn": "arn:aws:rds:us-east-1:123456789012:db:db-ABCDEFG",
+     "backupRetentionPeriod": 1,
+     "engine": "postgres",
+     "id": "db-ABCDEFG",
+     "instanceClass": "db.t3.micro",
+     "password": "[secret]"
+    },
+    "parent": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev",
+    "provider": "urn:pulumi:dev::app::pulumi:providers:aws::default_6_60_0::uuid",
+    "type": "aws:rds/instance:Instance",
+    "urn": "urn:pulumi:dev::app::aws:rds/instance:Instance::db"
+   },
+   "op": "update",
+   "urn": "urn:pulumi:dev::app::aws:rds/instance:Instance::db"
+  },
+  {
+   "newState": {
+    "custom": false,
+    "outputs": {},
+    "type": "pulumi:pulumi:Stack",
+    "urn": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev"
+   },
+   "oldState": {
+    "custom": false,
+    "outputs": {},
+    "type": "pulumi:pulumi:Stack",
+    "urn": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev"
+   },
+   "op": "same",
+   "urn": "urn:pulumi:dev::app::pulumi:pulumi:Stack::app-dev"
+  }
+ ]
+}

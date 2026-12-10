@@ -1,0 +1,4 @@
+name: app
+runtime: nodejs
+backend:
+  url: s3://acme-pulumi-state/infra

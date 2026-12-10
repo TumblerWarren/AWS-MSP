@@ -236,6 +236,121 @@ CANONICAL_TYPE_BY_SAM = {
 }
 
 
+# Pulumi AWS classic provider tokens (``aws:<module>/<resource>:<Type>``) to canonical types.
+CANONICAL_TYPE_BY_PULUMI: dict[str, str] = {
+    "aws:rds/instance:Instance": "AWS::RDS::DBInstance",
+    "aws:rds/clusterInstance:ClusterInstance": "AWS::RDS::DBInstance",
+    "aws:rds/cluster:Cluster": "AWS::RDS::DBCluster",
+    "aws:rds/globalCluster:GlobalCluster": "AWS::RDS::GlobalCluster",
+    "aws:rds/subnetGroup:SubnetGroup": "AWS::RDS::DBSubnetGroup",
+    "aws:docdb/cluster:Cluster": "AWS::DocDB::DBCluster",
+    "aws:docdb/clusterInstance:ClusterInstance": "AWS::DocDB::DBInstance",
+    "aws:docdb/subnetGroup:SubnetGroup": "AWS::DocDB::DBSubnetGroup",
+    "aws:neptune/cluster:Cluster": "AWS::Neptune::DBCluster",
+    "aws:neptune/clusterInstance:ClusterInstance": "AWS::Neptune::DBInstance",
+    "aws:neptune/subnetGroup:SubnetGroup": "AWS::Neptune::DBSubnetGroup",
+    "aws:redshift/cluster:Cluster": "AWS::Redshift::Cluster",
+    "aws:redshiftserverless/namespace:Namespace": "AWS::RedshiftServerless::Namespace",
+    "aws:redshiftserverless/workgroup:Workgroup": "AWS::RedshiftServerless::Workgroup",
+    "aws:dynamodb/table:Table": "AWS::DynamoDB::Table",
+    "aws:dynamodb/globalTable:GlobalTable": "AWS::DynamoDB::GlobalTable",
+    "aws:memorydb/cluster:Cluster": "AWS::MemoryDB::Cluster",
+    "aws:opensearch/domain:Domain": "AWS::OpenSearchService::Domain",
+    "aws:opensearch/serverlessCollection:ServerlessCollection": "AWS::OpenSearchServerless::Collection",
+    "aws:elasticsearch/domain:Domain": "AWS::Elasticsearch::Domain",
+    "aws:msk/cluster:Cluster": "AWS::MSK::Cluster",
+    "aws:msk/serverlessCluster:ServerlessCluster": "AWS::MSK::ServerlessCluster",
+    "aws:ecr/repository:Repository": "AWS::ECR::Repository",
+    "aws:eks/cluster:Cluster": "AWS::EKS::Cluster",
+    "aws:s3/bucket:Bucket": "AWS::S3::Bucket",
+    "aws:s3/bucketV2:BucketV2": "AWS::S3::Bucket",
+    "aws:s3/directoryBucket:DirectoryBucket": "AWS::S3Express::DirectoryBucket",
+    "aws:glacier/vault:Vault": "AWS::Glacier::Vault",
+    "aws:ebs/volume:Volume": "AWS::EC2::Volume",
+    "aws:efs/fileSystem:FileSystem": "AWS::EFS::FileSystem",
+    "aws:backup/vault:Vault": "AWS::Backup::BackupVault",
+    "aws:kms/key:Key": "AWS::KMS::Key",
+    "aws:kms/alias:Alias": "AWS::KMS::Alias",
+    "aws:secretsmanager/secret:Secret": "AWS::SecretsManager::Secret",
+    "aws:secretsmanager/secretVersion:SecretVersion": "AWS::SecretsManager::SecretVersion",
+    "aws:route53/zone:Zone": "AWS::Route53::HostedZone",
+    "aws:route53/record:Record": "AWS::Route53::RecordSet",
+    "aws:ec2/vpc:Vpc": "AWS::EC2::VPC",
+    "aws:ec2/subnet:Subnet": "AWS::EC2::Subnet",
+    "aws:elasticache/cluster:Cluster": "AWS::ElastiCache::CacheCluster",
+    "aws:elasticache/replicationGroup:ReplicationGroup": "AWS::ElastiCache::ReplicationGroup",
+    "aws:elasticache/serverlessCache:ServerlessCache": "AWS::ElastiCache::ServerlessCache",
+    "aws:ecs/taskDefinition:TaskDefinition": "AWS::ECS::TaskDefinition",
+    "aws:ec2/launchTemplate:LaunchTemplate": "AWS::EC2::LaunchTemplate",
+    "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule": "AWS::EC2::SecurityGroupIngress",
+    "aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule": "AWS::EC2::SecurityGroupEgress",
+    "aws:ec2/instance:Instance": "AWS::EC2::Instance",
+    "aws:ec2/securityGroup:SecurityGroup": "AWS::EC2::SecurityGroup",
+    "aws:ec2/securityGroupRule:SecurityGroupRule": "AWS::EC2::SecurityGroupRule",
+    "aws:ec2/volumeAttachment:VolumeAttachment": "AWS::EC2::VolumeAttachment",
+    "aws:ec2/internetGateway:InternetGateway": "AWS::EC2::InternetGateway",
+    "aws:ec2/natGateway:NatGateway": "AWS::EC2::NatGateway",
+    "aws:ec2/routeTable:RouteTable": "AWS::EC2::RouteTable",
+    "aws:ec2/route:Route": "AWS::EC2::Route",
+    "aws:ec2/eip:Eip": "AWS::EC2::EIP",
+    "aws:iam/role:Role": "AWS::IAM::Role",
+    "aws:iam/policy:Policy": "AWS::IAM::ManagedPolicy",
+    "aws:iam/rolePolicy:RolePolicy": "AWS::IAM::RolePolicy",
+    "aws:iam/rolePolicyAttachment:RolePolicyAttachment": "AWS::IAM::RolePolicyAttachment",
+    "aws:iam/user:User": "AWS::IAM::User",
+    "aws:iam/group:Group": "AWS::IAM::Group",
+    "aws:iam/instanceProfile:InstanceProfile": "AWS::IAM::InstanceProfile",
+    "aws:iam/openIdConnectProvider:OpenIdConnectProvider": "AWS::IAM::OIDCProvider",
+    "aws:s3/bucketPolicy:BucketPolicy": "AWS::S3::BucketPolicy",
+    "aws:lambda/function:Function": "AWS::Lambda::Function",
+    "aws:ecs/cluster:Cluster": "AWS::ECS::Cluster",
+    "aws:ecs/service:Service": "AWS::ECS::Service",
+    "aws:lb/loadBalancer:LoadBalancer": "AWS::ElasticLoadBalancingV2::LoadBalancer",
+    "aws:alb/loadBalancer:LoadBalancer": "AWS::ElasticLoadBalancingV2::LoadBalancer",
+    "aws:lb/targetGroup:TargetGroup": "AWS::ElasticLoadBalancingV2::TargetGroup",
+    "aws:lb/listener:Listener": "AWS::ElasticLoadBalancingV2::Listener",
+    "aws:autoscaling/group:Group": "AWS::AutoScaling::AutoScalingGroup",
+    "aws:cloudwatch/logGroup:LogGroup": "AWS::Logs::LogGroup",
+    "aws:sns/topic:Topic": "AWS::SNS::Topic",
+    "aws:sqs/queue:Queue": "AWS::SQS::Queue",
+    "aws:cloudwatch/eventRule:EventRule": "AWS::Events::Rule",
+}
+
+# ``aws-native:<service>:<Type>`` modules to the CloudFormation service namespace.
+PULUMI_NATIVE_SERVICES: dict[str, str] = {
+    "autoscaling": "AutoScaling", "backup": "Backup", "dynamodb": "DynamoDB", "ec2": "EC2", "ecr": "ECR",
+    "ecs": "ECS", "efs": "EFS", "eks": "EKS", "elasticache": "ElastiCache",
+    "elasticloadbalancingv2": "ElasticLoadBalancingV2", "events": "Events", "fsx": "FSx", "glacier": "Glacier",
+    "iam": "IAM", "kms": "KMS", "lambda": "Lambda", "logs": "Logs", "memorydb": "MemoryDB", "msk": "MSK",
+    "neptune": "Neptune", "opensearchserverless": "OpenSearchServerless", "opensearchservice": "OpenSearchService",
+    "rds": "RDS", "redshift": "Redshift", "redshiftserverless": "RedshiftServerless", "route53": "Route53",
+    "s3": "S3", "s3express": "S3Express", "secretsmanager": "SecretsManager", "sns": "SNS", "sqs": "SQS",
+}
+
+
+def _pulumi_canonical_type(rt: str) -> str:
+    exact = CANONICAL_TYPE_BY_PULUMI.get(rt)
+    if exact:
+        return exact
+    parts = rt.split(":")
+    if parts[0] == "aws-native" and len(parts) == 3 and parts[2]:
+        service = PULUMI_NATIVE_SERVICES.get(parts[1].lower())
+        if service:
+            return f"AWS::{service}::{parts[2]}"
+    elif parts[0] == "aws" and len(parts) == 3 and "/" in parts[1] and parts[2]:
+        module, _, resource = parts[1].partition("/")
+        name = parts[2]
+        if module == "elasticache":
+            return f"AWS::ElastiCache::{name}"
+        if module == "fsx":
+            return f"AWS::FSx::{name}"
+        if module == "iam":
+            return f"AWS::IAM::{name}"
+        if module == "s3" and name.startswith("Bucket") and name != "BucketV2":
+            return f"AWS::S3::{name}"
+    return f"unknown:pulumi:{rt}"
+
+
 def to_canonical_type(resource_type: str, engine: str = "terraform") -> str:
     """Resolve an engine-native AWS resource type to its canonical AWS::Service::Type."""
     rt = str(resource_type or "").strip()
@@ -247,6 +362,9 @@ def to_canonical_type(resource_type: str, engine: str = "terraform") -> str:
 
     if engine in ("cloudformation", "sam", "cdk") and rt.startswith("AWS::"):
         return rt
+
+    if engine == "pulumi":
+        return _pulumi_canonical_type(rt)
 
     if engine in ("terraform", "opentofu", "terragrunt"):
         exact = CANONICAL_TYPE_BY_TERRAFORM.get(rt)
