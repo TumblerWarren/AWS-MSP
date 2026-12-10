@@ -22,7 +22,7 @@ import re
 from typing import Any, Callable, Iterable, Mapping
 
 from .changeset import ChangeSet, terraform_plan_to_changeset
-from .gate import _change_signature_map, evaluate
+from .gate import _change_signature_map, _output_signature_map, evaluate
 
 SCHEMA_VERSION = "2.0"
 ROLE_TARGET = "approved_target"
@@ -139,7 +139,8 @@ def validate_unit_approval(entry: Any, *, key: str) -> dict[str, Any]:
     if role == ROLE_UNCHANGED:
         return clean
     addresses = _clean_addresses(entry.get("approved_addresses"), "approved_addresses")
-    if not addresses:
+    outputs = _clean_addresses(entry.get("approved_outputs"), "approved_outputs")
+    if not addresses and not outputs:
         raise ValueError(f"Approving consumer {key!r} requires at least one approved address.")
     digest = entry.get("approved_plan_digest")
     if not isinstance(digest, str) or not _HEX64.fullmatch(digest):
@@ -151,6 +152,8 @@ def validate_unit_approval(entry: Any, *, key: str) -> dict[str, Any]:
         approved_replaces=_clean_addresses(entry.get("approved_replaces"), "approved_replaces"),
         approved_plan_digest=digest,
     )
+    if outputs:
+        clean["approved_outputs"] = outputs
     return clean
 
 
@@ -243,12 +246,26 @@ def _as_changeset(plan: ChangeSet | dict[str, Any]) -> ChangeSet:
 
 def plan_delta(head: ChangeSet | dict[str, Any], baseline: ChangeSet | dict[str, Any]) -> dict[str, Any]:
     """Canonical difference between a head plan and its own baseline plan."""
-    head_sigs = _change_signature_map(_as_changeset(head))
-    base_sigs = _change_signature_map(_as_changeset(baseline))
+    def signatures(cs: ChangeSet) -> dict[tuple[str, ...], dict[str, Any]]:
+        resource_evidence = {
+            (r["address"], r["instance_disambiguator"]): r for r in cs.signature_payload()["resource_changes"]
+        }
+        sigs = {
+            ("resource", *key): {**sig, "evidence": resource_evidence[key]}
+            for key, sig in _change_signature_map(cs).items()
+        }
+        sigs.update({
+            ("output", name): {"address": f"output.{name}", "type": "output", **sig}
+            for name, sig in _output_signature_map(cs).items()
+        })
+        return sigs
+
+    head_sigs = signatures(_as_changeset(head))
+    base_sigs = signatures(_as_changeset(baseline))
     changed: dict[str, Any] = {}
     for key in sorted(set(head_sigs) | set(base_sigs)):
         if head_sigs.get(key) != base_sigs.get(key):
-            changed["/".join(str(part) for part in key)] = {"head": head_sigs.get(key), "baseline": base_sigs.get(key)}
+            changed[canonical_json(key).decode()] = {"head": head_sigs.get(key), "baseline": base_sigs.get(key)}
     return changed
 
 
@@ -262,15 +279,15 @@ def delta_summary(delta: Mapping[str, Any]) -> list[dict[str, Any]]:
     for item in delta.values():
         head, base = item.get("head"), item.get("baseline")
         sig = head or base or {}
-        paths = sorted(
-            {".".join(str(seg) for seg in change.get("path_segments") or ()) for change in (head or {}).get("changes") or ()}
-        )
+        paths = {".".join(str(seg) for seg in change.get("path_segments") or ()) for change in sig.get("changes") or ()}
+        for field in ("before_sensitive_paths", "after_sensitive_paths", "after_unknown_paths"):
+            paths.update(".".join(path) for path in sig.get(field, ()))
         rows.append(
             {
                 "address": sig.get("address", ""),
                 "type": sig.get("type", ""),
                 "actions": list((head or {}).get("actions") or ["cleared"]),
-                "paths": [p for p in paths if p],
+                "paths": sorted(filter(None, paths)),
                 "cleared_baseline": head is None,
             }
         )
@@ -321,6 +338,7 @@ def evaluate_consumer(
             allow_scoped_changes=True,
             scoped_custom_addresses=approved["approved_addresses"],
             approved_companions=approved["approved_companions"],
+            approved_outputs=approved.get("approved_outputs", ()),
             acknowledged_high_risk=approved["acknowledged_high_risk"],
             approved_replaces=approved["approved_replaces"],
         )

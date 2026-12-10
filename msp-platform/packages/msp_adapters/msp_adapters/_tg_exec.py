@@ -24,9 +24,11 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from . import _tg_static as st
-from .docker_exec import run_container
+from . import _pulumi_sandbox as sandbox
+from .docker_exec import run_container, tf_timeout_seconds
 from .runner_credentials import module_fetch_env
 
 IMAGE_RE = re.compile(r"[a-z0-9][a-z0-9./_-]*(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}")
@@ -37,6 +39,23 @@ SOURCE_MOUNT = "/source"
 _SKIP_DIRS = frozenset({".git", ".terraform", ".terragrunt-cache", CACHE_DIR, ".terragrunt-stack"})
 _MAX_FILES = 50_000
 _MAX_BYTES = 256 * 1024 * 1024
+_AWS_SESSION_KEYS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+
+
+def check_egress_readiness(env=None, inspect=None) -> tuple[str, str]:
+    """Return the verified network and proxy for a credentialed Terragrunt render."""
+    env = os.environ if env is None else env
+    if sandbox.offline_only(env):
+        return "none", ""
+    network = env.get("MSP_TERRAGRUNT_EGRESS_NETWORK", "")
+    proxy = env.get("MSP_TERRAGRUNT_EGRESS_PROXY", "").rstrip("/")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", network):
+        raise ValueError("Configure MSP_TERRAGRUNT_EGRESS_NETWORK")
+    if not re.fullmatch(r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", proxy):
+        raise ValueError("Configure MSP_TERRAGRUNT_EGRESS_PROXY")
+    if not (inspect or sandbox.network_is_internal)(network):
+        raise ValueError("Credentialed Terragrunt render requires an internal Docker network")
+    return network, proxy
 
 
 def terragrunt_image() -> str:
@@ -57,9 +76,33 @@ def run_terragrunt_docker(
     check: bool = True,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run ``terragrunt <args>`` in the pinned image with ``root`` mounted at /source."""
-    phase_env = runtime_env or {}
-    if not pass_aws_creds:
-        phase_env = module_fetch_env() if network else {}
+    if pass_aws_creds:
+        if not args or args[0] != "render" or "--dependency-fetch-output-from-state" not in args:
+            raise ValueError("Only Terragrunt dependency render may use AWS credentials")
+        docker_network, proxy = check_egress_readiness()
+        if not runtime_env or not all(runtime_env.get(key) for key in _AWS_SESSION_KEYS):
+            raise ValueError("Terragrunt render requires a scoped temporary AWS session")
+        command = sandbox._base(f"msp-tg-render-{uuid4().hex}", docker_network, tmpfs_size="512m", memory="2g")
+        command.extend(["--entrypoint", "terragrunt", "--workdir", SOURCE_MOUNT,
+                        *sandbox._bind(root, SOURCE_MOUNT, readonly=True)])
+        for key in _AWS_SESSION_KEYS:
+            command.extend(["-e", key])
+        for setting in (
+            "HOME=/tmp",
+            "AWS_EC2_METADATA_DISABLED=true", f"AWS_REGION={target['region']}",
+            f"HTTPS_PROXY={proxy}", f"HTTP_PROXY={proxy}", "NO_PROXY=",
+            "TG_NON_INTERACTIVE=true", f"TG_TF_PATH={target['tf_binary']}",
+        ):
+            command.extend(["-e", setting])
+        command.extend([terragrunt_image(), *args])
+        result = sandbox.run(command, timeout=tf_timeout_seconds(),
+                             env={**sandbox.docker_env(), **{key: runtime_env[key] for key in _AWS_SESSION_KEYS}})
+        if result.returncode:
+            result.stderr = b"Terragrunt credentialed render diagnostics omitted."
+            if check:
+                raise RuntimeError("Terragrunt credentialed dependency render failed")
+        return result
+    phase_env = module_fetch_env() if network else {}
     return run_container(
         terragrunt_image(),
         SOURCE_MOUNT,

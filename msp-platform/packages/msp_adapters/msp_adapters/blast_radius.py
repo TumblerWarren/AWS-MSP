@@ -133,14 +133,14 @@ def resolve_blast_radius(
     changed_paths: Sequence[str],
     payloads: Iterable[Mapping[str, Any]],
     *,
-    cdk_assembly_diff: Callable[[Sequence[ConsumerUnit]], tuple[set[str], list[str]]] | None = None,
+    cdk_assembly_diff: Callable[[Sequence[ConsumerUnit]], tuple[set[tuple[str, str]], list[str]]] | None = None,
     limit: int | None = None,
 ) -> BlastRadius:
     """Return every onboarded unit whose dependency closure includes a changed path.
 
     ``payloads`` are all onboarded targets for the repository, as dispatched to the runner. Invalid
     payloads raise. Anything MSP cannot resolve is reported in ``opaque``, never silently dropped.
-    ``cdk_assembly_diff`` receives the CDK candidates and returns the synthesized stack keys
+    ``cdk_assembly_diff`` receives the CDK candidates and returns pairs of app path and synthesized stack key
     (``aws://account/region/stack``) that differ between base and head, plus any errors.
     """
     changed = [p for p in changed_paths if p]
@@ -206,13 +206,14 @@ def resolve_blast_radius(
                 matched = set()
                 for unit in candidates:
                     ident = unit.identity
-                    stack_key = f"aws://{ident.account_id}/{ident.region}/{ident.workspace}"
-                    if stack_key in stack_keys:
-                        matched.add(stack_key)
+                    app_stack = (ident.path, f"aws://{ident.account_id}/{ident.region}/{ident.workspace}")
+                    if app_stack in stack_keys:
+                        matched.add(app_stack)
                         add([unit])
-                for stack_key in sorted(stack_keys - matched):
+                for app, stack_key in sorted(stack_keys - matched):
                     result.unregistered.append(
-                        _unreg("cdk", stack_key, [], f"The synthesized stack {stack_key} is not onboarded. {CFN_ONBOARD_HINT}")
+                        _unreg("cdk", app, changed,
+                               f"The synthesized stack {stack_key} is not onboarded for this app. {CFN_ONBOARD_HINT}")
                     )
                 continue
         elif compare:

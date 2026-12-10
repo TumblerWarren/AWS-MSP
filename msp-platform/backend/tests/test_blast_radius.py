@@ -302,6 +302,24 @@ def test_collateral_approval_for_another_address_blocks():
     assert evaluate_consumer(ROLE_APPROVED, entry, CHANGED, CLEAN)["decision"] == "block"
 
 
+@pytest.mark.parametrize("changed", [
+    {"after": {"host": "elsewhere"}},
+    {"after_sensitive": {"host": True}},
+    {"after_unknown": {"host": True}},
+])
+def test_collateral_digest_binds_output_values_and_evidence(changed):
+    output = {"actions": ["update"], "before": {"host": "old"}, "after": {"host": "new"}}
+    reviewed = {**CHANGED, "output_changes": {"endpoint": output}}
+    entry = approval_for(reviewed, CLEAN, approved_outputs=["endpoint"])
+    assert evaluate_consumer(ROLE_APPROVED, entry, reviewed, CLEAN)["decision"] == "allow"
+    assert evaluate_consumer(ROLE_APPROVED, approval_for(reviewed, CLEAN), reviewed, CLEAN)["decision"] == "block"
+    modified = {**CHANGED, "output_changes": {"endpoint": {**output, **changed}}}
+    result = evaluate_consumer(ROLE_APPROVED, entry, modified, CLEAN)
+    assert result["decision"] == "block"
+    assert any(check["id"] == "COLLATERAL_PLAN_MISMATCH" for check in result["checks"])
+    assert any(row["address"] == "output.endpoint" for row in result["blast_radius"]["changes"])
+
+
 def test_collateral_gate_requires_a_baseline_and_a_known_role():
     with pytest.raises(ValueError, match="baseline"):
         evaluate_consumer(ROLE_UNCHANGED, None, CLEAN, None)

@@ -584,6 +584,31 @@ def test_prepare_renders_without_credentials_and_projects_the_rendered_module(tm
     tg = FakeTerragrunt()
     unit = adapter().validate_binding(binding())
     ctx = make_ctx(tmp_path, repo, tg, active=False)
+    prepared = adapter().prepare(unit, RevisionSpec("a" * 40, "update"), ctx)
+    root, target = adapter().restore_authorization_context(unit, Path(prepared["projection"]))
+    assert root == Path(prepared["projection"]) / "modules/app"
+    assert target["root"] == "modules/app"
+
+
+def test_terragrunt_render_readiness_requires_a_proxy():
+    with pytest.raises(ValueError, match="MSP_TERRAGRUNT_EGRESS_PROXY"):
+        ex.check_egress_readiness({"MSP_TERRAGRUNT_EGRESS_NETWORK": "tg-net"}, inspect=lambda _: True)
+    assert ex.check_egress_readiness({"MSP_SANDBOX_OFFLINE_ONLY": "true"}) == ("none", "")
+
+
+def test_prepared_opentofu_binding_preserves_encryption_pins():
+    raw = binding()
+    raw.update(underlying_engine="opentofu", underlying_version="1.10.5",
+               encryption_kms_key_arn="arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555")
+    unit = adapter().validate_binding(raw)
+    inner = adapter()._inner_unit(unit, ".")
+    assert inner.engine_config["encryption_kms_key_arn"] == raw["encryption_kms_key_arn"]
+
+
+def test_terragrunt_prepare_does_not_run_with_credentials(tmp_path, repo):
+    tg = FakeTerragrunt()
+    unit = adapter().validate_binding(binding())
+    ctx = make_ctx(tmp_path, repo, tg, active=False)
     prepared = adapter().prepare(unit, RevisionSpec(REV, "update"), ctx)
     projection = Path(prepared["projection"])
     assert not tg.credentialed and tg.calls[0][0] == "render"
