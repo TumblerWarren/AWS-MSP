@@ -16,6 +16,8 @@ Out of scope until the above ships: Crossplane, Ansible, non-AWS clouds.
 
 ## Invariants (apply to every engine)
 
+Target repositories must enforce up-to-date branches or evaluate the queued merge tree before merging. See [MSP Policy Gate on target repositories](pr-policy-gate.md).
+
 1. AI investigates and prepares. Deterministic code validates. Humans authorize.
 2. The policy gate evaluates one engine-neutral change model, never raw engine text.
 3. Every gate fails closed. A warning never stands in for an approval.

@@ -25,6 +25,7 @@ import boto3
 import httpx
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
+from msp_adapters.review_identity import REVIEW_CHANGED, require_reviewed_binding, require_reviewed_state
 from msp_policy import (
     ChangeSet,
     StateSnapshot,
@@ -34,8 +35,8 @@ from msp_policy import (
     evaluate,
     fingerprint,
     redact_changeset,
-    redact_plan,
     terraform_plan_to_changeset,
+    verification_unresolved,
 )
 from msp_policy.adoption import evidence_value, json_collection, known, leaves, unknown_at
 from msp_policy.stacks import CANONICAL_ROOTS, validate_root_dir
@@ -70,6 +71,7 @@ from ..store import Store
 from . import blast_radius as blast
 from .onboarding_verification import _inputs as _verification_inputs
 from .operations import Operations, digest, revision, scope
+from .pr_sync import STALE_BASE
 from .restore_approval import approval_storage_error, canonical_json
 from .scan_evidence import normalize_legacy_evidence, normalize_typed_evidence, persisted_restore_evidence
 
@@ -209,10 +211,8 @@ class Orchestrator:
         return (target or {}).get("branch")
 
     def _target_payload(self, target: dict[str, Any]) -> dict[str, Any]:
-        if target.get("engine") in {"cloudformation", "sam", "cdk"}:
-            from .onboarding_verification import _inputs
-
-            return {**_inputs(target), "target_id": target.get("id")}
+        if str(target.get("engine") or "terraform") not in {"terraform", "opentofu"}:
+            return {**_verification_inputs(target), "target_id": target.get("id")}
         bucket, _, key = str(target.get("state_locator") or "").removeprefix("s3://").partition("/")
         payload: dict[str, Any] = {
             "target_id": target.get("id"),
@@ -234,24 +234,34 @@ class Orchestrator:
             payload["workspace_key_prefix"] = ws_prefix
         if target.get("apply_role_arn"):
             payload["apply_role_arn"] = target["apply_role_arn"]
-        for field in ("engine", "allowed_regions", "allowed_assume_roles", "allowed_assume_role_accounts",
+        for field in ("engine", "engine_config", "environment", "allowed_regions", "allowed_assume_roles", "allowed_assume_role_accounts",
                       "provider_variables", "remote_state_keys", "secret_vars", "encryption_kms_key_arn",
                       "encryption_passphrase_secret_ref"):
             if field in target:
                 payload[field] = target[field]
         return payload
 
-    def _unit_payload(self, target: dict[str, Any]) -> dict[str, Any]:
-        """Runner binding for the PR gate. CloudFormation-family units carry engine_config, not Terraform state fields."""
-        if str(target.get("engine") or "terraform") in blast.CFN_FAMILY:
-            return {**_verification_inputs(target), "target_id": target.get("id")}
-        return self._target_payload(target)
+    def reviewed_identity(self, finding: Finding, target: dict[str, Any]) -> dict[str, Any]:
+        """Require a trusted scan for the currently verified binding."""
+        try:
+            reviewed = json.loads(finding.reviewed_identity_json or "null")
+            unit = blast.bound_unit_from_payload(self._target_payload(target))
+            state = require_reviewed_binding(unit, reviewed)
+            if (finding.target_id != unit.target_id or finding.engine != unit.identity.engine
+                    or finding.workspace != unit.identity.workspace):
+                raise ValueError(REVIEW_CHANGED)
+            require_reviewed_state(state, StateSnapshot(
+                lineage=finding.state_lineage, serial=finding.state_serial, state_digest=finding.state_digest,
+            ))
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(409, REVIEW_CHANGED) from exc
+        return reviewed
 
     def _consumer_candidates(self, repo: str) -> list[dict[str, Any]]:
         """Every onboarded central unit in the repository. The runner decides which ones a PR reaches."""
         repo_key = repo.strip().lower()
         return [
-            self._unit_payload(t)
+            self._target_payload(t)
             for t in self.store.list_verified_targets()
             if (t.get("repo") or "").strip().lower() == repo_key and t.get("runner", "central") == "central"
         ]
@@ -266,7 +276,7 @@ class Orchestrator:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {
             "engine": str(target.get("engine") or finding.engine or "terraform"),
-            "target": json.dumps(self._unit_payload(target)),
+            "target": json.dumps(self._target_payload(target)),
             "pr_number": str(pr_number),
             "head_sha": head_sha,
             "base_sha": base_sha,
@@ -329,6 +339,8 @@ class Orchestrator:
         commit_sha = meta.get("commit_sha") or "local-head"
         state_serial = meta.get("state_serial")
         state_lineage = meta.get("state_lineage")
+        reviewed = meta.get("reviewed_identity") if trusted_runner else None
+        reviewed_identity_json = json.dumps(reviewed, sort_keys=True) if isinstance(reviewed, dict) else None
 
         typed = "unit" in raw_plan and "completeness" in raw_plan
         if typed:
@@ -376,6 +388,8 @@ class Orchestrator:
                 engine=engine,
                 state_digest=state_digest,
             )
+            if reviewed_identity_json:
+                fp = hashlib.sha256(canonical_json([fp, reviewed_identity_json])).hexdigest()
             severity = _infer_severity(entry.type, changes_list, entry.kind)
 
             candidate = Finding(
@@ -402,6 +416,7 @@ class Orchestrator:
                 existing.state_serial = state_serial
                 existing.state_lineage = state_lineage
                 existing.state_digest = state_digest
+                existing.reviewed_identity_json = reviewed_identity_json
                 existing.drift_hash = d_hash
                 existing.fingerprint = fp
                 existing.changes_json = json.dumps(changes_list, default=str)
@@ -439,6 +454,7 @@ class Orchestrator:
                         state_serial=state_serial,
                         state_lineage=state_lineage,
                         state_digest=state_digest,
+                        reviewed_identity_json=reviewed_identity_json,
                         drift_hash=d_hash,
                         fingerprint=fp,
                         changes_json=json.dumps(changes_list, default=str),
@@ -927,8 +943,37 @@ class Orchestrator:
         )
         expected_run_branch = central_branch if is_central else branch
         expected_commit = meta.get("commit_sha") if is_central else run.get("head_sha")
+        reviewed = report_meta.pop("reviewed_identity", None)
+        complete = (
+            plan.get("msp_redacted") is True and plan.get("complete") is True and plan.get("errored") is False
+        ) or (
+            plan.get("redacted") is True and isinstance(plan.get("completeness"), dict)
+            and plan["completeness"].get("complete") is True and plan["completeness"].get("errored") is False
+        )
+        if (is_central and verified_target and meta.get("target_id") == verified_target["id"]
+                and run.get("head_branch") == expected_run_branch and meta.get("ref") == f"refs/heads/{branch}"
+                and run.get("status") == "completed" and run.get("conclusion") == "success"
+                and str(run.get("id")).isdigit() and str(meta.get("run_id")) == str(run["id"])
+                and expected_commit and complete):
+            try:
+                unit = blast.bound_unit_from_payload(self._target_payload(verified_target))
+                state = require_reviewed_binding(unit, reviewed)
+                require_reviewed_state(state, StateSnapshot(
+                    lineage=meta.get("state_lineage"), serial=meta.get("state_serial"), state_digest=meta.get("state_digest"),
+                ))
+            except (ValueError, KeyError, TypeError):
+                pass  # Historical scans remain visible and cannot authorize a new operation.
+            else:
+                report_meta["reviewed_identity"] = reviewed
+                # Keep evidence even when this consumer has no findings.
+                run_order = (int(run["id"]), int(run.get("run_attempt") or 1))
+                if run_order > tuple(verified_target.get("reviewed_scan_run") or (0, 0)):
+                    self.store.transition_target(verified_target["id"], verified_target, {
+                        "reviewed_scan_run": list(run_order), "reviewed_scan_identity": reviewed,
+                    })
         if not (
             branch and expected_run_branch and run.get("head_branch") == expected_run_branch
+            and (not is_central or "reviewed_identity" in report_meta)
             and meta.get("ref") == f"refs/heads/{branch}"
             and run.get("status") == "completed" and run.get("conclusion") == "success"
             and workflow_name in ("drift-check", "central-drift-check") and run.get("id")
@@ -952,6 +997,9 @@ class Orchestrator:
             drift_by_address.setdefault(row.get("address"), []).append(row)
         clean = {}
         seen = set()
+        # Recorded drift can lag adoption until the next apply. Only suppress it
+        # for the existing live/resource identity check, with no pending operations.
+        verification_plan = {**plan, "resource_drift": []}
         for entry in plan.get("resource_changes") or []:
             address = entry.get("address")
             if address in seen:
@@ -973,11 +1021,16 @@ class Orchestrator:
                         continue
                 clean[address] = (entry.get("type"), before["id"])
         ws_name = str(meta.get("workspace") or "default")
+        pending = set(verification_unresolved(verification_plan))
+        if any(address.startswith("output.") for address in pending):
+            clean.clear()
+        else:
+            clean = {address: identity for address, identity in clean.items() if address not in pending}
         for finding in self.store.list_findings() if clean else ():
             if (clean.get(finding.address) != (finding.resource_type, finding.resource_id)
                     or (finding.repo.lower(), finding.root_dir, getattr(finding, "workspace", "default") or "default", finding.account_id, finding.region, finding.state_lineage)
                     != (repo.lower(), meta.get("root_dir"), ws_name, meta.get("account_id"), meta.get("region"), meta["state_lineage"])
-                    or finding.state_serial is None or finding.state_serial > meta["state_serial"]):
+                    or type(finding.state_serial) is not int or finding.state_serial > meta["state_serial"]):
                 continue
             if finding.status != "resolved" and finding.updated_at.replace(tzinfo=timezone.utc) < observed:
                 self.store.resolve_from_report(finding, meta)
@@ -1467,6 +1520,10 @@ class Orchestrator:
         central_target = self._verified_target_for(first)
         if not central_target or central_target.get("runner") != "central":
             raise HTTPException(409, "Onboard and verify this target with the central runner before preparing a restore.")
+        reviewed = self.reviewed_identity(first, central_target)
+        for finding in findings[1:]:
+            if self.reviewed_identity(finding, central_target) != reviewed:
+                raise HTTPException(409, REVIEW_CHANGED)
         gh = self._central_gh()
         correlation_id = f"restore-{uuid4().hex}"
         workflow_name = "central-restore.yml"
@@ -1474,7 +1531,7 @@ class Orchestrator:
             "finding_id": first.id,
             "correlation_id": correlation_id,
             "engine": str(central_target.get("engine") or first.engine or "terraform"),
-            "target": json.dumps(self._target_payload(central_target)),
+            "target": json.dumps({**self._target_payload(central_target), "reviewed_identity": reviewed}),
             "allowed_addresses": json.dumps(addresses),
             "expected_drift_hash": bound_hash,
             "expected_commit": first.commit_sha,
@@ -1486,6 +1543,7 @@ class Orchestrator:
             "phase": "dispatching",
             "approved_commit": first.commit_sha,
             "runner": "central",
+            "reviewed_identity": reviewed,
             "inputs_digest": hashlib.sha256(canonical_json({
                 **workflow_inputs, "target": json.loads(workflow_inputs["target"]),
                 "allowed_addresses": addresses,
@@ -1865,6 +1923,12 @@ class Orchestrator:
         if self.settings.github_configured and not expected_fingerprint:
             raise HTTPException(status_code=422, detail="Review the finding's current evidence fingerprint before opening a PR.")
         self._assert_fresh_fingerprint(finding, expected_fingerprint)
+        if self.settings.github_configured and (
+            target.get("runner", "central") == "central" and (target or finding.target_id)
+        ):
+            if not target:
+                raise HTTPException(409, REVIEW_CHANGED)
+            self.reviewed_identity(finding, target)
 
         meta = dict(approval_meta or {})
         try:
@@ -2333,13 +2397,22 @@ class Orchestrator:
         if self.settings.operation_table:
             approval_record["operation_table"] = self.settings.operation_table
         verified_target = self._verified_target_for(finding)
+        if finding.target_id and not verified_target:
+            raise HTTPException(409, REVIEW_CHANGED)
         if verified_target and verified_target.get("runner", "central") == "central":
+            approval_record["reviewed_identity"] = self.reviewed_identity(finding, verified_target)
             radius, target_key, resolve_error = await run_in_threadpool(
                 blast.resolve_for_publication, work_dir, base_sha, commit_head_sha,
-                self._unit_payload(verified_target), self._consumer_candidates(finding.repo),
+                self._target_payload(verified_target), self._consumer_candidates(finding.repo),
             )
-            if target_key:
-                approval_record = blast.approval_v2(approval_record, radius, target_key, resolve_error)
+            if not target_key:
+                raise HTTPException(409, REVIEW_CHANGED)
+            approvals = {target["id"]: target.get("reviewed_scan_identity")
+                         for target in self.store.list_verified_targets()}
+            try:
+                approval_record = blast.approval_v2(approval_record, radius, target_key, resolve_error, approvals)
+            except ValueError as exc:
+                raise HTTPException(409, REVIEW_CHANGED) from exc
         if operation:
             key, op = operation
             approval_record.update(operation_key=key, operation_id=op["id"], operation_revision=op["revision"])
@@ -2524,7 +2597,9 @@ class Orchestrator:
             "approved_head_sha": rem.head_sha,
             "approved_base_sha": rem.base_sha,
             "needs_reapproval": bool(
-                head_sha and base_sha and (head_sha != (rem.head_sha or "") or base_sha != (rem.base_sha or ""))
+                head_sha and base_sha and (
+                    rem.error == STALE_BASE or head_sha != (rem.head_sha or "") or base_sha != (rem.base_sha or "")
+                )
             ),
             "changed_files": [
                 {
@@ -2715,7 +2790,7 @@ class Orchestrator:
             raise HTTPException(status_code=404, detail="Finding not found.")
 
         self._assert_fresh_fingerprint(finding, rem.bound_fingerprint)
-        if finding.status == "resolved" or rem.status != "pr_open":
+        if finding.status == "resolved" or (rem.status != "pr_open" and rem.error != STALE_BASE):
             raise HTTPException(409, "Reapproval requires an open remediation and unresolved finding.")
 
         gh = self._gh_for_finding(finding)
@@ -2756,7 +2831,13 @@ class Orchestrator:
                 base_record = {}
         # Collateral approvals are bound to the reviewed head/base. A new revision starts at must-be-no-op.
         base_record.pop(blast.AMENDMENT_KEY, None)
-        if not any(base_record.get(key) for key in (
+        target_obj = self._verified_target_for(finding)
+        if finding.target_id and not target_obj:
+            raise HTTPException(409, REVIEW_CHANGED)
+        if base_record.get("reviewed_identity") or (target_obj and target_obj.get("runner", "central") == "central"):
+            if not target_obj or base_record.get("reviewed_identity") != self.reviewed_identity(finding, target_obj):
+                raise HTTPException(409, REVIEW_CHANGED)
+        if not base_record.get("reviewed_identity") and not any(base_record.get(key) for key in (
             "approved_adoptions", "allowed_imports", "approved_creates", "approved_replaces",
             "expected_values", "allow_create",
         )):
@@ -2817,6 +2898,8 @@ class Orchestrator:
             rem.head_sha = head_sha
             rem.base_sha = base_sha
             rem.approval_record_json = json.dumps(new_record, default=str)
+            if rem.error == STALE_BASE:
+                rem.status, rem.error = "pr_open", None
             rem = self.store.save_remediation(rem)
             if approval_op:
                 self._check_patch_revision(finding, approval_key, approval_op)
@@ -2872,10 +2955,11 @@ class Orchestrator:
         return rem, finding
 
     async def _gate_report(self, rem: Remediation, record: dict[str, Any]) -> dict[str, Any] | None:
-        if not self.settings.github_configured or not rem.head_sha or not blast.is_v2(record):
+        if (not self.settings.github_configured or not rem.head_sha or not rem.base_sha
+                or rem.error == STALE_BASE or not blast.is_v2(record)):
             return None
         try:
-            return await blast.fetch_gate_report(self._central_gh(), rem.pr_number, rem.head_sha)
+            return await blast.fetch_gate_report(self._central_gh(), rem.pr_number, rem.head_sha, rem.base_sha)
         except (GitHubError, httpx.RequestError):
             return None
 
@@ -3640,11 +3724,11 @@ class Orchestrator:
             )
             return finding
 
-        redacted = plan if plan.get("msp_redacted") else redact_plan(plan)
-        remaining = [e for e in drift_entries(redacted) if e.address == finding.address]
+        redacted = (normalize_typed_evidence(plan) if "unit" in plan and "completeness" in plan
+                    else normalize_legacy_evidence(plan))
         gate = evaluate(redacted, mode="verify")
 
-        if not remaining and gate["decision"] == "allow":
+        if gate["decision"] == "allow":
             finding.status = "resolved"
             self.store.save_finding(finding)
             for rem in self.store.list_remediations(finding.id):
@@ -3662,6 +3746,6 @@ class Orchestrator:
                 finding.id,
                 "verification_failed",
                 f"Verification still sees drift or planned changes on {finding.address}.",
-                details={"remaining_drift": [e.to_dict() for e in remaining], "policy_gate": gate},
+                details={"unresolved": verification_unresolved(redacted), "policy_gate": gate},
             )
         return finding

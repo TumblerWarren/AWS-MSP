@@ -260,6 +260,8 @@ async def test_orchestrator_and_verification_pass_engine_dispatch_input(tmp_path
             assert dispatched[0][0] == "central-drift-check.yml"
             assert dispatched[0][1]["engine"] == "terraform"
 
+            from test_central_runner import reviewed_identity
+
             finding = orch.ingest_plan(
                 ec2_tag_drift_plan(),
                 {
@@ -272,7 +274,9 @@ async def test_orchestrator_and_verification_pass_engine_dispatch_input(tmp_path
                     "commit_sha": "c" * 40,
                     "state_serial": 2,
                     "state_lineage": "lin-eng",
+                    "reviewed_identity": reviewed_identity(json.loads(dispatched[0][1]["target"]), "lin-eng", 2),
                 },
+                trusted_runner=True,
             )[0]
 
             dispatched.clear()

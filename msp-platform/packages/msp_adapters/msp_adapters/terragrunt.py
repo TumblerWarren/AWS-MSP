@@ -696,7 +696,8 @@ class TerragruntAdapter:
             )
         baseline = result.baseline_changeset
         if baseline is not None:
-            baseline = self._outer_changeset(baseline, unit.identity, digest)
+            baseline_digest = self._meta(Path(ctx.metadata["baseline_projection"]))["rendered_config_sha256"]
+            baseline = self._outer_changeset(baseline, unit.identity, baseline_digest)
         return PreviewResult(changeset=changeset, artifact=artifact, baseline_changeset=baseline)
 
     def apply_reviewed(self, unit: BoundUnit, artifact: ReviewedArtifact, ctx: ExecutionContext) -> ApplyResult:
