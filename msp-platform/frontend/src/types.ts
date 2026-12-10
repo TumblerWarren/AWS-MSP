@@ -201,6 +201,47 @@ export interface RemediationPrStatus {
   changed_files: { filename: string; status: string; additions: number; deletions: number }[];
 }
 
+export interface ConsumerPlannedChange {
+  address: string;
+  type: string;
+  actions: string[];
+  paths: string[];
+  cleared_baseline: boolean;
+}
+
+export interface ConsumerRow {
+  unit_key: string;
+  role: "approved_target" | "collateral";
+  environment: string;
+  account_id: string;
+  region: string;
+  path: string;
+  engine: string;
+  approval: "approved_target" | "must_be_noop" | "approved";
+  approved_plan_digest: string | null;
+  plan_digest: string | null;
+  planned_changes: ConsumerPlannedChange[];
+  counts: Record<string, number>;
+  gate: "allow" | "block" | "missing" | "pending" | "not planned" | string;
+  needs_approval: boolean;
+  failed_checks: string[];
+}
+
+export interface RemediationConsumers {
+  remediation_id: string;
+  pr_number?: number;
+  run_url?: string | null;
+  applicable: boolean;
+  gate: string;
+  consumers: ConsumerRow[];
+  unregistered: { engine: string; path: string; howto: string }[];
+  reasons: string[];
+  head_sha: string | null;
+  base_sha: string | null;
+  approvals_digest: string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
+}
 export interface AuditEvent {
   id: string;
   finding_id: string;

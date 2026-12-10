@@ -937,6 +937,13 @@ flowchart TD
 5. **Fan-out safety cap**: `MSP_MAX_CONSUMER_UNITS` (default `25`) fails closed (`BLAST_RADIUS_EXCEEDS_LIMIT`) if a shared edit impacts more units than safe for automated CI fan-out.
 6. **Completeness of aggregation**: `aggregate-gate` compares uploaded verdict unit IDs against `prepare`'s `affected_registered` list; a cancelled, timed-out, or crashed matrix job causes an automatic **BLOCK**.
 
+#### 4.3 Phase 4 as built
+
+* **Resolution.** `msp_adapters.blast_radius.resolve_blast_radius` is the single entry point for the backend (advisory) and the runner (authority). A unit is `engine | account | region | path | workspace | var-file digest`. HCL: every unit sharing an affected root is a consumer; a change to a non-auto-loaded var file reaches only units that list it. Roots that are not onboarded, opaque graphs, trust-boundary edits and more than `MSP_MAX_CONSUMER_UNITS` (25) block with no bypass.
+* **Workflow.** `central-pr-plan.yml` runs `prepare` (no AWS credentials, `pr-consumers`), a `plan-and-gate` matrix (one job per `unit_id`, own plan role and session policy, `max-parallel: 6`), and `aggregate-gate` (`pr-aggregate`, posts the single `MSP Policy Gate` status). New optional inputs: `consumer_targets` (JSON list of the repository's onboarded central targets) and `consumer_approvals` (SHA-256 of the engineer's amendment).
+* **Approval v2.** The immutable record at `approvals/<repo>/<branch>/<head>/<base>.json` keeps every v1 field for the approved target and adds `schema_version: "2.0"`, `target_unit`, `registered_consumers_snapshot` and `unit_approvals`. Each other consumer is `collateral_unchanged` (plan must equal its own baseline) until an engineer approves it. Approvals are written to `<base>.consumers/<sha256>.json` (write-once, content-addressed) and referenced by the dispatch input, so a new head/base starts again at must-be-no-op. A `collateral_approved` entry carries `approved_addresses`, optional `approved_companions`, `acknowledged_high_risk`, `approved_replaces` and the `approved_plan_digest` the engineer reviewed. CI blocks when the consumer's plan delta differs from that digest.
+* **Hard blocks.** Missing, stale or extra matrix verdicts, a failed `prepare`, a cancelled matrix and unregistered consumers all block in `aggregate-gate`. The agent endpoint `/invocations` answers 403 to any collateral approval.
+
 ---
 
 ## 5. Onboarding: Detection, Compatibility Report, UI States & Bindings

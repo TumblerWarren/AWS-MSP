@@ -6,6 +6,7 @@ import type {
   PlatformConfig,
   ReconcileResponse,
   Remediation,
+  RemediationConsumers,
   RemediationPrStatus,
   ScanProgress,
   SelectedItemDecision,
@@ -200,6 +201,21 @@ export const api = {
     }),
   getRemediationPrStatus: (remId: string) =>
     req<RemediationPrStatus>(`/api/remediations/${remId}/pr-status`),
+  getRemediationConsumers: (remId: string) =>
+    req<RemediationConsumers>(`/api/remediations/${remId}/consumers`),
+  approveRemediationConsumers: (
+    remId: string,
+    payload: {
+      rationale: string;
+      expected_head_sha: string;
+      expected_base_sha: string;
+      approvals: { unit_key: string; approved_plan_digest: string; approved_addresses: string[] }[];
+    }
+  ) =>
+    req<{ remediation: Remediation; consumers: RemediationConsumers; message: string }>(
+      `/api/remediations/${remId}/consumer-approvals`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
   reviseRemediation: (id: string, payload: {
     feedback: string; expected_head_sha: string; expected_base_sha: string; expected_fingerprint: string; decided_by: string;
   }) => req<{ message: string; head_sha: string }>(`/api/remediations/${id}/revise`, {
