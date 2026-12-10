@@ -410,6 +410,12 @@ export interface OnboardingPrerequisites {
   checks: { id: string; title: string; status: "pass" | "warn" | "fail"; message: string; fix_hint: string }[];
 }
 
+export interface ManagedLockfile {
+  sha256: string;
+  providers: Record<string, string>;
+  created_at: string;
+}
+
 export interface OnboardingTarget extends Partial<OnboardingBinding> {
   binding_fields?: { name: string; label: string; required?: boolean; type?: string; help?: string; enum?: string[] }[];
   id: string;
@@ -429,4 +435,5 @@ export interface OnboardingTarget extends Partial<OnboardingBinding> {
   ai_note?: string;
   verification_url?: string;
   verification_message?: string;
+  managed_lockfile?: ManagedLockfile | null;
 }

@@ -96,6 +96,10 @@ def verify(adapter, unit, projection, result_dir):
         "actual_account_id": account,
         "state_lineage": snap.lineage,
     }
+    pinned = projection.parent / "managed-lockfile.json"
+    if pinned.is_file():
+        # Created by the credential-free prepare step for a root with no committed lockfile.
+        receipt_payload["managed_lockfile"] = json.loads(pinned.read_text(encoding="utf-8"))
     if snap.state_digest is not None:
         receipt_payload["state_digest"] = snap.state_digest
     (result_dir / "verification.json").write_text(json.dumps(receipt_payload))
@@ -120,6 +124,8 @@ def _failure_code(phase: str, exc: Exception) -> str:
         ("Plan contains no existing managed resource", "target_identity"),
         ("Target checkout revision mismatch", "revision"),
         ("Unsupported provider binary in lockfile", "lockfile"),
+        ("Pinned providers no longer satisfy", "pin_stale"),
+        ("Provider pinning failed", "dependencies"),
         ("Provisioner requires review", "provisioner"),
         ("Missing referenced file", "referenced_file"),
     ):
@@ -149,6 +155,7 @@ def _run(phase: str, work_dir: Path, result_dir: Path):
         )
         ctx = ExecutionContext(
             repo_dir=source, work_dir=work_dir, out_dir=work_dir, aws_credentials_active=False,
+            metadata={"pin_managed_lock": True} if unit.identity.engine in {"terraform", "opentofu"} else {},
         )
         prep = adapter.prepare(unit, RevisionSpec(commit_sha=unit.revision, mode="update"), ctx)
         if unit.identity.engine not in {"terraform", "opentofu"}:
@@ -161,6 +168,10 @@ def _run(phase: str, work_dir: Path, result_dir: Path):
                 shutil.rmtree(projection)
             proj_path.rename(projection)
         (work_dir / "region-vars.json").write_text(json.dumps(prep.get("region_vars") or []))
+        managed_lock = work_dir / "managed-lockfile.json"
+        managed_lock.unlink(missing_ok=True)
+        if prep.get("managed_lockfile"):
+            managed_lock.write_text(json.dumps(prep["managed_lockfile"]), encoding="utf-8")
     else:
         verify(adapter, unit, projection, result_dir)
 

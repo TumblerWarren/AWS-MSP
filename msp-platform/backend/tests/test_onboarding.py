@@ -502,15 +502,15 @@ def test_discovery_fetches_variable_files_and_templates_for_compatibility():
     assert not fetch(".github/workflows/x.tfvars")
 
 
-def test_missing_lockfile_with_version_ranges_says_so_instead_of_unsafe_provider():
+def test_missing_lockfile_with_version_ranges_warns_instead_of_blocking():
     files = {
         "infra/main.tf": STATE.replace("terraform {", 'terraform {\n  required_providers {\n    aws = { source = "hashicorp/aws", version = "~> 5.80" }\n  }', 1),
     }
     [found] = [d for d in discover_repo(tree(files)) if d.unit.engine == "terraform"]
     rule = next(r for r in found.compatibility.rules if r.rule_id == "TF_PROVIDERS_PINNED")
-    assert rule.status == "fail"
-    assert "ranges" in rule.message and "Non-allow-listed" not in rule.message
-    assert "terraform providers lock" in rule.fix_hint
+    assert rule.status == "warn"
+    assert rule.message == "No committed lockfile. MSP pins providers at Verify access."
+    assert found.compatibility.overall_status != "blocked"
 
 
 def test_onboarding_advisory_accepts_fenced_json():

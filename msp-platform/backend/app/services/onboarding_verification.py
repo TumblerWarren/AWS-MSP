@@ -10,10 +10,11 @@ from fastapi import APIRouter, HTTPException
 
 from ..config import Settings
 from ..store import Store
-from .onboarding import _CLEARED_VERIFICATION_FIELDS
+from .onboarding import _CLEARED_VERIFICATION_FIELDS, _utcnow_iso, with_pinned_message
 from .github_client import GitHubClient, GitHubError
 from msp_adapters import is_registered
-from msp_adapters.target_payload import serialize_target
+from msp_adapters.hcl_base import build_managed_lockfile
+from msp_adapters.target_payload import HCL_ENGINES, engine_of, serialize_target
 
 WORKFLOW = "verify-target.yml"
 
@@ -36,6 +37,7 @@ _FAILURE_MESSAGES = {
     "empty_state": "The remote state contains no managed resources. Check the bucket, workspace and effective state key.",
     "target_identity": "The plan has no matching existing resources. Check the workspace and deployment target binding.",
     "lockfile": "The provider lockfile includes an unsupported provider. Review and commit a supported lockfile.",
+    "pin_stale": "Pinned providers no longer satisfy the repository constraints. Re-pin providers in MSP.",
     "provisioner": "The repository uses a Terraform provisioner. Remove it from this deployment unit.",
     "referenced_file": "The Terraform configuration references a missing file. Check that it is committed at the pinned revision.",
     "prepare": "The worker could not prepare the pinned configuration. Check the compatibility report and workflow step.",
@@ -46,6 +48,17 @@ _FAILURE_MESSAGES = {
 
 def _inputs(target: dict, default_tf_version: str = "1.10.5") -> dict:
     return serialize_target(target, default_tf_version, dispatch=False)
+
+
+def _receipt_lockfile(target: dict, raw: object) -> dict | None:
+    """The managed lockfile record for a receipt's lock text, or None unless the text is a valid MSP pin."""
+    if not (isinstance(raw, dict) and set(raw) == {"content", "sha256"} and isinstance(raw["content"], str)):
+        return None
+    try:
+        managed = build_managed_lockfile(raw["content"], engine=engine_of(target), created_at=_utcnow_iso())
+    except ValueError:
+        return None
+    return managed if managed["sha256"] == raw["sha256"] else None
 
 
 def router(settings: Settings, store: Store) -> APIRouter:
@@ -70,8 +83,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
         branch = settings.registered_repositories.get(central_repo, settings.github_default_branch)
         return GitHubClient(central_repo, settings.github_token, branch)
 
-    @routes.post("/{target_id}/verify")
-    async def verify(target_id: str) -> dict:
+    async def start_verification(target_id: str, *, repin: bool) -> dict:
         target = current(target_id)
         if target["status"] == "verifying":
             return target
@@ -81,11 +93,14 @@ def router(settings: Settings, store: Store) -> APIRouter:
             raise HTTPException(409, "Verification requires the MSP worker.")
         if not is_registered(target.get("engine") or "terraform"):
             raise HTTPException(409, "This engine is not yet enabled for verification.")
+        if repin and engine_of(target) not in HCL_ENGINES:
+            raise HTTPException(409, "Only Terraform and OpenTofu targets use MSP-managed provider pins.")
         gh = client()
         nonce = uuid4().hex
-        inputs = _inputs(target, settings.default_terraform_version)
+        inputs = _inputs({**target, "verification_repin": repin}, settings.default_terraform_version)
         target = update(target, {**_CLEARED_VERIFICATION_FIELDS, "status": "verifying", "verification_id": nonce,
                                  "verification_started": time.time(), "verification_url": "",
+                                 "verification_repin": repin,
                                  "verification_message": "Waiting for the central verification workflow."})
         try:
             await gh.dispatch_workflow(
@@ -105,6 +120,15 @@ def router(settings: Settings, store: Store) -> APIRouter:
             # identifies it without retrying a possibly successful dispatch.
             pass
         return target
+
+    @routes.post("/{target_id}/verify")
+    async def verify(target_id: str) -> dict:
+        return await start_verification(target_id, repin=False)
+
+    @routes.post("/{target_id}/repin")
+    async def repin(target_id: str) -> dict:
+        """Re-run verification and replace the MSP-managed provider pin with a fresh one."""
+        return await start_verification(target_id, repin=True)
 
     @routes.post("/{target_id}/refresh")
     async def refresh(target_id: str) -> dict:
@@ -148,8 +172,19 @@ def router(settings: Settings, store: Store) -> APIRouter:
                         and receipt.get("target") == _inputs(target, settings.default_terraform_version)
                         and receipt.get("actual_account_id") == target["account_id"]
                         and isinstance(receipt.get("state_lineage"), str) and receipt["state_lineage"].strip()):
+                    managed = _receipt_lockfile(target, receipt.get("managed_lockfile"))
+                    if "managed_lockfile" in receipt and managed is None:
+                        changes["verification_message"] = "The workflow receipt carried an invalid provider lockfile."
+                        return update(target, changes)
                     changes.update(status="verified", verification_message="Read-only plan verified.",
+                                   verification_repin=False,
                                    state_lineage=receipt["state_lineage"], state_digest=receipt.get("state_digest"))
+                    if managed is not None:
+                        changes["managed_lockfile"] = managed
+                        changes["compatibility"] = with_pinned_message(target.get("compatibility"), managed)
+                    elif target.get("verification_repin"):
+                        # The repository now commits its own lockfile, which always wins.
+                        changes["managed_lockfile"] = None
                 else:
                     changes["verification_message"] = "The workflow receipt did not match the approved deployment target."
             else:
