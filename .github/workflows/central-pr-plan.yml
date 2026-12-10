@@ -77,7 +77,8 @@ jobs:
 
       - name: Install pinned CloudFormation client and parser
         if: ${{ contains(fromJSON('["cloudformation","sam","cdk"]'), inputs.engine) }}
-        run: python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 
       - name: Resolve and verify exact open PR on target repository
         id: resolve

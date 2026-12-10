@@ -81,7 +81,7 @@ def _sandbox(image, source, cwd, network, args, *, output=None, timeout):
     # should influence the command. Only these isolated paths are mounted.
     name = f"msp-cdk-{uuid4().hex}"
     command = [
-        "docker", "run", "--rm", "--name", name, "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "docker", "run", "--rm", "--pull=never", "--name", name, "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m", "--cpus=2", "--memory=2g", "--pids-limit=128",
         f"--network={network}", "--entrypoint=/usr/bin/env", "--workdir", cwd,
         "--mount", f"type=bind,src={source.resolve()},dst=/source" + (",readonly" if output else ""),
@@ -92,7 +92,6 @@ def _sandbox(image, source, cwd, network, args, *, output=None, timeout):
         command.extend(["--mount", f"type=bind,src={output.resolve()},dst=/assembly"])
     command.extend([
         image, "-i", "HOME=/tmp", "PATH=/usr/local/bin:/usr/bin:/bin",
-        "AWS_EC2_METADATA_DISABLED=true", "AWS_CONFIG_FILE=/dev/null", "AWS_SHARED_CREDENTIALS_FILE=/dev/null",
         "CI=true", "CDK_DISABLE_CLI_TELEMETRY=1", *args,
     ])
     try:

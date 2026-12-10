@@ -343,6 +343,8 @@ def test_cdk_sandbox_clears_credentials_and_offlines_synth(tmp_path, monkeypatch
     assert "--ignore-scripts" in commands[0]
     assert "--no-lookups" in commands[1]
     assert all("--cap-drop=ALL" in command and "--read-only" in command for command in commands)
+    assert all("--pull=never" in command for command in commands)
+    assert all(not arg.startswith("AWS_") for command in commands for arg in command)
 
 
 def test_cdk_rejects_registry_bypass_and_missing_context(tmp_path, monkeypatch):
@@ -386,3 +388,69 @@ def test_sam_config_prefills_bound_stack(tmp_path):
     unit, = get_adapter("sam").detect(tree)
     assert unit.prefill["stack_name"] == "app" and unit.prefill["region"] == "us-east-1"
     assert unit.prefill["samconfig_path"] == "samconfig.toml"
+
+
+def test_central_restore_receipt_round_trip(tmp_path, monkeypatch):
+    from test_central_runner import central_runner as runner
+
+    adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    scanned = adapter.drift(unit, ctx)
+    monkeypatch.setattr(adapter, "_client", lambda *_: fake)
+    monkeypatch.chdir(tmp_path)
+    for key, value in {
+        "ALLOWED_ADDRESSES": '["Database"]', "EXPECTED_LINEAGE": STACK,
+        "EXPECTED_SERIAL": STAMP.isoformat(), "EXPECTED_DRIFT_HASH": scanned.drift_hash(["Database"]),
+    }.items():
+        monkeypatch.setenv(key, value)
+    outputs = {}
+    monkeypatch.setattr(runner, "_write_github_outputs", outputs.update)
+    runner._cfn_restore_plan(adapter, unit, ctx.repo_dir, tmp_path, REV)
+    monkeypatch.setenv("REVIEWED_PLAN_PATH", outputs["plan_path"])
+    monkeypatch.setenv("REVIEWED_SHA", outputs["sha"])
+    runner._cfn_restore_apply(adapter, unit, ctx.repo_dir, tmp_path, REV)
+    assert len(fake.executed) == 1
+    assert json.loads((tmp_path / "out/policy.json").read_text())["decision"] == "allow"
+
+
+def test_central_workflows_are_valid_steps():
+    import yaml
+
+    root = Path(__file__).resolve().parents[3]
+    for name in ("central-restore.yml", "central-drift-check.yml", "central-pr-plan.yml", "verify-target.yml"):
+        document = yaml.safe_load((root / ".github/workflows" / name).read_text())
+        for job in document["jobs"].values():
+            for step in job["steps"]:
+                assert isinstance(step, dict)
+                assert ("run" in step) != ("uses" in step)
+
+
+def test_cfn_service_role_is_separate_from_runner():
+    binding = _valid_binding("cloudformation")
+    binding["engine_config"]["stack_role_arn"] = binding["plan_role_arn"]
+    with pytest.raises(ValueError, match="distinct"):
+        get_adapter("cloudformation").validate_binding(binding)
+
+
+def test_drift_inventory_mismatch_fails_closed(tmp_path, monkeypatch):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    describe = fake.describe_stack_resource_drifts
+
+    def extra(**kwargs):
+        page = describe(**kwargs)
+        if not kwargs.get("NextToken"):
+            page["StackResourceDrifts"].append({"LogicalResourceId": "Unlisted"})
+        return page
+
+    fake.describe_stack_resource_drifts = extra
+    with pytest.raises(RuntimeError, match="inventory"):
+        adapter.drift(unit, ctx)
+
+
+def test_apply_policy_limits_execution_to_bound_stack():
+    unit = _bound("cloudformation")
+    policy = get_adapter("cloudformation").session_policy(unit, "apply")
+    execution, = [s for s in policy["Statement"] if s["Effect"] == "Allow" and
+                  "cloudformation:ExecuteChangeSet" in s["Action"]]
+    assert execution["Resource"] == STACK
+    names = execution["Condition"]["StringLike"]["cloudformation:ChangeSetName"]
+    assert names == ["msp-restore-*", STACK.split(":stack/")[0] + ":changeSet/msp-restore-*/*"]

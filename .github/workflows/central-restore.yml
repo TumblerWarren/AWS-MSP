@@ -108,7 +108,8 @@ jobs:
 
       - name: Install pinned CloudFormation client and parser
         if: ${{ contains(fromJSON('["cloudformation","sam","cdk"]'), inputs.engine) }}
-        run: python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 
       - id: inputs
         name: Validate target binding and roles
@@ -149,7 +150,7 @@ jobs:
           role-session-name: msp-restore-plan-${{ github.run_id }}
 
       - id: plan
-        Preview and gate the restore
+        name: Preview and gate the restore
         env:
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-plan
@@ -229,7 +230,8 @@ jobs:
 
       - name: Install pinned CloudFormation client and parser
         if: ${{ contains(fromJSON('["cloudformation","sam","cdk"]'), inputs.engine) }}
-        run: python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 
       - id: inputs
         name: Validate target binding and roles
@@ -279,7 +281,7 @@ jobs:
           inline-session-policy: ${{ steps.inputs.outputs.apply_policy }}
           role-session-name: msp-restore-apply-${{ github.run_id }}
 
-      - Revalidate and apply the reviewed restore
+      - name: Revalidate and apply the reviewed restore
         env:
           REVIEWED_PLAN_PATH: ${{ runner.temp }}/reviewed.tfplan
           REVIEWED_SHA: ${{ needs.plan-and-gate.outputs.sha }}
@@ -324,7 +326,8 @@ jobs:
 
       - name: Install pinned CloudFormation client and parser
         if: ${{ contains(fromJSON('["cloudformation","sam","cdk"]'), inputs.engine) }}
-        run: python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 
       - id: inputs
         name: Validate target binding and roles
@@ -354,7 +357,7 @@ jobs:
           inline-session-policy: ${{ steps.inputs.outputs.verify_policy || steps.inputs.outputs.policy }}
           role-session-name: msp-restore-verify-${{ github.run_id }}
 
-      - Verify restored resources with fresh drift detection
+      - name: Verify restored resources with fresh drift detection
         env:
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-verify

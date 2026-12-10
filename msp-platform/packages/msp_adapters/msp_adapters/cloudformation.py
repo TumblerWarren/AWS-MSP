@@ -174,13 +174,17 @@ class CloudFormationAdapter(StackInputs):
             {"Effect": "Allow", "Action": "cloudformation:DescribeStackDriftDetectionStatus", "Resource": "*"},
         ]
         if phase in {"preview", "apply"}:
+            change_prefix = "msp-restore-*" if phase == "apply" else "msp-*"
             actions = ["cloudformation:DescribeChangeSet"]
             if phase == "preview":
                 actions.extend(["cloudformation:CreateChangeSet", "cloudformation:DeleteChangeSet"])
             else:
                 actions.append("cloudformation:ExecuteChangeSet")
             stmts.append({"Effect": "Allow", "Action": actions, "Resource": stack, "Condition": {
-                "StringLike": {"cloudformation:ChangeSetName": "msp-restore-*" if phase == "apply" else "msp-*"},
+                # Callers use the immutable ARN after CreateChangeSet. IAM can
+                # receive either the name or ARN in this request condition.
+                "StringLike": {"cloudformation:ChangeSetName": [change_prefix,
+                    stack.split(":stack/", 1)[0] + ":changeSet/" + change_prefix + "/*"]},
             }})
         if phase == "preview":
             region = unit.identity.region
@@ -320,6 +324,9 @@ class CloudFormationAdapter(StackInputs):
                 if address in drift:
                     raise RuntimeError("CloudFormation returned duplicate drift resources")
                 drift[address] = entry
+
+        if drift.keys() - inventory.keys():
+            raise RuntimeError("CloudFormation drift contains resources absent from the stack inventory")
 
         entries = []
         unchecked = []

@@ -295,6 +295,8 @@ class StackInputs:
                 raise ValueError("CloudFormation plan and apply roles must be distinct")
         if cfg.get("stack_role_arn"):
             match(cfg["stack_role_arn"], role_pattern, "stack_role_arn")
+            if cfg["stack_role_arn"] in {plan, apply}:
+                raise ValueError("CloudFormation service role must be distinct from MSP runner roles")
         if "drift_revert_enabled" in cfg and type(cfg["drift_revert_enabled"]) is not bool:
             raise ValueError("drift_revert_enabled must be boolean")
         for key in ("capabilities", "parameter_files", "resource_types"):
