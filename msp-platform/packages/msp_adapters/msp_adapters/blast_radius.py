@@ -133,7 +133,7 @@ def resolve_blast_radius(
     changed_paths: Sequence[str],
     payloads: Iterable[Mapping[str, Any]],
     *,
-    cdk_assembly_diff: Callable[[Sequence[ConsumerUnit]], tuple[set[tuple[str, str]], list[str]]] | None = None,
+    cdk_assembly_diff: Callable[[Sequence[ConsumerUnit]], tuple[set[Any], list[str]]] | None = None,
     limit: int | None = None,
 ) -> BlastRadius:
     """Return every onboarded unit whose dependency closure includes a changed path.
@@ -203,18 +203,26 @@ def resolve_blast_radius(
             for error in errors:
                 result.opaque.append({"unit_path": "*", "file_path": "", "reason": error})
             if not errors:
+                # Entries are (app path, stack key). A bare stack key from an older callback matches any app.
+                keyed = {item for item in stack_keys if isinstance(item, tuple)}
+                bare = {item for item in stack_keys if isinstance(item, str)}
                 matched = set()
                 for unit in candidates:
                     ident = unit.identity
-                    app_stack = (ident.path, f"aws://{ident.account_id}/{ident.region}/{ident.workspace}")
-                    if app_stack in stack_keys:
-                        matched.add(app_stack)
-                        add([unit])
-                for app, stack_key in sorted(stack_keys - matched):
+                    key = f"aws://{ident.account_id}/{ident.region}/{ident.workspace}"
+                    for hit in ((ident.path, key), key):
+                        if hit in keyed or hit in bare:
+                            matched.add(hit)
+                            add([unit])
+                for app, stack_key in sorted(keyed - matched):
                     result.unregistered.append(
                         _unreg("cdk", app, changed,
                                f"The synthesized stack {stack_key} is not onboarded for this app. {CFN_ONBOARD_HINT}")
                     )
+                for stack_key in sorted(bare - matched):
+                    result.unregistered.append(
+                        _unreg("cdk", stack_key, changed,
+                               f"The synthesized stack {stack_key} is not onboarded. {CFN_ONBOARD_HINT}"))
                 continue
         elif compare:
             result.opaque += [{"unit_path": o.unit_path, "file_path": o.file_path, "reason": o.reason} for o in compare]

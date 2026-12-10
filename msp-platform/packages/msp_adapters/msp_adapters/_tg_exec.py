@@ -43,17 +43,26 @@ _AWS_SESSION_KEYS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_
 
 
 def check_egress_readiness(env=None, inspect=None) -> tuple[str, str]:
-    """Return the verified network and proxy for a credentialed Terragrunt render."""
+    """Return the verified network and proxy for a credentialed Terragrunt render.
+
+    The Docker network must be internal and the proxy URL must be set. Any inspection error fails closed.
+    ``MSP_SANDBOX_OFFLINE_ONLY=true`` with no egress network configured selects ``--network=none``. An egress
+    network that is configured is verified even in offline mode.
+    """
     env = os.environ if env is None else env
-    if sandbox.offline_only(env):
-        return "none", ""
     network = env.get("MSP_TERRAGRUNT_EGRESS_NETWORK", "")
     proxy = env.get("MSP_TERRAGRUNT_EGRESS_PROXY", "").rstrip("/")
+    if sandbox.offline_only(env) and not (network or proxy):
+        return "none", ""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", network):
         raise ValueError("Configure MSP_TERRAGRUNT_EGRESS_NETWORK")
     if not re.fullmatch(r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", proxy):
         raise ValueError("Configure MSP_TERRAGRUNT_EGRESS_PROXY")
-    if not (inspect or sandbox.network_is_internal)(network):
+    try:
+        internal = (inspect or sandbox.network_is_internal)(network)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("The Terragrunt egress network could not be inspected, so the readiness check failed") from exc
+    if not internal:
         raise ValueError("Credentialed Terragrunt render requires an internal Docker network")
     return network, proxy
 
@@ -88,7 +97,7 @@ def run_terragrunt_docker(
         for key in _AWS_SESSION_KEYS:
             command.extend(["-e", key])
         for setting in (
-            "HOME=/tmp",
+            "HOME=/tmp", "TG_DOWNLOAD_DIR=/tmp/tg-download",
             "AWS_EC2_METADATA_DISABLED=true", f"AWS_REGION={target['region']}",
             f"HTTPS_PROXY={proxy}", f"HTTP_PROXY={proxy}", "NO_PROXY=",
             "TG_NON_INTERACTIVE=true", f"TG_TF_PATH={target['tf_binary']}",

@@ -7,6 +7,7 @@ read-only behind an egress proxy. Restore AWS is off unless ``MSP_ENABLE_PULUMI_
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -96,7 +97,10 @@ def preview_args(stack: str, *, plan: str | None = None, targets=(), refresh=Tru
 
 
 def up_args(stack: str, plan: str, targets=()) -> list[str]:
-    args = ["up", "--plan", plan, "--refresh=false", "--skip-preview", "--yes", "--non-interactive",
+    # The refresh runs inside this one engine session. A separate ``refresh --yes`` would commit the
+    # checkpoint before the saved plan is applied. The non-writing preview comparison that precedes
+    # this call has already proven that the refresh produces exactly the reviewed drift.
+    args = ["up", "--plan", plan, "--refresh", "--skip-preview", "--yes", "--non-interactive",
             "--color=never", "--stack", stack]
     for urn in targets:
         args += ["--target", urn]
@@ -104,10 +108,20 @@ def up_args(stack: str, plan: str, targets=()) -> list[str]:
 
 
 def check_egress_readiness(env=None, inspect=None) -> tuple[str, str]:
-    """Verify the program network before exposing AWS credentials to a container."""
-    if sandbox.offline_only(env):
+    """Verify the program network and proxy before any credentialed container starts.
+
+    The configured Docker network must be internal and the egress proxy URL must be set. The check fails
+    closed on any inspection error. ``MSP_SANDBOX_OFFLINE_ONLY=true`` with no egress network configured
+    selects ``--network=none``, so the program has no network at all. If an egress network is configured,
+    it is verified even in offline mode.
+    """
+    env = os.environ if env is None else env
+    if sandbox.offline_only(env) and not (env.get("MSP_PULUMI_EGRESS_NETWORK") or env.get("MSP_PULUMI_EGRESS_PROXY")):
         return "none", ""
-    return sandbox.egress_settings(env, inspect)
+    try:
+        return sandbox.egress_settings(env, inspect)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("The Pulumi egress network could not be inspected, so the readiness check failed") from exc
 
 
 def _tag_operations(changeset):
@@ -148,23 +162,25 @@ def _apply_policy(unit, plan: bytes, operations: dict):
     partition = inputs.partition_for(unit.identity.region)
     bucket, base = inputs.state_prefix(cfg)
     project, stack = cfg["project_name"], unit.identity.workspace
-    stack_key = f"{base}/stacks/{project}/{stack}.json"
-    locks = f"{base}/locks/organization/{project}/{stack}/"
-    locked_objects = f"{locks}*.json"
+    # Same state objects as the preview policy, with writes limited to this stack's checkpoint, locks,
+    # backups and history. ``.json*`` also covers the ``.bak`` copy and compressed checkpoints.
+    stack_objects = f"{base}/stacks/{project}/{stack}.json*"
+    locks = f"{base}/locks/*/{project}/{stack}/"
     backups = f"{base}/backups/{project}/{stack}/*"
     history = f"{base}/history/{project}/{stack}/*"
-    read_keys = [stack_key, f"{stack_key}.bak", f"{base}/meta.yaml", locked_objects]
-    write_keys = [stack_key, f"{stack_key}.bak", locked_objects, backups, history]
+    read_keys = [stack_objects, f"{base}/meta.yaml", f"{locks}*"]
+    write_keys = [stack_objects, f"{locks}*", backups, history]
 
     def objects(keys):
         return [f"arn:{partition}:s3:::{bucket}/{key}" for key in keys]
 
+    listing = [f"{base}/stacks/{project}/", f"{base}/stacks/{project}/*", locks, f"{locks}*"]
     statements = [
         {"Effect": "Allow", "Action": "s3:GetObject", "Resource": objects(read_keys)},
         {"Effect": "Allow", "Action": "s3:PutObject", "Resource": objects(write_keys)},
-        {"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": objects([locked_objects])},
+        {"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": objects([f"{locks}*"])},
         {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": f"arn:{partition}:s3:::{bucket}",
-         "Condition": {"StringEquals": {"s3:prefix": [stack_key, locks]}}},
+         "Condition": {"StringLike": {"s3:prefix": listing}}},
     ]
     if cfg.get("kms_key_arn"):
         statements.append({"Effect": "Allow", "Action": ["kms:Decrypt", "kms:DescribeKey", "kms:Encrypt",
@@ -235,7 +251,12 @@ def _apply_policy(unit, plan: bytes, operations: dict):
     if reads:
         statements.append({"Effect": "Allow", "Action": reads, "Resource": "*",
                            "Condition": {"StringEquals": {"aws:RequestedRegion": unit.identity.region}}})
-    return inputs._cap({"Version": "2012-10-17", "Statement": statements})
+    policy = {"Version": "2012-10-17", "Statement": statements}
+    size = len(json.dumps(policy, separators=(",", ":")))
+    if size > inputs.STS_POLICY_LIMIT:
+        raise ValueError(f"The Pulumi apply session policy is {size} characters, above the "
+                         f"{inputs.STS_POLICY_LIMIT}-character packed limit. Restore fewer resources or tags at once.")
+    return policy
 
 
 class PulumiAdapter:
@@ -579,15 +600,24 @@ class PulumiAdapter:
         self._require_restore(unit)
         if _sha256(data) != expected_digest:
             raise ValueError("Pulumi review receipt hash mismatch")
-        receipt = json.loads(data)
-        if (receipt.get("engine") != self.engine or receipt.get("artifact_kind") != "pulumi_update_plan_json" or
-                UnitIdentity.from_dict(receipt["unit"]).signature_dict() != unit.identity.signature_dict() or
-                not receipt.get("expires_at") or datetime.fromisoformat(receipt["expires_at"]) <= _now()):
-            raise ValueError("Invalid or expired reviewed Pulumi receipt")
-        plan = base64.b64decode(receipt["plan_b64"], validate=True)
+        try:
+            receipt = json.loads(data)
+            if (receipt.get("engine") != self.engine or receipt.get("artifact_kind") != "pulumi_update_plan_json" or
+                    UnitIdentity.from_dict(receipt["unit"]).signature_dict() != unit.identity.signature_dict() or
+                    not receipt.get("expires_at") or datetime.fromisoformat(receipt["expires_at"]) <= _now()):
+                raise ValueError("Invalid or expired reviewed Pulumi receipt")
+            plan = base64.b64decode(receipt["plan_b64"], validate=True)
+            operations = receipt["metadata"].get("apply_operations")
+        except (KeyError, TypeError, AttributeError, binascii.Error, json.JSONDecodeError) as exc:
+            raise ValueError("Malformed reviewed Pulumi receipt") from exc
         if _sha256(plan) != receipt.get("artifact_digest"):
             raise ValueError("The saved Pulumi plan changed after review")
-        return _apply_policy(unit, plan, receipt["metadata"].get("apply_operations"))
+        return _apply_policy(unit, plan, operations)
+
+    @staticmethod
+    def check_egress_readiness(env=None, inspect=None) -> tuple[str, str]:
+        """Runner hook. Call it before any credentialed Pulumi phase to verify the network and proxy."""
+        return check_egress_readiness(env, inspect)
 
     def passphrase_session_policy(self, unit):
         """Runner-only policy for reading the passphrase secret. It is never given to program containers."""
@@ -921,30 +951,42 @@ class PulumiAdapter:
         self._prepared(ctx, program=True)
         self._ensure_version(unit, ctx)
         self._same_state(unit, ctx, artifact.state, "The Pulumi state checkpoint changed since review")
+        # Preflight. This preview refreshes in memory only, under a read-only plan session, so no checkpoint
+        # is written. Its signature covers every operation and every refresh drift entry, so a match proves
+        # the refresh inside ``up`` records exactly the drift that was reviewed.
         preview_ctx = replace(ctx, metadata={**ctx.metadata, "pulumi_live_preview": True})
-        previews = []
-        for refresh in (True, False):
-            doc = parse_document(self._invoke(unit, preview_ctx, preview_args(stack, targets=targets, refresh=refresh),
-                                              program=True).stdout)
-            previews.append(preview_changeset(
-                doc, unit=unit.identity, state=artifact.state, mode="restore_plan",
-                markers=self._markers(unit), targeted=bool(targets), version=unit.engine_config["pulumi_version"],
-            ))
-        current, replay = previews
+        doc = parse_document(self._invoke(unit, preview_ctx, preview_args(stack, targets=targets), program=True).stdout)
+        current = preview_changeset(
+            doc, unit=unit.identity, state=artifact.state, mode="restore_plan",
+            markers=self._markers(unit), targeted=bool(targets), version=unit.engine_config["pulumi_version"],
+        )
         if not current.completeness.applyable or current.signature() != artifact.changeset_signature:
             raise ValueError("The live Pulumi preview no longer matches the reviewed operations")
         if _tag_operations(current) != operations:
             raise ValueError("The live Pulumi preview no longer matches the reviewed apply permissions")
-        if not replay.completeness.applyable or replay.signature() != replace(current, drift_entries=()).signature():
-            raise ValueError("The reviewed Pulumi update cannot be replayed without writing a refreshed checkpoint")
         self._same_state(unit, ctx, artifact.state, "The Pulumi state checkpoint changed during apply preflight")
-        # Only the verified bytes are mounted, read-only. No checkpoint export is persisted.
+        # Only the verified bytes are mounted, in a private per-attempt directory that is always removed.
+        # Nothing from the checkpoint is written to disk.
         with TemporaryDirectory(prefix="pulumi-apply-", dir=ctx.work_dir) as temp:
             apply_dir = Path(temp)
             (apply_dir / PLAN_NAME).write_bytes(data)
-            self._invoke(unit, ctx, up_args(stack, f"/out/{PLAN_NAME}", targets), program=True, plan_dir=apply_dir)
+            try:
+                self._invoke(unit, ctx, up_args(stack, f"/out/{PLAN_NAME}", targets), program=True, plan_dir=apply_dir)
+            except Exception as exc:
+                raise RuntimeError(f"{exc}. {self._partial_outcome(unit, ctx, artifact.state)}") from exc
         post, _, _ = self._snapshot(unit, ctx, artifact.state.commit_sha)
         return ApplyResult(True, post, tuple(artifact.metadata.get("applied_urns", targets)))
+
+    def _partial_outcome(self, unit, ctx, reviewed):
+        """Say whether a failed update left a written checkpoint, so nobody retries blindly."""
+        try:
+            current, _, _ = self._snapshot(unit, ctx, reviewed.commit_sha)
+        except Exception:
+            return "The Pulumi checkpoint could not be read afterwards, so a partial update cannot be ruled out."
+        if current == reviewed:
+            return "The Pulumi checkpoint is unchanged."
+        return ("The Pulumi checkpoint changed before the failure, so the update may be partial. "
+                "Run a fresh drift scan before retrying.")
 
     def verify(self, unit, expected_addresses, pre_state, ctx):
         self._require_credentials(ctx)

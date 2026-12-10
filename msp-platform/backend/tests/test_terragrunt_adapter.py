@@ -225,7 +225,8 @@ def test_binding_round_trip_and_fields():
     assert again.engine_config == unit.engine_config
     names = {f["name"] for f in adapter().binding_fields()}
     assert names == {"underlying_engine", "underlying_version", "terragrunt_version", "state_bucket", "state_key",
-                     "dependency_state_keys", "allowed_assume_roles", "secret_var_refs", "stack_generated"}
+                     "dependency_state_keys", "allowed_assume_roles", "secret_var_refs", "stack_generated",
+                     "encryption_kms_key_arn", "encryption_passphrase_secret_ref"}
     # The HCL session policy grants GetObject on the unit state and every allow-listed upstream key.
     policy = adapter().session_policy(unit, "preview")
     resources = next(s["Resource"] for s in policy["Statement"] if s.get("Action") == "s3:GetObject" and s["Effect"] == "Allow")
@@ -596,13 +597,102 @@ def test_terragrunt_render_readiness_requires_a_proxy():
     assert ex.check_egress_readiness({"MSP_SANDBOX_OFFLINE_ONLY": "true"}) == ("none", "")
 
 
+def test_terragrunt_render_readiness_requires_an_internal_network_and_fails_closed():
+    env = {"MSP_TERRAGRUNT_EGRESS_NETWORK": "tg-net", "MSP_TERRAGRUNT_EGRESS_PROXY": "http://proxy:3128/"}
+    assert adapter().check_egress_readiness(env, inspect=lambda _: True) == ("tg-net", "http://proxy:3128")
+    with pytest.raises(ValueError, match="MSP_TERRAGRUNT_EGRESS_NETWORK"):
+        ex.check_egress_readiness({}, inspect=lambda _: True)
+    with pytest.raises(ValueError, match="internal Docker network"):
+        ex.check_egress_readiness(env, inspect=lambda _: False)
+    with pytest.raises(ValueError, match="internal Docker network"):  # offline mode does not excuse a configured network
+        ex.check_egress_readiness({**env, "MSP_SANDBOX_OFFLINE_ONLY": "true"}, inspect=lambda _: False)
+
+    def broken(_):
+        raise subprocess.CalledProcessError(1, "docker")
+
+    with pytest.raises(ValueError, match="could not be inspected"):
+        ex.check_egress_readiness(env, inspect=broken)
+
+
+KMS_PIN = "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555"
+ENCRYPTION_TF = f"""
+terraform {{
+  encryption {{
+    key_provider "aws_kms" "msp" {{
+      kms_key_id = "{KMS_PIN}"
+      region     = "us-east-1"
+      key_spec   = "AES_256"
+    }}
+    method "aes_gcm" "msp" {{ keys = key_provider.aws_kms.msp }}
+    state {{
+      method   = method.aes_gcm.msp
+      enforced = true
+    }}
+    plan {{
+      method   = method.aes_gcm.msp
+      enforced = true
+    }}
+  }}
+}}
+"""
+
+
 def test_prepared_opentofu_binding_preserves_encryption_pins():
-    raw = binding()
-    raw.update(underlying_engine="opentofu", underlying_version="1.10.5",
-               encryption_kms_key_arn="arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555")
-    unit = adapter().validate_binding(raw)
+    unit = adapter().validate_binding(binding(underlying_engine="opentofu", encryption_kms_key_arn=KMS_PIN))
+    assert unit.engine_config["encryption_kms_key_arn"] == KMS_PIN
     inner = adapter()._inner_unit(unit, ".")
-    assert inner.engine_config["encryption_kms_key_arn"] == raw["encryption_kms_key_arn"]
+    assert inner.identity.engine == "opentofu" and inner.engine_config["encryption_kms_key_arn"] == KMS_PIN
+    # The stored form round-trips, as onboarding re-reads engine_config.
+    assert adapter().validate_binding({**binding(), "engine_config": unit.engine_config}).engine_config == unit.engine_config
+
+
+@pytest.mark.parametrize("config", [
+    {"underlying_engine": "terraform", "encryption_kms_key_arn": KMS_PIN},
+    {"underlying_engine": "opentofu", "encryption_kms_key_arn": ""},
+])
+def test_encryption_pins_require_opentofu_and_a_value(config):
+    with pytest.raises(ValueError):
+        adapter().validate_binding(binding(**config))
+
+
+def test_restore_authorization_uses_the_rendered_root_and_opentofu_encryption_pins(tmp_path, repo, monkeypatch):
+    """M3: the outer unit path is not the module root, and the wrapper must carry the OpenTofu pins."""
+    from msp_adapters.hcl_base import check_saved_plan_encryption, requires_encryption
+    monkeypatch.setenv("MSP_OPENTOFU_IMAGE", "ghcr.io/opentofu/opentofu:1.10.5-minimal@sha256:" + "a" * 64)
+
+    unit = adapter().validate_binding(binding(underlying_engine="opentofu", encryption_kms_key_arn=KMS_PIN))
+    ctx = make_ctx(tmp_path, repo, FakeTerragrunt(), active=False)
+    with pytest.raises(ValueError, match="encryption block"):  # the pin is enforced on the rendered module
+        adapter().prepare(unit, RevisionSpec(REV, "restore"), ctx)
+    (repo / "modules/app/encryption.tf").write_text(ENCRYPTION_TF, encoding="utf-8")
+    ctx = make_ctx(tmp_path, repo, FakeTerragrunt(), active=False, name="pinned")
+    prepared = adapter().prepare(unit, RevisionSpec(REV, "restore"), ctx)
+    projection = Path(prepared["projection"])
+    root, target = adapter().restore_authorization_context(unit, projection)
+    assert root == projection / "modules/app" and root != projection / unit.identity.path
+    assert target["root"] == "modules/app" and target["engine"] == "opentofu"
+    assert target["encryption_kms_key_arn"] == KMS_PIN and requires_encryption(target)
+    # The outer target cannot express the pins, so the envelope check was a no-op before.
+    assert not requires_encryption({**target, "engine": "terragrunt"})
+    plan = tmp_path / "restore.tfplan"
+    plan.write_bytes(b"binary-plan")
+    with pytest.raises(ValueError, match="encrypted plan envelope"):
+        check_saved_plan_encryption(plan, target)
+    plan.write_text(json.dumps({"encryption_version": "v0", "meta": {"key_provider.aws_kms.k": "x"},
+                                "encrypted_data": "A" * 64}))
+    check_saved_plan_encryption(plan, target)
+
+
+def test_restore_authorization_rejects_a_modified_projection_or_another_unit(tmp_path, repo):
+    unit = adapter().validate_binding(binding())
+    ctx = make_ctx(tmp_path, repo, FakeTerragrunt(), active=False)
+    projection = Path(adapter().prepare(unit, RevisionSpec(REV, "restore"), ctx)["projection"])
+    other = adapter().validate_binding({**binding(), "path": "live/prod/vpc"})
+    with pytest.raises(ValueError, match="does not match"):
+        adapter().restore_authorization_context(other, projection)
+    (projection / "modules/app/extra.tf").write_text('resource "null_resource" "x" {}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="changed after Terragrunt rendering"):
+        adapter().restore_authorization_context(unit, projection)
 
 
 def test_terragrunt_prepare_does_not_run_with_credentials(tmp_path, repo):
@@ -821,6 +911,58 @@ def test_runner_uses_hardened_no_network_render_container(monkeypatch, tmp_path)
     assert cmd[cmd.index("--format") - 1] == "render" and cmd[cmd.index("--format") + 1] == "json"
 
 
+def test_credentialed_render_is_confined_to_an_internal_network_and_a_read_only_source(monkeypatch, tmp_path):
+    monkeypatch.setenv("MSP_TERRAGRUNT_IMAGE", "ghcr.io/acme/terragrunt:0.93.0@sha256:" + "c" * 64)
+    monkeypatch.setenv("MSP_TERRAGRUNT_EGRESS_NETWORK", "tg-net")
+    monkeypatch.setenv("MSP_TERRAGRUNT_EGRESS_PROXY", "http://proxy:3128")
+    monkeypatch.setattr(ex.sandbox, "network_is_internal", lambda name: name == "tg-net")
+    seen: dict = {}
+
+    def fake_run(command, *, timeout, env):
+        seen["cmd"], seen["env"] = command, env
+        return SimpleNamespace(returncode=0, stdout=b"{}", stderr=b"")
+
+    monkeypatch.setattr(ex.sandbox, "run", fake_run)
+    session = {"AWS_ACCESS_KEY_ID": "AKIA", "AWS_SECRET_ACCESS_KEY": "secret", "AWS_SESSION_TOKEN": "token"}
+    target = {"tf_binary": "tofu", "region": "us-east-1"}
+    args = ex.render_args("live/prod/app", from_state=True)
+    ex.run_terragrunt_docker(tmp_path, target, *args, pass_aws_creds=True, runtime_env=session)
+    cmd = seen["cmd"]
+    assert "--network=tg-net" in cmd and "--read-only" in cmd and "--cap-drop=ALL" in cmd
+    assert any(part.endswith(",readonly") and "dst=/source" in part for part in cmd)
+    assert "HTTPS_PROXY=http://proxy:3128" in cmd and "NO_PROXY=" in cmd
+    assert not any("secret" in part or "token" in part or "AKIA" in part for part in cmd)  # values never reach argv
+    assert {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"} <= set(seen["env"])
+    # Only a dependency render may carry credentials, and only with a complete session.
+    with pytest.raises(ValueError, match="Only Terragrunt dependency render"):
+        ex.run_terragrunt_docker(tmp_path, target, "run", "--", "plan", pass_aws_creds=True, runtime_env=session)
+    with pytest.raises(ValueError, match="scoped temporary AWS session"):
+        ex.run_terragrunt_docker(tmp_path, target, *args, pass_aws_creds=True, runtime_env={})
+    monkeypatch.setattr(ex.sandbox, "network_is_internal", lambda name: False)
+    with pytest.raises(ValueError, match="internal Docker network"):
+        ex.run_terragrunt_docker(tmp_path, target, *args, pass_aws_creds=True, runtime_env=session)
+
+
+def test_render_session_policy_is_limited_to_the_upstream_state_objects(tmp_path, repo, monkeypatch):
+    from msp_adapters import terragrunt as tg_mod
+
+    unit = adapter().validate_binding(binding())
+    ctx = make_ctx(tmp_path, repo, FakeTerragrunt(), active=False)
+    del ctx.metadata["tg_session_env"]
+    meta_ctx = adapter().prepare(unit, RevisionSpec(REV, "update"), ctx)
+    meta = json.loads((Path(meta_ctx["projection"]) / ex.META_FILE).read_text())
+    assert meta["upstream_state"] == [[BUCKET, VPC_KEY]]
+    seen = []
+    monkeypatch.setattr(tg_mod, "assume_plan_session", lambda target, policy: seen.append(policy) or {"k": "v"})
+    assert adapter()._session_env(unit, ctx, meta["upstream_state"]) == {"k": "v"}
+    assert seen == [{"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "s3:GetObject", "Resource": [f"arn:aws:s3:::{BUCKET}/{VPC_KEY}"]}]}]
+    with pytest.raises(ValueError, match="Missing or unapproved"):
+        adapter()._session_env(unit, ctx, [])
+    with pytest.raises(ValueError, match="Missing or unapproved"):
+        adapter()._session_env(unit, ctx, [["other", "x.tfstate"]])
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # central_runner dispatch for engine == "terragrunt"
 # ---------------------------------------------------------------------------------------------------------------------
@@ -863,6 +1005,11 @@ def test_central_runner_drift_flow_for_terragrunt(tmp_path, monkeypatch):
     from unittest.mock import patch
 
     from msp_adapters import hcl_base
+    from msp_adapters import terragrunt as tg_mod
+
+    sessions = []
+    # The dependency render gets its own session, scoped to the upstream state object. The OIDC exchange is faked.
+    monkeypatch.setattr(tg_mod, "assume_plan_session", lambda target, policy: sessions.append(policy) or {})
 
     checkout = write_tree(tmp_path / "candidate", standard_files())
     sha = _git_checkout(checkout)
@@ -882,6 +1029,8 @@ def test_central_runner_drift_flow_for_terragrunt(tmp_path, monkeypatch):
     with (patch.object(runner.subprocess, "check_output", return_value=f"{ACCOUNT}\n"),
           patch.object(runner, "run_tf_docker", side_effect=fake_tf)):
         runner.cmd_drift_plan(target)
+    assert [s["Resource"] for s in sessions[0]["Statement"]] == [[f"arn:aws:s3:::{BUCKET}/{VPC_KEY}"]]
+    assert [s["Action"] for s in sessions[0]["Statement"]] == ["s3:GetObject"]
     meta = json.loads((tmp_path / "out" / "meta.json").read_text())
     assert meta["engine"] == "terragrunt" and meta["root_dir"] == "live/prod/app"
     assert meta["state_lineage"] == "lin-1" and len(meta["state_digest"]) == 64

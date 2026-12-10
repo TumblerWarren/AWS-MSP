@@ -437,7 +437,7 @@ def evaluate(
     approved_adoptions: list[dict[str, Any]] | None = None,
     compare_unchanged: bool = False,
     approved_companions: Iterable[str] = (),
-    approved_outputs: Iterable[str] = (),
+    approved_outputs: Iterable[str] | None = None,
     acknowledged_high_risk: Iterable[str] = (),
     commit_revalidated: bool = False,
     targeted: bool = False,
@@ -635,9 +635,11 @@ def evaluate(
     elif is_scoped_update:
         if baseline_cs is not None and (baseline_cs.completeness.errored or not baseline_cs.completeness.complete):
             checks.append(Check("BASELINE_VALID", "fail", "A complete baseline plan is required for this comparison."))
+        # Only callers that pass ``approved_outputs`` (the collateral approval lane) opt in. Other scoped
+        # update callers keep their existing output handling.
         head_outputs, base_outputs = _output_signature_map(cs), _output_signature_map(baseline_cs)
-        scoped_outputs = set(approved_outputs)
-        unapproved_outputs = [
+        scoped_outputs = set(approved_outputs or ())
+        unapproved_outputs = [] if approved_outputs is None else [
             f"output.{name}" for name in sorted((head_outputs.keys() | base_outputs.keys()) - scoped_outputs)
             if head_outputs.get(name) != base_outputs.get(name)
         ]
