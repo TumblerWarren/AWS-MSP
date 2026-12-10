@@ -8,7 +8,7 @@ import json
 import re
 from typing import Any
 
-from .plan import UNORDERED_SET_ATTRIBUTES, canonical_ordered
+from .plan import UNORDERED_SET_ATTRIBUTES, _list_delta, canonical_ordered
 
 REDACTED = "(sensitive)"
 _NO_SENSITIVE = object()
@@ -193,35 +193,36 @@ def redact_plan(plan: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _paths_to_mask(paths: tuple[tuple[str, ...], ...]) -> Any:
+def _paths_to_mask(value: Any, paths: tuple[tuple[str, ...], ...]) -> Any:
     if not paths:
         return False
     if () in paths:
         return True
-    root: dict[str, Any] = {}
-    for p in paths:
-        cur = root
-        for idx, seg in enumerate(p):
-            if idx == len(p) - 1:
-                cur[seg] = True
-            else:
-                if not isinstance(cur.get(seg), dict):
-                    cur[seg] = {}
-                cur = cur[seg]
-    return root
+    children: dict[str, list[tuple[str, ...]]] = {}
+    for segment, *tail in paths:
+        children.setdefault(segment, []).append(tuple(tail))
+    if isinstance(value, list):
+        return [_paths_to_mask(item, tuple(children.get(str(i), ()))) for i, item in enumerate(value)]
+    if isinstance(value, dict):
+        return {
+            key: _paths_to_mask(item, tuple(children[str(key)]))
+            for key, item in value.items()
+            if str(key) in children
+        }
+    return False
 
 
 def redact_changeset(cs: Any) -> Any:
     """Redact sensitive attributes, JSON-encoded secrets, and config provenance from a ChangeSet."""
     from dataclasses import replace
 
-    from .changeset import AttrChange, ChangeSet, DriftEntry, OutputChange, ResourceChange, _equal
+    from .changeset import AttrChange, ChangeSet, DriftEntry, OutputChange, ResourceChange, _equal, _path_is_marked
 
     if not isinstance(cs, ChangeSet):
         raise TypeError(f"Expected ChangeSet, got {type(cs).__name__}")
 
     def _redact_side(val: Any, sens_paths: tuple[tuple[str, ...], ...]) -> Any:
-        masked = _apply_mask(copy.deepcopy(val), _paths_to_mask(sens_paths))
+        masked = _apply_mask(copy.deepcopy(val), _paths_to_mask(val, sens_paths))
         return _scrub_keys(masked)
 
     def _compute_digest(before: Any, after: Any, b_paths: tuple[tuple[str, ...], ...], a_paths: tuple[tuple[str, ...], ...], existing: str | None) -> str | None:
@@ -231,19 +232,35 @@ def redact_changeset(cs: Any) -> Any:
             {
                 "before": before,
                 "after": after,
-                "before_sensitive": _paths_to_mask(b_paths),
-                "after_sensitive": _paths_to_mask(a_paths),
+                "before_sensitive": _paths_to_mask(before, b_paths),
+                "after_sensitive": _paths_to_mask(after, a_paths),
             }
         )
 
+    def _relative_paths(paths: tuple[tuple[str, ...], ...], prefix: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
+        return tuple(
+            path[len(prefix):] for path in paths
+            if path[:len(prefix)] == prefix or prefix[:len(path)] == path
+        )
+
     def _redact_attr(d: AttrChange, b_paths: tuple[tuple[str, ...], ...], a_paths: tuple[tuple[str, ...], ...]) -> AttrChange:
-        b_mask = True if d.sensitive else _paths_to_mask(tuple(p[len(d.path_segments):] for p in b_paths if p[:len(d.path_segments)] == d.path_segments or d.path_segments[:len(p)] == p))
-        a_mask = True if d.sensitive else _paths_to_mask(tuple(p[len(d.path_segments):] for p in a_paths if p[:len(d.path_segments)] == d.path_segments or d.path_segments[:len(p)] == p))
-        b_red = _scrub_keys(_apply_mask(copy.deepcopy(d.before), b_mask))
-        a_red = _scrub_keys(_apply_mask(copy.deepcopy(d.after), a_mask))
-        added_red = tuple(_scrub_keys(_apply_mask(copy.deepcopy(x), a_mask)) for x in d.added)
-        removed_red = tuple(_scrub_keys(_apply_mask(copy.deepcopy(x), b_mask)) for x in d.removed)
-        return replace(d, before=b_red, after=a_red, added=added_red, removed=removed_red)
+        b_relative = _relative_paths(b_paths, d.path_segments)
+        a_relative = _relative_paths(a_paths, d.path_segments)
+        if d.sensitive and not (b_relative or a_relative):
+            b_relative = a_relative = ((),)
+        b_red = _redact_side(d.before, b_relative)
+        a_red = _redact_side(d.after, a_relative)
+        if b_relative or a_relative:
+            # Set deltas no longer use the original indices. Derive them after masking.
+            added, removed = _list_delta(
+                b_red if isinstance(b_red, list) else None,
+                a_red if isinstance(a_red, list) else None,
+                d.path_segments[-1] if d.path_segments else "",
+            )
+        else:
+            added = [_scrub_keys(item) for item in d.added]
+            removed = [_scrub_keys(item) for item in d.removed]
+        return replace(d, before=b_red, after=a_red, added=tuple(added), removed=tuple(removed))
 
     new_rcs: list[ResourceChange] = []
     for rc in cs.resource_changes:
@@ -252,6 +269,11 @@ def redact_changeset(cs: Any) -> Any:
         new_rcs.append(
             replace(
                 rc,
+                provider_native_id=(
+                    REDACTED if rc.provider_native_id is not None
+                    and _path_is_marked(rc.before_sensitive_paths + rc.after_sensitive_paths, ("id",))
+                    else rc.provider_native_id
+                ),
                 before=_redact_side(rc.before, rc.before_sensitive_paths),
                 after=_redact_side(rc.after, rc.after_sensitive_paths),
                 attr_diffs=new_diffs,
@@ -269,32 +291,26 @@ def redact_changeset(cs: Any) -> Any:
             sens_by_addr.setdefault(de.address, [])
             if de.sensitive_digest not in sens_by_addr[de.address]:
                 sens_by_addr[de.address].append(de.sensitive_digest)
-        if de.kind == "deleted":
-            new_drifts.append(de)
-            continue
         red_changes: list[AttrChange] = []
         for c in de.changes:
-            rc_c = _redact_attr(c, (), ())
+            rc_c = _redact_attr(c, de.before_sensitive_paths, de.after_sensitive_paths)
             leaf = rc_c.path_segments[-1] if rc_c.path_segments else ""
             is_tag = len(rc_c.path_segments) >= 2 and rc_c.path_segments[0] in ("tags", "tags_all")
             unchanged = rc_c.before == rc_c.after if is_tag else _equal(rc_c.before, rc_c.after, leaf)
             if not unchanged:
                 red_changes.append(rc_c)
-        if red_changes:
-            new_drifts.append(replace(de, changes=tuple(red_changes)))
+        if red_changes or de.kind == "deleted":
+            native_id = de.provider_native_id
+            if native_id is not None and _path_is_marked(de.before_sensitive_paths + de.after_sensitive_paths, ("id",)):
+                native_id = REDACTED
+            new_drifts.append(replace(de, changes=tuple(red_changes), provider_native_id=native_id))
 
     new_outs: list[OutputChange] = []
     for oc in cs.output_changes:
-        o_dig = oc.sensitive_digest if (cs.redacted and oc.sensitive_digest) else change_sensitive_digest(
-            {
-                "before": oc.before,
-                "after": oc.after,
-                "before_sensitive": oc.sensitive,
-                "after_sensitive": oc.sensitive,
-            }
-        )
-        b_out = _scrub_keys(_apply_mask(copy.deepcopy(oc.before), oc.sensitive))
-        a_out = _scrub_keys(_apply_mask(copy.deepcopy(oc.after), oc.sensitive))
+        b_paths, a_paths = oc.sensitivity_paths()
+        o_dig = _compute_digest(oc.before, oc.after, b_paths, a_paths, oc.sensitive_digest)
+        b_out = _redact_side(oc.before, b_paths)
+        a_out = _redact_side(oc.after, a_paths)
         new_outs.append(replace(oc, before=b_out, after=a_out, sensitive_digest=o_dig))
 
     new_meta = dict(cs.engine_metadata or {})

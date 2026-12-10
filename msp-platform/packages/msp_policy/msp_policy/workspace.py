@@ -171,6 +171,8 @@ def _plan_signature(plan: ChangeSet | dict[str, Any], *, targeted: bool = False)
             "before": canonical_ordered((ch or {}).get("before")),
             "after": canonical_ordered((ch or {}).get("after")),
             "after_unknown": canonical_ordered((ch or {}).get("after_unknown")),
+            "before_sensitive": canonical_ordered((ch or {}).get("before_sensitive")),
+            "after_sensitive": canonical_ordered((ch or {}).get("after_sensitive")),
         }
         for name, ch in sorted(raw_outputs.items())
     }

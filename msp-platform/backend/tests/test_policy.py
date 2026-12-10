@@ -1080,13 +1080,13 @@ def test_exact_import_id_verification_modes():
     assert r_ok["decision"] == "allow"
     assert any(c["id"] == "IMPORT_VERIFIED" and c["status"] == "pass" for c in r_ok["checks"])
 
-    # 2. Import + in-place update -> allow + IMPORT_WITH_UPDATE warn
+    # 2. Import + in-place update without explicit value approval is blocked
     p_upd = copy.deepcopy(p_clean)
     p_upd["resource_changes"][0]["change"]["actions"] = ["update"]
     p_upd["resource_changes"][0]["change"]["after"] = {"id": "vol-0abc123", "size": 100}
     r_upd = evaluate(p_upd, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
-    assert r_upd["decision"] == "allow"
-    assert any(c["id"] == "IMPORT_WITH_UPDATE" and c["status"] == "warn" for c in r_upd["checks"])
+    assert r_upd["decision"] == "block"
+    assert any(c["id"] == "IMPORT_WITH_UPDATE" and c["status"] == "fail" for c in r_upd["checks"])
 
     # 3. Import + replace -> block IMPORT_SAFETY
     p_rep = copy.deepcopy(p_clean)

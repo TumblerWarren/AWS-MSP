@@ -30,6 +30,7 @@ from .gate import (
     is_protected_type,
     resolve_approved_adoptions,
     to_markdown,
+    verification_unresolved,
 )
 from .plan import (
     AttrChange,
@@ -105,4 +106,5 @@ __all__ = [
     "to_canonical_type",
     "to_markdown",
     "validate_root_dir",
+    "verification_unresolved",
 ]

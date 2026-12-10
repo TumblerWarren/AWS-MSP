@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Iterable
+from itertools import zip_longest
+from typing import Any, Iterable, Iterator
+
+from .plan import UNORDERED_SET_ATTRIBUTES, _equal, _list_delta
 
 _RECONCILE_SELF_PROTECTED_NAMES: tuple[str, ...] = (
     "msp-ci-",
@@ -32,6 +35,9 @@ _OPEN_CIDR_PATHS: frozenset[str] = frozenset(
 _IAM_RISK_PATHS: frozenset[str] = frozenset(
     {
         "assume_role_policy",
+        "inline_policy",
+        "inlinePolicy",
+        "Policies",
         "policy",
         "policy_arn",
         "managed_policy_arns",
@@ -78,32 +84,70 @@ def is_self_tamper_resource(rc: Any, *, protected_markers: Iterable[str] = ()) -
     return any(marker in blob for marker in markers)
 
 
+def _changed_descendants(
+    path: tuple[str, ...], before: Any, after: Any
+) -> Iterator[tuple[tuple[str, ...], Any, Any]]:
+    leaf = path[-1] if path else ""
+    if _equal(before, after, leaf):
+        return
+    yield path, before, after
+    if isinstance(before, dict) or isinstance(after, dict):
+        left = before if isinstance(before, dict) else {}
+        right = after if isinstance(after, dict) else {}
+        for key in sorted(left.keys() | right.keys()):
+            yield from _changed_descendants((*path, key), left.get(key), right.get(key))
+    if isinstance(before, list) or isinstance(after, list):
+        left = before if isinstance(before, list) else []
+        right = after if isinstance(after, list) else []
+        if leaf in UNORDERED_SET_ATTRIBUTES:
+            added, removed = _list_delta(left, right, leaf)
+            pairs = [(None, item) for item in added] + [(item, None) for item in removed]
+        else:
+            pairs = zip_longest(left, right)
+        for index, (old, new) in enumerate(pairs):
+            yield from _changed_descendants((*path, str(index)), old, new)
+
+
 def high_risk_reasons(rc: Any) -> list[str]:
-    """Identify security/availability high-risk attribute changes on a ResourceChange."""
-    reasons: list[str] = []
+    """Identify high-risk effects on security and availability, including nested values."""
+    reasons: dict[str, str] = {}
     canonical = getattr(rc, "canonical_type", "") or ""
     rtype = getattr(rc, "resource_type", getattr(rc, "type", "")) or ""
     is_iam = canonical.startswith("AWS::IAM::") or rtype.startswith(("aws_iam_", "awscc_iam_"))
-    diffs = getattr(rc, "attr_diffs", ()) or ()
-    for d in diffs:
-        segs = getattr(d, "path_segments", ()) or ()
-        p = getattr(d, "path", "") or ".".join(segs)
-        leaf = segs[-1] if segs else p.rsplit(".", 1)[-1]
-        if p in _OPEN_CIDR_PATHS or leaf in _OPEN_CIDR_PATHS:
-            added = getattr(d, "added", ())
-            after_val = list(added) if added else getattr(d, "after", None)
-            after_blob = json.dumps(after_val, default=str)
+
+    def inspect(path: tuple[str, ...], before: Any, after: Any) -> None:
+        leaf = path[-1] if path else ""
+        label = ".".join(path)
+        if leaf in _OPEN_CIDR_PATHS:
+            if isinstance(after, list):
+                after, _ = _list_delta(before if isinstance(before, list) else [], after, leaf)
+            after_blob = json.dumps(after, default=str)
             if "0.0.0.0/0" in after_blob or "::/0" in after_blob:
-                reasons.append(f"{rc.address}: introduces open public CIDR on {p}")
-        elif is_iam and (p in _IAM_RISK_PATHS or leaf in _IAM_RISK_PATHS):
-            reasons.append(f"{rc.address}: modifies IAM permissions/trust ({p})")
-        elif (p in _BACKUP_RETENTION_PATHS or leaf in _BACKUP_RETENTION_PATHS) and isinstance(
-            d.before, (int, float)
-        ) and isinstance(d.after, (int, float)):
-            if not isinstance(d.before, bool) and not isinstance(d.after, bool) and d.after < d.before:
-                reasons.append(f"{rc.address}: lowers {p} ({d.before} -> {d.after})")
-        elif (p in _DELETION_PROTECTION_PATHS or leaf in _DELETION_PROTECTION_PATHS) and (
-            d.before is True and d.after is False
-        ):
-            reasons.append(f"{rc.address}: disables {p}")
-    return reasons
+                reasons[label] = f"{rc.address}: introduces open public CIDR on {label}"
+        elif is_iam and leaf in _IAM_RISK_PATHS:
+            reasons[label] = f"{rc.address}: modifies IAM permissions/trust ({label})"
+        elif leaf in _BACKUP_RETENTION_PATHS and type(before) in (int, float) and type(after) in (int, float):
+            if after < before:
+                reasons[label] = f"{rc.address}: lowers {label} ({before} -> {after})"
+        elif leaf in _DELETION_PROTECTION_PATHS and before is True and after is False:
+            reasons[label] = f"{rc.address}: disables {label}"
+
+    for diff in getattr(rc, "attr_diffs", ()) or ():
+        segments = diff.path_segments or tuple(filter(None, diff.path.split(".")))
+        for path, before, after in _changed_descendants(segments, diff.before, diff.after):
+            inspect(path, before, after)
+
+    if getattr(rc, "is_replace", False) or "create" in getattr(rc, "actions", ()):
+        # A new instance can have risky values absent from the attribute diff.
+        for path, before, after in _changed_descendants((), None, getattr(rc, "after", None)):
+            inspect(path, before, after)
+
+    security_paths = _OPEN_CIDR_PATHS | _BACKUP_RETENTION_PATHS | _DELETION_PROTECTION_PATHS
+    if is_iam:
+        security_paths |= _IAM_RISK_PATHS
+    for path in getattr(rc, "after_unknown_paths", ()) or ():
+        if not path or security_paths.intersection(path):
+            label = ".".join(path) or "(resource)"
+            reasons.setdefault(label, f"{rc.address}: unresolved security-sensitive value ({label})")
+
+    return list(reasons.values())

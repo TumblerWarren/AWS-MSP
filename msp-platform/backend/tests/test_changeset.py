@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -427,3 +428,195 @@ def test_compatibility_report_disables_blocked_capabilities():
     data = report.to_dict()
     assert data["schema_version"] == "1.0"
     assert data["rules"][0]["locations"] == [{"path": "stacks/app/main.tf", "line": 12}]
+
+
+def _safety_gate_parity(plan, mode, *, targeted=False, **kwargs):
+    typed_kwargs = dict(kwargs)
+    if kwargs.get("baseline_plan") is not None:
+        typed_kwargs["baseline_plan"] = terraform_plan_to_changeset(kwargs["baseline_plan"])
+    typed_plan = terraform_plan_to_changeset(plan, targeted=targeted)
+    legacy = evaluate(plan, mode, **kwargs, **({"targeted": True} if targeted else {}))
+    typed = evaluate(typed_plan, mode, **typed_kwargs)
+    assert _strip_eval_timestamp(legacy) == _strip_eval_timestamp(typed)
+    return typed
+
+
+def _safety_resource(resource_type, actions, before, after, **metadata):
+    plan = clean_plan()
+    change = {"actions": actions, "before": before, "after": after}
+    plan["resource_changes"] = [
+        {"address": f"{resource_type}.main", "type": resource_type, "change": change, **metadata}
+    ]
+    return plan, change
+
+
+def test_redaction_masks_collection_paths_in_full_serialized_resources():
+    before = {
+        "id": "hidden-id",
+        "blocks": [{"items": [{"value": "hidden-before", "label": "keep-before"}]}],
+        "ingress": [{"value": "hidden-set", "label": "keep-set"}, {"value": "public-set"}],
+        "mapping": {"0": {"value": "hidden-map"}, "1": {"value": "public-map"}},
+    }
+    after = copy.deepcopy(before)
+    after["blocks"][0]["items"][0]["value"] = "hidden-after"
+    after["blocks"][0]["items"][0]["label"] = "keep-after"
+    after["ingress"].reverse()
+    plan, change = _safety_resource("aws_instance", ["update"], before, after)
+    mask = {"id": True, "blocks": [{"items": [{"value": True}]}], "mapping": {"0": {"value": True}}}
+    change["before_sensitive"] = dict(mask, ingress=[{"value": True}, False])
+    change["after_sensitive"] = dict(mask, ingress=[False, {"value": True}])
+    plan["resource_drift"] = copy.deepcopy(plan["resource_changes"])
+
+    result = redact_changeset(terraform_plan_to_changeset(plan))
+    legacy = redact_plan(plan)["resource_changes"][0]["change"]
+    assert result.resource_changes[0].before == legacy["before"]
+    assert result.resource_changes[0].after == legacy["after"]
+    assert result.resource_changes[0].sensitive_digest == legacy["msp_sensitive_digest"]
+    assert "hidden-" not in json.dumps(result.to_dict())
+    assert drift_hash(result, ["aws_instance.main"]) == drift_hash(plan, ["aws_instance.main"])
+
+
+@pytest.mark.parametrize(
+    ("resource_type", "actions", "before", "after", "options"),
+    [
+        ("aws_security_group", ["delete", "create"], {"ingress": []},
+         {"ingress": [{"cidr_blocks": ["0.0.0.0/0"]}]},
+         {"approved_replaces": ["aws_security_group.main"]}),
+        ("aws_vpc_security_group_ingress_rule", ["create", "delete"],
+         {"cidr_ipv4": "10.0.0.0/8"}, {"cidr_ipv4": "0.0.0.0/0"}, {}),
+        ("aws_iam_role", ["update"], {"inline_policy": [{"policy": '{"Statement": []}'}]},
+         {"inline_policy": [{"policy": '{"Statement": [{"Action": "*", "Effect": "Allow"}]}'}]},
+         {"allow_scoped_changes": True}),
+    ],
+)
+def test_introduced_replacements_and_nested_iam_require_risk_acknowledgement(
+    resource_type, actions, before, after, options
+):
+    plan, _ = _safety_resource(resource_type, actions, before, after)
+    address = plan["resource_changes"][0]["address"]
+    kwargs = dict(allowed=[address], baseline_plan=clean_plan(), **options)
+    blocked = _safety_gate_parity(plan, "update", **kwargs)
+    assert any(c["id"] == "HIGH_RISK_CHANGE" and c["status"] == "fail" for c in blocked["checks"])
+    assert _safety_gate_parity(plan, "update", acknowledged_high_risk=[address], **kwargs)["decision"] == "allow"
+
+
+def test_unknown_nested_iam_change_requires_risk_acknowledgement():
+    before = {"inline_policy": [{"policy": None}], "description": "old"}
+    after = {"inline_policy": [{"policy": None}], "description": "new"}
+    plan, change = _safety_resource("aws_iam_role", ["update"], before, after)
+    change["after_unknown"] = {"inline_policy": [{"policy": True}]}
+    result = _safety_gate_parity(plan, "update", allowed=["aws_iam_role.main"], allow_scoped_changes=True)
+    assert any(c["id"] == "HIGH_RISK_CHANGE" and c["status"] == "fail" for c in result["checks"])
+
+
+def test_import_update_requires_exact_values_for_every_changed_path():
+    before = {"id": "vol-123", "size": 50, "tags": {"Env": "dev"}}
+    after = dict(before, size=100)
+    plan, change = _safety_resource("aws_ebs_volume", ["update"], before, after)
+    change["importing"] = {"id": "vol-123"}
+    address = "aws_ebs_volume.main"
+    kwargs = {
+        "allowed_imports": [{"address": address, "resource_type": "aws_ebs_volume", "import_id": "vol-123"}],
+        "baseline_plan": clean_plan(),
+    }
+    val = {"address": address, "attribute_path": "size", "expected_before": 50, "desired_value": 100}
+    for values in ([], [dict(val, expected_before=75)], [dict(val, desired_value=200)]):
+        blocked = _safety_gate_parity(plan, "update", expected_values=values, **kwargs)
+        assert any(c["id"] == "IMPORT_WITH_UPDATE" and c["status"] == "fail" for c in blocked["checks"])
+    assert _safety_gate_parity(plan, "update", expected_values=[val], **kwargs)["decision"] == "allow"
+
+    after["tags"] = {"Env": "prod"}
+    assert _safety_gate_parity(plan, "update", expected_values=[val], **kwargs)["decision"] == "block"
+
+    # An identical baseline cannot authorize the remaining mixed operation.
+    kwargs["baseline_plan"] = copy.deepcopy(plan)
+    assert _safety_gate_parity(plan, "update", expected_values=[val], **kwargs)["decision"] == "block"
+
+
+@pytest.mark.parametrize("resource_type", ["aws_cognito_user_pool", "awscc_cognito_user_pool", "AWS::Cognito::UserPool"])
+def test_cognito_pool_replacement_cannot_be_approved(resource_type):
+    plan, _ = _safety_resource(resource_type, ["delete", "create"], {"name": "old"}, {"name": "new"})
+    address = plan["resource_changes"][0]["address"]
+    result = _safety_gate_parity(plan, "update", baseline_plan=clean_plan(), approved_replaces=[address])
+    assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "fail" for c in result["checks"])
+    assert is_protected_canonical_type(to_canonical_type(resource_type, "cloudformation" if resource_type.startswith("AWS::") else "terraform"))
+    plan["resource_changes"][0]["change"].update(actions=["delete"], after=None)
+    assert _safety_gate_parity(plan, "apply")["decision"] == "block"
+
+
+@pytest.mark.parametrize(
+    ("actions", "entry_metadata", "change_metadata", "scope"),
+    [
+        (["no-op"], {}, {"importing": {"id": "i-123"}}, "aws_instance.main"),
+        (["no-op"], {"previous_address": "aws_instance.old"}, {}, "aws_instance.old"),
+        (["forget"], {}, {}, "aws_instance.main"),
+    ],
+)
+def test_verify_checks_effective_operations_in_scope(actions, entry_metadata, change_metadata, scope):
+    plan, change = _safety_resource("aws_instance", actions, {}, {}, **entry_metadata)
+    change.update(change_metadata)
+    assert _safety_gate_parity(plan, "verify", allowed=[scope])["decision"] == "block"
+    assert _safety_gate_parity(plan, "verify", allowed=["aws_instance.other"])["decision"] == "allow"
+
+
+def test_verify_checks_root_outputs_in_any_resource_scope():
+    plan = clean_plan()
+    plan["output_changes"] = {"endpoint": {"actions": ["update"], "before": "old", "after": "new"}}
+    result = _safety_gate_parity(plan, "verify", allowed=["aws_instance.main"])
+    assert any(c["id"] == "NO_CHANGES" and c["addresses"] == ["output.endpoint"] for c in result["checks"])
+
+
+def test_incomplete_restore_requires_targeted_evidence_and_update_requires_complete_baseline():
+    plan = ec2_tag_drift_plan()
+    plan["complete"] = False
+    scope = ["aws_instance.app"]
+    result = _safety_gate_parity(plan, "restore", allowed=scope)
+    assert any(c["id"] == "PLAN_VALID" and c["status"] == "fail" for c in result["checks"])
+    assert _safety_gate_parity(plan, "restore", allowed=scope, targeted=True)["decision"] == "allow"
+    with_missing_target = _safety_gate_parity(plan, "restore", allowed=[*scope, "aws_instance.absent"], targeted=True)
+    assert with_missing_target["decision"] == "block"
+    targeted_plan = terraform_plan_to_changeset(plan, targeted=True)
+    unchecked_plan = replace(
+        targeted_plan,
+        completeness=replace(targeted_plan.completeness, unchecked_resources=("aws_vpc.dependency",)),
+    )
+    assert evaluate(unchecked_plan, "restore", allowed=scope)["decision"] == "block"
+    result = _safety_gate_parity(clean_plan(), "update", allowed=scope, baseline_plan=plan)
+    assert any(c["id"] == "BASELINE_VALID" and c["status"] == "fail" for c in result["checks"])
+
+
+@pytest.mark.parametrize("mask_key", ["after_unknown", "before_sensitive", "after_sensitive"])
+def test_output_path_masks_bind_apply_signature_and_adoption_comparison(mask_key):
+    plan = clean_plan()
+    output = {
+        "actions": ["update"],
+        "before": {"items": [None, None, "old"]},
+        "after": {"items": [None, None, "known"]},
+        mask_key: {"items": [True, False, False]},
+    }
+    plan["output_changes"] = {"structured": output}
+    baseline = copy.deepcopy(plan)
+    output[mask_key] = {"items": [False, True, False]}
+    cs = terraform_plan_to_changeset(plan)
+    base_cs = terraform_plan_to_changeset(baseline)
+    assert cs.signature() != base_cs.signature()
+    assert ChangeSet.from_dict(json.loads(json.dumps(cs.to_dict()))).signature() == cs.signature()
+    result = _safety_gate_parity(plan, "update", baseline_plan=baseline, compare_unchanged=True)
+    assert any(c["id"] == "ADOPTION_SCOPE" and c["status"] == "fail" for c in result["checks"])
+
+
+def test_output_redaction_preserves_known_siblings_and_side_specific_masks():
+    plan = clean_plan()
+    plan["output_changes"] = {
+        "output": {
+            "actions": ["update"],
+            "before": ["hidden-before", "public-before"],
+            "after": ["public-after", "hidden-after"],
+            "before_sensitive": [True, False],
+            "after_sensitive": [False, True],
+        }
+    }
+    red = redact_changeset(terraform_plan_to_changeset(plan))
+    assert red.output_changes[0].before == ["(sensitive)", "public-before"]
+    assert red.output_changes[0].after == ["public-after", "(sensitive)"]
+    assert "hidden-" not in json.dumps(red.to_dict())

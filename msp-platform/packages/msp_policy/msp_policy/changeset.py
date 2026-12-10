@@ -519,6 +519,8 @@ class DriftEntry:
     restore_reason: str | None = None
     ignored_properties: tuple[str, ...] = ()
     sensitive_digest: str | None = None
+    before_sensitive_paths: tuple[tuple[str, ...], ...] = ()
+    after_sensitive_paths: tuple[tuple[str, ...], ...] = ()
 
     @property
     def type(self) -> str:
@@ -549,6 +551,8 @@ class DriftEntry:
             "restore_reason": self.restore_reason,
             "ignored_properties": list(self.ignored_properties),
             "sensitive_digest": self.sensitive_digest,
+            "before_sensitive_paths": [list(p) for p in self.before_sensitive_paths],
+            "after_sensitive_paths": [list(p) for p in self.after_sensitive_paths],
         }
 
     @classmethod
@@ -567,6 +571,8 @@ class DriftEntry:
             restore_reason=data.get("restore_reason"),
             ignored_properties=tuple(str(p) for p in (data.get("ignored_properties") or ())),
             sensitive_digest=data.get("sensitive_digest"),
+            before_sensitive_paths=tuple(tuple(str(s) for s in p) for p in (data.get("before_sensitive_paths") or ())),
+            after_sensitive_paths=tuple(tuple(str(s) for s in p) for p in (data.get("after_sensitive_paths") or ())),
         )
 
 
@@ -581,10 +587,31 @@ class OutputChange:
     sensitive: bool = False
     unknown_after: bool = False
     sensitive_digest: str | None = None
+    before_sensitive_paths: tuple[tuple[str, ...], ...] = ()
+    after_sensitive_paths: tuple[tuple[str, ...], ...] = ()
+    after_unknown_paths: tuple[tuple[str, ...], ...] = ()
 
     @property
     def is_noop(self) -> bool:
         return set(self.actions) <= {"no-op", "read"}
+
+    def sensitivity_paths(self) -> tuple[tuple[tuple[str, ...], ...], tuple[tuple[str, ...], ...]]:
+        if self.sensitive and not (self.before_sensitive_paths or self.after_sensitive_paths):
+            return ((),), ((),)  # Older evidence marked only the entire output.
+        return self.before_sensitive_paths, self.after_sensitive_paths
+
+    def signature_payload(self, canonical_fn=canonical_ordered) -> dict[str, Any]:
+        payload = {
+            "actions": list(self.actions),
+            "before": canonical_fn(self.before),
+            "after": canonical_fn(self.after),
+            "sensitive": self.sensitive,
+            "unknown_after": self.unknown_after,
+        }
+        for key in ("before_sensitive_paths", "after_sensitive_paths", "after_unknown_paths"):
+            if paths := getattr(self, key):
+                payload[key] = sorted(list(path) for path in set(paths))
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -595,6 +622,9 @@ class OutputChange:
             "sensitive": self.sensitive,
             "unknown_after": self.unknown_after,
             "sensitive_digest": self.sensitive_digest,
+            "before_sensitive_paths": [list(p) for p in self.before_sensitive_paths],
+            "after_sensitive_paths": [list(p) for p in self.after_sensitive_paths],
+            "after_unknown_paths": [list(p) for p in self.after_unknown_paths],
         }
 
     @classmethod
@@ -607,6 +637,9 @@ class OutputChange:
             sensitive=bool(data.get("sensitive", False)),
             unknown_after=bool(data.get("unknown_after", False)),
             sensitive_digest=data.get("sensitive_digest"),
+            before_sensitive_paths=tuple(tuple(p) for p in (data.get("before_sensitive_paths") or ())),
+            after_sensitive_paths=tuple(tuple(p) for p in (data.get("after_sensitive_paths") or ())),
+            after_unknown_paths=tuple(tuple(p) for p in (data.get("after_unknown_paths") or ())),
         )
 
 
@@ -729,15 +762,9 @@ class ChangeSet:
         )
 
         out_items = {
-            o.name: {
-                "actions": list(o.actions),
-                "before": canonical_fn(o.before),
-                "after": canonical_fn(o.after),
-                "sensitive": o.sensitive,
-                "unknown_after": o.unknown_after,
-            }
+            o.name: o.signature_payload(canonical_fn)
             for o in sorted(self.output_changes, key=lambda x: x.name)
-            if not o.is_noop
+            if not o.is_noop or o.before_sensitive_paths or o.after_sensitive_paths or o.after_unknown_paths
         }
 
         return {
@@ -1069,6 +1096,8 @@ def terraform_plan_to_changeset(
                 restore_actions=restore.actions if restore else None,
                 restore_reason=restore.action_reason if restore else None,
                 sensitive_digest=sens_digest,
+                before_sensitive_paths=before_sens,
+                after_sensitive_paths=after_sens,
             )
         )
 
@@ -1076,8 +1105,9 @@ def terraform_plan_to_changeset(
     for name, ch in (plan.get("output_changes") or {}).items():
         ch_dict = ch or {}
         actions = tuple(str(a) for a in (ch_dict.get("actions") or ("no-op",)))
-        sens = bool(ch_dict.get("before_sensitive") or ch_dict.get("after_sensitive"))
-        unk = bool(ch_dict.get("after_unknown"))
+        before_sensitive = tuple(_marked_paths(ch_dict.get("before_sensitive")))
+        after_sensitive = tuple(_marked_paths(ch_dict.get("after_sensitive")))
+        after_unknown = tuple(_marked_paths(ch_dict.get("after_unknown")))
         s_dig = ch_dict.get("msp_sensitive_digest") if already_redacted else change_sensitive_digest(ch_dict)
         out_list.append(
             OutputChange(
@@ -1085,9 +1115,12 @@ def terraform_plan_to_changeset(
                 actions=actions,
                 before=ch_dict.get("before"),
                 after=ch_dict.get("after"),
-                sensitive=sens,
-                unknown_after=unk,
+                sensitive=bool(before_sensitive or after_sensitive),
+                unknown_after=bool(after_unknown),
                 sensitive_digest=s_dig,
+                before_sensitive_paths=before_sensitive,
+                after_sensitive_paths=after_sensitive,
+                after_unknown_paths=after_unknown,
             )
         )
 
