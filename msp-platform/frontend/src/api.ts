@@ -125,6 +125,7 @@ export const api = {
     }),
   verifyTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/verify`, { method: "POST" }),
   refreshTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/refresh`, { method: "POST" }),
+  repinTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/repin`, { method: "POST" }),
   discoverRepository: (repo: string, branch: string) => req<OnboardingTarget[]>("/api/onboarding/discover", {
     method: "POST", body: JSON.stringify({ repo, branch }),
   }),

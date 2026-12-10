@@ -40,7 +40,7 @@ Target repositories must enforce up-to-date branches or evaluate the queued merg
 
 ### Phase 2: Terraform/OpenTofu compatibility for real repos
 - Provider `assume_role` restricted to allow-listed roles in the target account (multi-account Organizations).
-- Version ranges allowed when a committed lockfile pins providers; module version ranges resolved and pinned at plan time.
+- Version ranges allowed when a committed lockfile pins providers, or when MSP pins providers at Verify access and stores the lockfile on the binding (see [phase2-hcl-operations.md](phase2-hcl-operations.md)); module version ranges resolved and pinned at plan time.
 - Git and private-registry modules from an allow-list, pinned to commit/version, with credentials held by the runner only.
 - Copy files referenced by `file()`/`templatefile()` inside the repo into the projection; keep rejecting reads outside it.
 - `TF_VAR_*` from SSM/Secrets Manager via an explicit per-target allow-list, never exposed to agents.

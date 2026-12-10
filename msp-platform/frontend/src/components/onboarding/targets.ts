@@ -14,3 +14,8 @@ export function isHclTarget(target: OnboardingTarget) {
 }
 
 export const editableStatuses = ["approved", "verified", "verification_failed"];
+
+export function pinnedProviders(target: OnboardingTarget) {
+  const providers = target.managed_lockfile?.providers;
+  return providers ? Object.keys(providers).sort().map(name => `${name} ${providers[name]}`).join(", ") : "";
+}

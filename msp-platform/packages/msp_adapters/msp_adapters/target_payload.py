@@ -16,6 +16,7 @@ DEFAULT_TERRAFORM_VERSION = "1.10.5"
 _HCL_DISPATCH_FIELDS = (
     "engine", "engine_config", "environment", "allowed_regions", "allowed_assume_roles", "allowed_assume_role_accounts",
     "provider_variables", "remote_state_keys", "secret_vars", "encryption_kms_key_arn", "encryption_passphrase_secret_ref",
+    "managed_lockfile",
 )
 
 
@@ -56,6 +57,9 @@ def _hcl_verification(target: Mapping[str, Any], default_terraform_version: str)
     prefix = (target.get("workspace_key_prefix") or "").strip()
     if prefix and prefix != "env:":
         payload["workspace_key_prefix"] = prefix
+    # Verify access reuses the current pin. A re-pin sends none, so the worker creates a fresh one.
+    if target.get("managed_lockfile") and not target.get("verification_repin"):
+        payload["managed_lockfile"] = target["managed_lockfile"]
     return payload
 
 
@@ -75,7 +79,7 @@ def _hcl_dispatch(target: Mapping[str, Any], default_terraform_version: str) -> 
     if target.get("apply_role_arn"):
         payload["apply_role_arn"] = target["apply_role_arn"]
     for field in _HCL_DISPATCH_FIELDS:
-        if field in target:
+        if field in target and (field != "managed_lockfile" or target[field]):
             payload[field] = target[field]
     return payload
 

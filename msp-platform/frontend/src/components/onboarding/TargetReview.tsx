@@ -1,7 +1,7 @@
 import type { OnboardingTarget } from "../../types";
 import { CopyableCode, EmptyState } from "../ConsoleUI";
 import { BranchMoved, CompatibilityPanel, TargetStatus } from "./OnboardingPanels";
-import { editableStatuses, engineLabel, isHclTarget } from "./targets";
+import { editableStatuses, engineLabel, isHclTarget, pinnedProviders } from "./targets";
 
 export function TargetDetails({ target }: { target: OnboardingTarget }) {
   const version = engineLabel(target);
@@ -34,12 +34,15 @@ export function BindingSummary({ target }: { target: OnboardingTarget }) {
     [`${engineLabel(target)} version`, target.terraform_version],
     ["Read-only plan role", target.plan_role_arn], ["Restore apply role", target.apply_role_arn],
     ["Variable files", target.variable_files?.join(", ")],
+    ["MSP-pinned providers", pinnedProviders(target)],
+    ["Pinned on", target.managed_lockfile?.created_at ? new Date(target.managed_lockfile.created_at).toLocaleString() : ""],
   ];
   return <section className="console-container">
     <div className="console-container-header"><h2>{target.account_id ? "Environment binding" : "Detected configuration"}</h2></div>
     {target.account_id ?
       <dl className="console-metadata console-container-body">
-        {pairs.filter(([label]) => isHclTarget(target) || !["Workspace", "S3 state location", "Variable files", `${engineLabel(target)} version`].includes(label ?? "")).map(([label, value]) => <div key={label}>
+        {pairs.filter(([label, value]) => (isHclTarget(target) || !["Workspace", "S3 state location", "Variable files", `${engineLabel(target)} version`].includes(label ?? ""))
+          && (value || !["MSP-pinned providers", "Pinned on"].includes(label ?? ""))).map(([label, value]) => <div key={label}>
           <dt>{label}</dt><dd><CopyableCode value={value} label={label ?? "binding value"} /></dd>
         </div>)}
       </dl> : null}
@@ -75,13 +78,14 @@ export function DiscoveryEvidence({ target }: { target: OnboardingTarget }) {
   </section>;
 }
 
-export function TargetActions({ target, busy, scanBusy, onVerify, onScan, onEdit, onArchive, onRestore, onRebind }: {
+export function TargetActions({ target, busy, scanBusy, onVerify, onScan, onEdit, onArchive, onRestore, onRebind, onRepin }: {
   target: OnboardingTarget; busy: boolean; scanBusy?: boolean;
   onVerify: () => void; onScan?: () => void; onEdit: () => void;
-  onArchive: () => void; onRestore: () => void; onRebind: () => void;
+  onArchive: () => void; onRestore: () => void; onRebind: () => void; onRepin?: () => void;
 }) {
   if (target.status === "archived") return <button className="console-button" disabled={busy} onClick={onRestore}>Restore</button>;
   const editable = editableStatuses.includes(target.status) && target.engine_supported !== false;
+  const canRepin = editable && onRepin && isHclTarget(target) && !!target.managed_lockfile;
   return <div className="console-actions">
     {target.status === "verified" && onScan && (
       <button className="console-button console-primary" disabled={busy || scanBusy} onClick={onScan}>Run first drift scan</button>
@@ -91,6 +95,7 @@ export function TargetActions({ target, busy, scanBusy, onVerify, onScan, onEdit
       {target.status === "verifying" ? "Check verification" : target.status === "verification_failed" ? "Retry verification" : "Verify deployment target"}
     </button>}
     {editable && <button className="console-button" disabled={busy} onClick={onEdit}>Edit binding</button>}
+    {canRepin && <button className="console-button" disabled={busy} onClick={onRepin}>Re-pin providers</button>}
     {editable && target.branch_moved && <button className="console-button" disabled={busy} onClick={onRebind}>Rebind to current revision</button>}
     {target.status !== "verifying" && <button className="console-button" disabled={busy} onClick={onArchive}>Archive</button>}
   </div>;

@@ -25,6 +25,7 @@ from msp_adapters import (
     is_registered,
 )
 from msp_adapters.detection import IGNORED_DISCOVERY_DIRS
+from msp_adapters.provider_lock import pinned_message
 
 from ..config import Settings
 from ..store import Store
@@ -40,6 +41,7 @@ _CLEARED_VERIFICATION_FIELDS: dict[str, Any] = {
     "verification_error_category": None,
     "state_lineage": None,
     "state_digest": None,
+    "verification_repin": False,
 }
 
 _CARRY_OVER_FIELDS: tuple[str, ...] = (
@@ -54,6 +56,7 @@ _CARRY_OVER_FIELDS: tuple[str, ...] = (
     "workspace_key_prefix",
     "variable_files",
     "engine_config",
+    "managed_lockfile",
 )
 
 _CANDIDATE_STATUSES = frozenset({"discovered", "discovered_blocked", "detected_unsupported", "needs_input"})
@@ -62,6 +65,18 @@ _ACTIVE_TARGET_STATUSES = frozenset({"approved", "verified", "verification_faile
 
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def with_pinned_message(report: Any, managed: Any) -> Any:
+    """Show the pinned versions on the lockfile rule once MSP has pinned providers for the target."""
+    if not (isinstance(report, dict) and isinstance(managed, dict) and isinstance(managed.get("providers"), dict)):
+        return report
+    rules = [
+        {**rule, "message": pinned_message(managed["providers"])}
+        if rule.get("rule_id") == "TF_PROVIDERS_PINNED" and rule.get("status") == "warn" else rule
+        for rule in report.get("rules", [])
+    ]
+    return {**report, "rules": rules}
 
 
 def _field_error(field: str, message: str) -> HTTPException:
@@ -509,6 +524,7 @@ def _build_candidate_record(
             if val not in (None, "", []):
                 record[field] = val
         record["carried_from"] = carry_over["id"]
+        record["compatibility"] = with_pinned_message(record["compatibility"], record.get("managed_lockfile"))
 
     return record
 

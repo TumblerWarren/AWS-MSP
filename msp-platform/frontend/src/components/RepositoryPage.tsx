@@ -135,6 +135,14 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
     });
   }
 
+  function repin(target: OnboardingTarget) {
+    void run(async () => {
+      const updated = await api.repinTarget(target.id);
+      setTargets(items => items.map(item => item.id === updated.id ? updated : item));
+      select(updated.id);
+    });
+  }
+
   function rebind(target: OnboardingTarget, values?: OnboardingBinding) {
     void run(async () => {
       const candidate = await api.rebindTarget(target.id);
@@ -187,7 +195,7 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
         <div className="console-actions"><button className="console-button" onClick={() => select(null)}>Back to repositories</button></div>
         {target.status === "verified" && <p>Continuous scanning compares deployed AWS resources with the approved infrastructure configuration and sends detected changes to the Drift Inbox.</p>}
         {!showBinding && <TargetActions target={target} busy={busy} scanBusy={scanBusy}
-          onVerify={() => verify(target)} onEdit={() => setEditing(true)}
+          onVerify={() => verify(target)} onEdit={() => setEditing(true)} onRepin={() => repin(target)}
           onArchive={() => toggleArchive(target)} onRestore={() => toggleArchive(target)}
           onRebind={() => rebind(target)} onScan={onScanTarget && (() => onScanTarget(target.id))} />}
         <VerificationResult target={target} />
