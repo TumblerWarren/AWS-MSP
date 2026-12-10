@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import shutil
 from pathlib import Path
 
 import jsonschema
@@ -23,6 +24,9 @@ from msp_policy import (
     terraform_plan_to_changeset,
 )
 from msp_policy.redact import contains_unredacted_secret
+
+CFN_ENGINES = {"cloudformation", "sam", "cdk"}
+ENGINE_FIXTURES = Path(__file__).parent / "fixtures/engines"
 
 COMPATIBILITY_REPORT_SCHEMA = {
     "type": "object",
@@ -109,6 +113,25 @@ def _sample_repo_tree(engine: str, tmp_path: Path, *, blocked: bool = False) -> 
     (repo / "cdk.out" / "ignored.tf").write_text('resource "aws_instance" "y" {}\n', encoding="utf-8")
     (repo / "node_modules" / "ignored.tf").write_text('resource "aws_instance" "z" {}\n', encoding="utf-8")
 
+    if engine in CFN_ENGINES:
+        root = repo / "stacks/app"
+        fixture = ENGINE_FIXTURES / engine
+        if engine == "cdk":
+            for name in ("cdk.json", "package.json", "package-lock.json"):
+                shutil.copyfile(fixture / name, root / name)
+            if blocked:
+                (root / "package-lock.json").unlink()
+        else:
+            body = (fixture / "template.yaml").read_text(encoding="utf-8")
+            if blocked:
+                body += ("\nTransform: UntrustedMacro\n" if engine == "cloudformation" else
+                         "\n  Unsafe:\n    Type: Custom::Untrusted\n")
+            (root / "template.yaml").write_text(body, encoding="utf-8")
+            shutil.copyfile(fixture / "template.yaml", repo / "cdk.out/template.yaml")
+        return RepoTree("acme/infra", "main", "a" * 40, frozenset(
+            p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file()
+        ), local_dir=repo)
+
     if blocked:
         (repo / "stacks" / "app" / "main.tf").write_text(
             'resource "null_resource" "bad" {\n  provisioner "local-exec" { command = "id" }\n}\n',
@@ -158,6 +181,19 @@ def _sample_repo_tree(engine: str, tmp_path: Path, *, blocked: bool = False) -> 
 
 
 def _valid_binding(engine: str) -> dict:
+    if engine in CFN_ENGINES:
+        config = {"stack_name": "app", "resource_types": ["AWS::RDS::DBInstance", "AWS::EC2::SecurityGroup"]}
+        if engine == "cdk":
+            config.update(cdk_app_dir="stacks/app", runtime="node20", cdk_version="2.1000.0")
+        else:
+            config["template_path"] = "stacks/app/template.yaml"
+        return {
+            "engine": engine, "repo": "acme/infra", "branch": "main", "revision": "a" * 40,
+            "root": "stacks/app", "account_id": "123456789012", "region": "us-east-1",
+            "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
+            "apply_role_arn": "arn:aws:iam::123456789012:role/msp-apply", "runner": "central",
+            "engine_config": config,
+        }
     return {
         "engine": engine,
         "repo": "acme/infra",
@@ -200,8 +236,14 @@ def test_adapter_compatibility_schema_and_fail_closed(engine: str, tmp_path: Pat
     ok_report = adapter.compatibility(ok_units[0], ok_tree)
     ok_dict = ok_report.to_dict()
     jsonschema.validate(instance=ok_dict, schema=COMPATIBILITY_REPORT_SCHEMA)
-    assert ok_report.overall_status == "compatible"
-    assert all(ok_report.capabilities.values())
+    if engine in CFN_ENGINES:
+        assert ok_report.overall_status in {"compatible", "compatible_with_warnings"}
+        assert ok_report.capabilities["drift_scan"]
+        assert ok_report.capabilities["update_iac"]
+        assert not ok_report.capabilities["targeted_restore"]
+    else:
+        assert ok_report.overall_status == "compatible"
+        assert all(ok_report.capabilities.values())
 
     bad_tree = _sample_repo_tree(engine, tmp_path, blocked=True)
     bad_units = adapter.detect(bad_tree)
@@ -236,7 +278,12 @@ def test_adapter_validate_binding_rejects_invalid_inputs(engine: str):
         adapter.validate_binding(bad_path)
 
     # Invalid version
-    bad_ver = {**valid, "terraform_version": "0.12.0"}
+    if engine == "cdk":
+        bad_ver = {**valid, "engine_config": {**valid["engine_config"], "cdk_version": "1.0.0"}}
+    elif engine in CFN_ENGINES:
+        bad_ver = {**valid, "engine_config": {**valid["engine_config"], "stack_name": "bad/name"}}
+    else:
+        bad_ver = {**valid, "terraform_version": "0.12.0"}
     with pytest.raises(ValueError):
         adapter.validate_binding(bad_ver)
 
@@ -255,6 +302,21 @@ def test_adapter_session_policy_least_privilege(engine: str):
         stmts = pol.get("Statement") or []
         allows = [s for s in stmts if s.get("Effect") == "Allow"]
         denies = [s for s in stmts if s.get("Effect") == "Deny"]
+        if engine in CFN_ENGINES:
+            assert any("cloudformation:ExecuteChangeSet" in d["Action"] for d in denies)
+            mutations = {"cloudformation:CreateChangeSet", "cloudformation:DeleteChangeSet"}
+            for statement in allows:
+                actions = statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]]
+                assert "cloudformation:ExecuteChangeSet" not in actions
+                for action in actions:
+                    if action in mutations:
+                        assert phase == "preview"
+                        assert statement["Resource"] == bound.identity.state_id or all(
+                            ":aws:transform/" in arn for arn in statement["Resource"]
+                        )
+                    else:
+                        assert not any(verb in action.lower() for verb in ("put", "create", "delete", "update", "modify", "execute"))
+            continue
         for s in allows:
             actions = s.get("Action") if isinstance(s.get("Action"), list) else [s.get("Action")]
             for act in actions:

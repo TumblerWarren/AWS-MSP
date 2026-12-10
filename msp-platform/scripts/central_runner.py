@@ -9,6 +9,7 @@ and deterministic ``msp_policy`` gates.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import re
 import subprocess
 import sys
 from contextlib import redirect_stdout
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -57,13 +59,13 @@ from msp_adapters.hcl_base import (  # noqa: E402
     is_allowed_tf_type as _is_allowed_tf_type,
     is_git_ancestor as _is_git_ancestor,
     module_namespace as _module_namespace,
-    parse_target,
+    parse_target as _parse_hcl_target,
     plan_session_policy,
     require,
     run_tf_docker,
     scan_downloaded_modules as _scan_downloaded_modules,
     scan_module_file as _scan_module_file,
-    target_to_bound_unit,
+    target_to_bound_unit as _hcl_target_to_bound_unit,
     tf_root_in as _tf_root_in,
     validate_lockfile as _validate_lockfile,
     var_args as _var_args,
@@ -72,6 +74,7 @@ from msp_adapters.hcl_base import (  # noqa: E402
 )
 from msp_policy import (  # noqa: E402
     StateSnapshot,
+    UnitIdentity,
     drift_entries,
     evaluate,
     redact_changeset,
@@ -113,6 +116,30 @@ __all__ = [
     "target_to_bound_unit",
     "to_markdown",
 ]
+
+
+_CFN_ENGINES = {"cloudformation", "sam", "cdk"}
+
+
+def parse_target(raw, *, require_revision=False, require_apply_role=False):
+    target = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    engine = _resolve_engine(target)
+    if engine not in _CFN_ENGINES:
+        return _parse_hcl_target(raw, require_revision=require_revision, require_apply_role=require_apply_role)
+    unit = get_adapter(engine).validate_binding(target)
+    require(not require_revision or bool(unit.revision), "CloudFormation target revision is required")
+    require(not require_apply_role or bool(unit.apply_role_arn), "CloudFormation apply role is required")
+    return {
+        **target, "root": unit.identity.path, "workspace": unit.identity.workspace, "branch": unit.branch,
+        "repo": unit.identity.repo, "revision": unit.revision, "terraform_version": "",
+    }
+
+
+def target_to_bound_unit(target, *, engine="terraform"):
+    if engine in _CFN_ENGINES:
+        binding = {key: value for key, value in target.items() if key != "terraform_version"}
+        return get_adapter(engine).validate_binding(binding)
+    return _hcl_target_to_bound_unit(target, engine=engine)
 
 
 def _resolve_engine(target: dict[str, Any]) -> str:
@@ -162,7 +189,7 @@ def cmd_drift_inputs(target: dict[str, Any]) -> None:
             "region": target["region"],
             "account_id": target["account_id"],
             "plan_role_arn": target["plan_role_arn"],
-            "terraform_version": target["terraform_version"],
+            "terraform_version": target.get("terraform_version", ""),
             "policy": json.dumps(adapter.session_policy(unit, "drift"), separators=(",", ":")),
         }
     )
@@ -284,6 +311,10 @@ def cmd_pr_prepare(target: dict[str, Any]) -> None:
     ).split("\0")
 
     require(branch.startswith("msp/drift-fix-"), "Central PR gate expects an msp/drift-fix- branch.")
+    if engine in _CFN_ENGINES:
+        _prepare_cfn_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt,
+                        base_sha, head_sha, merged_tree, [p for p in diff if p])
+        return
     hit, allowed = adoption_coverage(
         repo_dir,
         base_sha,
@@ -332,13 +363,45 @@ def cmd_pr_prepare(target: dict[str, Any]) -> None:
     )
 
 
+def _prepare_cfn_pr(adapter, unit, repo_dir, temp, base_wt, merge_wt, base_sha, head_sha, merged_tree, diff):
+    require(bool(diff), "Drift-fix PR has no changes for the bound stack.")
+    static = adapter.static_security_check(
+        unit, repo_dir, base_sha, merged_tree, diff, mode="bot", protect_adoption=False,
+    )
+    require(not static.errors, "Pre-credential security check failed:\n" + "\n".join(static.errors))
+    types = set()
+    for label, checkout, revision in (("base", base_wt, base_sha), ("head", merge_wt, head_sha)):
+        projection = temp / f"msp-{label}-projection"
+        ctx = ExecutionContext(checkout, temp, Path("out"), False, metadata={"projection": projection})
+        prep = adapter.prepare(unit, RevisionSpec(revision, "update"), ctx)
+        types.update(prep["resource_types"])
+    if unit.identity.engine == "cdk":
+        base, head = [adapter._prepared(ExecutionContext(
+            repo_dir, temp, Path("out"), False, metadata={"projection": temp / f"msp-{label}-projection"},
+        )) for label in ("base", "head")]
+        affected = {name for name in base["assembly"].keys() | head["assembly"].keys()
+                    if base["assembly"].get(name) != head["assembly"].get(name)}
+        require(not affected - {head["assembly_stack"]}, "CDK PR changes additional stacks without approval.")
+    (temp / "pr-meta.json").write_text(json.dumps({
+        "merged_tree": merged_tree, "allowed_roots": [unit.identity.path], "private_edits": True,
+        "base_region_vars": [], "head_region_vars": [],
+    }), encoding="utf-8")
+    _write_github_outputs({
+        "merged_tree": merged_tree, "private_edits": "true", "region": unit.identity.region,
+        "account_id": unit.identity.account_id, "plan_role_arn": unit.plan_role_arn,
+        "policy": json.dumps(adapter.session_policy(unit, "preview", state_resource_types=types), separators=(",", ":")),
+    })
+
+
 def cmd_pr_op_check(target: dict[str, Any]) -> None:
     temp = Path(os.environ["RUNNER_TEMP"])
     intent_path = temp / "msp-intent.json"
     intent = json.loads(intent_path.read_text(encoding="utf-8"))
     validate_current_operation(intent, os.environ.get("MSP_OPERATION_REGION") or target["region"])
     pr_meta_path = temp / "pr-meta.json"
-    if "approved_adoptions" in intent and pr_meta_path.is_file():
+    if _resolve_engine(target) in _CFN_ENGINES:
+        require("approved_adoptions" not in intent, "CloudFormation attribute adoption is unsupported.")
+    elif "approved_adoptions" in intent and pr_meta_path.is_file():
         pr_meta = json.loads(pr_meta_path.read_text(encoding="utf-8"))
         base_sha = os.environ.get("BASE_SHA") or intent.get("base_sha") or ""
         merged_tree = pr_meta.get("merged_tree") or ""
@@ -386,7 +449,10 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         "root_dir": target["root"],
     }.items():
         require(bool(val) and intent.get(key) == val, f"Approval record {key} does not match CI identity.")
-    if "approved_adoptions" in intent:
+    if engine in _CFN_ENGINES:
+        require("approved_adoptions" not in intent, "CloudFormation attribute adoption is unsupported.")
+        require(intent.get("workspace") == unit.identity.workspace, "Approval workspace differs from the bound stack.")
+    elif "approved_adoptions" in intent:
         require(pr_meta["private_edits"], "Use a caller-level change inside the reviewed root.")
         require(
             intent.get("workspace") == target["workspace"]
@@ -441,6 +507,9 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
     approved_adoptions = resolve_approved_adoptions(intent, mode="update")
     eval_target: Any = raw_head if isinstance(raw_head, dict) else preview_res.changeset
     eval_base: Any = ctx.metadata.get("last_raw_baseline") if isinstance(ctx.metadata.get("last_raw_baseline"), dict) else preview_res.baseline_changeset
+    if engine in _CFN_ENGINES:
+        require(eval_base is not None and eval_base.completeness.complete,
+                "CloudFormation baseline could not be reviewed.")
     result = evaluate(
         eval_target,
         "update",
@@ -479,6 +548,9 @@ def cmd_restore_inputs(target: dict[str, Any]) -> None:
             "account_id": target["account_id"],
             "plan_role_arn": target["plan_role_arn"],
             "apply_role_arn": target["apply_role_arn"],
+            **({"apply_policy": json.dumps(adapter.session_policy(unit, "apply"), separators=(",", ":")),
+                "verify_policy": json.dumps(adapter.session_policy(unit, "verify"), separators=(",", ":"))}
+               if engine in _CFN_ENGINES else {}),
             "policy": json.dumps(adapter.session_policy(unit, "preview"), separators=(",", ":")),
         }
     )
@@ -495,6 +567,10 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
     require(bool(re.fullmatch(r"[0-9a-f]{40}", expected_commit)), "Invalid expected_commit")
     head_sha = _verify_checkout_revision(repo_dir, target, expected_commit=expected_commit)
     temp = Path(os.environ["RUNNER_TEMP"])
+    if engine in _CFN_ENGINES:
+        require(head_sha == expected_commit, "CloudFormation restore requires the reviewed commit.")
+        _cfn_restore_plan(adapter, unit, repo_dir, temp, head_sha)
+        return
     proj = temp / "msp-restore-projection"
     rvars = copy_config(repo_dir, proj, target)
     target_addrs = _restore_target_addresses()
@@ -587,6 +663,62 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
     )
 
 
+def _cfn_restore_plan(adapter, unit, repo_dir, temp, commit):
+    allowed = json.loads(os.environ["ALLOWED_ADDRESSES"])
+    require(isinstance(allowed, list) and bool(allowed) and all(isinstance(a, str) for a in allowed),
+            "Select every drifted logical resource ID for CloudFormation restore.")
+    out = Path("out")
+    out.mkdir(parents=True, exist_ok=True)
+    ctx = ExecutionContext(repo_dir, temp, out, True, metadata={
+        "expected_lineage": os.environ["EXPECTED_LINEAGE"],
+        "expected_serial": os.environ["EXPECTED_SERIAL"],
+    })
+    result = adapter.preview(unit, RevisionSpec(commit, "restore", tuple(allowed)), ctx)
+    artifact = result.artifact
+    saved = False
+    try:
+        redacted = redact_changeset(result.changeset).to_dict()
+        for name in ("plan.redacted.json", "changeset.redacted.json"):
+            (out / name).write_text(json.dumps(redacted, indent=2), encoding="utf-8")
+        verdict = evaluate(
+            result.changeset, mode="restore", allowed=allowed,
+            expected_drift_hash=os.environ["EXPECTED_DRIFT_HASH"], expected_commit=commit,
+        )
+        (out / "policy.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with Path(summary).open("a", encoding="utf-8") as stream:
+                stream.write(to_markdown(verdict) + "\n")
+        require(verdict["decision"] == "allow" and artifact is not None, "CloudFormation restore policy gate blocked.")
+        path = temp / "reviewed-cfn.json"
+        data = json.dumps(asdict(artifact), separators=(",", ":")).encode()
+        path.write_bytes(data)
+        _write_github_outputs({
+            "validated_commit": commit, "plan_path": str(path), "sha": hashlib.sha256(data).hexdigest(),
+        })
+        saved = True
+    finally:
+        if artifact and not saved:
+            adapter.discard_review(unit, artifact, ctx)
+
+
+def _cfn_restore_apply(adapter, unit, repo_dir, temp, commit):
+    data = Path(os.environ["REVIEWED_PLAN_PATH"]).read_bytes()
+    require(hashlib.sha256(data).hexdigest() == os.environ["REVIEWED_SHA"],
+            "CloudFormation review receipt hash mismatch.")
+    receipt = json.loads(data)
+    state = StateSnapshot(**receipt.pop("state"))
+    identity = UnitIdentity(**receipt.pop("unit"))
+    require(state.commit_sha == commit and state.lineage == os.environ["EXPECTED_LINEAGE"]
+            and str(state.serial) == os.environ["EXPECTED_SERIAL"],
+            "CloudFormation review receipt differs from the approved stack state.")
+    require(sorted(receipt["metadata"]["targets"]) == sorted(json.loads(os.environ["ALLOWED_ADDRESSES"])),
+            "CloudFormation review receipt differs from the approved resource selection.")
+    artifact = ReviewedArtifact(unit=identity, state=state, **receipt)
+    ctx = ExecutionContext(repo_dir, temp, Path("out"), True, metadata={"commit_sha": commit})
+    adapter.apply_reviewed(unit, artifact, ctx)
+
+
 def cmd_restore_apply(target: dict[str, Any]) -> None:
     account = subprocess.check_output(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"], text=True).strip()
     require(account == target["account_id"], "STS apply identity does not match target account.")
@@ -595,7 +727,11 @@ def cmd_restore_apply(target: dict[str, Any]) -> None:
     unit = target_to_bound_unit(target, engine=engine)  # type: ignore[arg-type]
     temp = Path(os.environ["RUNNER_TEMP"])
     repo_dir = Path("candidate").resolve()
-    _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
+    commit = _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
+    if engine in _CFN_ENGINES:
+        require(commit == os.environ["EXPECTED_COMMIT"], "CloudFormation apply requires the reviewed commit.")
+        _cfn_restore_apply(adapter, unit, repo_dir, temp, commit)
+        return
     proj = temp / "msp-restore-apply-projection"
     rvars = copy_config(repo_dir, proj, target)
     reviewed_path = Path(os.environ["REVIEWED_PLAN_PATH"])
@@ -638,7 +774,7 @@ def cmd_restore_verify(target: dict[str, Any]) -> None:
     repo_dir = Path("candidate").resolve()
     _verify_checkout_revision(repo_dir, target, expected_commit=os.environ.get("EXPECTED_COMMIT"))
     proj = temp / "msp-restore-verify-projection"
-    rvars = copy_config(repo_dir, proj, target)
+    rvars = [] if engine in _CFN_ENGINES else copy_config(repo_dir, proj, target)
     targets = set(json.loads(os.environ["ALLOWED_ADDRESSES"]))
     ctx = ExecutionContext(
         repo_dir=repo_dir,
@@ -670,6 +806,8 @@ def cmd_restore_verify(target: dict[str, Any]) -> None:
             {entry.address for entry in cs_red.drift_entries}
             | {entry.address for entry in cs_red.resource_changes if not entry.is_noop}
         )
+        if engine in _CFN_ENGINES:
+            unresolved.update(entry.address for entry in cs_red.drift_entries)
         require(
             not cs_red.completeness.errored and cs_red.completeness.complete and not unresolved,
             f"Verification still sees drift or changes on: {sorted(unresolved)}",
@@ -690,12 +828,13 @@ def main() -> None:
             "pr-gate",
             "restore-inputs",
             "restore-plan",
+            "restore-prepare",
             "restore-apply",
             "restore-verify",
         ],
     )
     args = parser.parse_args()
-    require_rev = args.phase in ("restore-plan", "restore-apply", "restore-verify")
+    require_rev = args.phase in ("restore-plan", "restore-prepare", "restore-apply", "restore-verify")
     require_apply = args.phase in ("restore-inputs", "restore-apply")
     target = parse_target(os.environ["MSP_TARGET"], require_revision=require_rev, require_apply_role=require_apply)
     {
@@ -707,6 +846,7 @@ def main() -> None:
         "pr-gate": cmd_pr_gate,
         "restore-inputs": cmd_restore_inputs,
         "restore-plan": cmd_restore_plan,
+        "restore-prepare": cmd_drift_prepare,
         "restore-apply": cmd_restore_apply,
         "restore-verify": cmd_restore_verify,
     }[args.phase](target)

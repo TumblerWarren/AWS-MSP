@@ -223,11 +223,27 @@ def _to_pascal(snake: str) -> str:
     return "".join(part[:1].upper() + part[1:] for part in snake.split("_") if part)
 
 
+# SAM shorthand is expanded before execution. These aliases aid static policy
+# checks on the primary resource represented by an unexpanded SAM declaration.
+CANONICAL_TYPE_BY_SAM = {
+    "AWS::Serverless::Function": "AWS::Lambda::Function",
+    "AWS::Serverless::SimpleTable": "AWS::DynamoDB::Table",
+    "AWS::Serverless::LayerVersion": "AWS::Lambda::LayerVersion",
+    "AWS::Serverless::Api": "AWS::ApiGateway::RestApi",
+    "AWS::Serverless::HttpApi": "AWS::ApiGatewayV2::Api",
+    "AWS::Serverless::StateMachine": "AWS::StepFunctions::StateMachine",
+    "AWS::Serverless::Application": "AWS::CloudFormation::Stack",
+}
+
+
 def to_canonical_type(resource_type: str, engine: str = "terraform") -> str:
     """Resolve an engine-native AWS resource type to its canonical AWS::Service::Type."""
     rt = str(resource_type or "").strip()
     if not rt:
         return f"unknown:{engine}:"
+
+    if engine == "sam" and rt in CANONICAL_TYPE_BY_SAM:
+        return CANONICAL_TYPE_BY_SAM[rt]
 
     if engine in ("cloudformation", "sam", "cdk") and rt.startswith("AWS::"):
         return rt

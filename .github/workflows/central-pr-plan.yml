@@ -38,7 +38,7 @@ permissions:
 jobs:
   plan-and-gate:
     environment: msp-onboarding
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.engine == 'cdk' && vars.MSP_CDK_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       MSP_TARGET: ${{ inputs.target }}
@@ -74,6 +74,11 @@ jobs:
           lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
           regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
           REQ
+
+      - name: Install pinned CloudFormation client and parser
+        if: ${{ contains(fromJSON('["cloudformation","sam","cdk"]'), inputs.engine) }}
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 
       - name: Resolve and verify exact open PR on target repository
         id: resolve
@@ -136,7 +141,7 @@ jobs:
             fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
 
       - id: prepare
-        name: Pre-credential static checks, coverage & HCL projection
+        name: Pre-credential static checks and engine preparation
         env:
           BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
           HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
@@ -145,6 +150,10 @@ jobs:
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
+          MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK }}
+          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY }}
+          MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY }}
         run: python -I trusted/msp-platform/scripts/central_runner.py pr-prepare
 
       - name: Configure central AWS credentials for S3 approval & operation check
@@ -186,7 +195,7 @@ jobs:
           role-session-name: msp-pr-${{ github.run_id }}
 
       - id: gate
-        name: Run container-isolated Terraform plans & policy gate
+        name: Preview approved changes and run policy gate
         continue-on-error: true
         env:
           BASE_SHA: ${{ steps.resolve.outputs.base_sha }}

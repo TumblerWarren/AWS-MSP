@@ -23,8 +23,29 @@ def _load_terraform_adapter() -> EngineAdapter:
     return TerraformAdapter()
 
 
+def _load_cloudformation_adapter() -> EngineAdapter:
+    from .cloudformation import CloudFormationAdapter
+
+    return CloudFormationAdapter()
+
+
+def _load_sam_adapter() -> EngineAdapter:
+    from .sam import SamAdapter
+
+    return SamAdapter()
+
+
+def _load_cdk_adapter() -> EngineAdapter:
+    from .cdk import CdkAdapter
+
+    return CdkAdapter()
+
+
 _ADAPTER_FACTORIES: dict[str, Callable[[], EngineAdapter]] = {
     "terraform": _load_terraform_adapter,
+    "cloudformation": _load_cloudformation_adapter,
+    "sam": _load_sam_adapter,
+    "cdk": _load_cdk_adapter,
 }
 
 

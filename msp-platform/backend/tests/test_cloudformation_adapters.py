@@ -1,0 +1,456 @@
+﻿"""CloudFormation family API flows and fail-closed boundaries, without AWS."""
+from __future__ import annotations
+
+import copy
+import json
+import shutil
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from msp_adapters import ExecutionContext, RepoTree, RevisionSpec, get_adapter
+from msp_adapters._cfn_inputs import load_template
+from msp_adapters import cdk
+from msp_policy import evaluate, redact_changeset
+
+from test_adapter_contract import ENGINE_FIXTURES, _valid_binding
+
+REV = "a" * 40
+STACK = "arn:aws:cloudformation:us-east-1:123456789012:stack/app/abc-123"
+ROLE = "arn:aws:iam::123456789012:role/app-cfn-service"
+STAMP = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class CloudFormation:
+    def __init__(self, template):
+        self.template = template
+        self.executed = []
+        self.deleted = []
+        self.created = []
+        self.serial = STAMP
+        self.status = "UPDATE_COMPLETE"
+        self.drift_status = "MODIFIED"
+        self.actual = "3"
+        self.description_override = {}
+        self.pending = False
+
+    def describe_stacks(self, *, StackName):
+        assert StackName in {"app", STACK}
+        return {"Stacks": [{"StackId": STACK, "StackName": "app", "StackStatus": self.status,
+                            "LastUpdatedTime": self.serial, "RoleARN": ROLE}]}
+
+    def get_template(self, **kwargs):
+        assert kwargs == {"StackName": STACK, "TemplateStage": "Original"}
+        return {"TemplateBody": json.dumps(self.template)}
+
+    def list_stack_resources(self, *, StackName, NextToken=None):
+        assert StackName == STACK
+        if NextToken:
+            assert NextToken == "resources-2"
+            return {"StackResourceSummaries": [{
+                "LogicalResourceId": "Firewall", "ResourceType": "AWS::EC2::SecurityGroup",
+                "PhysicalResourceId": "sg-123", "ResourceStatus": "CREATE_COMPLETE",
+            }]}
+        return {"NextToken": "resources-2", "StackResourceSummaries": [{
+            "LogicalResourceId": "Database", "ResourceType": "AWS::RDS::DBInstance",
+            "PhysicalResourceId": "db-test", "ResourceStatus": "CREATE_COMPLETE",
+        }]}
+
+    def detect_stack_drift(self, *, StackName):
+        assert StackName == STACK
+        return {"StackDriftDetectionId": "drift-123"}
+
+    def describe_stack_drift_detection_status(self, *, StackDriftDetectionId):
+        assert StackDriftDetectionId == "drift-123"
+        drifted = self.drift_status in {"MODIFIED", "DELETED"}
+        return {"DetectionStatus": "DETECTION_IN_PROGRESS" if self.pending else "DETECTION_COMPLETE",
+                "StackId": STACK, "Timestamp": STAMP, "StackDriftStatus": "DRIFTED" if drifted else "IN_SYNC",
+                "DriftedStackResourceCount": int(drifted)}
+
+    def describe_stack_resource_drifts(self, *, StackName, NextToken=None):
+        assert StackName == STACK
+        if NextToken:
+            assert NextToken == "drift-2"
+            return {"StackResourceDrifts": [{
+                "StackId": STACK, "Timestamp": STAMP, "LogicalResourceId": "Firewall",
+                "ResourceType": "AWS::EC2::SecurityGroup", "PhysicalResourceId": "sg-123",
+                "StackResourceDriftStatus": "IN_SYNC",
+            }]}
+        return {"NextToken": "drift-2", "StackResourceDrifts": [{
+            "StackId": STACK, "Timestamp": STAMP, "LogicalResourceId": "Database",
+            "ResourceType": "AWS::RDS::DBInstance", "PhysicalResourceId": "db-test",
+            "StackResourceDriftStatus": self.drift_status,
+            "PropertyDifferences": [{
+                "PropertyPath": "/BackupRetentionPeriod", "ExpectedValue": "7", "ActualValue": self.actual,
+                "DifferenceType": "NOT_EQUAL",
+            }],
+        }]}
+
+    def create_change_set(self, **kwargs):
+        assert kwargs["StackName"] == STACK and kwargs["ChangeSetType"] == "UPDATE"
+        assert kwargs["IncludeNestedStacks"] is False
+        self.created.append(kwargs)
+        return {"Id": STACK.split(":stack/")[0] + ":changeSet/" + kwargs["ChangeSetName"] + "/abc-456"}
+
+    def describe_change_set(self, *, StackName, ChangeSetName, IncludePropertyValues, NextToken=None):
+        assert StackName == STACK and IncludePropertyValues is True
+        desc = {"Status": "CREATE_COMPLETE", "ExecutionStatus": "AVAILABLE",
+                "StackId": STACK, "ChangeSetId": ChangeSetName, "Parameters": []}
+        if not NextToken:
+            return {**desc, "NextToken": "changes-2", "Changes": []}
+        assert NextToken == "changes-2"
+        props = {"Action": "Modify", "LogicalResourceId": "Database", "PhysicalResourceId": "db-test",
+                 "ResourceType": "AWS::RDS::DBInstance", "Replacement": "False",
+                 "BeforeContext": '{"Properties":{"BackupRetentionPeriod":3}}',
+                 "AfterContext": '{"Properties":{"BackupRetentionPeriod":7}}',
+                 "ResourceDriftStatus": "MODIFIED",
+                 "Details": [{"Evaluation": "Static", "Target": {
+                     "Attribute": "Properties", "Path": "/Properties/BackupRetentionPeriod",
+                     "AttributeChangeType": "Modify", "BeforeValue": "3", "AfterValue": "7",
+                     "BeforeValueFrom": "ACTUAL_STATE", "RequiresRecreation": "Never",
+                 }}]}
+        props.update(self.description_override)
+        return {**desc, "Changes": [{"Type": "Resource", "ResourceChange": props}]}
+
+    def delete_change_set(self, **kwargs):
+        self.deleted.append(kwargs)
+
+    def execute_change_set(self, **kwargs):
+        self.executed.append(kwargs)
+        self.drift_status = "IN_SYNC"
+        self.serial = self.serial.replace(day=2)
+
+
+def _bound(engine, *, stack_role=True):
+    binding = _valid_binding(engine)
+    binding["engine_config"]["stack_arn"] = STACK
+    if stack_role:
+        binding["engine_config"]["stack_role_arn"] = ROLE
+    return get_adapter(engine).validate_binding(binding)
+
+
+def _prepare(tmp_path, engine, monkeypatch):
+    adapter = get_adapter(engine)
+    unit = _bound(engine)
+    fixture = ENGINE_FIXTURES / engine
+    repo = tmp_path / "repo"
+    app = repo / "stacks/app"
+    app.mkdir(parents=True)
+    if engine == "cdk":
+        for name in ("cdk.json", "package.json", "package-lock.json"):
+            shutil.copyfile(fixture / name, app / name)
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+
+        def synth(_image, _source, _cwd, _network, _args, *, output=None, timeout):
+            if output:
+                for name in ("manifest.json", "App.template.json"):
+                    shutil.copyfile(fixture / name, output / name)
+
+        monkeypatch.setattr(cdk, "_sandbox", synth)
+        monkeypatch.setenv("MSP_CDK_NODE20_IMAGE", "cdk@sha256:" + "a" * 64)
+        monkeypatch.setenv("MSP_SANDBOX_OFFLINE_ONLY", "true")
+    else:
+        shutil.copyfile(fixture / "template.yaml", app / "template.yaml")
+    ctx = ExecutionContext(repo, tmp_path, tmp_path / "out", False, metadata={"commit_sha": REV})
+    adapter.prepare(unit, RevisionSpec(REV, "update"), ctx)
+    prepared = json.loads((tmp_path / "msp-projection/stack-input.json").read_text())
+    fake = CloudFormation(prepared["template"])
+    ctx.metadata["cloudformation_client"] = fake
+    ctx.aws_credentials_active = True
+    return adapter, unit, ctx, fake
+
+
+@pytest.mark.parametrize("engine", ["cloudformation", "sam", "cdk"])
+def test_reviewed_restore_flow(engine, tmp_path, monkeypatch):
+    adapter, unit, ctx, fake = _prepare(tmp_path, engine, monkeypatch)
+    assert adapter.verify_onboarding(unit, ctx).lineage == STACK
+    scanned = adapter.drift(unit, ctx)
+    entry = scanned.drift_entries[0]
+    assert scanned.completeness.complete
+    assert entry.canonical_type == "AWS::RDS::DBInstance"
+    assert entry.changes[0].path_segments == ("BackupRetentionPeriod",)
+    assert (entry.changes[0].before, entry.changes[0].after) == (7, 3)
+    result = adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
+    assert result.artifact is not None
+    assert fake.created[0]["DeploymentMode"] == "REVERT_DRIFT"
+    assert fake.created[0]["UsePreviousTemplate"]
+    assert evaluate(result.changeset, mode="restore", allowed=["Database"])["decision"] == "allow"
+    assert adapter.apply_reviewed(unit, result.artifact, ctx).succeeded
+    assert fake.executed[0]["ChangeSetName"] == result.artifact.remote_ref
+    verified = adapter.verify(unit, ("Database",), result.artifact.state, ctx)
+    assert not verified.drift_entries and verified.completeness.complete
+
+
+@pytest.mark.parametrize(("replacement", "more"), [
+    ("Conditional", {}), ("True", {}), ("False", {"Action": "Dynamic"}),
+    ("False", {"ResourceDriftIgnoredProperties": [{"Path": "/BackupRetentionPeriod"}]}),
+    ("False", {"ResourceDriftIgnoredAttributes": [{"Path": "/BackupRetentionPeriod"}]}),
+])
+def test_unsafe_change_set_is_cleaned_up(tmp_path, monkeypatch, replacement, more):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    fake.description_override = {"Replacement": replacement, **more}
+    result = adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
+    assert result.artifact is None
+    assert len(fake.deleted) == 1
+    decision = evaluate(result.changeset, mode="restore", allowed=["Database"])
+    assert decision["decision"] == "block"
+    if replacement in {"Conditional", "True"}:
+        assert result.changeset.resource_changes[0].is_replace
+
+
+@pytest.mark.parametrize("status", ["NOT_CHECKED", "UNKNOWN", "UNSUPPORTED", "MISSING"])
+def test_unchecked_resource_blocks_restore(tmp_path, monkeypatch, status):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    fake.drift_status = status
+    if status == "MISSING":
+        original = fake.describe_stack_resource_drifts
+
+        def no_database(**kwargs):
+            page = original(**kwargs)
+            if not kwargs.get("NextToken"):
+                page["StackResourceDrifts"].clear()
+            return page
+
+        fake.describe_stack_resource_drifts = no_database
+    scanned = adapter.drift(unit, ctx)
+    assert scanned.completeness.unchecked_resources == ("Database",)
+    assert scanned.drift_entries[0].kind == "not_checked"
+    with pytest.raises(ValueError, match="full drift coverage"):
+        adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
+    assert not fake.created
+
+
+def test_partial_restore_blocks_before_create(tmp_path, monkeypatch):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    original = fake.describe_stack_resource_drifts
+
+    def firewall_drift(**kwargs):
+        page = original(**kwargs)
+        if kwargs.get("NextToken"):
+            page["StackResourceDrifts"][0].update(StackResourceDriftStatus="MODIFIED", PropertyDifferences=[
+                {"PropertyPath": "/Tags/team~1service~0id", "ExpectedValue": "prod", "ActualValue": "test"},
+            ])
+        return page
+
+    fake.describe_stack_resource_drifts = firewall_drift
+    status = fake.describe_stack_drift_detection_status
+    fake.describe_stack_drift_detection_status = lambda **kwargs: {**status(**kwargs), "DriftedStackResourceCount": 2}
+    assert adapter.drift(unit, ctx).drift_entries[1].changes[0].path_segments == ("Tags", "team/service~id")
+    with pytest.raises(ValueError, match="every drifted resource"):
+        adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
+    assert not fake.created
+
+
+@pytest.mark.parametrize(("mutation", "error"), [
+    ("description", "description changed"), ("stack status", "state changed"),
+    ("last updated", "state changed"), ("live drift", "drift changed"),
+])
+def test_apply_never_executes_mutated_review(tmp_path, monkeypatch, mutation, error):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    artifact = adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx).artifact
+    if mutation == "description":
+        fake.description_override["AfterContext"] = '{"Properties":{"BackupRetentionPeriod":14}}'
+    elif mutation == "stack status":
+        fake.status = "UPDATE_ROLLBACK_COMPLETE"
+    elif mutation == "last updated":
+        fake.serial = STAMP.replace(day=2)
+    else:
+        fake.actual = "2"
+    with pytest.raises(ValueError, match=error):
+        adapter.apply_reviewed(unit, artifact, ctx)
+    assert not fake.executed
+
+
+def test_pr_candidate_and_baseline_use_ephemeral_change_sets(tmp_path, monkeypatch):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    base = tmp_path / "baseline"
+    shutil.copytree(tmp_path / "msp-projection", base)
+    ctx.metadata["baseline_projection"] = str(base)
+    candidate = ctx.work_dir / "msp-projection/stack-input.json"
+    data = json.loads(candidate.read_text())
+    data["template"]["Resources"]["Database"]["Properties"]["BackupRetentionPeriod"] = 3
+    candidate.write_text(json.dumps(data))
+    describe = fake.describe_change_set
+
+    def compare(**kwargs):
+        result = describe(**kwargs)
+        if kwargs.get("NextToken") and len(fake.created) == 2:
+            change = result["Changes"][0]["ResourceChange"]
+            change["AfterContext"] = change["BeforeContext"]
+            change["Details"][0]["Target"].update(AfterValue="3", AttributeChangeType="SyncWithActual")
+        return result
+
+    fake.describe_change_set = compare
+    result = adapter.preview(unit, RevisionSpec(REV, "update", baseline_commit_sha="b" * 40), ctx)
+    assert result.baseline_changeset.resource_changes[0].is_update
+    assert result.changeset.resource_changes[0].is_noop
+    assert evaluate(result.changeset, "update", ["Database"],
+                    baseline_plan=result.baseline_changeset)["decision"] == "allow"
+    assert len(fake.created) == len(fake.deleted) == 2
+    assert json.loads(fake.created[-1]["TemplateBody"]) == data["template"]
+    assert result.artifact is None
+
+
+def test_drift_poll_has_deadline(tmp_path, monkeypatch):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    fake.pending = True
+    ctx.timeout_seconds = 0.01
+    with pytest.raises(TimeoutError, match="deadline"):
+        adapter.drift(unit, ctx)
+
+
+@pytest.mark.parametrize("template", [
+    "Transform: ThirdPartyMacro\nResources: {}",
+    "Resources: {R: {Type: 'AWS::S3::Bucket', Properties: {Value: !Transform {Name: 'AWS::Include'}}}}",
+    "Resources: {R: {Type: 'AWS::CloudFormation::Stack'}}",
+])
+def test_macros_and_unbound_nested_stacks_fail_before_aws(tmp_path, template):
+    unit = _bound("cloudformation")
+    (tmp_path / "stacks/app").mkdir(parents=True)
+    (tmp_path / unit.engine_config["template_path"]).write_text(template)
+    ctx = ExecutionContext(tmp_path, tmp_path, tmp_path, False)
+    with pytest.raises(ValueError, match="macro|transform|nested"):
+        get_adapter("cloudformation").prepare(unit, RevisionSpec(REV, "update"), ctx)
+
+
+def test_safe_intrinsics_and_duplicate_keys():
+    parsed = load_template("Resources: {V: {Type: 'AWS::S3::Bucket', Properties: {BucketName: !Ref Name}}}")
+    assert parsed["Resources"]["V"]["Properties"]["BucketName"] == {"Ref": "Name"}
+    with pytest.raises(ValueError, match="unique"):
+        load_template("Resources: {}\nResources: {}")
+
+
+def test_cdk_sandbox_clears_credentials_and_offlines_synth(tmp_path, monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "HOST_CANARY")
+    monkeypatch.setenv("GITHUB_TOKEN", "HOST_TOKEN")
+    monkeypatch.setenv("MSP_SANDBOX_OFFLINE_ONLY", "true")
+    commands = []
+    monkeypatch.setattr(cdk.subprocess, "run", lambda argv, **kw: commands.append(argv) or SimpleNamespace(returncode=0))
+    network, registry, cache = cdk._install_config()
+    assert cache[-1] == "--offline"
+    cdk._sandbox("cdk@sha256:" + "a" * 64, tmp_path, "/source", network, [
+        "npm", "ci", "--ignore-scripts", f"--registry={registry}", "--cache", *cache,
+    ], timeout=1)
+    cdk._sandbox("cdk@sha256:" + "a" * 64, tmp_path, "/source", "none", [
+        "./node_modules/.bin/cdk", "synth", "--no-lookups",
+    ], output=tmp_path / "out", timeout=1)
+    assert all("--network=none" in command and "-i" in command for command in commands)
+    assert all("HOST_CANARY" not in " ".join(command) and "HOST_TOKEN" not in " ".join(command) for command in commands)
+    assert "--ignore-scripts" in commands[0]
+    assert "--no-lookups" in commands[1]
+    assert all("--cap-drop=ALL" in command and "--read-only" in command for command in commands)
+    assert all("--pull=never" in command for command in commands)
+    assert all(not arg.startswith("AWS_") for command in commands for arg in command)
+
+
+def test_cdk_rejects_registry_bypass_and_missing_context(tmp_path, monkeypatch):
+    lock = json.loads((ENGINE_FIXTURES / "cdk/package-lock.json").read_text())
+    lock["packages"]["node_modules/aws-cdk"]["resolved"] = "https://example.com/payload.tgz"
+    with pytest.raises(ValueError, match="outside the approved npm"):
+        list(cdk._lock_entries(lock))
+    (tmp_path / "manifest.json").write_text(json.dumps({"missing": [{"key": "vpc-provider:account=123"}]}))
+    with pytest.raises(ValueError, match="missing from cdk.context.json"):
+        cdk._assembly(tmp_path)
+    monkeypatch.delenv("MSP_SANDBOX_OFFLINE_ONLY", raising=False)
+    monkeypatch.setenv("MSP_CDK_REGISTRY_NETWORK", "bridge")
+    monkeypatch.setenv("MSP_CDK_REGISTRY_PROXY", "https://mirror.internal")
+    monkeypatch.setattr(cdk.subprocess, "check_output", lambda *a, **kw: "false\n")
+    with pytest.raises(ValueError, match="internal Docker network"):
+        cdk._install_config()
+
+
+def test_cfn_drift_redacts_sensitive_values(tmp_path, monkeypatch):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    original = fake.describe_stack_resource_drifts
+
+    def details(**kwargs):
+        page = original(**kwargs)
+        if not kwargs.get("NextToken"):
+            page["StackResourceDrifts"][0]["PropertyDifferences"] = [{
+                "PropertyPath": "/MasterUserPassword", "ExpectedValue": "original-password-canary",
+                "ActualValue": "actual-password-canary",
+            }]
+        return page
+
+    fake.describe_stack_resource_drifts = details
+    redacted = redact_changeset(adapter.drift(unit, ctx))
+    assert "password-canary" not in json.dumps(redacted.to_dict())
+    assert redacted.engine_metadata["sensitive_digests_by_address"]["Database"]
+
+
+def test_sam_config_prefills_bound_stack(tmp_path):
+    fixture = ENGINE_FIXTURES / "sam"
+    tree = RepoTree("acme/infra", "main", REV, frozenset({"template.yaml", "samconfig.toml"}), local_dir=fixture)
+    unit, = get_adapter("sam").detect(tree)
+    assert unit.prefill["stack_name"] == "app" and unit.prefill["region"] == "us-east-1"
+    assert unit.prefill["samconfig_path"] == "samconfig.toml"
+
+
+def test_central_restore_receipt_round_trip(tmp_path, monkeypatch):
+    from test_central_runner import central_runner as runner
+
+    adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    scanned = adapter.drift(unit, ctx)
+    monkeypatch.setattr(adapter, "_client", lambda *_: fake)
+    monkeypatch.chdir(tmp_path)
+    for key, value in {
+        "ALLOWED_ADDRESSES": '["Database"]', "EXPECTED_LINEAGE": STACK,
+        "EXPECTED_SERIAL": STAMP.isoformat(), "EXPECTED_DRIFT_HASH": scanned.drift_hash(["Database"]),
+    }.items():
+        monkeypatch.setenv(key, value)
+    outputs = {}
+    monkeypatch.setattr(runner, "_write_github_outputs", outputs.update)
+    runner._cfn_restore_plan(adapter, unit, ctx.repo_dir, tmp_path, REV)
+    monkeypatch.setenv("REVIEWED_PLAN_PATH", outputs["plan_path"])
+    monkeypatch.setenv("REVIEWED_SHA", outputs["sha"])
+    runner._cfn_restore_apply(adapter, unit, ctx.repo_dir, tmp_path, REV)
+    assert len(fake.executed) == 1
+    assert json.loads((tmp_path / "out/policy.json").read_text())["decision"] == "allow"
+
+
+def test_central_workflows_are_valid_steps():
+    import yaml
+
+    root = Path(__file__).resolve().parents[3]
+    for name in ("central-restore.yml", "central-drift-check.yml", "central-pr-plan.yml", "verify-target.yml"):
+        document = yaml.safe_load((root / ".github/workflows" / name).read_text())
+        for job in document["jobs"].values():
+            for step in job["steps"]:
+                assert isinstance(step, dict)
+                assert ("run" in step) != ("uses" in step)
+
+
+def test_cfn_service_role_is_separate_from_runner():
+    binding = _valid_binding("cloudformation")
+    binding["engine_config"]["stack_role_arn"] = binding["plan_role_arn"]
+    with pytest.raises(ValueError, match="distinct"):
+        get_adapter("cloudformation").validate_binding(binding)
+
+
+def test_drift_inventory_mismatch_fails_closed(tmp_path, monkeypatch):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "cloudformation", monkeypatch)
+    describe = fake.describe_stack_resource_drifts
+
+    def extra(**kwargs):
+        page = describe(**kwargs)
+        if not kwargs.get("NextToken"):
+            page["StackResourceDrifts"].append({"LogicalResourceId": "Unlisted"})
+        return page
+
+    fake.describe_stack_resource_drifts = extra
+    with pytest.raises(RuntimeError, match="inventory"):
+        adapter.drift(unit, ctx)
+
+
+def test_apply_policy_limits_execution_to_bound_stack():
+    unit = _bound("cloudformation")
+    policy = get_adapter("cloudformation").session_policy(unit, "apply")
+    execution, = [s for s in policy["Statement"] if s["Effect"] == "Allow" and
+                  "cloudformation:ExecuteChangeSet" in s["Action"]]
+    assert execution["Resource"] == STACK
+    names = execution["Condition"]["StringLike"]["cloudformation:ChangeSetName"]
+    assert names == ["msp-restore-*", STACK.split(":stack/")[0] + ":changeSet/msp-restore-*/*"]

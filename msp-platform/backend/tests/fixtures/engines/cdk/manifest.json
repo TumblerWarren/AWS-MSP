@@ -1,0 +1,10 @@
+{
+  "version": "48.0.0",
+  "artifacts": {
+    "App": {
+      "type": "aws:cloudformation:stack",
+      "environment": "aws://123456789012/us-east-1",
+      "properties": {"stackName": "app", "templateFile": "App.template.json"}
+    }
+  }
+}

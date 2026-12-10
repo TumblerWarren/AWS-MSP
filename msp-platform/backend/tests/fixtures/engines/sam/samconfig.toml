@@ -1,0 +1,5 @@
+version = 0.1
+[default.deploy.parameters]
+stack_name = "app"
+region = "us-east-1"
+capabilities = "CAPABILITY_AUTO_EXPAND"
