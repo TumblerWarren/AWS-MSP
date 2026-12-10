@@ -798,10 +798,7 @@ def adoption_findings_changeset(plan_cs: Any, baseline_cs: Any, intent: list[dic
     for name in sorted(set(base_outs) | set(head_outs)):
         bo = base_outs.get(name)
         ho = head_outs.get(name)
-        if bo is None or ho is None or (
-            (bo.actions, bo.before, bo.after, bo.sensitive, bo.unknown_after)
-            != (ho.actions, ho.before, ho.after, ho.sensitive, ho.unknown_after)
-        ):
+        if bo is None or ho is None or bo.signature_payload() != ho.signature_payload():
             results["ADOPTION_SCOPE"].append(path_label("output", (name,)))
 
     return results

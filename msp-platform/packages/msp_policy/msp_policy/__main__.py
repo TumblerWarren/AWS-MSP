@@ -108,6 +108,7 @@ def _cmd_gate(a: argparse.Namespace) -> int:
         compare_unchanged=a.compare_unchanged,
         approved_companions=approved_companions,
         acknowledged_high_risk=acknowledged_high_risk,
+        targeted=a.targeted,
     )
     _write(a.out, result)
     md = to_markdown(result)
@@ -181,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--expected-commit", default="")
     g.add_argument("--actual-commit", default="")
     g.add_argument("--allow-create", action="store_true")
+    g.add_argument("--targeted", action="store_true", help="Plan was generated with explicit restore targets.")
     g.add_argument("--baseline-plan", default="")
     g.add_argument("--compare-unchanged", action="store_true")
     g.add_argument("--allow-scoped-changes", action="store_true")

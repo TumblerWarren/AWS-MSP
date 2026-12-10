@@ -11,8 +11,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-from .adoption import adoption_findings, known
-from .changeset import ChangeSet, ResourceChange, terraform_plan_to_changeset
+from .adoption import adoption_findings, at, equivalent, known, leaves
+from .changeset import ChangeSet, ResourceChange, _path_is_marked, terraform_plan_to_changeset
 from .drift import drift_hash
 from .plan import canonical_ordered
 from .redact import redact_changeset
@@ -66,6 +66,7 @@ PROTECTED_TYPES = frozenset(
         "aws_backup_vault",
         "aws_kms_key",
         "aws_secretsmanager_secret",
+        "aws_cognito_user_pool",
         "aws_route53_zone",
         "aws_vpc",
         "aws_subnet",
@@ -97,6 +98,7 @@ PROTECTED_TYPES = frozenset(
         "awscc_backup_backup_vault",
         "awscc_kms_key",
         "awscc_secretsmanager_secret",
+        "awscc_cognito_user_pool",
         "awscc_route53_hosted_zone",
         "awscc_ec2_vpc",
         "awscc_ec2_subnet",
@@ -322,6 +324,61 @@ def _values_match(actual: Any, desired: Any, *, match_mode: str = "exact") -> bo
     return str(actual) == str(desired)
 
 
+def _import_update_approved(c: ResourceChange, expected_values: list[dict[str, Any]]) -> bool:
+    """Require exactly the approved, known before/after transition at every changed path."""
+    approval_by_path: dict[str, dict[str, Any]] = {}
+    for value in expected_values:
+        if value.get("address") != c.address:
+            continue
+        path = str(value["attribute_path"]).strip()
+        if (
+            path in approval_by_path
+            or not {"expected_before", "desired_value"} <= value.keys()
+            or value.get("match_mode", "exact") != "exact"
+        ):
+            return False
+        approval_by_path[path] = value
+
+    if not isinstance(c.before, dict) or not isinstance(c.after, dict) or c.after_unknown_paths:
+        return False
+    changed_paths = list(leaves(c.before, c.after))
+    if not changed_paths or len(changed_paths) != len(approval_by_path):
+        return False
+    if {".".join(path) for path in changed_paths} != approval_by_path.keys():
+        return False
+    for path in changed_paths:
+        value = approval_by_path[".".join(path)]
+        if (
+            _path_is_marked(c.before_sensitive_paths, path)
+            or _path_is_marked(c.after_sensitive_paths, path)
+            or not known(value["expected_before"])
+            or not known(value["desired_value"])
+            or not equivalent(at(c.before, path), value["expected_before"], path)
+            or not equivalent(at(c.after, path), value["desired_value"], path)
+        ):
+            return False
+    return True
+
+
+def verification_unresolved(plan: ChangeSet | dict[str, Any], allowed: Iterable[str] = ()) -> list[str]:
+    """List pending operations and drift. An empty scope means the entire unit.
+
+    Moves touch both endpoints. Root/stack outputs belong to the entire unit
+    because plans do not reliably attribute an output change to one resource.
+    """
+    cs = plan if isinstance(plan, ChangeSet) else terraform_plan_to_changeset(plan, mode="verify")
+    scope = set(allowed)
+    unresolved = {d.address for d in cs.drift_entries if not scope or d.address in scope}
+    for c in cs.resource_changes:
+        if c.has_effective_operation:
+            unresolved.update(
+                address for address in (c.address, c.previous_address)
+                if address and (not scope or address in scope)
+            )
+    unresolved.update(f"output.{o.name}" for o in cs.output_changes if not o.is_noop)
+    return sorted(unresolved)
+
+
 def resolve_approved_adoptions(
     intent: dict[str, Any],
     *,
@@ -368,11 +425,12 @@ def evaluate(
     approved_companions: Iterable[str] = (),
     acknowledged_high_risk: Iterable[str] = (),
     commit_revalidated: bool = False,
+    targeted: bool = False,
 ) -> dict[str, Any]:
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; expected one of {MODES}")
     cs_mode = "restore_plan" if mode == "restore" else ("verify" if mode == "verify" else "preview")
-    cs: ChangeSet = plan if isinstance(plan, ChangeSet) else terraform_plan_to_changeset(plan, mode=cs_mode)
+    cs = plan if isinstance(plan, ChangeSet) else terraform_plan_to_changeset(plan, mode=cs_mode, targeted=targeted)
     baseline_cs: ChangeSet | None = (
         None
         if baseline_plan is None
@@ -393,8 +451,13 @@ def evaluate(
     effective_ops = [c for c in all_changes if c.has_effective_operation]
 
     # 1. Plan integrity
-    unapplyable_with_ops = mode in ("restore", "apply") and not cs.completeness.applyable and bool(effective_ops)
-    if cs.completeness.errored or (mode != "restore" and not cs.completeness.complete) or unapplyable_with_ops:
+    partial_restore = mode == "restore" and (targeted or cs.completeness.targeted)
+    incomplete = not cs.completeness.complete
+    unapplyable_with_ops = (
+        mode in ("restore", "apply") and not cs.completeness.applyable
+        and (bool(effective_ops) or any(not o.is_noop for o in cs.output_changes))
+    )
+    if cs.completeness.errored or (incomplete and not partial_restore) or unapplyable_with_ops:
         checks.append(Check("PLAN_VALID", "fail", "Terraform reported an errored or incomplete plan."))
     else:
         checks.append(Check("PLAN_VALID", "pass", "Plan completed without errors."))
@@ -483,6 +546,16 @@ def evaluate(
             if not any(deviations.values()):
                 checks.append(Check("ADOPTION_VERIFIED", "pass", "Only approved adoption changes affect the Terraform plan."))
     elif mode == "restore":
+        if partial_restore and incomplete:
+            unrepresented = (
+                allowed_set - {c.address for c in all_changes}
+            ) | set(cs.completeness.unchecked_resources)
+            if unrepresented or cs.completeness.truncation_warnings:
+                checks.append(Check(
+                    "TARGETED_SCOPE_COVERAGE", "fail",
+                    "Incomplete targeted plan lacks full evidence for approved addresses or their dependencies.",
+                    sorted(unrepresented),
+                ))
         if not allowed_set:
             checks.append(Check("SCOPE_DEFINED", "fail", "Restore requires an explicit list of allowed addresses."))
         state_ops = [c.address for c in effective_ops if c.is_state_only]
@@ -545,8 +618,11 @@ def evaluate(
             )
 
     elif is_scoped_update:
-        if baseline_cs is not None and baseline_cs.completeness.errored:
-            checks.append(Check("BASELINE_VALID", "fail", "Baseline plan errored; cannot validate unintended diff."))
+        if baseline_cs is not None and (baseline_cs.completeness.errored or not baseline_cs.completeness.complete):
+            checks.append(Check("BASELINE_VALID", "fail", "A complete baseline plan is required for this comparison."))
+        expected_val_list = [
+            ev for ev in expected_values if isinstance(ev, dict) and str(ev.get("attribute_path") or "").strip()
+        ]
 
         pr_sigs = _change_signature_map(cs)
         base_sigs = _change_signature_map(baseline_cs) if baseline_cs is not None else {}
@@ -560,8 +636,13 @@ def evaluate(
             pr_s = pr_sigs.get(key)
             base_s = base_sigs.get(key)
             if pr_s == base_s:
-                if key in pr_by_key and (pr_by_key[key].is_delete or pr_by_key[key].is_replace) and _is_protected_rc(pr_by_key[key]):
-                    baseline_protected_residual.append(key[0])
+                candidate = pr_by_key.get(key)
+                if candidate is not None:
+                    if candidate.is_import and candidate.is_update:
+                        # The approved import lane must account for any live writes that will execute.
+                        pr_introduced.append(candidate)
+                    elif (candidate.is_delete or candidate.is_replace) and _is_protected_rc(candidate):
+                        baseline_protected_residual.append(key[0])
                 continue
             if key in pr_by_key:
                 pr_introduced.append(pr_by_key[key])
@@ -584,6 +665,7 @@ def evaluate(
         unapproved_imports: list[str] = []
         clean_imports: list[str] = []
         import_updates: list[str] = []
+        unapproved_import_updates: list[str] = []
         matched_import_indices: set[int] = set()
         used_create_indices: set[int] = set()
         approved_created: list[str] = []
@@ -618,10 +700,15 @@ def evaluate(
             if _is_self_tamper_resource(c):
                 tamper_bad.append(c.address)
 
+            if c.is_create or c.is_update or c.is_replace or "create" in c.actions:
+                _record_high_risk(c)
+
             if c.is_import:
                 if (c.is_delete or c.is_replace) and _is_protected_rc(c):
                     protected_bad.append(c.address)
-                if c.importing_unknown or c.is_create or c.is_delete or c.is_replace:
+                if c.importing_unknown or c.is_move or c.actions not in (
+                    ("no-op",), ("import",), ("update",), ("import", "update"),
+                ) or c.is_replace:
                     import_bad.append(f"{c.address} (actions={list(c.actions)}, unknown={c.importing_unknown})")
                     continue
                 m_idx = _match_import_spec(c, import_specs)
@@ -630,9 +717,11 @@ def evaluate(
                     continue
                 matched_import_indices.add(m_idx)
                 if c.is_update:
-                    _record_high_risk(c)
-                    paths = ", ".join(d.path for d in c.attr_diffs)
-                    import_updates.append(f"{c.address} ({paths or 'update'})")
+                    spec = import_specs[m_idx]
+                    if spec["address"] and spec["resource_type"] and _import_update_approved(c, expected_val_list):
+                        import_updates.append(c.address)
+                    else:
+                        unapproved_import_updates.append(c.address)
                 else:
                     clean_imports.append(c.address)
                 continue
@@ -656,7 +745,6 @@ def evaluate(
                     approved_created.append(f"{c.address} ({c.type})")
                 else:
                     unapproved_creates.append(f"{c.address} ({c.type})")
-                _record_high_risk(c)
                 continue
 
             if c.is_delete:
@@ -674,7 +762,6 @@ def evaluate(
                 continue
 
             if c.is_update:
-                _record_high_risk(c)
                 if c.address in allowed_set:
                     if c.address in custom_addr_set or (allow_scoped_changes and not custom_addr_set):
                         scoped_custom.append(c.address)
@@ -728,15 +815,17 @@ def evaluate(
             )
         if clean_imports:
             checks.append(Check("IMPORT_VERIFIED", "pass", "Exact approved Terraform import(s) verified cleanly.", clean_imports))
+        if unapproved_import_updates:
+            checks.append(Check(
+                "IMPORT_WITH_UPDATE", "fail",
+                "Import also changes live attributes without exact, address-scoped before/after approvals.",
+                unapproved_import_updates,
+            ))
         if import_updates:
-            checks.append(
-                Check(
-                    "IMPORT_WITH_UPDATE",
-                    "warn",
-                    "Approved Terraform import also modifies live resource attributes during apply.",
-                    import_updates,
-                )
-            )
+            checks.append(Check(
+                "APPROVED_IMPORT_UPDATE" if unapproved_import_updates else "IMPORT_WITH_UPDATE", "pass",
+                "Import updates match the approved live attribute transitions.", import_updates,
+            ))
         if forget_addrs:
             checks.append(
                 Check("NO_UNAPPROVED_FORGET", "fail", "PR uses `removed` state forget operations without separate approval.", forget_addrs)
@@ -865,9 +954,6 @@ def evaluate(
                 )
             )
 
-        expected_val_list = [
-            ev for ev in expected_values if isinstance(ev, dict) and str(ev.get("attribute_path") or "").strip()
-        ]
         missing_vals: list[str] = []
         checked_val_addrs: list[str] = []
         for ev in expected_val_list:
@@ -903,9 +989,7 @@ def evaluate(
             )
 
     elif mode in ("update", "verify"):
-        addrs = [c.address for c in changes]
-        if mode == "verify":
-            addrs = sorted(set(addrs) | {d.address for d in cs.drift_entries})
+        addrs = verification_unresolved(cs, allowed_set) if mode == "verify" else [c.address for c in changes]
         checks.append(
             Check("NO_CHANGES", "fail", "Terraform still plans changes; code does not match live AWS.", addrs)
             if addrs
