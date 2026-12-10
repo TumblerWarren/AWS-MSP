@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+from botocore.exceptions import ClientError, EndpointConnectionError
+from unittest.mock import MagicMock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
@@ -60,6 +62,55 @@ def test_bootstrap_plan_role_reads_the_reviewed_plan_within_the_session_policy()
     assert f"{bucket}/restore-plans/*" in granted
     assert not any(pattern in (f"{bucket}/*", f"{bucket}") for pattern in granted)
     assert not any(fnmatch.fnmatchcase(f"{bucket}/other/object", pattern) for pattern in granted)
+
+
+def test_ci_roles_read_but_never_write_the_approval_prefixes_and_the_bucket_policy_denies_everyone_but_the_backend():
+    hcl2 = pytest.importorskip("hcl2")
+    bucket = "arn:aws:s3:::msp-drift-reports-123456789012-us-east-1"
+    protected = [f"{bucket}/approvals/key.json", f"{bucket}/restore-authorizations/restore-{'a' * 32}.json"]
+
+    def statements(path, name):
+        with (REPO_ROOT / path).open(encoding="utf-8") as stream:
+            document = hcl2.load(stream)
+        return next(doc["aws_iam_policy_document"][name]["statement"] for doc in document["data"]
+                    if "aws_iam_policy_document" in doc and name in doc["aws_iam_policy_document"])
+
+    for name in ("ci_plan_s3_and_lock", "ci_terraform_permissions"):  # the plan role, and the legacy and apply roles
+        granted = statements("msp-platform/bootstrap/main.tf", name)
+        for arn in protected:
+            reads = _allowed_resources(granted, "s3:GetObject", bucket)
+            assert any(fnmatch.fnmatchcase(arn, pattern) for pattern in reads), (name, arn)
+            for action in ("s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutObjectAcl", "s3:*"):
+                writes = _allowed_resources(granted, action, bucket)
+                assert not any(fnmatch.fnmatchcase(arn, pattern) for pattern in writes), (name, action, arn)
+
+    policy = statements("msp-platform/infra/drift-reports.tf", "drift_reports_bucket_policy")
+    deny = next(s for s in policy if s["sid"] == "DenyApprovalPrefixWritesExceptBackend")
+    assert deny["effect"] == "Deny"
+    assert {"s3:PutObject", "s3:DeleteObject", "s3:PutObjectAcl"} <= set(deny["actions"])
+    assert deny["principals"] == [{"type": "*", "identifiers": ["*"]}]
+    condition = deny["condition"][0]
+    assert (condition["test"], condition["variable"]) == ("ArnNotLike", "aws:PrincipalArn")
+    assert condition["values"] == "${local.approval_writer_arns}"
+    infra = (REPO_ROOT / "msp-platform/infra/drift-reports.tf").read_text(encoding="utf-8")
+    assert "aws_iam_role.platform_task.arn" in infra.split("approval_writer_arns = ")[1].split("\n")[0]
+    assert '"${aws_s3_bucket.drift_reports.arn}/approvals/*"' in infra and '"${aws_s3_bucket.drift_reports.arn}/restore-authorizations/*"' in infra
+    # The backend role may create restore authorizations, write-once.
+    with (REPO_ROOT / "msp-platform/infra/main.tf").open(encoding="utf-8") as stream:
+        backend = next(doc["aws_iam_policy_document"]["platform_task_permissions"]["statement"] for doc in hcl2.load(stream)["data"]
+                       if "aws_iam_policy_document" in doc and "platform_task_permissions" in doc["aws_iam_policy_document"])
+    write = next(s for s in backend if s["sid"] == "WriteImmutableApprovalRecordsAndRestoreAuthorizations")
+    assert write["actions"] == ["s3:PutObject"] and "${aws_s3_bucket.drift_reports.arn}/restore-authorizations/*" in write["resources"]
+    assert write["condition"][0]["variable"] == "s3:if-none-match"
+    variables = (REPO_ROOT / "msp-platform/infra/variables.tf").read_text(encoding="utf-8")
+    assert 'variable "approval_writer_principal_arns"' in variables
+
+
+def test_the_plan_role_session_for_the_authorization_is_limited_to_the_one_object_the_role_can_read():
+    steps = _workflow("central-restore.yml")["jobs"]["plan-and-gate"]["steps"]
+    read = next(step for step in steps if step.get("id") == "authorization-read")
+    assert read["with"]["role-to-assume"] == "${{ secrets.AWS_CI_PLAN_ROLE_ARN }}"  # the dedicated plan role, never the legacy one
+    assert read["with"]["inline-session-policy"] == "${{ steps.authorization-scope.outputs.policy }}"
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +334,7 @@ import httpx  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 
 from app.services import onboarding_prerequisites  # noqa: E402
+from app.services.restore_authorization import check_authorization_store  # noqa: E402
 
 FULL_PROTECTION = {
     "required_status_checks": {"strict": True, "contexts": ["MSP Policy Gate"], "checks": []},
@@ -290,8 +342,13 @@ FULL_PROTECTION = {
 }
 
 
+STORE_OK = (True, "The backend can write the restore authorization prefix.")
+STORE_DOWN = (False, "No approvals bucket is configured (MSP_DRIFT_REPORT_BUCKET).")
+
+
 def _prerequisites(tmp_path, monkeypatch, *, secrets: dict[str, list[str]], variables: dict[str, str],
-                   protection=None, protection_status: int = 200, query: str = "", **overrides):
+                   protection=None, protection_status: int = 200, query: str = "", store_check=STORE_OK, **overrides):
+    monkeypatch.setattr(onboarding_prerequisites, "check_authorization_store", lambda settings: store_check)
     cfg = Settings(_env_file=None, api_token="engineer-test", github_repo="example/worker", github_token="gh-token",
                    github_default_branch="main", dry_run_github=False, **overrides)
     store = Store(f"sqlite:///{tmp_path / 'prereq.db'}")
@@ -338,35 +395,39 @@ def _by_id(result: dict) -> dict:
 
 
 def test_legacy_restore_setup_is_not_restore_ready(tmp_path, monkeypatch):
-    # No receipt key, no agent token and only the legacy role secret. The kill switch is not engaged.
-    result = _prerequisites(tmp_path, monkeypatch, secrets={"repo": ["AWS_CI_ROLE_ARN"]}, variables={})
+    # No approvals bucket, no agent token and only the legacy role secret. The kill switch is not engaged.
+    result = _prerequisites(tmp_path, monkeypatch, secrets={"repo": ["AWS_CI_ROLE_ARN"]}, variables={}, store_check=STORE_DOWN)
     checks = _by_id(result)
     assert result["restore_apply_ready"] is False
-    for capability in ("restore_receipt_signer", "restore_agent_token", "restore_worker_receipt_key", "restore_plan_role"):
+    for capability in ("restore_authorization_store", "restore_agent_token", "restore_plan_role"):
         assert checks[capability]["status"] == "fail", capability
+    assert checks["restore_authorization_store"]["fix_hint"]
     assert checks["restore_apply_opt_in"]["status"] == "pass"  # unset means enabled
+    assert not {"restore_receipt_signer", "restore_worker_receipt_key"} & set(checks)  # the shared secret is gone
     assert result["ready"] is True  # onboarding itself is unaffected
 
 
 def test_there_is_no_environment_reviewer_prerequisite_and_the_sandbox_environment_is_never_inspected(tmp_path, monkeypatch):
-    result = _prerequisites(tmp_path, monkeypatch, secrets={"repo": ["AWS_CI_PLAN_ROLE_ARN", "MSP_RESTORE_RECEIPT_KEY"]},
-                            variables={}, restore_receipt_key="k" * 40, agent_token="agent-token")
+    result = _prerequisites(tmp_path, monkeypatch, secrets={"repo": ["AWS_CI_PLAN_ROLE_ARN"]}, variables={}, agent_token="agent-token")
     assert "restore_required_reviewers" not in _by_id(result)
     assert not any(route.endswith("/environments/sandbox") for route in result["_requested"])
     assert result["restore_apply_ready"] is True
 
 
 def test_restore_is_ready_only_when_every_capability_is_confirmed(tmp_path, monkeypatch):
-    full = {"secrets": {"repo": ["AWS_CI_PLAN_ROLE_ARN", "MSP_RESTORE_RECEIPT_KEY"]},
-            "variables": {}, "restore_receipt_key": "k" * 40, "agent_token": "agent-token"}
+    full = {"secrets": {"repo": ["AWS_CI_PLAN_ROLE_ARN"]}, "variables": {}, "agent_token": "agent-token"}
     ready = _prerequisites(tmp_path, monkeypatch, **full)
     assert ready["restore_apply_ready"] is True
-    assert "k" * 40 not in json.dumps(ready) and "agent-token" not in json.dumps(ready)
+    assert {c["id"] for c in ready["checks"]} >= {"restore_authorization_store", "restore_agent_token", "restore_plan_role",
+                                                   "restore_apply_opt_in"}
+    assert "agent-token" not in json.dumps(ready)
     explicitly_on = _prerequisites(tmp_path, monkeypatch, **{**full, "variables": {"MSP_ENABLE_RESTORE": "true"}})
     assert explicitly_on["restore_apply_ready"] is True
-    for removal in ({"restore_receipt_key": ""}, {"agent_token": ""}, {"agent_token": "engineer-test"},
-                    {"restore_receipt_key": "short"}, {"secrets": {"repo": ["AWS_CI_ROLE_ARN", "MSP_RESTORE_RECEIPT_KEY"]}},
-                    {"secrets": {"repo": ["AWS_CI_PLAN_ROLE_ARN"]}},
+    # A leftover MSP_RESTORE_RECEIPT_KEY secret is neither required nor checked.
+    leftover = _prerequisites(tmp_path, monkeypatch, **{**full, "secrets": {"repo": ["AWS_CI_PLAN_ROLE_ARN", "MSP_RESTORE_RECEIPT_KEY"]}})
+    assert leftover["restore_apply_ready"] is True
+    for removal in ({"store_check": STORE_DOWN}, {"agent_token": ""}, {"agent_token": "engineer-test"},
+                    {"secrets": {"repo": ["AWS_CI_ROLE_ARN"]}}, {"secrets": {"repo": []}},
                     {"variables": {"MSP_ENABLE_RESTORE": "false"}}):
         result = _prerequisites(tmp_path, monkeypatch, **{**full, **removal})
         assert result["restore_apply_ready"] is False, removal
@@ -374,14 +435,26 @@ def test_restore_is_ready_only_when_every_capability_is_confirmed(tmp_path, monk
     assert engaged["restore_apply_opt_in"]["status"] == "warn" and "kill switch" in engaged["restore_apply_opt_in"]["message"]
 
 
-def test_the_worker_verification_key_must_be_a_repository_secret(tmp_path, monkeypatch):
-    """The plan job has no environment, so an environment secret never reaches the step that verifies the authorization."""
-    for scope, status in (("repo", "pass"), ("sandbox", "fail")):
-        result = _prerequisites(tmp_path, monkeypatch, secrets={"repo": ["AWS_CI_PLAN_ROLE_ARN"], scope: ["MSP_RESTORE_RECEIPT_KEY"]},
-                                variables={}, restore_receipt_key="k" * 40, agent_token="agent-token")
-        check = _by_id(result)["restore_worker_receipt_key"]
-        assert check["status"] == status, scope
-        assert status == "pass" or "repository" in check["fix_hint"]
+def _s3_error(code, status):
+    return ClientError({"Error": {"Code": code, "Message": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "PutObject")
+
+
+def test_the_authorization_store_check_requires_a_bucket_and_a_permitted_create_only_write():
+    s3 = MagicMock()
+    assert check_authorization_store(Settings(_env_file=None, drift_report_bucket=""), s3)[0] is False
+    s3.put_object.assert_not_called()
+    cfg = Settings(_env_file=None, drift_report_bucket="approvals-test")
+    assert check_authorization_store(cfg, s3)[0] is True
+    kwargs = s3.put_object.call_args.kwargs
+    assert kwargs["Bucket"] == "approvals-test" and kwargs["Key"].startswith("restore-authorizations/") and kwargs["IfNoneMatch"] == "*"
+    # A repeat check gets 412: S3 evaluates the policies before the precondition, so the write was permitted.
+    s3.put_object.side_effect = _s3_error("PreconditionFailed", 412)
+    assert check_authorization_store(cfg, s3)[0] is True
+    # The bucket policy or IAM refuses the backend role, or S3 is unreachable.
+    s3.put_object.side_effect = _s3_error("AccessDenied", 403)
+    assert check_authorization_store(cfg, s3) == (False, "The backend cannot write restore-authorizations/ in the approvals bucket.")
+    s3.put_object.side_effect = EndpointConnectionError(endpoint_url="https://s3.example")
+    assert check_authorization_store(cfg, s3)[0] is False
 
 
 QUERY = "?target_repo=acme/app&target_branch=main"
@@ -426,7 +499,7 @@ def test_an_unprotected_branch_is_reported_and_an_unreadable_one_is_unverified(t
 
 
 def test_unauthenticated_prerequisites_stay_minimal(tmp_path):
-    cfg = Settings(_env_file=None, api_token="", allow_insecure_local=True, restore_receipt_key="k" * 40, agent_token="a")
+    cfg = Settings(_env_file=None, api_token="", allow_insecure_local=True, drift_report_bucket="approvals-test", agent_token="a")
     store = Store(f"sqlite:///{tmp_path / 'minimal.db'}")
     store.init_db()
     app = FastAPI()
@@ -434,7 +507,7 @@ def test_unauthenticated_prerequisites_stay_minimal(tmp_path):
     with TestClient(app) as client:
         result = client.get("/api/onboarding/prerequisites").json()
     assert result["restore_apply_ready"] is False
-    assert not {c["id"] for c in result["checks"]} & {"restore_receipt_signer", "restore_agent_token", "restore_plan_role"}
+    assert not {c["id"] for c in result["checks"]} & {"restore_authorization_store", "restore_agent_token", "restore_plan_role"}
 
 # ---------------------------------------------------------------------------
 # M1: mixed-engine matrix stages select the unit before parsing, and one serializer feeds every entry point
@@ -806,7 +879,7 @@ def _authorize_env(monkeypatch, tmp_path, engine, review, target):
     runner = central_runner
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("MSP_ENGINE", engine)
-    monkeypatch.setattr(runner, "_verify_restore_authorization", lambda *, reviewed_plan: review)
+    monkeypatch.setattr(runner, "_verify_restore_authorization", lambda *, reviewed_plan, fetch=False: review)
     monkeypatch.setattr(runner, "_restore_reviewed_state", lambda unit: {"lineage": "l", "serial": 1, "digest": "r" * 64})
     outputs = {}
     monkeypatch.setattr(runner, "_write_github_outputs", outputs.update)
@@ -883,7 +956,7 @@ def test_terragrunt_apply_rechecks_the_plan_envelope_against_the_inner_unit(monk
     monkeypatch.setenv("REVIEWED_SHA", "b" * 64)
     monkeypatch.setenv("REVIEWED_RENDERED_SHA", "r" * 64)
     monkeypatch.setenv("ALLOWED_ADDRESSES", "[]")
-    monkeypatch.setattr(runner, "_verify_restore_authorization", lambda *, reviewed_plan: review)
+    monkeypatch.setattr(runner, "_verify_restore_authorization", lambda *, reviewed_plan, fetch=False: review)
     monkeypatch.setattr(runner, "_restore_reviewed_state", lambda unit: {"lineage": "l", "serial": 1, "digest": "r" * 64})
     monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: target["account_id"])
     monkeypatch.setattr(runner, "_verify_checkout_revision", lambda *a, **k: "a" * 40)
@@ -915,7 +988,7 @@ def test_pulumi_apply_checks_egress_and_requires_the_validated_plan_role(monkeyp
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("MSP_ENGINE", "pulumi")
     monkeypatch.setenv("EXPECTED_COMMIT", "a" * 40)
-    monkeypatch.setattr(runner, "_verify_restore_authorization", lambda *, reviewed_plan: {"operations": {}})
+    monkeypatch.setattr(runner, "_verify_restore_authorization", lambda *, reviewed_plan, fetch=False: {"operations": {}})
     monkeypatch.setattr(runner, "_restore_reviewed_state", lambda unit: {"lineage": "l", "serial": 1, "digest": "r" * 64})
     monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: target["account_id"])
     monkeypatch.setattr(runner, "_verify_checkout_revision", lambda *a, **k: "a" * 40)

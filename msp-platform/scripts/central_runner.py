@@ -1604,18 +1604,73 @@ def _dispatched_restore_fields() -> dict[str, Any]:
     }
 
 
-def _verify_restore_authorization(*, reviewed_plan: bool) -> dict[str, Any]:
-    """Verify the engineer's signed selection. Returns the gated plan manifest when ``reviewed_plan`` is set.
+_AUTHORIZATION_FILE = "restore-authorization.json"
+_BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 
-    Before any plan, the signature, expiry and every dispatched input must match the authorization. Before apply
-    credentials are assumed, the gated plan must also match it: only authorized addresses, the authorized drift
-    evidence and state identity, and the artifact digest of the plan file this job downloaded.
+
+def _authorization_path() -> Path:
+    return Path(os.environ["RUNNER_TEMP"]) / _AUTHORIZATION_FILE
+
+
+def _authorization_key() -> str:
+    return restore_auth.authorization_key(os.environ["MSP_CORRELATION_ID"])
+
+
+def _approvals_bucket() -> str | None:
+    """The approvals bucket when the workflow names one, else None (derived from the account when fetching)."""
+    bucket = os.environ.get("MSP_DRIFT_REPORT_BUCKET", "").strip()
+    require(not bucket or bool(_BUCKET_NAME.fullmatch(bucket)), "MSP_DRIFT_REPORT_BUCKET is not a valid bucket name.")
+    return bucket or None
+
+
+def cmd_restore_authorization_scope(target: dict[str, Any]) -> None:
+    """Emit the session policy for the one object this restore's authorization lives in.
+
+    The plan role may read the approvals bucket. This policy narrows the session to ``restore-authorizations/<id>.json``.
+    The correlation ID is validated here, so a malformed dispatch input never reaches the policy JSON.
+    """
+    resource = f"arn:aws:s3:::{_approvals_bucket() or '*'}/{_authorization_key()}"
+    policy = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": [resource]}]}
+    _write_github_outputs({"policy": json.dumps(policy, separators=(",", ":"))})
+
+
+def _fetch_restore_authorization() -> None:
+    """Download the authorization with the credentials in the environment into RUNNER_TEMP. Any failure raises."""
+    path = _authorization_path()
+    path.unlink(missing_ok=True)
+    region = os.environ.get("AWS_REGION", "").strip()
+    account = subprocess.run(
+        ["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"],
+        check=True, capture_output=True, text=True, timeout=60,
+    ).stdout.strip()
+    require(bool(re.fullmatch(r"\d{12}", account)), "Could not resolve the account of the authorization fetch credentials.")
+    bucket = _approvals_bucket() or f"msp-drift-reports-{account}-{region}"
+    subprocess.run(
+        ["aws", "s3api", "get-object", "--bucket", bucket, "--expected-bucket-owner", account,
+         "--key", _authorization_key(), "--no-cli-pager", str(path)],
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+
+
+def _verify_restore_authorization(*, reviewed_plan: bool, fetch: bool = False) -> dict[str, Any]:
+    """Verify the engineer's selection. Returns the gated plan manifest when ``reviewed_plan`` is set.
+
+    ``fetch`` downloads the document from the approvals bucket first (the plan job before it plans, and the apply job
+    right before it assumes apply credentials). Without it the document fetched earlier in this job is re-read from
+    RUNNER_TEMP and re-hashed. Either way the document's SHA-256 must equal the dispatched one.
+
+    Before any plan, the document's hash, expiry and every dispatched input must match. Before apply credentials are
+    assumed, the gated plan must also match it: only authorized addresses, the authorized drift evidence and state
+    identity, and the artifact digest of the plan file this job downloaded.
     """
     require(restore_apply_enabled(), "Restore apply is disabled by the operator (MSP_ENABLE_RESTORE=false).")
-    secret = os.environ.get("MSP_RESTORE_RECEIPT_KEY", "").strip().encode()
-    require(len(secret) >= 32, "Configure the protected restore authorization verification key.")
     try:
-        payload = restore_auth.verify(secret, os.environ.get("MSP_RESTORE_AUTHORIZATION", ""))
+        if fetch:
+            _fetch_restore_authorization()
+        payload = restore_auth.load(
+            _authorization_path().read_bytes(), os.environ.get("MSP_RESTORE_AUTHORIZATION_SHA256", ""),
+            correlation_id=os.environ["MSP_CORRELATION_ID"],
+        )
         mismatched = restore_auth.binding_mismatches(payload, **_dispatched_restore_fields())
         require(not mismatched, "The engineer's restore authorization does not match this restore: " + ", ".join(mismatched))
         if not reviewed_plan:
@@ -1631,13 +1686,17 @@ def _verify_restore_authorization(*, reviewed_plan: bool) -> dict[str, Any]:
                 "Reviewed restore artifact digest mismatch.")
     except (OSError, KeyError, TypeError, json.JSONDecodeError, restore_auth.AuthorizationError) as exc:
         raise ValueError(f"Restore apply requires a valid engineer authorization: {exc}") from exc
+    except subprocess.SubprocessError as exc:
+        raise ValueError("Restore apply requires a valid engineer authorization: it could not be fetched from the approvals bucket.") from exc
     return manifest
 
 
 def cmd_restore_verify_authorization(target: dict[str, Any]) -> None:
-    """Plan job: fail fast when the dispatch is not an engineer's signed selection. Holds no AWS credentials."""
-    _verify_restore_authorization(reviewed_plan=False)
-    os.environ.pop("MSP_RESTORE_RECEIPT_KEY", None)
+    """Plan job: fetch the authorization and fail fast when the dispatch is not an engineer's selection.
+
+    Runs before the candidate checkout, with only the exact-object session policy of ``restore-authorization-scope``.
+    """
+    _verify_restore_authorization(reviewed_plan=False, fetch=True)
     print("Engineer restore authorization verified for " + os.environ["MSP_CORRELATION_ID"])
 
 
@@ -1655,10 +1714,10 @@ def _restore_authorization_context(adapter, engine, unit, projection, target):
 
 
 def cmd_restore_authorize(target: dict[str, Any]) -> None:
-    review = _verify_restore_authorization(reviewed_plan=True)
+    # Re-fetch and re-hash the authorization, then check it against the reviewed plan, before apply credentials exist.
+    review = _verify_restore_authorization(reviewed_plan=True, fetch=True)
     require(target["plan_role_arn"] != target["apply_role_arn"],
             "Restore apply requires a distinct target apply role.")
-    os.environ.pop("MSP_RESTORE_RECEIPT_KEY", None)
     engine = _resolve_engine(target)
     adapter = get_adapter(engine)
     unit = target_to_bound_unit(target, engine=engine)
@@ -1698,8 +1757,8 @@ def _cfn_restore_apply(adapter, unit, repo_dir, temp, commit):
 
 
 def cmd_restore_apply(target: dict[str, Any]) -> None:
+    # The apply session cannot read the bucket. Re-hash the document that restore-authorize fetched and re-check the plan.
     review = _verify_restore_authorization(reviewed_plan=True)
-    os.environ.pop("MSP_RESTORE_RECEIPT_KEY", None)
     account = subprocess.check_output(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"], text=True).strip()
     require(account == target["account_id"], "STS apply identity does not match target account.")
     engine = _resolve_engine(target)
@@ -1824,6 +1883,7 @@ def main() -> None:
             "restore-prepare",
             "restore-plan",
             "restore-verify-authorization",
+            "restore-authorization-scope",
             "restore-authorize",
             "restore-apply",
             "restore-verify",
@@ -1864,6 +1924,7 @@ def main() -> None:
         "restore-prepare": cmd_restore_prepare,
         "restore-plan": cmd_restore_plan,
         "restore-verify-authorization": cmd_restore_verify_authorization,
+        "restore-authorization-scope": cmd_restore_authorization_scope,
         "restore-authorize": cmd_restore_authorize,
         "restore-apply": cmd_restore_apply,
         "restore-verify": cmd_restore_verify,

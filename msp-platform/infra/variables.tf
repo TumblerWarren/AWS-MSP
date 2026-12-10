@@ -129,3 +129,14 @@ variable "allowed_ui_cidrs" {
   default     = []
   description = "Ingress CIDRs permitted to reach the MSP platform UI/API on port 8080 (must be non-empty and exclude 0.0.0.0/0 when deploy_ecs_service=true)."
 }
+
+variable "approval_writer_principal_arns" {
+  type        = list(string)
+  default     = []
+  description = "Additional IAM role ARNs allowed to write approvals/* and restore-authorizations/* in the drift report bucket, for example the role of a backend that runs outside ECS. The platform task role is always allowed. Every other principal is denied by the bucket policy."
+
+  validation {
+    condition     = alltrue([for arn in var.approval_writer_principal_arns : can(regex("^arn:aws[a-z-]*:iam::[0-9]{12}:role/", arn))])
+    error_message = "Each approval writer must be an IAM role ARN. A session ARN or a user ARN does not match aws:PrincipalArn for assumed roles."
+  }
+}

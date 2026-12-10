@@ -293,7 +293,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def engineer_session_actor(request: Request) -> str | None:
         """The signed-in engineer, or None. A bearer token or an unauthenticated local call is not a session.
 
-        Selecting Restore AWS signs the authorization that lets the runner apply. Only a signed-in session
+        Selecting Restore AWS writes the authorization that lets the runner apply. Only a signed-in session
         can produce it. The agent token never reaches this code: it is not accepted by ``require_api_token``.
         """
         return cfg.login_username if cfg.api_token.strip() and has_session(request) else None

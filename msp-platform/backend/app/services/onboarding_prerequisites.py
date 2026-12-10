@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException
 from ..config import Settings
 from ..store import Store
 from .onboarding import _github_headers
+from .restore_authorization import check_authorization_store
 
 _WORKFLOWS = ("verify-target.yml", "central-drift-check.yml", "central-pr-plan.yml", "central-restore.yml")
 _ROLE_VARIABLES = {"MSP_APPROVED_PLAN_ROLES", "MSP_APPROVED_ROLES"}
@@ -77,22 +78,21 @@ async def _roles_check(client: httpx.AsyncClient, repo: str) -> dict[str, str]:
     return _check("plan_role_allowlist", title, "fail", f"No approved plan roles are configured in {repo}.", fix)
 
 
-_RESTORE_RECEIPT_SECRET = "MSP_RESTORE_RECEIPT_KEY"
 _RESTORE_PLAN_ROLE_SECRET = "AWS_CI_PLAN_ROLE_ARN"
 _RESTORE_OPT_IN = "MSP_ENABLE_RESTORE"
 #: Values of MSP_ENABLE_RESTORE that engage the operator kill switch. Unset means restore apply is enabled.
 _KILL_SWITCH_ON = {"false", "0", "no", "off", "disabled"}
 
 
-def _restore_local_checks(settings: Settings) -> list[dict[str, str]]:
-    """Backend-side restore capabilities. Only booleans leave this function, never a configured value."""
-    signer = len(settings.restore_receipt_key.strip()) >= 32
+def _restore_local_checks(settings: Settings, store_check: tuple[bool, str]) -> list[dict[str, str]]:
+    """Backend-side restore capabilities. Only booleans and fixed messages leave this function, never a configured value."""
+    writable, detail = store_check
     agent = bool(settings.agent_token.strip()) and settings.agent_token.strip() != settings.api_token.strip()
     return [
-        _check("restore_receipt_signer", "Restore authorization signing key", "pass" if signer else "fail",
-               "The backend can sign the authorization that an engineer's Restore AWS selection represents." if signer
-               else "No restore signing key of at least 32 characters is configured.",
-               "" if signer else "Set MSP_RESTORE_RECEIPT_KEY on the backend and as a secret in the worker repository."),
+        _check("restore_authorization_store", "Restore authorization store", "pass" if writable else "fail",
+               detail,
+               "" if writable else "Set MSP_DRIFT_REPORT_BUCKET to the approvals bucket and allow the backend role "
+                                   "s3:PutObject on restore-authorizations/* (see docs/restore-apply.md)."),
         _check("restore_agent_token", "Separate agent credential", "pass" if agent else "fail",
                "A distinct agent token limits automation to preparation." if agent
                else "No distinct agent token is configured.",
@@ -119,17 +119,6 @@ async def _worker_variable(client: httpx.AsyncClient, repo: str, name: str) -> s
 
 
 async def _restore_worker_checks(client: httpx.AsyncClient, repo: str) -> list[dict[str, str]]:
-    async def receipt_secret() -> dict[str, str]:
-        title = "Worker restore verification key"
-        fix = "Add MSP_RESTORE_RECEIPT_KEY as a secret of the worker repository. The plan and apply jobs both read it."
-        # The plan job has no environment, so only a repository secret reaches both the plan and the apply job.
-        results = await asyncio.gather(_worker_secret_names(client, f"/repos/{repo}/actions/secrets"), return_exceptions=True)
-        if any(isinstance(r, set) and _RESTORE_RECEIPT_SECRET in r for r in results):
-            return _check("restore_worker_receipt_key", title, "pass", "The worker can verify restore authorizations.")
-        if any(isinstance(r, (httpx.HTTPError, ValueError)) for r in results):
-            return _check("restore_worker_receipt_key", title, "warn", "Could not inspect the worker secrets.", fix)
-        return _check("restore_worker_receipt_key", title, "fail", "The worker has no restore verification key.", fix)
-
     async def plan_role() -> dict[str, str]:
         title = "Dedicated restore plan role"
         fix = "Set the dedicated AWS_CI_PLAN_ROLE_ARN secret. The legacy AWS_CI_ROLE_ARN secret does not qualify."
@@ -153,7 +142,7 @@ async def _restore_worker_checks(client: httpx.AsyncClient, repo: str) -> list[d
                           "The operator kill switch is engaged. Restore stops after the plan.", fix)
         return _check("restore_apply_opt_in", title, "pass", "Restore apply is enabled on the worker.")
 
-    return list(await asyncio.gather(receipt_secret(), plan_role(), kill_switch()))
+    return list(await asyncio.gather(plan_role(), kill_switch()))
 
 
 async def _strict_gate_check(client: httpx.AsyncClient | None, repo: str, branch: str) -> dict[str, str]:
@@ -266,13 +255,14 @@ def router(settings: Settings, store: Store) -> APIRouter:
                        "Set MSP_APPROVED_PLAN_ROLES or MSP_APPROVED_ROLES in the worker repository's GitHub Actions variables."),
             ])
         # The first response stays minimal. Restore capabilities appear only for an authenticated caller.
-        capabilities = [*_restore_local_checks(settings), *worker_checks] if auth else []
+        store_check = await asyncio.to_thread(check_authorization_store, settings) if auth else (False, "")
+        capabilities = [*_restore_local_checks(settings, store_check), *worker_checks] if auth else []
         return {
             "ready": all(check["status"] == "pass" for check in checks),
             "checks": [*checks, *target_checks, *capabilities],
-            # Restore apply needs the signer, agent separation, the worker's verification key, a dedicated plan role
-            # and a kill switch that is not engaged. No GitHub environment reviewers are involved.
-            "restore_apply_ready": auth and len(capabilities) == 5 and all(c["status"] == "pass" for c in capabilities),
+            # Restore apply needs the authorization store, agent separation, a dedicated plan role and a kill switch
+            # that is not engaged. No shared secret and no GitHub environment reviewers are involved.
+            "restore_apply_ready": auth and len(capabilities) == 4 and all(c["status"] == "pass" for c in capabilities),
         }
 
     return routes

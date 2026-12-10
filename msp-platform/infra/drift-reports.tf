@@ -74,9 +74,55 @@ resource "aws_s3_bucket_lifecycle_configuration" "drift_reports" {
       days = 14
     }
   }
+
+  rule {
+    id     = "expire-restore-authorizations"
+    status = "Enabled"
+
+    filter {
+      prefix = "restore-authorizations/"
+    }
+
+    expiration {
+      days = 14
+    }
+  }
+}
+
+locals {
+  # The only principals that may write approvals/* and restore-authorizations/*. The runner and the CI roles are not
+  # among them: they read these objects and cannot create, replace or delete them.
+  approval_writer_arns = distinct(concat([aws_iam_role.platform_task.arn], var.approval_writer_principal_arns))
+  approval_protected_resources = [
+    "${aws_s3_bucket.drift_reports.arn}/approvals/*",
+    "${aws_s3_bucket.drift_reports.arn}/restore-authorizations/*",
+  ]
 }
 
 data "aws_iam_policy_document" "drift_reports_bucket_policy" {
+  # Trust model of PR approval records and restore authorizations: the backend writes, everyone else reads.
+  statement {
+    sid    = "DenyApprovalPrefixWritesExceptBackend"
+    effect = "Deny"
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    actions = [
+      "s3:PutObject",
+      "s3:PutObjectAcl",
+      "s3:PutObjectVersionAcl",
+      "s3:DeleteObject",
+      "s3:DeleteObjectVersion",
+    ]
+    resources = local.approval_protected_resources
+    condition {
+      test     = "ArnNotLike"
+      variable = "aws:PrincipalArn"
+      values   = local.approval_writer_arns
+    }
+  }
+
   statement {
     sid    = "EnforceConditionalWriteOnApprovals"
     effect = "Deny"
@@ -85,7 +131,7 @@ data "aws_iam_policy_document" "drift_reports_bucket_policy" {
       identifiers = [aws_iam_role.platform_task.arn]
     }
     actions   = ["s3:PutObject"]
-    resources = ["${aws_s3_bucket.drift_reports.arn}/approvals/*"]
+    resources = local.approval_protected_resources
     condition {
       test     = "StringNotEquals"
       variable = "s3:if-none-match"
@@ -104,7 +150,7 @@ data "aws_iam_policy_document" "drift_reports_bucket_policy" {
       "s3:DeleteObject",
       "s3:DeleteObjectVersion",
     ]
-    resources = ["${aws_s3_bucket.drift_reports.arn}/approvals/*"]
+    resources = local.approval_protected_resources
   }
 }
 

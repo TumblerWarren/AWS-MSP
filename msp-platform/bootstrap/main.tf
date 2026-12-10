@@ -229,10 +229,18 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
     resources = [local.drift_report_bucket_arn]
   }
 
+  # Delete is limited to the prefixes CI manages. approvals/* and restore-authorizations/* are write-once and writable
+  # only by the MSP backend role (see infra/drift-reports.tf). CI roles cannot delete them: records expire by
+  # lifecycle rule, so destroying a bucket that still holds records waits for them to expire.
   statement {
-    sid       = "EmptyDriftReportBucketOnDestroy"
-    actions   = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
-    resources = ["${local.drift_report_bucket_arn}/*"]
+    sid     = "EmptyDriftReportBucketOnDestroy"
+    actions = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+    resources = [
+      "${local.drift_report_bucket_arn}/drift-reports/*",
+      "${local.drift_report_bucket_arn}/restore-plans/*",
+      "${local.drift_report_bucket_arn}/deploy-plans/*",
+      "${local.drift_report_bucket_arn}/operations/*",
+    ]
   }
 
   statement {
@@ -273,10 +281,14 @@ data "aws_iam_policy_document" "ci_terraform_permissions" {
     }
   }
 
+  # Read only. Only the MSP backend role may write these prefixes.
   statement {
-    sid       = "ReadApprovalRecords"
-    actions   = ["s3:GetObject"]
-    resources = ["${local.drift_report_bucket_arn}/approvals/*"]
+    sid     = "ReadApprovalRecordsAndRestoreAuthorizations"
+    actions = ["s3:GetObject"]
+    resources = [
+      "${local.drift_report_bucket_arn}/approvals/*",
+      "${local.drift_report_bucket_arn}/restore-authorizations/*",
+    ]
   }
 }
 
@@ -349,11 +361,16 @@ data "aws_iam_policy_document" "ci_plan_s3_and_lock" {
     resources = ["arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/msp-platform-operations"]
   }
 
+  # Read only. Only the MSP backend role may write approvals/* and restore-authorizations/*. Central restore reads the
+  # engineer's authorization with a session policy limited to restore-authorizations/<correlation_id>.json.
   statement {
-    sid       = "ReadApprovalRecords"
-    effect    = "Allow"
-    actions   = ["s3:GetObject"]
-    resources = ["${local.drift_report_bucket_arn}/approvals/*"]
+    sid     = "ReadApprovalRecordsAndRestoreAuthorizations"
+    effect  = "Allow"
+    actions = ["s3:GetObject"]
+    resources = [
+      "${local.drift_report_bucket_arn}/approvals/*",
+      "${local.drift_report_bucket_arn}/restore-authorizations/*",
+    ]
   }
 
   # Central restore downloads the reviewed plan with a session policy limited to this prefix.
