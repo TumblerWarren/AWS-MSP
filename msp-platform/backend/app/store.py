@@ -11,7 +11,7 @@ from sqlalchemy import event, func, text, update
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from .models import OnboardingRecord, AuditEvent, Finding, Investigation, ModelPreferences, ModelTrace, Remediation
+from .models import RepositoryDecisionBatch, OnboardingRecord, AuditEvent, Finding, Investigation, ModelPreferences, ModelTrace, Remediation
 
 
 def _utcnow() -> datetime:
@@ -422,3 +422,18 @@ class Store:
             session.commit()
             return record if result.rowcount == 1 else None
 
+
+
+    def list_repository_batches(self, repo: str) -> list[RepositoryDecisionBatch]:
+        with Session(self.engine) as session:
+            return list(session.exec(select(RepositoryDecisionBatch).where(
+                RepositoryDecisionBatch.repo == repo.lower()
+            ).order_by(RepositoryDecisionBatch.created_at.desc())).all())
+
+    def save_repository_batch(self, batch: RepositoryDecisionBatch) -> RepositoryDecisionBatch:
+        batch.updated_at = _utcnow()
+        with Session(self.engine, expire_on_commit=False) as session:
+            session.add(batch)
+            session.commit()
+            session.refresh(batch)
+            return batch

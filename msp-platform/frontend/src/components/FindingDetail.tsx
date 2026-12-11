@@ -1,3 +1,4 @@
+import { RepositoryDecisions } from "./RepositoryDecisions";
 import { ConsoleSelect } from "./ConsoleSelect";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -68,6 +69,7 @@ export function FindingDetailView({
   githubConfigured,
   demoMode = false,
 }: Props) {
+  const [reviewRepository, setReviewRepository] = useState(false);
   const [rationale, setRationale] = useState("");
   const [legacyChoice, setLegacyChoice] = useState("");
   const [tab, setTab] = useState<FindingTab>("changes");
@@ -137,6 +139,8 @@ export function FindingDetailView({
 
   const isAiBusy = busyAction === "investigate" || busyAction === "update" || busyAction === "reconcile";
   const latestTraceEvent = activeTrace?.events?.length ? activeTrace.events[activeTrace.events.length - 1] : null;
+
+  if (reviewRepository) return <RepositoryDecisions repo={finding.repo} onBack={() => setReviewRepository(false)} />;
 
   return (
     <div className="console-detail console-fade-in space-y-6">
@@ -373,7 +377,13 @@ export function FindingDetailView({
                   <h3>Detected changes</h3>
                 </div>
 
-                {finding.decision_surface ? (
+                {finding.repo.includes("/") ? (
+                  <div className="space-y-3">
+                    <h3>Decide this repository's drift together</h3>
+                    <p>Review every open item across all targets before any fix runs.</p>
+                    <button type="button" className="console-btn" onClick={() => setReviewRepository(true)}>Review repository decisions</button>
+                  </div>
+                ) : finding.decision_surface ? (
                   <A2uiDecisionSurfaceView
                     surface={finding.decision_surface}
                     resourceAddress={finding.address}

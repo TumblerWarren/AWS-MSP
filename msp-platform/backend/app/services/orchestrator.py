@@ -2456,6 +2456,8 @@ class Orchestrator:
                 state_lineage=finding.state_lineage,
                 state_serial=finding.state_serial,
             )
+        if meta.get("repository_decisions"):
+            approval_record["repository_decisions"] = meta["repository_decisions"]
         if self.settings.operation_table:
             approval_record["operation_table"] = self.settings.operation_table
         verified_target = self._verified_target_for(finding)
@@ -3210,6 +3212,8 @@ class Orchestrator:
 
     async def _resume_pending_decisions(self, target_id: str | None) -> None:
         """After a scan lands, continue choices that were waiting for it."""
+        from .repository_decisions import RepositoryDecisions
+        await RepositoryDecisions(self).resume(target_id)
         waiting = [f for f in self.store.list_findings()
                    if f.pending_decision_json and (not target_id or f.target_id == target_id)]
         for finding in waiting:
@@ -3248,11 +3252,16 @@ class Orchestrator:
 
     async def execute_decision_plan(
         self, finding_id: str, req: ExecuteDecisionSurfaceRequest, *, authorized_by: str | None = None,
+        repository_plan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Validate engineer choices against the compiled A2UI surface and dispatch bounded lanes."""
         finding = self.store.get_finding(finding_id)
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found")
+        if repository_plan is None:
+            active = next((b for b in self.store.list_repository_batches(finding.repo) if b.active_repo), None)
+            if active:
+                raise HTTPException(409, {"message": "Repository fix already running or waiting", "batch_id": active.id})
         self._assert_fresh_fingerprint(finding, req.expected_fingerprint)
 
         fresh_inv = self.latest_fresh_investigation(finding)
@@ -3315,7 +3324,7 @@ class Orchestrator:
         if not (pr_items or restore_items or defer_items or manual_items):
             raise HTTPException(status_code=422, detail="Select at least one non-skip action to execute.")
 
-        if (restore_items or pr_items) and self.settings.github_configured:
+        if repository_plan is None and (restore_items or pr_items) and self.settings.github_configured:
             queued = await self._queue_for_fresh_scan(finding, req, authorized_by)
             if queued is not None:
                 return queued
@@ -3415,6 +3424,25 @@ class Orchestrator:
         next_steps: list[str] = []
         submission_error = None
         summary_parts: list[str] = []
+
+        if repository_plan is not None and pr_items:
+            # The patcher has distinct deterministic preparation paths for live-value adoption
+            # and dedicated imports/creates/custom values. Keep those preparations separate
+            # while collecting both into the repository's one publication workspace.
+            ordinary = [entry for entry in pr_items if not (
+                entry[3] or entry[1].get("creates") or entry[0].get("import_id")
+                or entry[0]["scope_kind"] == "unmanaged_component"
+            )]
+            dedicated = [entry for entry in pr_items if entry not in ordinary]
+            if ordinary and dedicated:
+                for group in (ordinary, dedicated):
+                    subrequest = req.model_copy(update={
+                        "selections": [entry[2] for entry in group],
+                        "approved_full_fields": req.approved_full_fields if group is ordinary else [],
+                    })
+                    await self.execute_decision_plan(finding.id, subrequest, authorized_by=authorized_by,
+                                                     repository_plan=repository_plan)
+                pr_items = []
 
         if pr_items:
             inst_lines = [
@@ -3576,8 +3604,8 @@ class Orchestrator:
                 elif excluded or omitted_no_action or len(paths) != 1:
                     raise HTTPException(status_code=422, detail="Select explicit Terraform attributes when leaving drift outside the PR.")
 
-            await self.decide_update_terraform(
-                finding.id,
+            update_kwargs = dict(
+                finding_id=finding.id,
                 decided_by=req.decided_by,
                 rationale=req.rationale,
                 expected_fingerprint=req.expected_fingerprint,
@@ -3597,8 +3625,23 @@ class Orchestrator:
                     "expected_values": expected_values,
                 },
             )
+            if repository_plan is not None:
+                repository_plan.setdefault("updates", []).append(update_kwargs)
+            else:
+                await self.decide_update_terraform(**update_kwargs)
             executed_lanes.append("terraform_pr")
             summary_parts.append(f"{len(pr_items)} Terraform PR item(s)")
+
+        if repository_plan is not None:
+            repository_plan.setdefault("restores", []).extend(
+                {"finding_id": finding.id, "item": it, "selection": sel.model_dump(mode="json")}
+                for it, _, sel, _ in restore_items
+            )
+            repository_plan.setdefault("defers", []).extend(
+                {"finding_id": finding.id, "item_id": it["item_id"]}
+                for it, _, _, _ in defer_items
+            )
+            return {"finding": finding, "executed_lanes": executed_lanes}
 
         if held_restore_items:
             held_labels = ", ".join(it["title"] for it, _, _, _ in held_restore_items)

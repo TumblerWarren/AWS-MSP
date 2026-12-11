@@ -1,0 +1,287 @@
+"""Repository submissions are complete, idempotent, and partitioned before dispatch."""
+import asyncio
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import HTTPException
+
+from app.config import Settings
+from app.models import Finding, RepositoryDecisionRequest, RepositoryDecisionBatch
+from app.services.orchestrator import Orchestrator
+from app.services.repository_decisions import RepositoryDecisions
+from app.store import Store
+
+
+def setup(tmp_path):
+    store = Store(f"sqlite:///{tmp_path / 'batch.db'}")
+    store.init_db()
+    orch = Orchestrator(store, Settings(_env_file=None))
+    for i in range(2):
+        store.save_finding(Finding(id=f"f{i}", repo="acme/infra", address=f"aws_instance.app{i}",
+            resource_type="aws_instance", drift_hash=f"drift{i}", fingerprint=f"fp{i}",
+            changes_json=json.dumps([{"path": "instance_type", "before": "t3.micro", "after": "t3.small"}])))
+    return store, orch, RepositoryDecisions(orch)
+
+
+def request(service, lane="defer", request_id="request"):
+    entries = []
+    for f in service.findings("acme/infra"):
+        surface = service.surface(f)
+        selections = []
+        for item in surface["compiledItems"]:
+            opt = next(o for o in item["options"] if o["execution_kind"] == lane)
+            selections.append({"item_id": item["item_id"], "option_id": opt["option_id"]})
+        entries.append({"finding_id": f.id, "decision": {"expected_fingerprint": f.fingerprint,
+            "decision_version": surface["decisionVersion"], "selections": selections}})
+    return RepositoryDecisionRequest(request_id=request_id, findings=entries)
+
+
+def test_undecided_lists_every_missing_item(tmp_path):
+    _, _, service = setup(tmp_path)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(service.submit("acme/infra", RepositoryDecisionRequest(request_id="missing"), "engineer", None))
+    assert exc.value.status_code == 422
+    assert {i["finding_id"] for i in exc.value.detail["undecided"]} == {"f0", "f1"}
+
+
+def test_defer_persists_and_replays_exact_request(tmp_path):
+    store, _, service = setup(tmp_path)
+    req = request(service)
+    result = asyncio.run(service.submit("acme/infra", req, "engineer", None))
+    assert result["status"] == "completed"
+    again = asyncio.run(service.submit("acme/infra", req, "engineer", None))
+    assert again == result
+    assert len(store.list_repository_batches("acme/infra")) == 1
+    assert all(any(a.event_type == "drift_deferred" for a in store.list_audit(f"f{i}")) for i in range(2))
+
+
+def test_second_running_batch_is_conflict(tmp_path):
+    store, _, service = setup(tmp_path)
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra", request_id="first"))
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(service.submit("acme/infra", request(service), "engineer", None))
+    assert exc.value.status_code == 409 and exc.value.detail["batch_id"] == batch.id
+
+
+def test_stale_fingerprint_refreshes_instead_of_conflict(tmp_path, monkeypatch):
+    _, _, service = setup(tmp_path)
+    req = request(service)
+    req.findings[0].decision.expected_fingerprint = "old"
+    refresh = AsyncMock()
+    monkeypatch.setattr(service, "refresh", refresh)
+    asyncio.run(service.submit("acme/infra", req, "engineer", None))
+    refresh.assert_awaited_once()
+
+
+def test_refresh_with_new_drift_requires_new_decision(tmp_path, monkeypatch):
+    store, _, service = setup(tmp_path)
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra",
+        request_id="first", status="refreshing", evidence_json=json.dumps({"f0": "drift0"}),
+        lanes_json=json.dumps({"pending_targets": ["target"]})))
+    dispatch = AsyncMock()
+    monkeypatch.setattr(service, "dispatch", dispatch)
+    asyncio.run(service.resume("target"))
+    assert store.list_repository_batches("acme/infra")[0].status == "needs_decisions"
+    dispatch.assert_not_awaited()
+
+
+def test_restore_grouped_once_per_workspace(tmp_path, monkeypatch):
+    _, orch, service = setup(tmp_path)
+    from types import SimpleNamespace
+    restore = AsyncMock(return_value=([], SimpleNamespace(id="run")))
+    monkeypatch.setattr(orch, "restore_workspace", restore)
+    asyncio.run(service.restore([{"finding_id": "f0"}, {"finding_id": "f1"}], "engineer", "signed-in"))
+    restore.assert_awaited_once()
+    assert len(restore.call_args.args[0]) == 2
+
+
+def test_all_updates_are_collected_for_one_publication(tmp_path, monkeypatch):
+    _, _, service = setup(tmp_path)
+    publish = AsyncMock(return_value={"url": "https://github.com/acme/infra/pull/1", "number": 1, "remediation_id": "r"})
+    monkeypatch.setattr(service, "publish", publish)
+    result = asyncio.run(service.submit("acme/infra", request(service, "terraform_pr"), "engineer", None))
+    publish.assert_awaited_once()
+    assert len(publish.call_args.args[1]) == 2
+    assert result["status"] == "waiting_pr"
+
+
+def test_changed_held_restore_never_runs(tmp_path, monkeypatch):
+    store, _, service = setup(tmp_path)
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra",
+        request_id="held", status="refreshing_held", lanes_json=json.dumps({"held_restores": [
+            {"finding_id": "f0", "reviewed_changes": [{"path": "instance_type", "before": "different"}]}]})))
+    restore = AsyncMock()
+    monkeypatch.setattr(service, "restore", restore)
+    asyncio.run(service.resume_held(batch))
+    assert batch.status == "needs_decisions"
+    restore.assert_not_awaited()
+
+
+def test_different_resource_restore_starts_before_publication(tmp_path, monkeypatch):
+    _, _, service = setup(tmp_path)
+    req = request(service, "terraform_pr")
+    restore_req = request(service, "restore_aws")
+    req.findings[1] = restore_req.findings[1]
+    order = []
+    async def restore(items, actor, authorized_by):
+        order.append("restore")
+        assert len(items) == 1
+        return [{"remediation_id": "restore", "finding_ids": [items[0]["finding_id"]]}]
+    async def publish(*args):
+        order.append("publish")
+        return {"url": "https://example.com/pr", "number": 1, "remediation_id": "pr"}
+    monkeypatch.setattr(service, "restore", restore)
+    monkeypatch.setattr(service, "publish", publish)
+    result = asyncio.run(service.submit("acme/infra", req, "engineer", None))
+    assert order == ["restore", "publish"]
+    assert result["lanes"]["held_restores"] == []
+
+
+def test_same_resource_restore_resumes_after_merge_and_scan(tmp_path, monkeypatch):
+    from app.models import Remediation
+    store, _, service = setup(tmp_path)
+    f = store.get_finding("f0")
+    changes = json.loads(f.changes_json)
+    restore_change = {"path": "monitoring", "before": False, "after": True}
+    f.changes_json = json.dumps(changes + [restore_change])
+    store.save_finding(f)
+    req = request(service, "terraform_pr")
+    entry = next(e for e in req.findings if e.finding_id == "f0")
+    item = next(it for it in service.surface(f)["compiledItems"] if it["attribute_path"] == "monitoring")
+    sel = next(s for s in entry.decision.selections if s.item_id == item["item_id"])
+    sel.option_id = next(o["option_id"] for o in item["options"] if o["execution_kind"] == "restore_aws")
+    rem = Remediation(finding_id="f0", direction="update_iac", status="pr_open",
+                      bound_fingerprint=f.fingerprint, bound_drift_hash=f.drift_hash)
+    async def publish(*args):
+        store.save_remediation(rem)
+        return {"url": "https://example.com/pr", "number": 1, "remediation_id": rem.id}
+    monkeypatch.setattr(service, "publish", publish)
+    restore = AsyncMock(return_value=[])
+    monkeypatch.setattr(service, "restore", restore)
+    result = asyncio.run(service.submit("acme/infra", req, "engineer", "signed-in"))
+    assert len(result["lanes"]["held_restores"]) == 1
+    assert restore.call_args.args[0] == []
+    rem.status = "pr_merged"
+    store.save_remediation(rem)
+    async def refresh(batch, findings, *, held=False):
+        assert held
+        service.save(batch, "refreshing_held", pending_targets=["target"])
+    monkeypatch.setattr(service, "refresh", refresh)
+    asyncio.run(service.advance())
+    fresh = store.get_finding("f0")
+    fresh.changes_json = json.dumps([restore_change])
+    fresh.fingerprint = "post-merge"
+    store.save_finding(fresh)
+    asyncio.run(service.resume("target"))
+    assert len(restore.call_args.args[0]) == 1
+    assert restore.call_args.args[2] == "signed-in"
+    assert store.list_repository_batches("acme/infra")[0].status == "completed"
+
+
+def test_combined_publication_uses_batch_branch_and_records_every_finding(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    _, orch, service = setup(tmp_path)
+    batch = service.store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra", request_id="patch"))
+    updates = [{"finding_id": f.id, "expected_fingerprint": f.fingerprint,
+        "extra_instructions": "approved custom value", "scoped_addresses": [f.address],
+        "approval_meta": {"expected_values": [{"address": f.address, "attribute_path": "instance_type", "desired_value": "t3.small"}]}}
+        for f in service.findings("acme/infra")]
+    monkeypatch.setattr(orch, "_prepare_repo_workspace", Mock())
+    monkeypatch.setattr("app.agents.patcher.patch_terraform_workspace", AsyncMock(return_value=SimpleNamespace(
+        diff="changed", modified_files=["main.tf"], summary="Update approved values")))
+    monkeypatch.setattr(orch, "_validate_and_scan_patch_files", Mock(return_value=({"main.tf"}, [])))
+    commit = AsyncMock(return_value=({"number": 1, "html_url": "https://example.com/pr"}, "a"*40, "b"*40, {}))
+    monkeypatch.setattr(orch, "_commit_push_and_open_pr", commit)
+    asyncio.run(service.publish(batch, updates, "engineer"))
+    commit.assert_awaited_once()
+    assert commit.call_args.args[1] == f"msp/drift-fix-{batch.id}"
+    record = commit.call_args.kwargs["approval_meta"]
+    assert {r["finding_id"] for r in record["repository_decisions"]} == {"f0", "f1"}
+    assert len(record["expected_values"]) == 2
+    rem = service.store.list_remediations(updates[0]["finding_id"])[0]
+    assert rem.branch_name == f"msp/drift-fix-{batch.id}"
+
+
+def test_combined_patch_still_rejects_added_provisioner(tmp_path):
+    import subprocess
+    _, orch, _ = setup(tmp_path)
+    repo = tmp_path / "git"
+    repo.mkdir()
+    base = 'resource "aws_instance" "a" { ami = "ami-123" }\nresource "aws_instance" "b" { ami = "ami-456" }\n'
+    (repo / "main.tf").write_text(base)
+    for args in (["init", "-q"], ["config", "user.email", "test@example.com"], ["config", "user.name", "Test"],
+                 ["add", "main.tf"], ["commit", "-qm", "baseline"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    (repo / "main.tf").write_text(base + 'resource "null_resource" "exec" { provisioner "local-exec" { command = "echo forbidden" } }\n')
+    with pytest.raises(RuntimeError, match="security checks"):
+        orch._validate_and_scan_patch_files(repo, ".")
+
+
+def test_repository_api_lists_all_items_and_rejects_incomplete_submit(tmp_path):
+    from app.main import create_app
+    from fastapi.testclient import TestClient
+    store, _, _ = setup(tmp_path)
+    app = create_app(Settings(_env_file=None, database_url=str(store.engine.url), api_token="engineer-token", agent_token="agent-token"))
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer engineer-token"}
+        response = client.get("/api/repositories/acme/infra/decisions", headers=headers)
+        assert response.status_code == 200
+        assert len(response.json()["findings"]) == 2
+        response = client.post("/api/repositories/acme/infra/decisions", headers=headers,
+                               json={"request_id": "incomplete", "findings": []})
+        assert response.status_code == 422
+        assert len(response.json()["detail"]["undecided"]) == 2
+
+
+def test_one_finding_can_mix_adoption_and_custom_update_in_one_batch(tmp_path, monkeypatch):
+    import app.services.orchestrator as orchestration
+    import app.services.repository_decisions as repository
+    store, _, service = setup(tmp_path)
+    f = store.get_finding("f0")
+    f.changes_json = json.dumps(json.loads(f.changes_json) + [{"path": "monitoring", "before": False, "after": True}])
+    store.save_finding(f)
+    compile_surface = orchestration.compile_decision_surface
+    def compile_with_custom(finding, report):
+        surface = compile_surface(finding, report)
+        for item in surface["compiledItems"]:
+            if item["attribute_path"] == "monitoring":
+                template = next(o for o in item["options"] if o["execution_kind"] == "terraform_pr")
+                item["options"].append({**template, "option_id": "customize_value", "inputs": [
+                    {"name": "desired_value", "label": "Desired", "input_type": "text", "required": True}]})
+        return surface
+    monkeypatch.setattr(orchestration, "compile_decision_surface", compile_with_custom)
+    monkeypatch.setattr(repository, "compile_decision_surface", compile_with_custom)
+    req = request(service, "terraform_pr")
+    entry = next(e for e in req.findings if e.finding_id == "f0")
+    item = next(i for i in service.surface(f)["compiledItems"] if i["attribute_path"] == "monitoring")
+    selection = next(s for s in entry.decision.selections if s.item_id == item["item_id"])
+    selection.option_id = "customize_value"
+    selection.inputs = {"desired_value": "false"}
+    publish = AsyncMock(return_value={"url": "https://example.com/pr", "number": 1, "remediation_id": "pr"})
+    monkeypatch.setattr(service, "publish", publish)
+    asyncio.run(service.submit("acme/infra", req, "engineer", None))
+    assert len(publish.call_args.args[1]) == 3
+    assert len([u for u in publish.call_args.args[1] if u["finding_id"] == "f0"]) == 2
+
+
+def test_publication_recovery_keeps_the_repository_branch(tmp_path, monkeypatch):
+    from app.models import Remediation
+    store, orch, service = setup(tmp_path)
+    f = store.get_finding("f0")
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra", request_id="recover"))
+    branch = f"msp/drift-fix-{batch.id}"
+    rem = Remediation(finding_id=f.id, direction="update_iac", status="running",
+                      bound_fingerprint=f.fingerprint, bound_drift_hash=f.drift_hash)
+    key, op, _ = orch.operations.claim(f, "request-digest", rem, request_id=batch.id)
+    def expire(document):
+        document["operation"].update(phase="publishing", lease=0)
+    orch.operations.mutate(key, expire)
+    service.save(batch, update_operation={"key": key, "id": rem.id, "finding_id": f.id})
+    monkeypatch.setattr(orch, "_recover_publication", AsyncMock(return_value=(
+        {"number": 1, "html_url": "https://example.com/pr"}, "a"*40, "b"*40, {"branch": branch})))
+    asyncio.run(service.advance())
+    recovered = store.get_remediation(rem.id)
+    assert recovered.branch_name == branch and recovered.status == "pr_open"
+    assert store.list_repository_batches("acme/infra")[0].status == "waiting_pr"

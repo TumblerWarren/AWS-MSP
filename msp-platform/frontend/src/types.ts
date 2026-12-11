@@ -450,3 +450,22 @@ export interface OnboardingTarget extends Partial<OnboardingBinding> {
   verification_message?: string;
   managed_lockfile?: ManagedLockfile | null;
 }
+
+
+export interface RepositoryDecisionView {
+  repo: string;
+  findings: {
+    finding_id: string; target_id: string | null; root_dir: string; workspace: string;
+    address: string; fingerprint: string; decision_version: string; items: DecisionItem[]; structured_fields: string[];
+  }[];
+  batches: RepositoryDecisionResult[];
+}
+export interface RepositoryDecisionResult {
+  id: string; repo: string; status: string;
+  lanes: {
+    pr?: { url: string; number: number };
+    restore_runs?: { remediation_id: string; finding_ids: string[]; status?: string; url?: string }[];
+    held_restores?: { finding_id: string }[];
+    message?: string; error?: string;
+  };
+}

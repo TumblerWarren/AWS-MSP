@@ -700,3 +700,25 @@ def test_module_provisioner_addition_still_blocks_the_agent_pr(pr, monkeypatch):
     dev, app = pr.targets(("roots/net", "dev", DEV), ("roots/app", "staging", STG))
     report = run_consumers(pr, monkeypatch, dev, [dev, app])
     assert any("provisioner" in error for error in report["prepare_errors"])
+
+
+@pytest.mark.parametrize("forbidden", [False, True])
+def test_repository_batch_record_runs_all_consumers_and_preserves_diff_security(pr, monkeypatch, forbidden):
+    dev, app = pr.targets(("roots/net", "dev", DEV), ("roots/app", "staging", STG))
+    decisions = [{"finding_id": "finding-dev", "target_id": "dev", "reviewed_identity": reviewed_identity(dev)},
+                 {"finding_id": "finding-app", "target_id": "app", "reviewed_identity": reviewed_identity(app)}]
+    if forbidden:
+        pr.head = pr.commit({"modules/vpc/main.tf": 'resource "aws_instance" "bad" { provisioner "local-exec" { command = "true" } }'})
+        monkeypatch.setenv("HEAD_SHA", pr.head)
+    report = run_consumers(pr, monkeypatch, dev, [dev, app], repository_decisions=decisions)
+    assert len(report["consumers"]) == 2
+    if forbidden:
+        assert any("provisioner" in error for error in report["prepare_errors"])
+        return
+    assert not report["prepare_errors"]
+    runner.cmd_pr_prepare(runner.parse_target(dev))
+    record = v2(pr, approved_adoptions=[], repository_decisions=decisions)
+    code, selected = gate_unit(pr, monkeypatch, dev, "approved_target", record, CLEAN, CLEAN, key="approved")
+    assert code is None and selected["decision"] == "allow"
+    code, other = gate_unit(pr, monkeypatch, app, "collateral", record, CHANGED, CLEAN)
+    assert code is None and other["decision"] == "allow"
