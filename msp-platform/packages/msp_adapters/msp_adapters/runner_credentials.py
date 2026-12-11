@@ -89,14 +89,10 @@ def _ambient_plan_session(target: dict[str, Any]) -> dict[str, str] | None:
     return {key: os.environ[key] for key in keys}
 
 
-<<<<<<< HEAD
-def assume_plan_session(target: dict[str, Any], policy: dict[str, Any]) -> dict[str, str]:
+def assume_plan_session(target: dict[str, Any], policy: dict[str, Any] | None) -> dict[str, str]:
     ambient = _ambient_plan_session(target)
     if ambient is not None:
         return ambient
-=======
-def assume_plan_session(target: dict[str, Any], policy: dict[str, Any] | None) -> dict[str, str]:
->>>>>>> t3/relax-repository-trust
     url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
     token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
     if not url or not token:
@@ -124,7 +120,7 @@ def assume_plan_session(target: dict[str, Any], policy: dict[str, Any] | None) -
     ]}
 
 
-def fetch_secret_env(target: dict[str, Any], policy: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any]]:
+def fetch_secret_env(target: dict[str, Any], policy: dict[str, Any] | None) -> tuple[dict[str, str], dict[str, Any]]:
     entries = secret_entries(target)
     if not entries:
         return {}, {}

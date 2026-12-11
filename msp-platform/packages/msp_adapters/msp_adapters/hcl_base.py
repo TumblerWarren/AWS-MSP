@@ -981,26 +981,23 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
     committed_lock = lockfile.is_file() or lockfile.is_symlink()
     managed = target.get("managed_lockfile") if not committed_lock else None
     needs_lock = has_range or module_range
-    require(committed_lock or managed or pin_pending or not needs_lock,
-            "Version ranges require a committed .terraform.lock.hcl or an MSP-managed pin. Verify access in MSP first.")
+    if needs_lock and not (committed_lock or managed):
+        notices.append({"path": target["root"], "message": "Version ranges have no provider lockfile; review resolved dependencies."})
     if committed_lock:
-        if module_range:
-            try:
-                validate_lockfile(lockfile, allowed_prefixes=tuple(f"{r}/hashicorp/" for r in registries), require_hashes=True)
-            except ValueError as exc:
-                raise ValueError("A range for a pinned Terraform Registry module requires a lockfile with provider checksums") from exc
-        else:
+        try:
             validate_lockfile(lockfile, allowed_prefixes=tuple(f"{r}/hashicorp/" for r in registries),
-                              require_hashes=(has_range and (base / ".git").exists()) or target.get("engine") == "opentofu")
+                              require_hashes=has_range or module_range)
+        except ValueError as exc:
+            notices.append({"path": target["root"], "message": str(exc)})
         copy(lockfile)
     elif managed:
         validate_managed_lockfile(managed, target)
-        require(pins_satisfy(managed["providers"], provider_constraints, provider_names), STALE_PIN_MESSAGE)
-        dest = tf_root_in(projection, target) / ".terraform.lock.hcl"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(managed["content"].encode("utf-8"))
-        require(hashlib.sha256(dest.read_bytes()).hexdigest() == managed["sha256"],
-                "Managed provider lockfile does not match the binding")
+        if pins_satisfy(managed["providers"], provider_constraints, provider_names):
+            dest = tf_root_in(projection, target) / ".terraform.lock.hcl"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(managed["content"].encode("utf-8"))
+        else:
+            notices.append({"path": target["root"], "message": STALE_PIN_MESSAGE})
     for path, raw in provider_rewrites.items():
         path.write_text(raw, encoding="utf-8")
     if provider_rewrites:
@@ -1012,9 +1009,7 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
         variable = root_variables.get(name, {})
         require(variable.get("ephemeral") is True and variable.get("sensitive") is True and "default" not in variable,
                 "Each secret_vars entry requires a sensitive, ephemeral root variable with no default")
-    if provider_rewrites or secret_names:
-        require(committed_lock or managed or pin_pending,
-                "Provider assume_role and secret_vars require a committed .terraform.lock.hcl or an MSP-managed pin")
+
     for auto in [*root.glob("terraform.tfvars*"), *root.glob("*.auto.tfvars"), *root.glob("*.auto.tfvars.json")]:
         if auto.name in ("terraform.tfvars", "terraform.tfvars.json") or ".auto.tfvars" in auto.name:
             validate_tfvars(checked_path(base, auto), secret_names)
@@ -1072,7 +1067,12 @@ def scan_downloaded_modules(tf_root: Path, target: dict[str, Any],
     """AST-validate active downloaded .terraform/modules and .terraform.lock.hcl before passing AWS credentials."""
     lockfile = tf_root / ".terraform.lock.hcl"
     if lockfile.is_file():
-        validate_lockfile(lockfile, allowed_prefixes=tuple(f"{r}/hashicorp/" for r in provider_registries(target)))
+        try:
+            validate_lockfile(lockfile, allowed_prefixes=tuple(f"{r}/hashicorp/" for r in provider_registries(target)),
+                              require_hashes=True)
+        except ValueError as exc:
+            if warnings is not None:
+                warnings.append({"path": ".terraform.lock.hcl", "message": str(exc)})
 
     modules_dir = tf_root / ".terraform" / "modules"
     if not modules_dir.exists():
@@ -1248,13 +1248,10 @@ def prepare_dependencies(
     lockfile = root / ".terraform.lock.hcl"
     lock_hash = hashlib.sha256(lockfile.read_bytes()).hexdigest() if lockfile.is_file() else None
     if has_remote or lock_hash or os.environ.get("MSP_SCOPED_SESSIONS") == "1":
-        if lock_hash:
-            validate_lockfile(lockfile, allowed_prefixes=tuple(f"{r}/hashicorp/" for r in provider_registries(target)),
-                              require_hashes=True)
         try:
             with _encryption_stripped(root, target):
-                runner(projection, target, "init", "-backend=false", "-lockfile=readonly", "-input=false", "-no-color",
-                       pass_aws_creds=False)
+                runner(projection, target, "init", "-backend=false", *(["-lockfile=readonly"] if lock_hash else []),
+                       "-input=false", "-no-color", pass_aws_creds=False)
         except (RuntimeError, subprocess.SubprocessError) as exc:
             managed = target.get("managed_lockfile")
             if managed and lock_hash == managed["sha256"]:
@@ -1264,7 +1261,8 @@ def prepare_dependencies(
                     "re-pin providers in MSP.") from exc
             raise
         actual_hash = hashlib.sha256(lockfile.read_bytes()).hexdigest() if lockfile.is_file() else None
-        require(actual_hash == lock_hash, "Provider lockfile changed during initialization")
+        require(lock_hash is None or actual_hash == lock_hash, "Provider lockfile changed during initialization")
+        lock_hash = actual_hash
         notices = configuration_warnings(projection)
         previous = len(notices)
         scan_downloaded_modules(root, target, notices)
@@ -1402,7 +1400,7 @@ def init_and_check_state(
         "-input=false",
         "-no-color",
         "-get=false",
-        *(["-lockfile=readonly"] if prepared or (target.get("managed_lockfile") and lock.is_file()) else []),
+        *(["-lockfile=readonly"] if prepared.get("provider_lock_sha256") or lock.is_file() else []),
         f"-backend-config=bucket={target['state_bucket']}",
         f"-backend-config=key={target['state_key']}",
         f"-backend-config=region={target['region']}",
@@ -1938,8 +1936,8 @@ class HclPlanAdapter:
             CompatibilityRule(
                 rule_id="TF_PROVIDERS_PINNED",
                 category="dependencies",
-                severity="blocker" if stale_pin or lock_invalid else "warning",
-                status="fail" if stale_pin or lock_invalid else ("warn" if provider_issues or lockfile not in repo_tree.files else "pass"),
+                severity="warning",
+                status="warn" if provider_issues or lockfile not in repo_tree.files else "pass",
                 title="Provider sources and lockfile",
                 message=(
                     STALE_PIN_MESSAGE
@@ -2270,7 +2268,7 @@ class HclPlanAdapter:
                 runtime_env.update(sessions["role"])
             if secret_entries(target) and (target.get("encryption_passphrase_secret_ref") or args[0] in ("plan", "apply")):
                 if secrets is None:
-                    policy, _ = build_session_policy_bundle(target)
+                    policy = build_session_policy_bundle(target)[0] if scoped else None
                     secrets, versions = fetch_secret_env(target, policy)
                     ctx.metadata["secret_versions"] = versions
                 if "TF_ENCRYPTION" in secrets:

@@ -991,7 +991,7 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         if engine in _NON_HCL_GATED:
             review.append("Attribute-level adoption comparison is unavailable for this engine.")
         elif not pr_meta["private_edits"]:
-            review.append("The PR changes files outside the reviewed caller-level root.")
+            review.append("The PR edits shared inputs or modules; review plans for all affected environments.")
     for notice in dict.fromkeys(review):
         check = {"id": "CONFIGURATION_REVIEW", "status": "review", "message": notice, "addresses": []}
         result["checks"].append(check)

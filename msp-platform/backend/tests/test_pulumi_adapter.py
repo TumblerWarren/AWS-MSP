@@ -383,6 +383,8 @@ def test_restore_capability_follows_the_flag(adapter, tmp_path, monkeypatch):
     monkeypatch.setenv("MSP_ENABLE_PULUMI_RESTORE", "true")
     on = adapter.compatibility(bound("."), tree)
     assert on.capabilities["restore_aws"] and on.capabilities["targeted_restore"]
+    limitation = next(rule for rule in on.rules if rule.rule_id == "PULUMI_RESTORE_OPERATIONS")
+    assert limitation.status == "warn" and "not supported for this engine yet" in limitation.message
     raw = pulumi_binding()
     raw.update(root=".")
     raw["engine_config"]["project_path"] = "."
@@ -478,7 +480,7 @@ def test_apply_policy_rejects_any_plan_operation_without_a_mapping(adapter, env,
 
 def test_apply_policy_requires_operations_for_every_planned_update(adapter, env, restore_on):
     unit, result = _reviewed(adapter, env)
-    with pytest.raises(ValueError, match="No isolated Pulumi apply policy"):
+    with pytest.raises(ValueError, match="Pulumi Restore AWS is not supported for this engine yet"):
         pulumi_mod._apply_policy(unit, env[0].plan, {})
     operations = copy.deepcopy(result.artifact.metadata["apply_operations"])
     operations[DB] = {**operations[SG], "type": "aws:rds/instance:Instance"}
@@ -522,7 +524,7 @@ def test_apply_policy_is_derived_from_the_receipt_and_rejects_a_tampered_one(ada
 
 def test_unsupported_update_cannot_produce_a_review(adapter, env, restore_on):
     fake, ctx = env
-    with pytest.raises(ValueError, match="No isolated Pulumi apply policy"):
+    with pytest.raises(ValueError, match="Pulumi Restore AWS is not supported for this engine yet"):
         adapter.preview(bound(), RevisionSpec(REV, "restore"), ctx)
     assert not list(ctx.work_dir.glob("pulumi-plan-*"))
 
@@ -1083,3 +1085,9 @@ def test_shared_code_outside_project_and_dynamic_imports(adapter, tmp_path):
     result = adapter.consumers(tree, "b" * 40, REV, ["shared/tags.ts"], [unit])
     assert result.affected_registered == (unit,) and result.shared_path_consumers == {"shared/tags.ts": ("proj",)}
     assert [o.file_path for o in result.opaque_dependencies] == ["proj/index.ts"]
+
+
+def test_bot_pr_cannot_add_dynamic_provider(adapter, tmp_path):
+    result = _check(adapter, tmp_path, lambda p: (p / "index.ts").write_text(
+        "new pulumi.dynamic.Resource(provider, 'resource', {});\n"))
+    assert any("adds a dynamic provider" in error for error in result.errors)

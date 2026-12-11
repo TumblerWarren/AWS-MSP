@@ -114,10 +114,10 @@ def test_message_names_the_pinned_versions_once_pinned():
     assert report.overall_status == "compatible_with_warnings"
 
 
-def test_stale_pin_blocks():
+def test_stale_pin_warns():
     rule, report = provider_rule({"main.tf": RANGES}, managed(aws="6.1.0", random="3.6.3"))
-    assert rule.status == "fail" and rule.message == STALE_PIN_MESSAGE
-    assert report.overall_status == "blocked"
+    assert rule.status == "warn" and rule.message == STALE_PIN_MESSAGE
+    assert report.overall_status == "compatible_with_warnings"
 
 
 def test_custom_provider_warns():
@@ -131,9 +131,9 @@ def test_custom_provider_warns():
     'provider "registry.terraform.io/hashicorp/aws" {\n  version = "5.82.2"\n}\n',
     'provider "registry.terraform.io/hashicorp/aws" {\n  version = "~> 5.0"\n  hashes = ["' + ZH + '"]\n}\n',
 ])
-def test_committed_lockfile_that_is_invalid_still_blocks(lock):
+def test_committed_lockfile_that_is_invalid_warns(lock):
     rule, report = provider_rule({"main.tf": RANGES, ".terraform.lock.hcl": lock})
-    assert rule.status == "fail" and report.overall_status == "blocked"
+    assert rule.status == "warn" and report.overall_status == "compatible_with_warnings"
 
 
 def test_committed_lockfile_wins_over_the_managed_pin():
@@ -216,20 +216,22 @@ def test_projection_rejects_a_pin_that_does_not_match_its_hash(tmp_path):
         copy_config(checkout(tmp_path), tmp_path / "projection", target)
 
 
-def test_projection_rejects_a_pin_that_no_longer_satisfies_the_repository(tmp_path):
+def test_projection_reviews_a_stale_pin_and_allows_dependency_resolution(tmp_path):
+    from msp_adapters.hcl_base import configuration_warnings
     target = binding(managed_lockfile=managed(aws="5.82.2", random="3.6.3"))
     tightened = RANGES.replace("~> 5.80", "~> 6.0")
-    with pytest.raises(ValueError, match=r"Pinned providers no longer satisfy the repository constraints\. Re-pin providers in MSP\."):
-        copy_config(checkout(tmp_path, tightened), tmp_path / "projection", target)
-    added = RANGES.replace("  required_providers {", '  required_providers {\n    tls = { source = "hashicorp/tls", version = "~> 4.0" }')
-    with pytest.raises(ValueError, match="no longer satisfy"):
-        copy_config(checkout(tmp_path, added), tmp_path / "projection", target)
+    projection = tmp_path / "projection"
+    copy_config(checkout(tmp_path, tightened), projection, target)
+    assert not (projection / ".terraform.lock.hcl").exists()
+    assert any(item["message"] == STALE_PIN_MESSAGE for item in configuration_warnings(projection))
 
 
-def test_ranges_without_any_lockfile_are_refused_outside_verification(tmp_path):
-    with pytest.raises(ValueError, match="committed .terraform.lock.hcl or an MSP-managed pin"):
-        copy_config(checkout(tmp_path), tmp_path / "projection", binding())
-    copy_config(checkout(tmp_path), tmp_path / "projection", binding(), pin_pending=True)
+def test_ranges_without_any_lockfile_warn_outside_verification(tmp_path):
+    from msp_adapters.hcl_base import configuration_warnings
+    projection = tmp_path / "projection"
+    copy_config(checkout(tmp_path), projection, binding())
+    assert any("no provider lockfile" in item["message"] for item in configuration_warnings(projection))
+    copy_config(checkout(tmp_path), projection, binding(), pin_pending=True)
 
 
 def test_every_runner_projection_uses_the_same_pin(tmp_path):
@@ -600,3 +602,26 @@ def test_runner_aws_errors_name_only_the_aws_error_code(monkeypatch):
         rc._aws_json("sts", "assume-role-with-web-identity", env={})
     assert str(info.value) == "Runner AWS operation failed (sts assume-role-with-web-identity: AccessDenied)"
     assert "secret detail" not in str(info.value)
+
+
+def test_remote_module_without_lock_can_record_the_lock_created_by_init(tmp_path):
+    source = RANGES + '\nmodule "remote" { source = "example/vpc/aws" }\n'
+    target = binding()
+    projection = tmp_path / "projection"
+    copy_config(checkout(tmp_path, source), projection, target)
+
+    def init(projected, config, *args, **kwargs):
+        assert "-lockfile=readonly" not in args
+        assert kwargs["pass_aws_creds"] is False
+        (projected / ".terraform.lock.hcl").write_text(lock_text())
+        modules = projected / ".terraform/modules"
+        modules.mkdir(parents=True)
+        (modules / "remote").mkdir()
+        (modules / "remote/main.tf").write_text('output "ready" { value = true }')
+        (modules / "modules.json").write_text('{"Modules":[{"Key":"","Source":"","Dir":"."},'
+                                              '{"Key":"remote","Source":"example/vpc/aws",'
+                                              '"Version":"1.0.0","Dir":".terraform/modules/remote"}]}')
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    evidence = prepare_dependencies(projection, target, runner=init)
+    assert evidence["provider_lock_sha256"] == hashlib.sha256((projection / ".terraform.lock.hcl").read_bytes()).hexdigest()

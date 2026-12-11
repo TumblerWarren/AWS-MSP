@@ -235,15 +235,16 @@ def test_unapproved_module_sources_warn_before_init(tmp_path, monkeypatch, sourc
     assert any("MSP_APPROVED_MODULE_SOURCES" in item["message"] for item in hcl_base.configuration_warnings(projection))
 
 
-def test_provider_constraint_requires_lockfile(tmp_path):
+def test_provider_constraint_without_lockfile_warns(tmp_path):
     config = '''terraform {
   required_providers {
     aws = { source = "hashicorp/aws", version = "~> 5.0" }
   }
 }'''
     base = repo(tmp_path, config, lock=False)
-    with pytest.raises(ValueError, match="committed .terraform.lock.hcl"):
-        copy_config(base, tmp_path / "projection", target())
+    copy_config(base, tmp_path / "projection", target())
+    assert any("no provider lockfile" in item["message"]
+               for item in hcl_base.configuration_warnings(tmp_path / "projection"))
     repo(tmp_path, config)
     copy_config(base, tmp_path / "projection", target())
 
@@ -454,12 +455,16 @@ def test_module_credentials_are_scoped_to_operator_hosts(monkeypatch, host, allo
 
 
 @pytest.mark.parametrize("pin", ['version = "5.1.0"', 'version = "~> 5.0"\n hashes = ["bad"]'])
-def test_prepare_rejects_unverifiable_provider_pins(tmp_path, pin):
+def test_prepare_reviews_unverifiable_provider_pins(tmp_path, pin):
     (tmp_path / ".terraform.lock.hcl").write_text('provider "registry.terraform.io/hashicorp/aws" {\n' + pin + '\n}')
-    def forbidden(*args, **kwargs):
-        pytest.fail("Invalid pins must be rejected before init")
-    with pytest.raises(ValueError, match="checksums"):
-        prepare_dependencies(tmp_path, target(), runner=forbidden)
+    calls = []
+    def init(*args, **kwargs):
+        calls.append(args)
+        assert kwargs["pass_aws_creds"] is False
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+    prepare_dependencies(tmp_path, target(), runner=init)
+    assert calls
+    assert any("checksums" in item["message"] for item in hcl_base.configuration_warnings(tmp_path))
 
 
 def test_opentofu_compatibility_requires_operator_image_pin(tmp_path, monkeypatch):
@@ -472,3 +477,20 @@ def test_opentofu_compatibility_requires_operator_image_pin(tmp_path, monkeypatc
     assert adapter.compatibility(unit, tree).overall_status == "blocked"
     monkeypatch.setenv("MSP_OPENTOFU_IMAGE", "ghcr.io/opentofu/opentofu:1.11.0-minimal@sha256:" + "a" * 64)
     assert adapter.compatibility(unit, tree).overall_status == "compatible"
+
+
+def test_default_secret_fetch_does_not_build_a_service_session_policy(tmp_path, monkeypatch):
+    monkeypatch.delenv("MSP_SCOPED_SESSIONS", raising=False)
+    monkeypatch.setattr(hcl_base, "secret_entries", lambda target: [{"name": "token"}])
+    def no_policy(*args, **kwargs):
+        pytest.fail("Default plan credentials must not be narrowed")
+    monkeypatch.setattr(hcl_base, "build_session_policy_bundle", no_policy)
+    policies = []
+    def fetch(target, policy):
+        policies.append(policy)
+        return {"TF_VAR_token": "runner-only"}, {"TF_VAR_token": "v1"}
+    monkeypatch.setattr(hcl_base, "fetch_secret_env", fetch)
+    ctx = ExecutionContext(repo_dir=tmp_path, work_dir=tmp_path, out_dir=tmp_path, aws_credentials_active=True,
+                           metadata={"tf_runner": lambda *a, **kw: subprocess.CompletedProcess(a, 0, b"", b"")})
+    get_adapter()._runner_from_ctx(ctx)(tmp_path, target(), "plan")
+    assert policies == [None]

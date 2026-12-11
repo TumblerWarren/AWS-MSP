@@ -656,3 +656,47 @@ def test_the_publish_step_writes_the_final_check_run_with_the_live_pr_decision(t
     final = json.loads((tmp_path / "out" / "check-run-final.json").read_text(encoding="utf-8"))
     assert ["status", "success"] in calls and final["conclusion"] == "success"
     assert final["summary"].startswith("### Needs your review") and final["title"] == "Passed: 1 environment(s)"
+
+
+def test_prod_tfvars_only_pr_projects_both_revisions_and_passes_gate(pr, monkeypatch):
+    pr.base = pr.commit({"envs/prod/backend.tf": backend("prod"),
+                         "envs/prod/main.tf": module("../../modules/vpc"),
+                         "envs/prod/prod.tfvars": 'label = "before"',
+                         "envs/prod/dev.tfvars": 'label = "dev"'})
+    pr.head = pr.commit({"envs/prod/prod.tfvars": 'label = "after"'})
+    monkeypatch.setenv("BASE_SHA", pr.base)
+    monkeypatch.setenv("HEAD_SHA", pr.head)
+    prod, dev = pr.targets(("envs/prod", "prod", DEV), ("envs/prod", "dev", DEV))
+    prod["var_files"], dev["var_files"] = ["prod.tfvars"], ["dev.tfvars"]
+    report = run_consumers(pr, monkeypatch, prod, [prod, dev],
+                           snapshot=[key_for_unit(bound_unit_from_payload(prod))])
+    assert [row["workspace"] for row in report["consumers"]] == ["prod"]
+    runner.cmd_pr_prepare(runner.parse_target(prod))
+    assert (pr.temp / "msp-base-projection/envs/prod/prod.tfvars").read_text() == 'label = "before"'
+    assert (pr.temp / "msp-head-projection/envs/prod/prod.tfvars").read_text() == 'label = "after"'
+    record = v2(pr, root_dir="envs/prod", reviewed_identity=reviewed_identity(prod), approved_adoptions=[])
+    code, verdict = gate_unit(pr, monkeypatch, prod, "approved_target", record, CLEAN, CLEAN, key="approved")
+    assert code is None and verdict["decision"] == "allow"
+
+
+def test_local_module_pr_passes_and_other_consumers_need_review(pr, monkeypatch):
+    dev, app = pr.targets(("roots/net", "dev", DEV), ("roots/app", "staging", STG))
+    report = run_consumers(pr, monkeypatch, dev, [dev, app])
+    assert len(report["consumers"]) == 2
+    runner.cmd_pr_prepare(runner.parse_target(dev))
+    assert (pr.temp / "msp-base-projection/modules/vpc/main.tf").is_file()
+    assert (pr.temp / "msp-head-projection/modules/vpc/main.tf").is_file()
+    code, selected = gate_unit(pr, monkeypatch, dev, "approved_target", v2(pr, approved_adoptions=[]), CLEAN, CLEAN, key="approved")
+    assert code is None and selected["decision"] == "allow"
+    assert any("all affected environments" in item["message"] for item in selected["review"])
+    code, other = gate_unit(pr, monkeypatch, app, "collateral", v2(pr), CHANGED, CLEAN)
+    assert code is None and other["decision"] == "allow"
+    assert any(item["id"] == "ENVIRONMENT_CHANGES" for item in other["review"])
+
+
+def test_module_provisioner_addition_still_blocks_the_agent_pr(pr, monkeypatch):
+    pr.head = pr.commit({"modules/vpc/main.tf": 'resource "aws_instance" "bad" { provisioner "local-exec" { command = "true" } }'})
+    monkeypatch.setenv("HEAD_SHA", pr.head)
+    dev, app = pr.targets(("roots/net", "dev", DEV), ("roots/app", "staging", STG))
+    report = run_consumers(pr, monkeypatch, dev, [dev, app])
+    assert any("provisioner" in error for error in report["prepare_errors"])

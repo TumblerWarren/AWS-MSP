@@ -946,14 +946,14 @@ def test_terragrunt_authorize_uses_the_reviewed_inner_unit_and_checks_egress_fir
             return root, inner
 
     _install(monkeypatch, runner, Adapter())
-    monkeypatch.setattr(runner, "restore_backend_config", lambda path: calls.add("backend", path) or {"backend": True})
+    monkeypatch.setattr(runner, "restore_backend_config", lambda path, binding: calls.add("backend", path, binding) or {"backend": True})
     monkeypatch.setattr(runner, "build_apply_session_policy",
                         lambda tgt, ops, **kw: calls.add("policy", tgt, ops, tuple(sorted(kw))) or {"Statement": []})
     (root / "msp_provider_session.tf").write_text("provider", encoding="utf-8")
     runner.cmd_restore_authorize(target)
     names = [call[0] for call in calls]
     assert names[:2] == ["egress", "context"]
-    assert ("backend", root) in calls
+    assert ("backend", root, inner) in calls
     policies = [call for call in calls if call[0] == "policy"]
     assert [p[1] for p in policies] == [inner, inner] and policies[0][2] == {"ops": 1}  # primary and chained checks
     assert "policy" in outputs
