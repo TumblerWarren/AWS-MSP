@@ -11,18 +11,23 @@ This repository contains the MSP platform application, its AWS infrastructure, t
 
 ## Quick Start (Local — Zero AWS/GitHub Needed First)
 
-### 1. Run the Backend
+### 1. See it working (offline demo)
+```powershell
+cd msp-platform\scripts\demo
+.\run-local-demo.ps1
+```
+Starts the console at `http://127.0.0.1:8080` with three seeded drift findings and prints the sign-in token. No AWS or GitHub needed. The full walkthrough, the live demo script, what is verified and the known limits are in [`msp-platform/docs/MVP.md`](msp-platform/docs/MVP.md).
+
+### 2. Run the backend and frontend for development
 ```powershell
 cd msp-platform\backend
 uv run uvicorn app.main:app --reload --port 8000
 ```
-
-### 2. Run the Frontend
 ```powershell
 cd msp-platform\frontend
 npm run dev
 ```
-Open `http://localhost:5173`, click **Load Demo Drift**, run **Investigate with AI**, and exercise **Restore AWS** or **Update Terraform**.
+Open `http://localhost:5173`.
 
 ### 3. Run the Automated Test Suite
 ```powershell
