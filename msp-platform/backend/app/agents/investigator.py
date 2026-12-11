@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from contextlib import ExitStack
 from typing import Any
 
@@ -99,20 +100,19 @@ def build_investigation_prompt(finding: Finding, tf_context: str) -> str:
 _build_investigation_prompt = build_investigation_prompt
 
 
-def investigator_role_for(finding: Finding, settings: Settings, bound_accounts: set[str] | frozenset[str] = frozenset()) -> str:
-    """The read-only investigator role for the finding's account.
+def investigator_role_for(finding: Finding, settings: Settings) -> str:
+    """The read-only role MSP assumes to investigate a finding: ``<prefix>member-investigator`` in the finding's account.
 
-    The configured investigator role (with its guardrail denies) is used unless the finding's resource lives in
-    another account that the target binds through its target, state, or provider accounts. Only then MSP uses that account's
-    ``<prefix>member-investigator``, which bootstrap/org deploys with the same denies. Plan roles are never used:
-    they can read state and secrets.
+    The same role is used in every account, including the account MSP runs in, so investigation never depends on
+    any other role. It comes from bootstrap/org/readonly-role.json (ReadOnlyAccess plus CloudTrail read, with
+    secrets, parameters, KMS decrypt and S3 object reads denied). Plan roles are never used: they can read state and
+    secrets. Only a finding without a real account ID (the offline demo) falls back to the configured role.
     """
-    role = settings.investigator_role_arn
-    parts = role.split(":") if role else []
     account = finding.account_id or ""
-    if role and len(parts) > 4 and account != parts[4] and account in bound_accounts:
-        return f"arn:aws:iam::{account}:role/{getattr(settings, 'role_prefix', 'msp-')}member-investigator"
-    return role
+    if re.fullmatch(r"\d{12}", account):
+        prefix = getattr(settings, "role_prefix", "msp-") or "msp-"
+        return f"arn:aws:iam::{account}:role/{prefix}member-investigator"
+    return settings.investigator_role_arn
 
 
 def _create_aws_mcp_clients(env: dict[str, str], settings: Settings) -> list[tuple[str, MCPClient]]:

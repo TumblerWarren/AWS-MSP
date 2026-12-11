@@ -65,7 +65,9 @@ aws cloudformation create-stack --region ap-south-1 --stack-name msp-readonly `
   --parameters ParameterKey=HubAccountId,ParameterValue=135443845882 ParameterKey=OrganizationId,ParameterValue=o-g1ewf4fzkl
 ```
 
-The hub account `135443845882` doesn't need it: MSP uses `msp-investigator-readonly` there.
+**Create it in the MSP account too (`135443845882`).** MSP investigates through `msp-member-investigator` in every
+account, including the one it runs in; it no longer uses `msp-investigator-readonly`. Until the role exists there, an
+investigation fails with "Account 135443845882 has no msp-member-investigator role MSP can assume".
 
 **Removal:** `aws cloudformation delete-stack-instances` then `delete-stack-set` for the StackSet, or `delete-stack` for a
 single account.

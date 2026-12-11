@@ -93,8 +93,7 @@ Do these once. Values are examples from the dev account.
 
 1. `bootstrap/`: apply with `onboarded_github_repositories`. Creates the state bucket, GitHub OIDC provider and
    the roles `msp-ci-plan-readonly` and `msp-ci-apply`.
-2. `infra/`: apply. Creates the ECS service, ECR, reports and approvals buckets, the operations table and
-   `msp-investigator-readonly`.
+2. `infra/`: apply. Creates the ECS service, ECR, reports and approvals buckets and the operations table.
 3. Backend settings: `MSP_API_TOKEN`, `MSP_AGENT_TOKEN` (different), `MSP_GITHUB_TOKEN`, `MSP_GITHUB_REPO`.
 4. GitHub (MSP repo, and each IaC repo in `repo` mode): environments `msp-onboarding` and `sandbox`; variables
    `AWS_CI_PLAN_ROLE_ARN` and `AWS_CI_APPLY_ROLE_ARN`; the token needs contents, pull requests, actions and workflows.

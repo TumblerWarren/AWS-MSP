@@ -155,9 +155,24 @@ async def test_client_routes_all_workflows_and_reports_to_run_repo(tmp_path, mon
 def test_investigator_target_state_provider_and_hub(account):
     from app.agents.investigator import investigator_role_for
     settings = Settings(_env_file=None, investigator_role_arn="arn:aws:iam::111111111111:role/msp-investigator-readonly")
-    bound = {"222222222222", "333333333333", "444444444444"}
-    role = investigator_role_for(SimpleNamespace(account_id=account), settings, bound)
-    assert role == (settings.investigator_role_arn if account == "111111111111" else f"arn:aws:iam::{account}:role/msp-member-investigator")
+    # Every account, hub included, uses the read-only member-investigator and never msp-investigator-readonly.
+    assert investigator_role_for(SimpleNamespace(account_id=account), settings) == f"arn:aws:iam::{account}:role/msp-member-investigator"
+
+
+def test_missing_investigator_role_fails_with_setup_guidance(monkeypatch):
+    from botocore.exceptions import ClientError
+    from app.services import aws_session
+
+    class Sts:
+        def assume_role(self, **_):
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "not authorized secret-needle"}}, "AssumeRole")
+
+    monkeypatch.setattr(aws_session.boto3, "client", lambda *a, **k: Sts())
+    with pytest.raises(RuntimeError) as error:
+        aws_session.build_readonly_mcp_env("ap-south-1", "arn:aws:iam::222222222222:role/msp-member-investigator")
+    message = str(error.value)
+    assert "Account 222222222222 has no msp-member-investigator role MSP can assume" in message
+    assert "read-only role stack" in message and "secret-needle" not in message
 
 
 def test_iam_repository_and_environment_trust_preserves_approval_denies():

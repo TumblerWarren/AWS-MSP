@@ -27,11 +27,10 @@ MSP does not try to protect the account from that maintainer.
 The MSP backend (ECS task role in the hub) needs read-only access in every account an onboarded
 repository manages, for investigation (CloudTrail, describe calls). It assumes:
 
-- `msp-investigator-readonly` in the hub account;
-- `<prefix>member-investigator` in every other account a target touches: the target's `account_id`, its
-  `state_account_id`, and every `provider_roles` account. bootstrap/org deploys it in every member account
-  with the same denies as the hub role (secrets, parameters, KMS decrypt, S3 object reads), trusting only the
-  hub backend role.
+- `<prefix>member-investigator` in the account of each finding, **including the hub account**: the target's
+  `account_id`, its `state_account_id`, and every `provider_roles` account. `bootstrap/org/readonly-role.json`
+  deploys it with denies on secrets, parameters, KMS decrypt and S3 object reads, trusting only the hub
+  backend role. No other role is used for investigation.
 
 Agents get these sessions only through the read-only MCP tools, as today.
 

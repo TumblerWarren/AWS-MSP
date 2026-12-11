@@ -1283,13 +1283,9 @@ class Orchestrator:
         )
         settings = self.settings.model_copy(update={"strands_model_id": model_id, "bedrock_region": region})
         target = self._verified_target_for(finding) or {}
-        provider_roles = target.get("provider_roles") or (target.get("engine_config") or {}).get("provider_roles") or {}
-        # Investigate where the resource lives, but only through investigator roles with guardrail denies,
-        # never a plan role. Single-account targets keep the configured investigator role.
-        bound_accounts = {role["account_id"] for role in provider_roles.values()} | {target.get("account_id"), target.get("state_account_id")}
-        settings = settings.model_copy(update={
-            "investigator_role_arn": investigator_role_for(finding, settings, bound_accounts),
-        })
+        # Investigate through the read-only member-investigator role in the finding's own account, in every
+        # account including the one MSP runs in. Never a plan role, which can read state and secrets.
+        settings = settings.model_copy(update={"investigator_role_arn": investigator_role_for(finding, settings)})
         finding.status = "investigating"
         self.store.save_finding(finding)
         self.store.record_audit(

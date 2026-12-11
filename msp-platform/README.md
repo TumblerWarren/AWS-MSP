@@ -157,7 +157,9 @@ The existing `MSP_DRIFT_REPORT_BUCKET` privately hosts the CloudFormation templa
 For repository-owned execution, publish MSP's reusable workflows and set `MSP_WORKFLOWS_REF` to their full
 40-character commit SHA, then set backend `MSP_WORKFLOW_MODE=repo` (`central` remains the default).
 Add IaC repository names to bootstrap `onboarded_github_repositories`, deploy the hub and organization roles,
-and keep infra `member_investigator_enabled=true` for every non-hub target/state/provider account.
+and keep infra `member_investigator_enabled=true`. Deploy `bootstrap/org/readonly-role.json` (the read-only
+`msp-member-investigator` role) in every target, state and provider account, **including the account MSP runs in**:
+investigation always uses that role.
 Create `msp-onboarding` and `sandbox` environments in each IaC repository. Configure runner variables,
 including plan/apply role ARNs, allowlists and the hub reports/approvals buckets there. Plan roles are read-only;
 only restore apply uses `sandbox`. MSP needs contents, pull requests, actions, workflows and checks write

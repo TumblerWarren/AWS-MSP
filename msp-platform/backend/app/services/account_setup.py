@@ -88,8 +88,7 @@ def account_checks(settings: Settings, targets: list[dict]) -> list[dict]:
         known = [t.get("investigator_access", {}).get(account, {}) for t in targets]
         latest = max(known, key=lambda e: e.get("at", ""), default={})
         confirmed = latest.get("status") == "pass"
-        hub_account = settings.hub_account_id or (settings.investigator_role_arn.split(":")[4] if settings.investigator_role_arn else "")
-        role_name = "msp-investigator-readonly" if account == hub_account else settings.role_prefix + "member-investigator"
+        role_name = settings.role_prefix + "member-investigator"
         checks.append({"id": f"investigator-role:{account}", "title": f"Account {account}: {role_name}", "status": "pass" if confirmed else "warn",
                        "message": "Read-only investigation succeeded at " + latest.get("at", "") if confirmed else "Investigator access is unknown. Verify checks plan access, not investigator access. Deploy the guarded investigator role and run an investigation to confirm.",
                        "fix_hint": "Deploy bootstrap/org and enable member_investigator_enabled in infra for non-hub accounts.", "setup_url": setup_path(account, region)})

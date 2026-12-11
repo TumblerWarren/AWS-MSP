@@ -151,11 +151,13 @@ every selected finding, not only the first.
   `*.auto.tfvars`), `provider_variables`, `secret_vars` and root `variable` blocks may not use the prefix. Repository
   files may not use the `zzzz_msp_` prefix MSP gives its generated files, so a file can't pose as MSP's and skip the
   provider checks, in verify, scans or the PR gate.
-- **Investigation.** Plan roles are never used to investigate, because they read state and secrets. The hub's
-  `msp-investigator-readonly` is used unless a finding's resource is in a bound `provider_roles` account. Only then
-  the backend assumes `<prefix>member-investigator` there, which bootstrap/org deploys with the same denies (secrets,
-  parameters, KMS decrypt, object reads), trusting only the hub backend role. Enable it in infra with
-  `member_investigator_enabled`.
+- **Investigation.** Plan roles are never used to investigate, because they read state and secrets. The backend
+  always assumes `<prefix>member-investigator` in the finding's own account, **including the account MSP runs
+  in**. It is deployed with `bootstrap/org/readonly-role.json` (ReadOnlyAccess plus CloudTrail read; secrets,
+  parameters, KMS decrypt and S3 object reads denied) and trusts only the hub backend role. If the role isn't
+  there, the investigation fails with "Account <id> has no msp-member-investigator role MSP can assume". The hub's
+  `msp-investigator-readonly` and `MSP_INVESTIGATOR_ROLE_ARN` remain only for findings without a real account ID
+  (the offline demo). Enable the backend's permission to assume the role with `member_investigator_enabled` in infra.
 - **Resource account.** The ARN fallback applies only when a resource's provider config can't be resolved, and only to
   accounts the binding knows. A resolved but unbound provider runs in the target account even when the resource points
   at another account.

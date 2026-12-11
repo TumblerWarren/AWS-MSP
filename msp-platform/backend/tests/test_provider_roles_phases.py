@@ -251,15 +251,15 @@ def test_restore_authorization_lists_every_account_touched():
 def test_investigator_uses_the_resource_account_role():
     from types import SimpleNamespace
     from app.agents.investigator import investigator_role_for
-    settings = SimpleNamespace(investigator_role_arn=f"arn:aws:iam::{HUB}:role/msp-investigator")
-    member_investigator = f"arn:aws:iam::{MEMBER}:role/msp-member-investigator"
-    # Single-account (nothing bound): the configured guarded role, whatever account the finding carries.
-    assert investigator_role_for(SimpleNamespace(account_id=HUB), settings) == settings.investigator_role_arn
-    assert investigator_role_for(SimpleNamespace(account_id=MEMBER), settings) == settings.investigator_role_arn
-    # A bound member account gets its guarded member-investigator, never a plan role.
-    assert investigator_role_for(SimpleNamespace(account_id=MEMBER), settings, {MEMBER}) == member_investigator
-    assert investigator_role_for(SimpleNamespace(account_id="999999999999"), settings, {MEMBER}) == settings.investigator_role_arn
-    assert investigator_role_for(SimpleNamespace(account_id=MEMBER), SimpleNamespace(investigator_role_arn=""), {MEMBER}) == ""
+    settings = SimpleNamespace(investigator_role_arn=f"arn:aws:iam::{HUB}:role/msp-investigator-readonly", role_prefix="msp-")
+    # The same guarded read-only role in every account, including the account MSP runs in.
+    for account in (HUB, MEMBER, "999999999999"):
+        assert investigator_role_for(SimpleNamespace(account_id=account), settings) == (
+            f"arn:aws:iam::{account}:role/msp-member-investigator")
+    assert investigator_role_for(SimpleNamespace(account_id=MEMBER), SimpleNamespace(
+        investigator_role_arn="", role_prefix="acme-")) == f"arn:aws:iam::{MEMBER}:role/acme-member-investigator"
+    # Only a finding without a real account (the offline demo) falls back to the configured role.
+    assert investigator_role_for(SimpleNamespace(account_id="sandbox-account"), settings) == settings.investigator_role_arn
 
 
 def test_other_owner_conflict_is_per_account(tmp_path):
