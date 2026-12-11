@@ -177,6 +177,13 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
         <Field name="state_locator" label="S3 state location" error={errors.state_locator} provenance={provenance?.state_locator}>
           {props => <input {...props} required pattern="s3://[^/]+/.+" placeholder="s3://bucket/key" value={locator} onChange={event => setLocator(event.target.value)} />}
         </Field>
+        {!editing && !draft && !bucket && key && /^s3:\/\/\//.test(locator) && (
+          <p className="console-secondary text-xs" role="note">
+            The repository sets the state key (<code>{key}</code>) but not the bucket. Type the bucket between{" "}
+            <code>s3://</code> and the key, for example <code>s3://my-state-bucket/{key}</code>. To skip this next time, add{" "}
+            <code>bucket = "my-state-bucket"</code> to this root&apos;s <code>backend.hcl</code> and MSP will read it.
+          </p>
+        )}
         <Field name="state_region" label="State bucket region (optional)" error={errors.state_region} provenance={provenance?.state_region}>
           {props => <input {...props} pattern="[a-z]{2}(-[a-z]+)+-[0-9]+" defaultValue={initial.state_region} placeholder="Defaults to AWS region" />}
         </Field>
