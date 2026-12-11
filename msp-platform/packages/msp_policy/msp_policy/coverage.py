@@ -285,7 +285,7 @@ def is_safe_static_relpath(rel: str) -> bool:
     return bool(parts) and all(p not in ("", ".", "..") for p in parts)
 
 
-def extract_static_file_reads(content: str, *, is_json: bool = False) -> tuple[list[tuple[str, str, str]], bool]:
+def extract_static_file_reads(content: str, *, is_json: bool = False, allow_parent: bool = False) -> tuple[list[tuple[str, str, str]], bool]:
     """Extract static repo-internal file reads via path.module/path.root.
 
     Returns ([(func, scope, rel_path), ...], has_opaque_file_read).
@@ -297,7 +297,7 @@ def extract_static_file_reads(content: str, *, is_json: bool = False) -> tuple[l
         func = match.group("func")
         scope = match.group("scope")
         rel = match.group("rel")
-        if not is_safe_static_relpath(rel):
+        if not is_safe_static_relpath(rel) and not (allow_parent and "${" not in rel and "%{" not in rel):
             return match.group(0)
         norm_rel = PurePosixPath(rel).as_posix()
         refs.append((func, scope, norm_rel))
@@ -361,10 +361,12 @@ def _parse_tf_file(
     allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
 ) -> None:
     import hcl2
+    from lark.exceptions import LarkError
 
     path = PurePosixPath(name)
     if metadata.split()[0] not in {"100644", "100755"}:
-        raise ValueError(f"Cannot resolve Terraform configuration at {name}")
+        config.opaque = True
+        return
     raw = subprocess.check_output(
         ["git", "-C", str(repo), "show", f"{revision}:{name}"],
         text=True,
@@ -438,8 +440,8 @@ def _parse_tf_file(
             _FILE_DATA_SOURCES.intersection(block)
             for block in _iter_data_blocks(data)
         )
-    except Exception as exc:
-        raise ValueError(f"Cannot resolve Terraform dependencies in {name}") from exc
+    except (ValueError, TypeError, AttributeError, KeyError, LarkError):
+        config.opaque = True
 
 
 def _load_configurations(
@@ -600,14 +602,13 @@ def adoption_coverage(
     allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
     file_suffixes: tuple[str, ...] = (".tf", ".tf.json"),
     unregistered_out: list[dict[str, Any]] | None = None,
+    warnings_out: list[tuple[str, str]] | None = None,
 ) -> tuple[list[dict[str, str | bool]], set[str]]:
-    """Cover local module consumers in both revisions, or reject unverifiable coverage.
+    """Return known affected roots, optionally reporting opaque and unregistered consumers."""
+    def warn(root: str, message: str) -> None:
+        if warnings_out is not None and (root, message) not in warnings_out:
+            warnings_out.append((root, message))
 
-    Every affected root in ``registered`` is returned for planning. An affected root that is not
-    registered is a consumer MSP cannot plan or gate: without ``unregistered_out`` this raises, naming
-    each root and how to onboard it. With ``unregistered_out`` the roots are appended instead so the
-    caller can report them and block.
-    """
     registered = tuple(_norm_dir(r) for r in registered)
     before, before_entries = _load_configurations(
         repo,
@@ -641,8 +642,12 @@ def adoption_coverage(
                 configs[directory].opaque or (configs[directory].modules - configs.keys())
                 for directory in dependencies
             ):
-                raise ValueError(f"Cannot verify repository file or module dependencies for {root}")
-            root_ref_files = _resolve_root_referenced_files(repo, rev, root, dependencies, configs, entries)
+                warn(root, "Some file or module dependencies could not be resolved statically.")
+            try:
+                root_ref_files = _resolve_root_referenced_files(repo, rev, root, dependencies, configs, entries)
+            except ValueError:
+                warn(root, "Some root-relative file dependencies could not be resolved.")
+                root_ref_files = {}
             affected = {
                 directory for directory in dependencies
                 if any(
@@ -669,9 +674,7 @@ def adoption_coverage(
                 for directory in affected:
                     consumers[directory].add(root)
 
-    if unregistered_roots:
-        if unregistered_out is None:
-            raise ValueError(unregistered_root_message(sorted(unregistered_roots)))
+    if unregistered_out is not None:
         unregistered_out.extend(
             {"path": root, "shared_paths": sorted(paths), "howto": ONBOARD_HINT}
             for root, paths in sorted(unregistered_roots.items())
@@ -681,15 +684,19 @@ def adoption_coverage(
         previous = before.get(directory, Configuration())
         candidate = after.get(directory, Configuration())
         if previous.backend != candidate.backend or previous.providers != candidate.providers:
-            raise ValueError(f"Terraform backend or provider configuration changed in {directory}")
+            warn(directory, "Terraform backend or provider configuration changed.")
         if previous.remote_modules != candidate.remote_modules:
-            raise ValueError(f"Terraform remote module source or version changed in {directory}")
+            warn(directory, "Terraform remote module source or version changed.")
 
     norm_fallbacks = {_norm_dir(k): v for k, v in (fallback_keys or {}).items()}
     matrix = []
     for root in registered:
         if root in hits:
-            key, prefix = _backend_identity(before[root], fallback_key=norm_fallbacks.get(root))
+            try:
+                key, prefix = _backend_identity(before.get(root, Configuration()), fallback_key=norm_fallbacks.get(root))
+            except ValueError:
+                warn(root, "The bound state key or workspace prefix could not be resolved from configuration.")
+                key, prefix = norm_fallbacks.get(root, ""), "env:"
             # Restrict automatic adoption to caller-level files. A local module
             # can have additional users beyond this repository's dependency graph.
             private_edits = (

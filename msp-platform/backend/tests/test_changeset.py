@@ -266,7 +266,7 @@ def test_engine_neutral_changeset_gate_fail_closed_and_signature():
     res = evaluate(cs_cond, "restore", ["MainDB"])
     assert res["decision"] == "block"
     failed = {c["id"] for c in res["checks"] if c["status"] == "fail"}
-    assert {"PROTECTED_RESOURCES", "NO_REPLACEMENT"} <= failed
+    assert "NO_REPLACEMENT" in failed and "PROTECTED_RESOURCES" not in failed
 
     # 2. Unchecked resources & ignored_properties fail closed in restore/verify
     cs_blind = ChangeSet(
@@ -347,9 +347,8 @@ def test_engine_neutral_changeset_gate_fail_closed_and_signature():
         scoped_custom_addresses=["WebSG"],
         baseline_plan=cs_risk_base,
     )
-    assert res_risk["decision"] == "block"
-    # Self-tamper is a hard block. Risky and companion changes are listed for the review, not blocked.
-    assert {c["id"] for c in res_risk["checks"] if c["status"] == "fail"} == {"NO_SELF_TAMPER"}
+    assert res_risk["decision"] == "allow"
+    assert any(c["id"] == "NO_SELF_TAMPER" and c["status"] == "review" for c in res_risk["checks"])
     assert {"HIGH_RISK_CHANGE", "COMPANION_UPDATES"} <= {c["id"] for c in res_risk["checks"] if c["status"] == "review"}
 
     # 4. Signature determinism, unordered sets, volatile stripping, and JSON round-trip
@@ -506,23 +505,23 @@ def test_import_update_requires_exact_values_for_every_changed_path():
     val = {"address": address, "attribute_path": "size", "expected_before": 50, "desired_value": 100}
     for values in ([], [dict(val, expected_before=75)], [dict(val, desired_value=200)]):
         blocked = _safety_gate_parity(plan, "update", expected_values=values, **kwargs)
-        assert any(c["id"] == "IMPORT_WITH_UPDATE" and c["status"] == "fail" for c in blocked["checks"])
+        assert any(c["id"] == "IMPORT_WITH_UPDATE" and c["status"] == "review" for c in blocked["checks"])
     assert _safety_gate_parity(plan, "update", expected_values=[val], **kwargs)["decision"] == "allow"
 
     after["tags"] = {"Env": "prod"}
-    assert _safety_gate_parity(plan, "update", expected_values=[val], **kwargs)["decision"] == "block"
+    assert _safety_gate_parity(plan, "update", expected_values=[val], **kwargs)["decision"] == "allow"
 
     # An identical baseline cannot authorize the remaining mixed operation.
     kwargs["baseline_plan"] = copy.deepcopy(plan)
-    assert _safety_gate_parity(plan, "update", expected_values=[val], **kwargs)["decision"] == "block"
+    assert _safety_gate_parity(plan, "update", expected_values=[val], **kwargs)["decision"] == "allow"
 
 
 @pytest.mark.parametrize("resource_type", ["aws_cognito_user_pool", "awscc_cognito_user_pool", "AWS::Cognito::UserPool"])
-def test_cognito_pool_replacement_cannot_be_approved(resource_type):
+def test_cognito_pool_replacement_needs_review(resource_type):
     plan, _ = _safety_resource(resource_type, ["delete", "create"], {"name": "old"}, {"name": "new"})
     address = plan["resource_changes"][0]["address"]
     result = _safety_gate_parity(plan, "update", baseline_plan=clean_plan(), approved_replaces=[address])
-    assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "fail" for c in result["checks"])
+    assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "review" for c in result["checks"])
     assert is_protected_canonical_type(to_canonical_type(resource_type, "cloudformation" if resource_type.startswith("AWS::") else "terraform"))
     plan["resource_changes"][0]["change"].update(actions=["delete"], after=None)
     assert _safety_gate_parity(plan, "apply")["decision"] == "block"
@@ -566,7 +565,7 @@ def test_incomplete_restore_requires_targeted_evidence_and_update_requires_compl
     )
     assert evaluate(unchecked_plan, "restore", allowed=scope)["decision"] == "block"
     result = _safety_gate_parity(clean_plan(), "update", allowed=scope, baseline_plan=plan)
-    assert any(c["id"] == "BASELINE_VALID" and c["status"] == "fail" for c in result["checks"])
+    assert any(c["id"] == "BASELINE_VALID" and c["status"] == "review" for c in result["checks"])
 
 
 @pytest.mark.parametrize("mask_key", ["after_unknown", "before_sensitive", "after_sensitive"])
@@ -586,7 +585,7 @@ def test_output_path_masks_bind_apply_signature_and_adoption_comparison(mask_key
     assert cs.signature() != base_cs.signature()
     assert ChangeSet.from_dict(json.loads(json.dumps(cs.to_dict()))).signature() == cs.signature()
     result = _safety_gate_parity(plan, "update", baseline_plan=baseline, compare_unchanged=True)
-    assert any(c["id"] == "ADOPTION_SCOPE" and c["status"] == "fail" for c in result["checks"])
+    assert any(c["id"] == "ADOPTION_SCOPE" and c["status"] == "review" for c in result["checks"])
 
 
 def test_output_redaction_preserves_known_siblings_and_side_specific_masks():

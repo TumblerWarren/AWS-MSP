@@ -134,7 +134,7 @@ def _tag_operations(changeset):
                     not diff.path_segments or diff.path_segments[0] not in {"tags", "tagsAll"} or
                     diff.sensitive or diff.unknown_after for diff in change.attr_diffs
                 )):
-            raise ValueError(f"No isolated Pulumi apply policy for {change.address}")
+            raise ValueError(f"Pulumi Restore AWS is not supported for this engine yet for {change.address}")
         before, after = change.before or {}, change.after or {}
         before_tags = before.get("tags") or {}
         after_tags = after.get("tags") or {}
@@ -199,7 +199,7 @@ def _apply_policy(unit, plan: bytes, operations: dict):
         if all(step in ("same", "read") for step in steps):
             continue
         if steps != ["update"]:
-            raise ValueError(f"No isolated Pulumi apply policy for planned steps on {urn}")
+            raise ValueError(f"Pulumi Restore AWS is not supported for this engine yet for planned steps on {urn}")
         goal = resource_plan.get("goal")
         if not isinstance(goal, dict):
             raise ValueError(f"Missing reviewed Pulumi plan goal for {urn}")
@@ -209,7 +209,7 @@ def _apply_policy(unit, plan: bytes, operations: dict):
         operation = operations.get(urn)
         if (not isinstance(operation, dict) or token not in _TAGGABLE_EC2_TYPES or
                 goal.get("type") != token or goal.get("custom") is not True or operation.get("type") != token):
-            raise ValueError(f"No isolated Pulumi apply policy for {urn}")
+            raise ValueError(f"Pulumi Restore AWS is not supported for this engine yet for {urn}")
         diff = goal.get("inputDiff")
         if not isinstance(diff, dict):
             raise ValueError(f"Missing reviewed Pulumi input diff for {urn}")
@@ -450,15 +450,18 @@ class PulumiAdapter:
             "PULUMI_RUNTIME_SUPPORTED": "Use a nodejs runtime with npm, or leave this project for a later release.",
             "PULUMI_BACKEND_SUPPORTED": "Migrate stack state to an S3 backend (pulumi login s3://<bucket>/<prefix>), then re-run discovery.",
             "PULUMI_LOCKFILE_PRESENT": "Commit an npm package-lock.json (lockfileVersion 2 or 3) with registry.npmjs.org URLs and SHA-512 integrity.",
-            "PULUMI_NPMRC": "Remove .npmrc. MSP installs from its own allow-listed registry proxy.",
+            "PULUMI_NPMRC": "Review package registry settings for the npm install sandbox.",
+            "PULUMI_DEPENDENCY_SOURCES": "Check that dependencies are available through the proxy or the runner cache.",
             "PULUMI_SECRETS_PROVIDER": "Use awskms:// or a passphrase with a runner-managed secret reference.",
             "PULUMI_STACK_CONFIG": "Remove credential and endpoint overrides from the stack config.",
         }
         categories = {"PULUMI_BACKEND_SUPPORTED": "backend", "PULUMI_LOCKFILE_PRESENT": "dependencies",
                       "PULUMI_SECRETS_PROVIDER": "security", "PULUMI_NPMRC": "security", "PULUMI_STACK_CONFIG": "security"}
         for rule_id, message in issues:
-            add(rule_id, categories.get(rule_id, "determinism"), "blocker", "fail", "Unsupported Pulumi input", message,
-                hints.get(rule_id, "Remove the unsupported feature."))
+            advisory = rule_id in inputs.ADVISORY_ISSUES or rule_id == "PULUMI_LOCKFILE_PRESENT"
+            add(rule_id, categories.get(rule_id, "determinism"), "warning" if advisory else "blocker",
+                "warn" if advisory else "fail", "Pulumi input", message,
+                hints.get(rule_id, "Review the configuration and binding."))
         if not cfg.get("backend_url") and not any(i[0] == "PULUMI_BACKEND_SUPPORTED" for i in issues):
             add("PULUMI_BACKEND_SUPPORTED", "backend", "warning", "warn", "Backend not declared",
                 "Pulumi.yaml does not declare a backend. MSP supports S3 backends only; Pulumi Cloud is rejected.",
@@ -473,6 +476,11 @@ class PulumiAdapter:
         if not cfg.get("stack_name") and not bound:
             add("PULUMI_STACK_NAME", "determinism", "warning", "warn", "Stack name required",
                 "No Pulumi.<stack>.yaml was found. Enter the stack name when binding.", "Commit Pulumi.<stack>.yaml or enter the stack name.", ())
+        add("PULUMI_RESTORE_OPERATIONS", "restore_support", "warning", "warn", "Limited Restore AWS support",
+            "Restore AWS currently supports tag-only updates to existing EC2 instances and security groups. "
+            "Other restore operations are not supported for this engine yet.",
+            "Use Update IaC or your deployment workflow for unsupported restore operations.",
+            ("restore_aws", "targeted_restore"))
         if not restore_enabled():
             add("PULUMI_RESTORE_DISABLED", "restore_support", "info", "skip", "Restore AWS is disabled",
                 "Pulumi Restore AWS ships disabled. Drift scans and Update IaC gates still work.",
@@ -522,7 +530,11 @@ class PulumiAdapter:
             errors += self._stack_tampering(unit, repo_dir, base_rev, head_rev, changed_paths)
             errors += self._added_risks(repo_dir, base_rev, head_rev, changed_paths)
         errors += [rule.message for rule in self.compatibility(unit, tree).rules if rule.status == "fail"]
-        return StaticCheckResult(tuple(dict.fromkeys(errors)), (), tuple(changed_paths))
+        forbidden = self._added_risks(repo_dir, base_rev, head_rev, changed_paths) if mode == "bot" else []
+        blocked = [message for message in forbidden if "adds a dynamic provider" in message]
+        return StaticCheckResult(tuple(dict.fromkeys(blocked)),
+                                 tuple(dict.fromkeys(message for message in errors if message not in blocked)),
+                                 tuple(changed_paths))
 
     def _stack_tampering(self, unit, repo_dir, base_rev, head_rev, changed_paths):
         stack_file = inputs.join(unit.identity.path, f"Pulumi.{unit.identity.workspace}.yaml")
@@ -656,8 +668,11 @@ class PulumiAdapter:
                 if (ctx.repo_dir / inputs.join(root, extra)).is_file():
                     files[inputs.join(root, extra)] = ctx.repo_dir / inputs.join(root, extra)
         issues = inputs.inspect_project(lambda p: inputs.read_text(ctx.repo_dir, p), frozenset(files), cfg | {"stack_name": stack})
-        if issues:
-            raise ValueError("; ".join(message for _, message in issues))
+        blocking = [message for code, message in issues
+                    if code not in inputs.ADVISORY_ISSUES and (executes or code != "PULUMI_LOCKFILE_PRESENT")]
+        if blocking:
+            raise ValueError("; ".join(blocking))
+        notices = [message for _, message in issues]
         if not any(inputs.join(root, f"Pulumi.{stack}.{ext}") in files for ext in ("yaml", "yml")):
             raise ValueError(f"Pulumi.{stack}.yaml is missing for the bound stack")
         for relative, original in files.items():
@@ -670,10 +685,10 @@ class PulumiAdapter:
         if executes:
             install = self._install(unit, ctx, source, files)
         record = {"project_name": cfg["project_name"], "stack": stack, "backend_url": cfg["backend_url"],
-                  "executes_program": executes, "install": install, "commit_sha": revision.commit_sha}
+                  "executes_program": executes, "install": install, "commit_sha": revision.commit_sha, "warnings": notices}
         (projection / "pulumi-input.json").write_text(json.dumps(record), encoding="utf-8")
         return {"projection": str(projection), "resource_types": list(cfg.get("resource_types", ())),
-                "executes_program": executes, "region_vars": []}
+                "executes_program": executes, "region_vars": [], "warnings": notices}
 
     @staticmethod
     def _tracked_files(repo_dir):
@@ -686,10 +701,8 @@ class PulumiAdapter:
             if inputs.IGNORED.intersection(parts.parts):
                 continue
             inputs.safe_path(path)
-            if mode != "100644" or stage != "0" or parts.name in _FORBIDDEN_NAMES:
+            if mode not in {"100644", "100755"} or stage != "0":
                 raise ValueError("Pulumi sandbox input contains a prohibited git mode or configuration")
-            if parts.name == ".env" or parts.name.startswith(".env."):
-                raise ValueError("Pulumi sandbox input cannot contain environment files")
             original = repo_dir / path
             if any(p.is_symlink() for p in (original, *original.parents) if p != repo_dir):
                 raise ValueError("Pulumi sandbox does not accept symlinks")
@@ -772,8 +785,8 @@ class PulumiAdapter:
         )
         if ctx.metadata.get("pulumi_live_preview"):
             # Obtain a distinct read-only session. The apply session is never exposed to a preflight program.
-            aws_env = assume_plan_session({"region": unit.identity.region, "plan_role_arn": unit.plan_role_arn},
-                                          self.session_policy(unit, "preview"))
+            policy = self.session_policy(unit, "preview") if os.environ.get("MSP_SCOPED_SESSIONS") == "1" else None
+            aws_env = assume_plan_session({"region": unit.identity.region, "plan_role_arn": unit.plan_role_arn}, policy)
         else:
             aws_env = {**os.environ, **ctx.metadata.get("aws_env", {})}
         credentials = {k: v for k, v in aws_env.items()

@@ -108,10 +108,11 @@ class SamAdapter(CloudFormationAdapter):
             self._validate_sam_config(unit, values)
         return issues, kinds
 
-    def _check_template(self, unit, template):
-        super()._check_template(unit, template)
+    def _template_warnings(self, unit, template):
+        notices = super()._template_warnings(unit, template)
         if not self._detect_template(template):
-            raise ValueError("SAM requires the AWS Serverless transform")
+            notices.append("The bound SAM template does not declare the AWS Serverless transform.")
+        return notices
 
     def _parameters(self, unit, ctx):
         overrides = super()._parameters(unit, ctx)

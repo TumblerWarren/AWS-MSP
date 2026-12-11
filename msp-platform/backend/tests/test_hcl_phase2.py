@@ -1,5 +1,6 @@
-﻿"""Phase 2 HCL adapter trust boundaries and evidence."""
+"""Phase 2 HCL adapter trust boundaries and evidence."""
 
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -54,7 +55,8 @@ def repo(tmp_path, source, *, lock_registry="registry.terraform.io", lock=True):
     return base
 
 
-def test_assume_role_alias_region_and_binding_round_trip(tmp_path):
+def test_assume_role_alias_region_and_binding_round_trip(tmp_path, monkeypatch):
+    monkeypatch.setenv("MSP_SCOPED_SESSIONS", "1")
     base = repo(tmp_path, '''
 variable "workload_role" { type = string }
 provider "aws" {
@@ -97,10 +99,11 @@ provider "awscc" {
     ('skip_credentials_validation = true', "provider identity"),
     ('assume_role_with_web_identity { role_arn = "' + ROLE + '" }', "provider identity"),
 ])
-def test_provider_identity_rejects_unbound_values(tmp_path, config, match):
+def test_provider_identity_warns_on_unbound_values(tmp_path, config, match):
     base = repo(tmp_path, 'provider "aws" {\n' + config + '\n}')
-    with pytest.raises(ValueError, match=match):
-        copy_config(base, tmp_path / "projection", target())
+    projection = tmp_path / "projection"
+    copy_config(base, projection, target())
+    assert any(match in item["message"] for item in hcl_base.configuration_warnings(projection))
 
 
 def test_target_rejects_cross_account_role_without_opt_in():
@@ -115,8 +118,9 @@ data "terraform_remote_state" "network" {
   config  = { bucket = "network-state", key = "network/terraform.tfstate", region = "us-east-1" }
 }
 ''')
-    with pytest.raises(ValueError, match="remote_state_keys"):
-        copy_config(base, tmp_path / "projection", target())
+    projection = tmp_path / "projection"
+    copy_config(base, projection, target())
+    assert any("remote_state_keys" in item["message"] for item in hcl_base.configuration_warnings(projection))
     binding = target(remote_state_keys=[{"bucket": "network-state", "key": "network/terraform.tfstate"}])
     copy_config(base, tmp_path / "projection", binding)
     statements = build_session_policy_bundle(binding)[0]["Statement"]
@@ -130,8 +134,8 @@ data "terraform_remote_state" "network" {
     for replacement in ('bucket = var.bucket', 'bucket = "network-state", profile = "host"',
                         'bucket = "network-state", endpoint = "https://example.com"'):
         (base / "main.tf").write_text(original.replace('bucket = "network-state"', replacement))
-        with pytest.raises(ValueError, match="remote_state_keys"):
-            copy_config(base, tmp_path / "projection", binding)
+        copy_config(base, projection, binding)
+        assert any("remote_state" in item["message"] for item in hcl_base.configuration_warnings(projection))
 
 
 def test_projection_and_coverage_of_literal_file_reads(tmp_path):
@@ -143,20 +147,27 @@ def test_projection_and_coverage_of_literal_file_reads(tmp_path):
     projection = tmp_path / "projection"
     copy_config(base, projection, target())
     assert (projection / "scripts" / "boot.sh").read_bytes() == b"script\x00data"
-    assert not (projection / "scripts" / "ignored.sh").exists()
+    assert (projection / "scripts" / "ignored.sh").read_text() == "don't copy"
     assert extract_static_file_reads(raw) == ([("filebase64", "root", "scripts/boot.sh")], False)
 
 
 @pytest.mark.parametrize("expr", [
-    'file(var.filename)', 'file("/etc/passwd")', 'file("${path.module}/../secret")',
-    'file("${path.module}/${var.filename}")', 'file("${path.module}/C:/foo")',
+    'file(var.filename)', 'file("${path.module}/${var.filename}")',
     'fileset(path.module, "**")',
 ])
-def test_opaque_file_reads_block_projection(tmp_path, expr):
+def test_opaque_file_reads_warn_in_projection(tmp_path, expr):
     raw = f'output "a" {{ value = {expr} }}'
     assert extract_static_file_reads(raw)[1] is True
     base = repo(tmp_path, raw)
-    with pytest.raises(ValueError, match="literal"):
+    projection = tmp_path / "projection"
+    copy_config(base, projection, target())
+    assert any("file reads" in item["message"] for item in hcl_base.configuration_warnings(projection))
+
+
+@pytest.mark.parametrize("expr", ['file("/etc/passwd")', 'file("${path.module}/../secret")', 'file("${path.module}/C:/foo")'])
+def test_static_file_reads_cannot_escape_the_checkout(tmp_path, expr):
+    base = repo(tmp_path, f'output "a" {{ value = {expr} }}')
+    with pytest.raises(ValueError, match="escapes"):
         copy_config(base, tmp_path / "projection", target())
 
 
@@ -200,12 +211,13 @@ def test_dependency_resolution_evidence_and_content_fence(tmp_path, monkeypatch,
 
     evidence = prepare_dependencies(projection, binding, runner=init)
     assert evidence["modules"][0]["version"] == resolved
-    assert evidence["modules"][0]["source"] == source
+    assert evidence["modules"][0]["source_sha256"] == hashlib.sha256(source.encode()).hexdigest()
     module_source = 'resource "aws_vpc" "changed" {}'
     assert dependency_digest(prepare_dependencies(projection, binding, runner=init)) != dependency_digest(evidence)
     module_source = 'resource "aws_vpc" "bad" {\n provisioner "local-exec" { command = "id" }\n}'
-    with pytest.raises(ValueError, match="Provisioner"):
-        prepare_dependencies(projection, binding, runner=init)
+    modified = prepare_dependencies(projection, binding, runner=init)
+    assert dependency_digest(modified) != dependency_digest(evidence)
+    assert any("Provisioner" in item["message"] for item in hcl_base.configuration_warnings(projection))
 
 
 @pytest.mark.parametrize("source,version", [
@@ -214,23 +226,25 @@ def test_dependency_resolution_evidence_and_content_fence(tmp_path, monkeypatch,
     ("git::https://github.com@other.example/acme/infra.git?ref=" + "a" * 40, None),
     ("private.example/acme/vpc/aws", "~> 5.0"),
 ])
-def test_unapproved_module_sources_block_before_init(tmp_path, monkeypatch, source, version):
+def test_unapproved_module_sources_warn_before_init(tmp_path, monkeypatch, source, version):
     monkeypatch.setenv("MSP_APPROVED_MODULE_SOURCES", "github.com/acme,private.example/acme")
     base = repo(tmp_path, f'module "test" {{\n source = "{source}"\n' +
                 (f' version = "{version}"\n' if version is not None else "") + "}\n")
-    with pytest.raises(ValueError, match="MSP_APPROVED_MODULE_SOURCES"):
-        copy_config(base, tmp_path / "projection", target())
+    projection = tmp_path / "projection"
+    copy_config(base, projection, target())
+    assert any("MSP_APPROVED_MODULE_SOURCES" in item["message"] for item in hcl_base.configuration_warnings(projection))
 
 
-def test_provider_constraint_requires_lockfile(tmp_path):
+def test_provider_constraint_without_lockfile_warns(tmp_path):
     config = '''terraform {
   required_providers {
     aws = { source = "hashicorp/aws", version = "~> 5.0" }
   }
 }'''
     base = repo(tmp_path, config, lock=False)
-    with pytest.raises(ValueError, match="committed .terraform.lock.hcl"):
-        copy_config(base, tmp_path / "projection", target())
+    copy_config(base, tmp_path / "projection", target())
+    assert any("no provider lockfile" in item["message"]
+               for item in hcl_base.configuration_warnings(tmp_path / "projection"))
     repo(tmp_path, config)
     copy_config(base, tmp_path / "projection", target())
 
@@ -337,8 +351,8 @@ terraform {
     assert any(kms == stmt["Resource"] and "kms:GenerateDataKey" in stmt["Action"]
                for stmt in build_session_policy_bundle(binding)[0]["Statement"])
     (base / "main.tf").write_text(BACKEND + extra.replace('"aws_kms"', '"external"'))
-    with pytest.raises(ValueError, match="Unsupported OpenTofu encryption"):
-        copy_config(base, projection, binding)
+    copy_config(base, projection, binding)
+    assert any("Unsupported OpenTofu encryption" in item["message"] for item in hcl_base.configuration_warnings(projection))
 
 
 def test_compatibility_names_exact_fix_fields(tmp_path):
@@ -354,9 +368,9 @@ data "terraform_remote_state" "network" {
     tree = RepoTree("acme/infra", "main", "a" * 40, files, local_dir=base)
     unit = adapter.validate_binding(target())
     blocked = {r.rule_id: r for r in adapter.compatibility(unit, tree).rules}
-    assert blocked["TF_PROVIDER_IDENTITY"].status == "fail"
+    assert blocked["TF_PROVIDER_IDENTITY"].status == "warn"
     assert "allowed_regions" in blocked["TF_PROVIDER_IDENTITY"].fix_hint
-    assert blocked["TF_REMOTE_STATE"].status == "fail"
+    assert blocked["TF_REMOTE_STATE"].status == "warn"
     assert "remote_state_keys" in blocked["TF_REMOTE_STATE"].fix_hint
     unit = adapter.validate_binding(target(allowed_regions=["us-west-2"], remote_state_keys=["s3://net-state/net.tfstate"]))
     passed = {r.rule_id: r for r in adapter.compatibility(unit, tree).rules}
@@ -385,9 +399,10 @@ def test_bound_compatibility_shares_runner_validation(tmp_path, config):
     unit = adapter.validate_binding(target())
     tree = RepoTree("acme/infra", "main", "a" * 40,
                     frozenset(path.name for path in base.iterdir()), local_dir=base)
-    assert adapter.compatibility(unit, tree).overall_status == "blocked"
-    with pytest.raises(ValueError):
-        copy_config(base, tmp_path / "projection", target())
+    assert adapter.compatibility(unit, tree).overall_status == "compatible_with_warnings"
+    projection = tmp_path / "projection"
+    copy_config(base, projection, target())
+    assert hcl_base.configuration_warnings(projection)
 
 
 def test_compatibility_revalidates_operator_secret_prefix(tmp_path, monkeypatch):
@@ -440,12 +455,16 @@ def test_module_credentials_are_scoped_to_operator_hosts(monkeypatch, host, allo
 
 
 @pytest.mark.parametrize("pin", ['version = "5.1.0"', 'version = "~> 5.0"\n hashes = ["bad"]'])
-def test_prepare_rejects_unverifiable_provider_pins(tmp_path, pin):
+def test_prepare_reviews_unverifiable_provider_pins(tmp_path, pin):
     (tmp_path / ".terraform.lock.hcl").write_text('provider "registry.terraform.io/hashicorp/aws" {\n' + pin + '\n}')
-    def forbidden(*args, **kwargs):
-        pytest.fail("Invalid pins must be rejected before init")
-    with pytest.raises(ValueError, match="checksums"):
-        prepare_dependencies(tmp_path, target(), runner=forbidden)
+    calls = []
+    def init(*args, **kwargs):
+        calls.append(args)
+        assert kwargs["pass_aws_creds"] is False
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+    prepare_dependencies(tmp_path, target(), runner=init)
+    assert calls
+    assert any("checksums" in item["message"] for item in hcl_base.configuration_warnings(tmp_path))
 
 
 def test_opentofu_compatibility_requires_operator_image_pin(tmp_path, monkeypatch):
@@ -458,3 +477,20 @@ def test_opentofu_compatibility_requires_operator_image_pin(tmp_path, monkeypatc
     assert adapter.compatibility(unit, tree).overall_status == "blocked"
     monkeypatch.setenv("MSP_OPENTOFU_IMAGE", "ghcr.io/opentofu/opentofu:1.11.0-minimal@sha256:" + "a" * 64)
     assert adapter.compatibility(unit, tree).overall_status == "compatible"
+
+
+def test_default_secret_fetch_does_not_build_a_service_session_policy(tmp_path, monkeypatch):
+    monkeypatch.delenv("MSP_SCOPED_SESSIONS", raising=False)
+    monkeypatch.setattr(hcl_base, "secret_entries", lambda target: [{"name": "token"}])
+    def no_policy(*args, **kwargs):
+        pytest.fail("Default plan credentials must not be narrowed")
+    monkeypatch.setattr(hcl_base, "build_session_policy_bundle", no_policy)
+    policies = []
+    def fetch(target, policy):
+        policies.append(policy)
+        return {"TF_VAR_token": "runner-only"}, {"TF_VAR_token": "v1"}
+    monkeypatch.setattr(hcl_base, "fetch_secret_env", fetch)
+    ctx = ExecutionContext(repo_dir=tmp_path, work_dir=tmp_path, out_dir=tmp_path, aws_credentials_active=True,
+                           metadata={"tf_runner": lambda *a, **kw: subprocess.CompletedProcess(a, 0, b"", b"")})
+    get_adapter()._runner_from_ctx(ctx)(tmp_path, target(), "plan")
+    assert policies == [None]

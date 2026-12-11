@@ -16,7 +16,7 @@ The onboarding prerequisites report two checks for each target branch. One repor
 
 A GitHub Actions `GITHUB_TOKEN` cannot create check runs on a repository other than the one running the workflow. For a target repository that differs from the MSP worker repository, set the worker secret `MSP_CHECKS_TOKEN` to a GitHub App installation token with **Checks: write** on the target repository. Without it the workflow warns and the commit status carries the result.
 
-Items under **Needs your review** never block the PR. They are the things the reviewer should read before merging: high-risk changes (security groups opened to the world, IAM and policy changes, deletion protection removed and similar), companion updates to resources outside the selected scope, changes to Terraform outputs, creates, deletes and replacements, and any change planned in an environment you did not select. If the change is not acceptable, ask the agent in MSP to revise the PR. The gate then runs again for the new head.
+**Needs your review** starts with protected-resource deletes or replacements and changes to MSP trust or IAM controls. It also lists risky changes, companion operations, lifecycle suppression, lockfile or path changes, incomplete evidence, and affected environments that are unregistered, opaque, or above `MSP_MAX_CONSUMER_UNITS`. Review the current plans and any gaps before merging. Ask the agent in MSP to revise the PR if needed. MSP evaluates the new head again.
 
 ## Review a PR
 
@@ -29,18 +29,9 @@ If a PR merges at a different head or base from the one the gate evaluated, MSP 
 
 ## What blocks the PR
 
-Only hard-safety violations return **fail** and block the merge. Nothing a human clicks can override them:
+The gate checks the agent-authored diff for added provisioners, `external` or `http` data sources, providers and module sources. MSP accepts declarations already in the base revision. The gate's verdict must match the PR head and base commits.
 
-- Plan errors or incomplete plans, in any environment.
-- Stale evidence, a moved base, or a head that differs from the one evaluated.
-- An affected environment that is not onboarded, or more affected environments than `MSP_MAX_CONSUMER_UNITS`.
-- Deleting or replacing a protected resource type.
-- Changes to MSP's own trust and IAM controls (self-tamper).
-- Static security violations: provisioners, unapproved module or provider sources, suppressed drift (`ignore_changes`), and similar.
-- Containment failures: reading outside the repository projection, unapproved assume-role or secret references, and similar.
-- Creates, deletes and stateful replacements in the selected environment that the engineer's selection does not describe, and a PR that leaves a selected resource still drifting. The selection (adoption imports, typed creates and replaces) is recorded when the PR is opened. It is checkpoint 1, not a separate approval.
-
-An engineer chooses the reconciliation direction in MSP. Agents cannot choose a direction or merge.
+An engineer chooses the reconciliation direction in MSP and merges in GitHub. Agents can prepare code changes with the evidence they can access.
 
 ## How the gate decides
 

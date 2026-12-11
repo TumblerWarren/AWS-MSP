@@ -277,7 +277,7 @@ def test_adapter_detect_determinism_and_ignored_dirs(engine: str, tmp_path: Path
 
 
 @pytest.mark.parametrize("engine", registered_engines())
-def test_adapter_compatibility_schema_and_fail_closed(engine: str, tmp_path: Path):
+def test_adapter_compatibility_schema_and_rule_severity(engine: str, tmp_path: Path):
     adapter = get_adapter(engine)
     ok_tree = _sample_repo_tree(engine, tmp_path, blocked=False)
     ok_units = adapter.detect(ok_tree)
@@ -290,7 +290,9 @@ def test_adapter_compatibility_schema_and_fail_closed(engine: str, tmp_path: Pat
         assert ok_report.capabilities["update_iac"]
         assert not ok_report.capabilities["targeted_restore"]
     elif engine in PULUMI_ENGINES:
-        assert ok_report.overall_status == "compatible"
+        assert ok_report.overall_status == "compatible_with_warnings"
+        assert any(rule.rule_id == "PULUMI_RESTORE_OPERATIONS" and rule.status == "warn"
+                   for rule in ok_report.rules)
         assert ok_report.capabilities["drift_scan"] and ok_report.capabilities["update_iac"]
         assert not ok_report.capabilities["attribute_adoption"]
     else:
@@ -302,6 +304,11 @@ def test_adapter_compatibility_schema_and_fail_closed(engine: str, tmp_path: Pat
     bad_report = adapter.compatibility(bad_units[0], bad_tree)
     bad_dict = bad_report.to_dict()
     jsonschema.validate(instance=bad_dict, schema=COMPATIBILITY_REPORT_SCHEMA)
+    if engine in {"cloudformation", "sam", "terragrunt"}:
+        assert bad_report.overall_status == "compatible_with_warnings"
+        assert bad_report.capabilities["drift_scan"]
+        assert any(rule.status == "warn" and rule.fix_hint for rule in bad_report.rules)
+        return
     assert bad_report.overall_status == "blocked"
     failed_blockers = [r for r in bad_report.rules if r.severity == "blocker" and r.status == "fail"]
     assert failed_blockers

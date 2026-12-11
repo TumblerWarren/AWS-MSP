@@ -247,7 +247,7 @@ async def test_bedrock_sandbox_agent_round_trip(tmp_path, monkeypatch, configure
 
 
 @pytest.mark.parametrize(("name", "mode", "error"), [
-    ("shared/main.tf", 0o644, "outside the approved"),
+    ("shared/state.tfstate", 0o644, "Invalid file"),
     ("infra/ignored.tf", 0o644, "ignored"),
     ("infra/exec.tf", 0o755, "non-executable"),
     ("infra/../escape.tf", 0o644, "Invalid checkout-relative"),
@@ -262,6 +262,18 @@ def test_sandbox_changes_are_checked_before_applying_any_files(tmp_path, name, m
         patcher_workspace.apply_workspace_changes(tmp_path, "infra", before, output)
     assert not (tmp_path / "infra/valid.tf").exists()
     assert not _git(tmp_path, "status", "--porcelain")
+
+
+def test_workspace_accepts_checkout_local_shared_hcl_and_lockfile_edits(tmp_path):
+    _checkout(tmp_path)
+    before = patcher_workspace.snapshot_checkout(tmp_path, "infra")
+    diff, changed = patcher_workspace.apply_workspace_changes(tmp_path, "infra", before, {
+        **before,
+        "shared/main.tf": _File(0o644, b"# checkout-local module\n"),
+        "infra/.terraform.lock.hcl": _File(0o644, b"# committed lockfile\n"),
+    })
+    assert changed == ["infra/.terraform.lock.hcl", "shared/main.tf"]
+    assert "+# checkout-local module" in diff and "+# committed lockfile" in diff
 
 
 def test_concurrent_target_edits_are_preserved(tmp_path):

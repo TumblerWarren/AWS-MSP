@@ -123,7 +123,7 @@ def _install_config():
     return network, proxy, ["/tmp/npm-cache"]
 
 
-def _assembly(output):
+def _assembly(output, *, warnings=None):
     manifest = _object(read_file(output, "manifest.json"))
     if manifest.get("missing"):
         raise ValueError("CDK synth reported lookups missing from cdk.context.json")
@@ -131,7 +131,21 @@ def _assembly(output):
     for key, artifact in manifest.get("artifacts", {}).items():
         kind = artifact.get("type")
         if kind == "cdk:cloud-assembly":
-            raise ValueError("Nested CDK cloud assemblies require manual review")
+            directory = safe_path(artifact["properties"]["directoryName"], directory=True)
+            if directory == ".":
+                raise ValueError("A nested CDK assembly must be in a child directory")
+            nested = output
+            for part in PurePosixPath(directory).parts:
+                nested /= part
+                if nested.is_symlink() or nested.is_junction():
+                    raise ValueError("Nested CDK assemblies must stay inside the output directory")
+            if warnings is not None:
+                warnings.append("CDK synthesized a nested cloud assembly. Review affected stack coverage.")
+            for identity, template in _assembly(nested, warnings=warnings).items():
+                if identity in stacks:
+                    raise ValueError("Duplicate CDK stack binding in the cloud assembly")
+                stacks[identity] = template
+            continue
         if kind != "aws:cloudformation:stack":
             continue
         props = artifact["properties"]
@@ -205,7 +219,7 @@ class CdkAdapter(CloudFormationAdapter):
         if protect_adoption:
             errors.append("CDK attribute adoption is unsupported")
         errors.extend(rule.message for rule in self.compatibility(unit, tree).rules if rule.status == "fail")
-        return StaticCheckResult(tuple(errors), (), tuple(changed_paths))
+        return StaticCheckResult((), tuple(errors), tuple(changed_paths))
 
     def _prepare_template(self, unit, ctx, projection):
         cfg = unit.engine_config
@@ -222,7 +236,7 @@ class CdkAdapter(CloudFormationAdapter):
             if IGNORED.intersection(parts.parts):
                 continue
             safe_path(path)
-            if mode != "100644" or stage != "0" or parts.name in {".npmrc", ".netrc", ".gitmodules"}:
+            if mode not in {"100644", "100755"} or stage != "0" or parts.name in {".npmrc", ".netrc", ".gitmodules"}:
                 raise ValueError("CDK sandbox input contains a prohibited git mode or configuration")
             if parts.name == ".env" or parts.name.startswith(".env."):
                 raise ValueError("CDK sandbox input cannot contain environment files")
@@ -255,10 +269,11 @@ class CdkAdapter(CloudFormationAdapter):
         _sandbox(image, source, cwd, "none", [
             "./node_modules/.bin/cdk", "synth", "--no-lookups", "--output", "/assembly", "--quiet",
         ], output=output, timeout=min(180, ctx.timeout_seconds))
-        stacks = _assembly(output)
+        warnings = []
+        stacks = _assembly(output, warnings=warnings)
         identity = unit.identity
         key = f"aws://{identity.account_id}/{identity.region}/{identity.workspace}"
         if key not in stacks:
             raise ValueError("CDK did not synthesize the bound stack name, account, and region")
         return stacks[key], {"assembly": {name: digest(template) for name, template in stacks.items()},
-                             "assembly_stack": key}
+                             "assembly_stack": key, "assembly_warnings": warnings}

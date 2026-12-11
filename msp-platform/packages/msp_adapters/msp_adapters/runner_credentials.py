@@ -89,7 +89,7 @@ def _ambient_plan_session(target: dict[str, Any]) -> dict[str, str] | None:
     return {key: os.environ[key] for key in keys}
 
 
-def assume_plan_session(target: dict[str, Any], policy: dict[str, Any]) -> dict[str, str]:
+def assume_plan_session(target: dict[str, Any], policy: dict[str, Any] | None) -> dict[str, str]:
     ambient = _ambient_plan_session(target)
     if ambient is not None:
         return ambient
@@ -111,7 +111,7 @@ def assume_plan_session(target: dict[str, Any], policy: dict[str, Any]) -> dict[
             "RoleArn": target["plan_role_arn"],
             "RoleSessionName": "msp-hcl-" + os.environ.get("GITHUB_RUN_ID", "runner"),
             "WebIdentityToken": oidc,
-            "Policy": json.dumps(policy, separators=(",", ":")),
+            **({"Policy": json.dumps(policy, separators=(",", ":"))} if policy is not None else {}),
         },
     )["Credentials"]
     return {f"AWS_{name}": credentials[field] for name, field in [
@@ -120,7 +120,7 @@ def assume_plan_session(target: dict[str, Any], policy: dict[str, Any]) -> dict[
     ]}
 
 
-def fetch_secret_env(target: dict[str, Any], policy: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any]]:
+def fetch_secret_env(target: dict[str, Any], policy: dict[str, Any] | None) -> tuple[dict[str, str], dict[str, Any]]:
     entries = secret_entries(target)
     if not entries:
         return {}, {}

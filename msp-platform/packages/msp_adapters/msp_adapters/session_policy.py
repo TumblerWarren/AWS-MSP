@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import warnings
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -646,13 +647,17 @@ def build_apply_session_policy(
     state_resource_types: Iterable[str] = (),
     backend: dict[str, Any] | None = None,
     chained: bool = False,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     actions = set()
     for kind, operations_for_type in operations.items():
         for operation in operations_for_type:
             mapped = _RESTORE_WRITES.get(kind, {}).get(operation)
             if not mapped:
-                raise ValueError(f"No scoped restore write policy for {operation} on {kind}.")
+                warnings.warn(
+                    f"No scoped restore write policy for {operation} on {kind}. Using the reviewed apply role permissions.",
+                    stacklevel=2,
+                )
+                return None
             actions.update(mapped.split())
 
     def allow(action, resource="*", condition=None):

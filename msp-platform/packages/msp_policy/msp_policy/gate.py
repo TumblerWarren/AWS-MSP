@@ -514,7 +514,7 @@ def evaluate(
     )
 
     # 2. Global protected-resource guard (skipped here in baseline-aware scoped mode so unchanged baseline items are attributed cleanly)
-    if not is_scoped_update:
+    if mode in ('update', 'apply') and not is_scoped_update:
         destructive = [c.address for c in changes if (c.is_delete or c.is_replace) and _is_protected_rc(c)]
         if destructive:
             checks.append(
@@ -622,8 +622,16 @@ def evaluate(
                 deletes,
             )
         )
-        if creates and not allow_create:
-            checks.append(Check("NO_CREATION", "fail", "Restore would create resources (not enabled).", creates))
+        deleted = {entry.address for entry in cs.drift_entries if entry.kind == "deleted"}
+        unrelated_creates = sorted(set(creates) - deleted)
+        if unrelated_creates:
+            checks.append(Check(
+                "NO_CREATION", "fail", "Restore can only re-create resources observed missing in AWS.",
+                unrelated_creates,
+            ))
+        recreated = sorted(set(creates) & deleted)
+        if recreated:
+            checks.append(Check("RESTORE_RECREATION", "pass", "Restore re-creates deleted selected resources.", recreated))
         changed = {c.address for c in changes}
         nothing = sorted(a for a in allowed_set if a not in changed)
         if nothing:
@@ -830,7 +838,7 @@ def evaluate(
         )
         if tamper_bad:
             checks.append(
-                Check("NO_SELF_TAMPER", "fail", "Bot PR cannot modify reconciliation trust/IAM controls.", tamper_bad)
+                Check("NO_SELF_TAMPER", "fail", "Plan changes reconciliation trust or IAM controls.", tamper_bad)
             )
         if import_bad:
             checks.append(
@@ -1077,6 +1085,26 @@ def evaluate(
     summary = {"create": 0, "update": 0, "delete": 0, "replace": 0, "import": 0, "move": 0, "forget": 0, "no-op": 0}
     for c in all_changes:
         summary[c.kind if c.kind in summary else "no-op"] += 1
+
+    if mode == "update":
+        reported_tamper = set(cs.engine_metadata.get("self_tamper_addresses") or [])
+        baseline_ops = _change_signature_map(baseline_cs) if baseline_cs is not None else {}
+        head_ops = _change_signature_map(cs)
+        introduced = [c for c in effective_ops if head_ops[c.instance_key] != baseline_ops.get(c.instance_key)]
+        tamper = sorted({c.address for c in introduced if c.address in reported_tamper or _is_self_tamper_resource(c)})
+        protected = sorted({c.address for c in introduced if (c.is_delete or c.is_replace) and _is_protected_rc(c)})
+        for check_id, message, addresses in (
+            ("NO_SELF_TAMPER", "Plan changes reconciliation trust or IAM controls.", tamper),
+            ("PROTECTED_RESOURCES", "Plan would delete or replace protected resources.", protected),
+        ):
+            if addresses and not any(check.id == check_id and check.status != "pass" for check in checks):
+                checks = [check for check in checks if check.id != check_id]
+                checks.append(Check(check_id, "review", message, addresses))
+        # Updates end in GitHub review. Only the revision binding is a blocking
+        # policy check here; agent-authored additions are checked on the diff.
+        for check in checks:
+            if check.status == "fail" and check.id != "STALE_COMMIT":
+                check.status = "review"
 
     decision = "block" if any(c.status == "fail" for c in checks) else "allow"
     return {

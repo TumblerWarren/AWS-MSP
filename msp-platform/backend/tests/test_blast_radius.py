@@ -171,8 +171,8 @@ def test_unregistered_root_is_reported_with_onboarding_guidance(repo):
     payloads = [payload("roots/net", "dev", DEV), payload("roots/app", "dev", DEV)]
     result = resolve_blast_radius(root, base, head, ["modules/vpc/main.tf"], payloads)
     assert [u["path"] for u in result.unregistered] == [".environments/prod"]
-    (reason,) = [r for r in result.blocking_reasons() if r.startswith("UNREGISTERED")]
-    assert ".environments/prod" in reason and "Onboard" in reason
+    assert not result.blocking_reasons()
+    assert "Onboard" in result.unregistered[0]["howto"]
     # The onboarded consumers are still resolved so they can be named in the report.
     assert len(result.consumers) == 2
 
@@ -181,8 +181,10 @@ def test_adoption_coverage_names_every_unregistered_root_and_how_to_onboard(repo
     root, commit = repo
     base = shared_repo(commit, extra={"envs/a/main.tf": module("../../modules/vpc"), "envs/b/main.tf": module("../../modules/vpc")})
     head = edit_shared(commit)
-    with pytest.raises(ValueError, match=r"unregistered root: envs/a, envs/b\. Onboard it in MSP"):
-        adoption_coverage(root, base, head, ("roots/net", "roots/app"), ["modules/vpc/main.tf"])
+    unregistered = []
+    adoption_coverage(root, base, head, ("roots/net", "roots/app"), ["modules/vpc/main.tf"], unregistered_out=unregistered)
+    assert [item["path"] for item in unregistered] == ["envs/a", "envs/b"]
+    assert all("Onboard it in MSP" in item["howto"] for item in unregistered)
 
 
 def test_onboarded_consumers_are_planned_not_rejected(repo):
@@ -193,16 +195,16 @@ def test_onboarded_consumers_are_planned_not_rejected(repo):
     assert {row["root_dir"] for row in matrix} == {"roots/net", "roots/app"}
 
 
-def test_opaque_graph_fails_closed(repo):
+def test_opaque_graph_warns(repo):
     root, commit = repo
     base = shared_repo(commit, extra={"roots/app/files.tf": 'output "x" { value = file(var.filename) }\n'})
     head = edit_shared(commit)
     result = resolve_blast_radius(root, base, head, ["modules/vpc/main.tf"], [payload("roots/net", "dev", DEV)])
-    assert any("Cannot verify repository file or module dependencies" in o["reason"] for o in result.opaque)
-    assert any(r.startswith("OPAQUE_DEPENDENCY") for r in result.blocking_reasons())
+    assert any("could not be resolved statically" in o["reason"] for o in result.opaque)
+    assert not result.blocking_reasons()
 
 
-def test_consumer_count_above_cap_blocks(repo, monkeypatch):
+def test_consumer_count_above_cap_keeps_registered_consumers(repo, monkeypatch):
     root, commit = repo
     base = shared_repo(commit)
     head = edit_shared(commit)
@@ -210,7 +212,7 @@ def test_consumer_count_above_cap_blocks(repo, monkeypatch):
     monkeypatch.setenv("MSP_MAX_CONSUMER_UNITS", "2")
     result = resolve_blast_radius(root, base, head, ["modules/vpc/main.tf"], payloads)
     assert len(result.consumers) == 3
-    assert any(r.startswith("BLAST_RADIUS_EXCEEDS_LIMIT") for r in result.blocking_reasons())
+    assert result.limit == 2 and not result.blocking_reasons()
     monkeypatch.setenv("MSP_MAX_CONSUMER_UNITS", "3")
     assert not resolve_blast_radius(root, base, head, ["modules/vpc/main.tf"], payloads).blocking_reasons()
 
@@ -296,24 +298,24 @@ def test_collateral_creates_and_unprotected_replacements_are_review_items():
 
 @pytest.mark.parametrize("rtype", ["aws_s3_bucket", "aws_db_instance", "aws_kms_key"])
 @pytest.mark.parametrize("actions", [["delete"], ["delete", "create"]])
-def test_collateral_protected_delete_or_replace_still_blocks(rtype, actions):
+def test_collateral_protected_delete_or_replace_needs_review(rtype, actions):
     baseline = plan(resource(f"module.vpc.{rtype}.x", ["no-op"], {"id": "x"}, {"id": "x"}, rtype=rtype))
     head = plan(resource(f"module.vpc.{rtype}.x", actions, {"id": "x"}, None if actions == ["delete"] else {"id": "y"}, rtype=rtype))
     result = evaluate_consumer(head, baseline)
-    assert result["decision"] == "block"
-    assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "fail" for c in result["checks"])
+    assert result["decision"] == "allow"
+    assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "review" for c in result["checks"])
 
 
-def test_collateral_self_tamper_and_plan_errors_still_block():
+def test_collateral_self_tamper_and_plan_errors_need_review():
     tamper = plan(resource("module.iam.aws_iam_role.ci", ["update"], {"name": "msp-ci-plan"}, {"name": "msp-ci-plan", "assume_role_policy": "{}"},
                            rtype="aws_iam_role"))
     result = evaluate_consumer(tamper, plan())
-    assert result["decision"] == "block"
-    assert any(c["id"] == "NO_SELF_TAMPER" and c["status"] == "fail" for c in result["checks"])
+    assert result["decision"] == "allow"
+    assert any(c["id"] == "NO_SELF_TAMPER" and c["status"] == "review" for c in result["checks"])
     errored = {**CHANGED, "errored": True, "complete": False, "applyable": False}
     blocked = evaluate_consumer(errored, CLEAN)
-    assert blocked["decision"] == "block"
-    assert any(c["id"] == "PLAN_VALID" and c["status"] == "fail" for c in blocked["checks"])
+    assert blocked["decision"] == "allow"
+    assert any(c["id"] == "PLAN_VALID" and c["status"] == "review" for c in blocked["checks"])
 
 
 @pytest.mark.parametrize("changed", [
@@ -398,13 +400,22 @@ def test_aggregate_rejects_a_verdict_for_the_wrong_unit_or_a_forged_allow():
     assert any(r.startswith("UNEXPECTED_CONSUMER_RESULT") for r in extra["reasons"])
 
 
-def test_aggregate_blocks_on_unregistered_opaque_and_cap():
+def test_aggregate_reviews_unregistered_opaque_and_cap():
     rows = expected_rows("dev", "prod")
     verdicts = {r["unit_id"]: verdict(r) for r in rows}
-    assert aggregate_verdicts(rows, verdicts, unregistered=[{"engine": "terraform", "path": "envs/x", "howto": "Onboard it."}])["decision"] == "block"
-    assert aggregate_verdicts(rows, verdicts, opaque=[{"unit_path": "*", "reason": "Cannot verify"}])["decision"] == "block"
-    over = aggregate_verdicts(rows, verdicts, limit=1)
-    assert over["decision"] == "block" and any(r.startswith("BLAST_RADIUS_EXCEEDS_LIMIT") for r in over["reasons"])
+    result = aggregate_verdicts(
+        rows, verdicts, unregistered=[{"engine": "terraform", "path": "envs/x", "howto": "Onboard it."}],
+        opaque=[{"unit_path": "*", "reason": "Cannot verify"}], limit=1,
+    )
+    assert result["decision"] == "allow"
+    assert {item.split(":", 1)[0] for item in result["review"]} == {
+        "UNREGISTERED_CONSUMERS_AFFECTED", "OPAQUE_DEPENDENCY", "BLAST_RADIUS_EXCEEDS_LIMIT",
+    }
+    from msp_policy.pr_report import render_pr_report
+    summary = render_pr_report(result, {})["markdown"]
+    assert all(summary.index("Needs your review") < summary.index(item) for item in (
+        "UNREGISTERED_CONSUMERS_AFFECTED", "OPAQUE_DEPENDENCY", "BLAST_RADIUS_EXCEEDS_LIMIT",
+    ))
     assert aggregate_verdicts([], {})["decision"] == "block"
 
 
@@ -502,23 +513,23 @@ def test_cdk_apps_with_the_same_stack_name_are_matched_per_app(repo):
     assert [c.unit.identity.path for c in result.consumers] == ["a"]
 
 
-def test_cdk_without_an_assembly_comparison_blocks_every_app(repo):
+def test_cdk_without_an_assembly_comparison_reports_every_app(repo):
     root, commit = repo
     base = _cdk_repo(commit)
     head = _cdk_changed(commit)
     result = resolve_blast_radius(root, base, head, ["a/shared.js"], [_cdk_payload("a"), _cdk_payload("b")])
     assert {c.unit.identity.path for c in result.consumers} == {"a", "b"}
-    assert {item["unit_path"] for item in result.opaque} == {"a", "b"} and result.blocking_reasons()
+    assert {item["unit_path"] for item in result.opaque} == {"a", "b"} and not result.blocking_reasons()
 
 
-def test_cdk_comparison_errors_fail_closed(repo):
+def test_cdk_comparison_errors_warn(repo):
     root, commit = repo
     base = _cdk_repo(commit)
     head = _cdk_changed(commit)
     result = resolve_blast_radius(root, base, head, ["a/shared.js"], [_cdk_payload("a"), _cdk_payload("b")],
                                   cdk_assembly_diff=lambda consumers: (set(), ["CDK assembly comparison failed for b"]))
     assert {c.unit.identity.path for c in result.consumers} == {"a", "b"}
-    assert any("comparison failed" in item["reason"] for item in result.opaque) and result.blocking_reasons()
+    assert any("comparison failed" in item["reason"] for item in result.opaque) and not result.blocking_reasons()
 
 
 def test_cdk_unregistered_app_is_reported_even_when_its_directory_is_untouched(repo):
@@ -528,7 +539,8 @@ def test_cdk_unregistered_app_is_reported_even_when_its_directory_is_untouched(r
     head = commit({"a/shared.js": "2\n"})
     result = resolve_blast_radius(root, base, head, ["a/shared.js"], [_cdk_payload("a")],
                                   cdk_assembly_diff=lambda consumers: (set(), []))
-    assert [item["path"] for item in result.unregistered] == ["c"] and result.blocking_reasons()
+    assert [item["path"] for item in result.unregistered] == ["c"]
+    assert all(reason.startswith("NO_CONSUMERS") for reason in result.blocking_reasons())
 
 
 def test_cdk_comparison_result_keyed_only_by_stack_still_matches(repo):

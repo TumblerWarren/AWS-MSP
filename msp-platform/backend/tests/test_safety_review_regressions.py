@@ -205,8 +205,8 @@ def test_apply_policy_scopes_writes_state_lock_and_provider_roles():
     assert any(row["Effect"] == "Deny" and "sts:AssumeRole" in row["Action"] for row in chained)
     assert not any("msp-state" in str(row) or row["Action"] == "*" for row in chained)
     assert any("aws:PrincipalAccount" in str(row) for row in chained)
-    with pytest.raises(ValueError, match="No scoped restore write policy"):
-        build_apply_session_policy(target, {"aws_other": ["update"]})
+    with pytest.warns(UserWarning, match="No scoped restore write policy"):
+        assert build_apply_session_policy(target, {"aws_other": ["update"]}) is None
     oversized = {**target, "allowed_assume_roles": ["arn:aws:iam::123456789013:role/" + str(i) * 40 for i in range(30)]}
     with pytest.raises(ValueError, match="2048-character"):
         build_apply_session_policy(oversized, ops)

@@ -101,8 +101,9 @@ def _review_items(unit: Mapping[str, Any], detail: Mapping[str, Any]) -> list[di
 
 def needs_review(result: Mapping[str, Any], details: Mapping[str, Mapping[str, Any]]) -> list[str]:
     """Markdown bullets for the merge review, risky items first."""
+    critical: list[str] = []
     risky: list[str] = []
-    others: list[str] = []
+    others = [f"- {STATUS_ICON['review']} {_message_cell(str(item))}" for item in result.get("review") or []]
     changes: list[str] = []
     for unit in result.get("units") or []:
         detail = details.get(str(unit.get("unit_id"))) or {}
@@ -112,7 +113,12 @@ def needs_review(result: Mapping[str, Any], details: Mapping[str, Mapping[str, A
                 continue  # listed below as an affected environment
             addrs = ", ".join(_code(a) for a in check.get("addresses") or [])
             line = f"- {STATUS_ICON['review']} {env}: {_code(check.get('id'))} {_message_cell(check.get('message'))}" + (f" {addrs}" if addrs else "")
-            (risky if check.get("id") == "HIGH_RISK_CHANGE" else others).append(line)
+            if check.get("id") in {"PROTECTED_RESOURCES", "NO_SELF_TAMPER"}:
+                critical.append(line)
+            elif check.get("id") == "HIGH_RISK_CHANGE":
+                risky.append(line)
+            else:
+                others.append(line)
         if not _is_target(unit) and (unit.get("counts") or unit.get("summary")):
             touched = [row.get("address") for row in unit.get("summary") or [] if row.get("address")]
             listed = ", ".join(_code(a) for a in touched[:8]) + (f" and {len(touched) - 8} more" if len(touched) > 8 else "")
@@ -122,7 +128,7 @@ def needs_review(result: Mapping[str, Any], details: Mapping[str, Mapping[str, A
             if row["kind"] in _RISKY_KINDS:
                 mark = _ACTION_MARK.get(row["kind"], "")
                 changes.append(f"- {_code(mark + ' ' + row['kind'], 20)} {_code(row['address'])} in {_env(unit)}")
-    items = [*risky, *others]
+    items = [*critical, *risky, *others]
     if changes:
         items.append("- **Creates, deletes and replacements:**")
         items.extend(f"  {c}" for c in changes[:MAX_REVIEW_LISTED])
