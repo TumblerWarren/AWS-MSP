@@ -160,3 +160,23 @@ def test_bulk_start_errors_are_per_target(console, monkeypatch):
     response = client.post("/api/onboarding/targets/verify-all", json={"repo": REPO})
     assert response.status_code == 200, response.text
     assert {item["status"] for item in response.json()} == {"verification_failed", "verifying"}
+
+
+def test_json_provider_configurations():
+    import json
+    doc = {"variable": {"account_id": {"default": A}}, "provider": {"aws": [
+        {"allowed_account_ids": ["${var.account_id}"]},
+        {"alias": "shared", "assume_role": {"role_arn": f"arn:aws:iam::{B}:role/repo-admin"}},
+    ]}}
+    result = infer_accounts(tree({"main.tf.json": json.dumps(doc)}), ".", {})
+    assert result["account_id"].value == A
+    assert set(result["provider_roles"].value) == {"aws", "aws.shared"}
+
+
+def test_providers_without_role_use_primary_account():
+    files = {"main.tf": f'provider "aws" {{}}\nprovider "aws" {{ alias = "shared"\n allowed_account_ids = ["{B}"] }}'}
+    fields = {"ci_role_arn": Hint(f"arn:aws:iam::{A}:role/deploy", "ci.yml")}
+    result = infer_accounts(tree(files), ".", fields)
+    assert result["provider_roles"].value["aws"]["account_id"] == A
+    files["main.tf"] = files["main.tf"].replace(B, A)
+    assert "provider_roles" not in infer_accounts(tree(files), ".", fields)

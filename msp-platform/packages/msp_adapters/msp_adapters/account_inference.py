@@ -23,6 +23,20 @@ def merge_hints(hints: list[Hint]) -> Hint | None:
                 tuple(dict.fromkeys(ref for hint in hints for ref in hint.references)))
 
 
+def _blocks(value):
+    if isinstance(value, dict):
+        return [value]
+    return [block for block in value if isinstance(block, dict)] if isinstance(value, list) else []
+
+
+def _providers(doc):
+    for block in _blocks(doc.get("provider")):
+        for name, configs in block.items():
+            if name in {"aws", "awscc"}:
+                for config in _blocks(configs):
+                    yield name, config
+
+
 def infer_accounts(tree: RepoTree, root: str, fields: dict[str, Hint]) -> dict[str, Hint]:
     """Resolve only literal values and simple var references, scoped to this environment."""
     docs = []
@@ -39,7 +53,7 @@ def infer_accounts(tree: RepoTree, root: str, fields: dict[str, Hint]) -> dict[s
             if name.endswith((".tf", ".tf.json", ".tofu", ".tofu.json")):
                 doc = json.loads(raw) if name.endswith(".json") else hcl2.loads(raw)
                 docs.append((path, doc))
-                for block in doc.get("variable", []):
+                for block in _blocks(doc.get("variable")):
                     for key, config in block.items():
                         if "default" in config:
                             variables.setdefault(key, []).append(Hint(str(config["default"]), path))
@@ -81,36 +95,41 @@ def infer_accounts(tree: RepoTree, root: str, fields: dict[str, Hint]) -> dict[s
         if name in {"account_id", "aws_account_id", "target_account_id", "deployment_account_id"}:
             target.extend(hint for value in hints if (hint := account(value.value, value.source)))
     providers = {}
+    inherited = set()
     for path, doc in docs:
-        for block in doc.get("provider", []):
-            for name, config in block.items():
-                if name not in {"aws", "awscc"}:
-                    continue
-                key = name + ("." + config["alias"] if config.get("alias") else "")
-                hints = []
-                assumed = config.get("assume_role", [])
-                if isinstance(assumed, dict):
-                    assumed = [assumed]
-                for role in assumed:
-                    if "role_arn" in role and (hint := account(role["role_arn"], path)):
-                        hints.append(hint)
-                allowed = config.get("allowed_account_ids", [])
-                if not isinstance(allowed, list):
-                    allowed = [allowed]
-                hints.extend(hint for value in allowed if (hint := account(value, path)))
-                hint = merge_hints(hints)
-                if hint:
-                    providers.setdefault(key, []).append(hint)
-                    if not config.get("alias"):
-                        target.append(hint)
+        for name, config in _providers(doc):
+            alias = config.get("alias")
+            if alias and (not isinstance(alias, str) or "${" in alias):
+                continue
+            key = name + ("." + alias if alias else "")
+            hints = []
+            for role in _blocks(config.get("assume_role")):
+                if "role_arn" in role and (hint := account(role["role_arn"], path)):
+                    hints.append(hint)
+            allowed = config.get("allowed_account_ids", [])
+            if not isinstance(allowed, list):
+                allowed = [allowed]
+            hints.extend(hint for value in allowed if (hint := account(value, path)))
+            hint = merge_hints(hints)
+            if not hints:
+                inherited.add(key)
+            providers.setdefault(key, []).append(hint or Hint(None, path))
+            if hint and not alias:
+                target.append(hint)
     result = {}
     provider_values = {key: merge_hints(hints) for key, hints in providers.items()}
     if not target:
-        target = list(provider_values.values())
+        target = [hint for key, hint in provider_values.items() if key not in inherited]
     if target:
         result["account_id"] = merge_hints(target)
+    primary = result.get("account_id")
+    if primary:
+        for key in inherited:
+            provider_values[key] = Hint(primary.value, provider_values[key].source)
     accounts = {hint.value for hint in provider_values.values() if hint.value}
-    if len(accounts) > 1 or (len(provider_values) > 1 and any(h.needs_input for h in provider_values.values())):
+    if primary and primary.value:
+        accounts.add(primary.value)
+    if len(accounts) > 1:
         # Unresolved providers remain visible for engineer input.
         result["provider_roles"] = Hint({key: {"account_id": hint.value or ""} for key, hint in provider_values.items()},
                                          ", ".join(dict.fromkeys(h.source for h in provider_values.values())),
