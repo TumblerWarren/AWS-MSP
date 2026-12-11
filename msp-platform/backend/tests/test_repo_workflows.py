@@ -188,3 +188,19 @@ def test_repo_report_validation_uses_target_run_branch_and_identity(tmp_path, ta
     else:
         assert saved.get("reviewed_scan_identity")
         assert not saved.get("scan_review_error")
+
+@pytest.mark.asyncio
+async def test_repo_prerequisite_accepts_dedicated_plan_role_variable():
+    from app.services.onboarding_prerequisites import _restore_worker_checks
+    def handle(request):
+        name = request.url.path.split("/")[-1]
+        return httpx.Response(200, json={"value": "arn:aws:iam::123456789012:role/plan" if name == "AWS_CI_PLAN_ROLE_ARN" else "true"})
+    async with httpx.AsyncClient(base_url="https://api.github.com", transport=httpx.MockTransport(handle)) as client:
+        checks = await _restore_worker_checks(client, REPO, repo_mode=True)
+    assert all(c["status"] == "pass" for c in checks)
+
+
+def test_caller_input_contract_matches_published_workflows():
+    for path, caller in repo_workflows.render_callers("example/worker", SHA).items():
+        called = yaml.safe_load((ROOT / path).read_text())
+        assert yaml.safe_load(caller)[True]["workflow_dispatch"]["inputs"] == called[True]["workflow_call"]["inputs"]

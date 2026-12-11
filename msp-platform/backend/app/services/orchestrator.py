@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -1680,7 +1681,7 @@ class Orchestrator:
                     else "No approvals bucket is configured, so the restore stops after the plan.")}
             ),
         }
-        default_run_url = f"https://github.com/{gh.repo}/actions/workflows/{workflow_name}"
+        default_run_url = f"https://github.com/{gh.repo}/actions/workflows/{gh.workflow_aliases.get(workflow_name, workflow_name)}"
         remediations = []
         for finding in findings:
             finding.status = "remediating"

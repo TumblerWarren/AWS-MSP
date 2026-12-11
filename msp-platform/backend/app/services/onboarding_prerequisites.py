@@ -122,10 +122,19 @@ async def _worker_variable(client: httpx.AsyncClient, repo: str, name: str) -> s
     return None
 
 
-async def _restore_worker_checks(client: httpx.AsyncClient, repo: str) -> list[dict[str, str]]:
+async def _restore_worker_checks(client: httpx.AsyncClient, repo: str, *, repo_mode: bool = False) -> list[dict[str, str]]:
     async def plan_role() -> dict[str, str]:
         title = "Dedicated restore plan role"
         fix = "Set the dedicated AWS_CI_PLAN_ROLE_ARN secret. The legacy AWS_CI_ROLE_ARN secret does not qualify."
+        if repo_mode:
+            fix = "Set the dedicated AWS_CI_PLAN_ROLE_ARN Actions variable in this IaC repository."
+            try:
+                role = await _worker_variable(client, repo, "AWS_CI_PLAN_ROLE_ARN")
+                if role and re.fullmatch(r"arn:aws:iam::\d{12}:role/.+", role):
+                    return _check("restore_plan_role:" + repo, title, "pass", "A dedicated restore plan role variable is configured.")
+            except (httpx.HTTPError, ValueError):
+                return _check("restore_plan_role:" + repo, title, "warn", "Could not confirm the dedicated plan role variable.", fix)
+            return _check("restore_plan_role:" + repo, title, "warn", "Dedicated plan role variable is not configured; check environment secrets if using those instead.", fix)
         # The plan job has no environment, so only a repository secret reaches both the plan and the apply job.
         results = await asyncio.gather(_worker_secret_names(client, f"/repos/{repo}/actions/secrets"), return_exceptions=True)
         if any(isinstance(r, set) and _RESTORE_PLAN_ROLE_SECRET in r for r in results):
@@ -280,7 +289,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                     checks.append(_check(f"repo-permissions:{name}", f"{name}: GitHub token permissions", "warn", guidance + (" Missing: " + ", ".join(missing) if missing else " API does not confirm all token scopes; check the token settings manually.")))
                     target_checks.extend([await _strict_gate_check(client, name, branch), await _merge_review_check(client, name, branch)])
                     checks.append(await _roles_check(client, name))
-                    worker_checks.extend(await _restore_worker_checks(client, name))
+                    worker_checks.extend(await _restore_worker_checks(client, name, repo_mode=True))
         elif auth and repo and github:
             async with httpx.AsyncClient(
                 base_url="https://api.github.com", timeout=8, headers=_github_headers(settings.github_token),
@@ -312,11 +321,11 @@ def router(settings: Settings, store: Store) -> APIRouter:
             target_checks.extend(account_checks(settings, store.list_targets()))
         capabilities = [*_restore_local_checks(settings, store_check), *worker_checks] if auth else []
         return {
-            "ready": all(check["status"] == "pass" for check in checks),
+            "ready": all(check["status"] != "fail" if settings.workflow_mode == "repo" else check["status"] == "pass" for check in checks),
             "checks": [*checks, *target_checks, *capabilities],
             # Restore apply needs the authorization store, agent separation, a dedicated plan role and a kill switch
             # that is not engaged. No shared secret and no GitHub environment reviewers are involved.
-            "restore_apply_ready": auth and len(capabilities) == 4 and all(c["status"] == "pass" for c in capabilities),
+            "restore_apply_ready": auth and (len(capabilities) >= 4 if settings.workflow_mode == "repo" else len(capabilities) == 4) and all(c["status"] == "pass" for c in capabilities),
         }
 
     return routes
