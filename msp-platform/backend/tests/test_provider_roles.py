@@ -1,0 +1,137 @@
+import copy
+
+import pytest
+
+from app.demo_fixtures import ec2_tag_drift_plan
+from msp_adapters.hcl_base import parse_target
+from msp_adapters.provider_roles import write_provider_overrides
+from msp_policy.changeset import terraform_plan_to_changeset, terraform_resource_provider_keys
+from msp_policy.drift import drift_entries
+from msp_adapters.session_policy import build_session_policy_bundle, build_apply_session_policy
+from msp_policy.restore_authorization import bound_fields
+
+
+ACCOUNT = "222222222222"
+ROLES = {"aws.shared": {"account_id": ACCOUNT, "region": "eu-west-1",
+                         "plan_role_arn": f"arn:aws:iam::{ACCOUNT}:role/msp-member-plan",
+                         "apply_role_arn": f"arn:aws:iam::{ACCOUNT}:role/msp-member-apply"}}
+
+
+def test_override_uses_ephemeral_role_per_phase(tmp_path):
+    (tmp_path / "main.tf").write_text('provider "aws" {\n alias = "shared"\n assume_role { role_arn = "arn:aws:iam::222222222222:role/repo-deploy" }\n}')
+    target = {"terraform_version": "1.10.5", "provider_roles": ROLES}
+    plan = write_provider_overrides(tmp_path, target)
+    generated = (tmp_path / "zzzz_msp_bound_providers_override.tf").read_text()
+    apply = write_provider_overrides(tmp_path, target, apply=True)
+    assert list(plan.values()) == [ROLES["aws.shared"]["plan_role_arn"]]
+    assert list(apply.values()) == [ROLES["aws.shared"]["apply_role_arn"]]
+    assert generated == (tmp_path / "zzzz_msp_bound_providers_override.tf").read_text()
+    assert "ephemeral = true" in generated
+    assert "repo-deploy" not in generated
+
+
+def test_override_collision_and_single_account(tmp_path):
+    assert write_provider_overrides(tmp_path, {}) == {}
+    path = tmp_path / "zzzz_msp_bound_providers_override.tf"
+    path.write_text("# repository owned")
+    with pytest.raises(ValueError, match="collides"):
+        write_provider_overrides(tmp_path, {"terraform_version": "1.10.5", "provider_roles": ROLES})
+
+
+def test_child_owned_credentials_reported(tmp_path):
+    child = tmp_path / "child"
+    child.mkdir()
+    (child / "main.tf").write_text('provider "aws" { assume_role { role_arn = "anything" } }')
+    with pytest.raises(ValueError, match="Child module owns"):
+        write_provider_overrides(tmp_path, {"terraform_version": "1.10.5", "provider_roles": ROLES})
+
+
+def test_provider_keys_module_passing_and_instances():
+    plan = {"configuration": {"root_module": {"resources": [
+        {"address": "aws_instance.root", "provider_config_key": "aws"}], "module_calls": {
+        "x": {"providers": {"aws": "aws.shared"}, "module": {"resources": [
+            {"address": "aws_instance.app", "provider_config_key": "aws"}], "module_calls": {
+                "nested": {"module": {"resources": [{"address": "aws_instance.deep", "provider_config_key": "aws.shared"}]}}
+            }}}}}}}
+    assert terraform_resource_provider_keys(plan) == {
+        "aws_instance.root": "aws", "module.x.aws_instance.app": "aws.shared",
+        "module.x.module.nested.aws_instance.deep": "aws.shared"}
+
+
+def test_finding_provider_account_then_arn():
+    raw = copy.deepcopy(ec2_tag_drift_plan())
+    address = raw["resource_drift"][0]["address"]
+    raw["resource_drift"][0]["change"]["before"]["arn"] = "arn:aws:ec2:us-west-2:333333333333:instance/i-123"
+    raw["configuration"] = {"root_module": {"resources": [{"address": address, "provider_config_key": "aws.shared"}]}}
+    cs = terraform_plan_to_changeset(raw, provider_roles=ROLES)
+    assert cs.drift_entries[0].account_id == ACCOUNT
+    assert cs.drift_entries[0].region == "eu-west-1"
+    assert drift_entries(cs)[0].to_dict()["account_id"] == ACCOUNT
+    fallback = terraform_plan_to_changeset(raw)
+    assert fallback.drift_entries[0].account_id == "333333333333"
+
+
+def test_binding_validates_role_account():
+    target = {"repo": "org/repo", "root": ".", "account_id": "111111111111", "region": "us-east-1",
+              "state_bucket": "test-state", "state_key": "tfstate", "plan_role_arn": "arn:aws:iam::111111111111:role/plan",
+              "provider_roles": copy.deepcopy(ROLES)}
+    assert parse_target(target)["provider_roles"] == ROLES
+    target["provider_roles"]["aws.shared"]["account_id"] = "333333333333"
+    with pytest.raises(ValueError, match="Provider role"):
+        parse_target(target)
+
+
+def test_scoped_sessions_chain_only_to_phase_bound_roles():
+    target = {"account_id": "111111111111", "region": "us-east-1", "state_bucket": "test-state",
+              "state_key": "tfstate", "workspace": "default", "provider_roles": ROLES,
+              "allowed_assume_roles": ["arn:aws:iam::222222222222:role/repo-deploy"]}
+    plan, _ = build_session_policy_bundle(target)
+    apply = build_apply_session_policy(target, {})
+    def chain_resources(policy):
+        return [s["Resource"] for s in policy["Statement"] if s.get("Action") == "sts:AssumeRole"]
+    assert chain_resources(plan) == [ROLES["aws.shared"]["plan_role_arn"]]
+    assert chain_resources(apply) == [[ROLES["aws.shared"]["apply_role_arn"]]]
+
+
+def test_authorization_lists_member_accounts_from_engine_config():
+    fields = bound_fields(correlation_id="restore-test", finding_id="id", engine="terraform",
+                          target={"account_id": "111111111111", "engine_config": {"provider_roles": ROLES}},
+                          allowed_addresses=["aws_instance.app"], expected_drift_hash="hash",
+                          expected_commit="commit", expected_lineage="lineage", expected_serial=1, targeted=False)
+    assert fields["accounts"] == ["111111111111", ACCOUNT]
+
+
+def test_ingestion_and_restore_ownership_use_each_resource_account(tmp_path):
+    import asyncio
+    from fastapi import HTTPException
+    from app.config import Settings
+    from app.demo_fixtures import combined_demo_plan
+    from app.models import RestoreSelection
+    from app.services.orchestrator import Orchestrator
+    from app.store import Store
+
+    settings = Settings(_env_file=None, database_url=f"sqlite:///{tmp_path / 'multi.db'}",
+                        github_token="test", github_repo="org/repo", allow_insecure_local=True)
+    store = Store(settings.database_url)
+    store.init_db()
+    orch = Orchestrator(store, settings)
+    raw = combined_demo_plan()
+    resources = [{"address": row["address"], "provider_config_key": "aws.shared" if i == 0 else "aws"}
+                 for i, row in enumerate(raw["resource_drift"])]
+    raw["configuration"] = {"root_module": {"resources": resources}}
+    from msp_policy.changeset import StateSnapshot, UnitIdentity
+    unit = UnitIdentity(engine="terraform", repo="org/repo", path=".", workspace="default", environment="test",
+                        account_id="111111111111", region="us-east-1", state_id="state")
+    cs = terraform_plan_to_changeset(raw, unit=unit, state=StateSnapshot(lineage="lin", serial=1), provider_roles=ROLES)
+    findings = orch.ingest_plan(cs.to_dict(), {"account_id": unit.account_id, "region": unit.region,
+                                             "repo": unit.repo, "root_dir": ".", "state_lineage": "lin",
+                                             "state_serial": 1, "commit_sha": "a" * 40})
+    assert findings[0].account_id == ACCOUNT and findings[0].region == "eu-west-1"
+    assert len({f.account_id for f in findings}) == 2
+    selections = [RestoreSelection(finding_id=f.id, fingerprint=f.fingerprint) for f in findings]
+    with pytest.raises(HTTPException, match="central runner"):
+        asyncio.run(orch._prepare_workspace_restore(selections, "", "engineer"))
+    conflict = findings[0].model_copy(update={"id": "other-owner", "root_dir": "other"})
+    store.save_finding(conflict)
+    with pytest.raises(HTTPException, match="multiple Terraform owners"):
+        asyncio.run(orch._prepare_workspace_restore(selections, "", "engineer"))

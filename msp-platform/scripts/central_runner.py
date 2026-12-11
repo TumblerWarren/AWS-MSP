@@ -341,7 +341,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
     cs_redacted = redact_changeset(cs)
     raw_plan = ctx.metadata.get("last_raw_plan")
     redacted = redact_plan(raw_plan) if isinstance(raw_plan, dict) else cs_redacted.to_dict()
-    entries = drift_entries(cs_redacted) if raw_plan is None else drift_entries(redacted)
+    entries = drift_entries(cs_redacted)
 
     meta = {
         "workflow": "central-drift-check",
@@ -375,7 +375,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
     (out_dir / "changeset.redacted.json").write_text(json.dumps(cs_redacted.to_dict(), separators=(",", ":")), encoding="utf-8")
     (out_dir / "meta.json").write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
     (out_dir / "drift.json").write_text(json.dumps(drift_list, separators=(",", ":")), encoding="utf-8")
-    report = {"plan.redacted.json": redacted, "meta.json": meta, "drift.json": drift_list}
+    report = {"plan.redacted.json": redacted, "changeset.redacted.json": cs_redacted.to_dict(), "meta.json": meta, "drift.json": drift_list}
     (out_dir / "report.json").write_text(json.dumps(report, separators=(",", ":")), encoding="utf-8")
 
 

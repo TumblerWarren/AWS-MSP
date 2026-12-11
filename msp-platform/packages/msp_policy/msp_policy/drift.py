@@ -23,10 +23,14 @@ class DriftEntry:
     changes: list[AttrChange] = field(default_factory=list)
     restore_actions: tuple[str, ...] | None = None
     restore_reason: str | None = None
+    account_id: str | None = None
+    region: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "address": self.address,
+            "account_id": self.account_id,
+            "region": self.region,
             "type": self.type,
             "name": self.name,
             "module_address": self.module_address,
@@ -43,6 +47,8 @@ def drift_entries(plan: ChangeSet | dict[str, Any]) -> list[DriftEntry]:
         return [
             DriftEntry(
                 address=e.address,
+                account_id=e.account_id,
+                region=e.region,
                 type=e.resource_type,
                 name=e.name,
                 module_address=e.scope_path,

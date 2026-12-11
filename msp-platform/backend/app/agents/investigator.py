@@ -183,7 +183,10 @@ def _run_strands_sync(
     with ExitStack() as stack:
         if settings.aws_mcp_enabled:
             target_region = finding.region or settings.aws_region
-            mcp_env = build_readonly_mcp_env(target_region, settings.investigator_role_arn)
+            role = settings.investigator_role_arn
+            if role and finding.account_id and role.split(":")[4] != finding.account_id:
+                role = f"arn:aws:iam::{finding.account_id}:role/msp-member-plan"
+            mcp_env = build_readonly_mcp_env(target_region, role)
             for name, client in _create_aws_mcp_clients(mcp_env, settings):
                 try:
                     stack.enter_context(client)

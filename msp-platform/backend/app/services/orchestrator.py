@@ -346,6 +346,7 @@ class Orchestrator:
             cs_redacted = redact_changeset(
                 terraform_plan_to_changeset(plan, unit=cs_unit, state=cs_state, mode="drift")
             )
+            entries = drift_entries(cs_redacted)
         if trusted_runner:
             notices = [
                 {"path": str(item.get("path", ""))[:300], "message": str(item.get("message", ""))[:500]}
@@ -359,6 +360,8 @@ class Orchestrator:
         for entry in entries:
             if entry.address in clean_addresses:
                 continue
+            resource_account = entry.account_id or account_id
+            resource_region = entry.region or region
             changes_list = [c.to_dict() for c in entry.changes]
             d_hash = drift_hash(cs_redacted if typed else plan, [entry.address])
             fp = fingerprint(
@@ -376,11 +379,11 @@ class Orchestrator:
 
             candidate = Finding(
                 address=entry.address, resource_type=entry.type, resource_name=entry.name,
-                account_id=account_id, region=region, engine=engine, repo=repo, root_dir=root_dir,
+                account_id=resource_account, region=resource_region, engine=engine, repo=repo, root_dir=root_dir,
                 workspace=workspace, target_id=target_id,
                 state_lineage=state_lineage, state_digest=state_digest, drift_hash=d_hash, fingerprint=fp,
             )
-            identity_key = f"{account_id}:{region}:{entry.resource_id}" if entry.resource_id else ""
+            identity_key = f"{resource_account}:{resource_region}:{entry.resource_id}" if entry.resource_id else ""
             existing = self.store.find_open_by_address(candidate)
             if existing:
                 changed_evidence = existing.fingerprint != fp
@@ -434,8 +437,8 @@ class Orchestrator:
                         drift_kind=entry.kind,
                         severity=severity,
                         status="open",
-                        account_id=account_id,
-                        region=region,
+                        account_id=resource_account,
+                        region=resource_region,
                         engine=engine,
                         repo=repo,
                         root_dir=root_dir,
@@ -846,9 +849,9 @@ class Orchestrator:
                             target["error"] = f"No drift report found for run #{run.get('run_number')}."
                             self._log_scan_step(scan, f"{target['label']}: drift report missing for run #{run.get('run_number')}.")
                             continue
-                        plan = files.get("plan.redacted.json")
+                        plan = files.get("changeset.redacted.json")
                         if not isinstance(plan, dict) or not plan:
-                            plan = files.get("changeset.redacted.json")
+                            plan = files.get("plan.redacted.json")
                         meta = files.get("meta.json") or {}
                         if not isinstance(plan, dict) or not plan or not isinstance(meta, dict):
                             target["status"] = "failed"
@@ -1094,9 +1097,9 @@ class Orchestrator:
                             break
                 if files is None:
                     continue
-                plan = files.get("plan.redacted.json")
+                plan = files.get("changeset.redacted.json")
                 if not isinstance(plan, dict) or not plan:
-                    plan = files.get("changeset.redacted.json")
+                    plan = files.get("plan.redacted.json")
                 meta = files.get("meta.json") or {}
                 if not isinstance(plan, dict) or not plan or not isinstance(meta, dict):
                     continue
@@ -1217,6 +1220,12 @@ class Orchestrator:
             self.store.get_model_preferences().investigation
         )
         settings = self.settings.model_copy(update={"strands_model_id": model_id, "bedrock_region": region})
+        target = self._verified_target_for(finding) or {}
+        provider_roles = target.get("provider_roles") or (target.get("engine_config") or {}).get("provider_roles") or {}
+        member = next((role for role in provider_roles.values() if role["account_id"] == finding.account_id
+                       and role.get("region", finding.region) == finding.region), None)
+        if member:
+            settings = settings.model_copy(update={"investigator_role_arn": member["plan_role_arn"]})
         finding.status = "investigating"
         self.store.save_finding(finding)
         self.store.record_audit(
@@ -1498,8 +1507,6 @@ class Orchestrator:
                 f.repo,
                 f.root_dir,
                 getattr(f, "workspace", "default") or "default",
-                f.account_id,
-                f.region,
                 f.state_lineage,
                 f.state_serial,
                 f.commit_sha,
@@ -1514,12 +1521,12 @@ class Orchestrator:
         ):
             raise HTTPException(status_code=409, detail="Select findings from one workspace and its latest scan.")
         for f in self.store.list_findings():
-            if f.status != "resolved" and (f.account_id, f.region, f.state_lineage) == (first.account_id, first.region, first.state_lineage) and (
+            if f.status != "resolved" and (f.account_id, f.region, f.state_lineage) in {(item.account_id, item.region, item.state_lineage) for item in findings} and (
                 f.repo != first.repo or f.root_dir != first.root_dir
                 or (getattr(f, "workspace", "default") or "default") != (getattr(first, "workspace", "default") or "default")
             ):
                 raise HTTPException(status_code=409, detail="This state is reported by multiple Terraform owners. Resolve the ownership conflict first.")
-            if workspace(f)[:6] == workspace(first)[:6] and self.store.has_active_restore(f.id):
+            if workspace(f)[:4] == workspace(first)[:4] and self.store.has_active_restore(f.id):
                 raise HTTPException(status_code=409, detail="Refresh the workspace's existing restore before starting another.")
 
         plan = persisted_restore_evidence(first)
@@ -1541,6 +1548,7 @@ class Orchestrator:
                 completeness=replace(plan.completeness, targeted=True),
             )
         policy = evaluate(plan_for_gate, mode="restore", allowed=addresses, expected_drift_hash=bound_hash)
+        policy["accounts"] = sorted({f.account_id for f in findings})
         if policy["decision"] == "block":
             reasons = [
                 f"{check['message']} {', '.join(check['addresses'])}".strip()

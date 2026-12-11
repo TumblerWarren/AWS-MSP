@@ -496,7 +496,7 @@ def build_session_policy_bundle(
     s3_resource: str | list[str] = allowed_s3_arns[0] if len(allowed_s3_arns) == 1 else allowed_s3_arns
 
     regions = list(dict.fromkeys([target["region"], target.get("state_region") or target["region"]]))
-    for r in target.get("allowed_regions") or []:
+    for r in [*(target.get("allowed_regions") or []), *(v["region"] for v in (target.get("provider_roles") or {}).values() if v.get("region"))]:
         if r not in regions:
             regions.append(r)
     region_cond: str | list[str] = regions[0] if len(regions) == 1 else sorted(regions)
@@ -526,7 +526,7 @@ def build_session_policy_bundle(
             },
         ]
 
-        assume_roles = sorted({str(r).strip() for r in (target.get("allowed_assume_roles") or []) if str(r).strip()})
+        assume_roles = sorted({v["plan_role_arn"] for v in target["provider_roles"].values()} if target.get("provider_roles") else {str(r).strip() for r in (target.get("allowed_assume_roles") or []) if str(r).strip()})
         if assume_roles and not chained:
             stmts.append(
                 {
@@ -669,7 +669,7 @@ def build_apply_session_policy(
             statement["Condition"] = condition
         return statement
 
-    regions = sorted({target["region"], *(target.get("allowed_regions") or [])})
+    regions = sorted({target["region"], *(target.get("allowed_regions") or []), *(v["region"] for v in (target.get("provider_roles") or {}).values() if v.get("region"))})
     region = {"aws:RequestedRegion": regions[0] if len(regions) == 1 else regions}
     account = "${aws:PrincipalAccount}" if chained else target["account_id"]
     regional_reads, global_reads = set(), set()
@@ -709,8 +709,9 @@ def build_apply_session_policy(
             if any(not _KMS_ARN_RE.fullmatch(arn) or arn.split(":")[4] != account for arn in kms):
                 raise ValueError("Restore requires a pinned KMS key ARN in the target account.")
             statements.append(allow(["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey", "kms:DescribeKey"], sorted(kms)))
-    if not chained and target.get("allowed_assume_roles"):
-        statements.append(allow("sts:AssumeRole", sorted(set(target["allowed_assume_roles"]))))
+    roles = sorted({v["apply_role_arn"] for v in target["provider_roles"].values()}) if target.get("provider_roles") else sorted(set(target.get("allowed_assume_roles") or []))
+    if not chained and roles:
+        statements.append(allow("sts:AssumeRole", roles))
 
     if target.get("state_apply_role_arn") and not chained:
         statements.append(allow("sts:AssumeRole", target["state_apply_role_arn"]))

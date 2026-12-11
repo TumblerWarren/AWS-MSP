@@ -501,6 +501,9 @@ def _build_candidate_record(
     report_dict = discovered.compatibility.to_dict()
     status = _status_for_discovered(discovered.supported, report_dict["overall_status"])
     prefill = dict(unit.prefill or {})
+    import os
+    if os.environ.get("MSP_HUB_ACCOUNT_ID"):
+        prefill["hub_account_id"] = os.environ["MSP_HUB_ACCOUNT_ID"]
     if prefill.get("state_bucket") and prefill.get("state_key") and not prefill.get("state_locator"):
         prefill["state_locator"] = f"s3://{prefill['state_bucket']}/{prefill['state_key']}"
 

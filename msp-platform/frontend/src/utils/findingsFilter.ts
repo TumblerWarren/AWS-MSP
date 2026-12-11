@@ -14,8 +14,8 @@ export function workspaceKey(finding: FindingSummary): string {
     finding.repo,
     finding.root_dir,
     finding.workspace || "default",
-    finding.account_id,
-    finding.region,
+    finding.target_id || finding.account_id,
+    finding.target_id ? "" : finding.region,
     finding.state_lineage,
   ]);
 }
@@ -31,7 +31,7 @@ export function filterAndSortFindings(findings: FindingSummary[], filters: Inbox
         (filters.workspace === "all" ||
           JSON.stringify([f.repo, f.root_dir, f.workspace || "default", f.account_id, f.region]) === filters.workspace) &&
         (!q ||
-          [f.address, f.resource_id, f.resource_type, f.repo, f.root_dir, f.workspace].some(value =>
+          [f.address, f.resource_id, f.resource_type, f.repo, f.root_dir, f.workspace, f.account_id, f.region].some(value =>
             value?.toLowerCase().includes(q),
           )),
     )

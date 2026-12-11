@@ -314,8 +314,9 @@ class Store:
                     (not repo_norm or (target.get("repo") or "").strip().lower() == repo_norm)
                     and (root_dir is None or target.get("root_dir") == root_dir)
                     and (target.get("workspace") or "default").strip() == ws_norm
-                    and (not account_id or target.get("account_id") == account_id)
-                    and (not region or target.get("region") == region)
+                    and (not account_id or target.get("account_id") == account_id and (not region or target.get("region") == region)
+                         or any(v.get("account_id") == account_id and (not region or v.get("region", target.get("region")) == region)
+                                for v in (target.get("engine_config", {}).get("provider_roles") or target.get("provider_roles") or {}).values()))
                 ):
                     return target
                 return None

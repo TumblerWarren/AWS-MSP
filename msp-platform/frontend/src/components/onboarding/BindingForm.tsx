@@ -98,7 +98,7 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
       variable_files: value("variable_files").split(/\r?\n/).map(path => path.trim()).filter(Boolean),
       runner: "central",
       engine_config: Object.fromEntries(Object.entries(initial.engine_config ?? {}).filter(([key]) =>
-        !["state_bucket", "state_key", "var_files", "engine_version", "workspace", "workspace_key_prefix", "encryption_kms_key_arn", "encryption_passphrase_secret_ref"].includes(key))),
+        !["provider_roles", "state_bucket", "state_key", "var_files", "engine_version", "workspace", "workspace_key_prefix", "encryption_kms_key_arn", "encryption_passphrase_secret_ref"].includes(key))),
     };
     if (inputs.length) {
       const mappings = inputs.flatMap(({ name }) => {
@@ -115,6 +115,24 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
           .map(key => [key, value(key)])
           .filter(([, content]) => content),
       ) };
+    }
+    const providerRoles = value("provider_roles");
+    if (providerRoles) {
+      try {
+        const parsed = JSON.parse(providerRoles) as Record<string, { account_id: string; region?: string; plan_role_arn?: string; apply_role_arn?: string }>;
+        const hub = target.prefill?.hub_account_id || value("account_id");
+        for (const role of Object.values(parsed)) {
+          const hubAccount = role.account_id === hub;
+          role.plan_role_arn ||= `arn:aws:iam::${role.account_id}:role/${hubAccount ? "msp-ci-plan-readonly" : "msp-member-plan"}`;
+          role.apply_role_arn ||= `arn:aws:iam::${role.account_id}:role/${hubAccount ? "msp-ci-apply" : "msp-member-apply"}`;
+        }
+        binding.engine_config = { ...binding.engine_config, provider_roles: parsed };
+      } catch {
+        const input = event.currentTarget.elements.namedItem("provider_roles") as HTMLTextAreaElement;
+        input.setCustomValidity("Enter a JSON object keyed by provider configuration, with an account_id for each provider.");
+        input.reportValidity();
+        return;
+      }
     }
     const submitter = (event.nativeEvent as SubmitEvent).submitter;
     if (submitter?.getAttribute("value") === "rebind") onRebind(binding);
@@ -181,6 +199,14 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
         <Field name="variable_files" label="Variable files (optional, one per line)" error={errors.variable_files} provenance={provenance?.variable_files}>
           {props => <textarea {...props} rows={2} defaultValue={initial.variable_files?.join("\n")} />}
         </Field>
+        {["terraform", "opentofu", "terragrunt"].includes(target.engine ?? "terraform") && <Field name="provider_roles" label="Provider accounts (optional JSON)" error={errors.provider_roles}>
+          {props => <>
+            <textarea {...props} rows={5} defaultValue={initial.engine_config?.provider_roles ? JSON.stringify(initial.engine_config.provider_roles, null, 2) : ""}
+              onChange={event => event.target.setCustomValidity("")}
+              placeholder={'{"aws.shared": {"account_id": "222222222222", "region": "us-east-1"}}'} />
+            <p className="console-secondary text-xs">Keys match Terraform provider configurations, such as aws or aws.shared. MSP derives read-only plan and restore apply roles; add plan_role_arn and apply_role_arn to override them.</p>
+          </>}
+        </Field>}
         {inputs.map(input => {
           const ref = existingSecrets.find(entry => entry.name === input.name)?.ref;
           return <Field key={input.name} name={`secret.${input.name}`} label={`TF_VAR_${input.name}`}

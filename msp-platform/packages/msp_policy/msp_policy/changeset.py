@@ -514,6 +514,9 @@ class DriftEntry:
     scope_path: str | None
     kind: DriftKind
     provider_native_id: str | None = None
+    account_id: str | None = None
+    region: str | None = None
+    provider_config_key: str | None = None
     changes: tuple[AttrChange, ...] = ()
     restore_actions: tuple[str, ...] | None = None
     restore_reason: str | None = None
@@ -537,6 +540,9 @@ class DriftEntry:
     def to_dict(self) -> dict[str, Any]:
         return {
             "address": self.address,
+            "account_id": self.account_id,
+            "region": self.region,
+            "provider_config_key": self.provider_config_key,
             "type": self.resource_type,
             "resource_type": self.resource_type,
             "canonical_type": self.canonical_type,
@@ -560,6 +566,9 @@ class DriftEntry:
         ra = data.get("restore_actions")
         return cls(
             address=str(data["address"]),
+            account_id=data.get("account_id"),
+            region=data.get("region"),
+            provider_config_key=data.get("provider_config_key"),
             resource_type=str(data.get("resource_type") or data.get("type") or ""),
             canonical_type=str(data.get("canonical_type") or ""),
             name=str(data.get("name") or ""),
@@ -916,6 +925,53 @@ def _extract_provider_native_id(before: Any, after: Any, importing_id: str | Non
     return importing_id
 
 
+def _unindexed_address(address: str) -> str:
+    import re
+    return re.sub(r'\[(?:"(?:[^"\\]|\\.)*"|[^\]]*)\]', '', address)
+
+
+def terraform_resource_provider_keys(plan: dict[str, Any]) -> dict[str, str]:
+    """Configuration keys already resolve module provider passing in Terraform plan JSON.
+
+    Also accept local keys plus module-call provider mappings for older producers.
+    Instance keys are absent from configuration addresses.
+    """
+    config = plan.get("configuration") or {}
+    result: dict[str, str] = {}
+
+    def walk(module: dict[str, Any], prefix: str, passed: dict[str, str]) -> None:
+        for resource in module.get("resources") or []:
+            address = str(resource.get("address") or "")
+            if prefix and not address.startswith(prefix):
+                address = prefix + address
+            key = str(resource.get("provider_config_key") or "")
+            result[_unindexed_address(address)] = passed.get(key, key)
+        for name, call in (module.get("module_calls") or {}).items():
+            mappings = {**passed, **{k: passed.get(v, v) for k, v in (call.get("providers") or {}).items() if isinstance(v, str)}}
+            # Native plans use globally unique provider_config_key values.
+            walk(call.get("module") or {}, prefix + f"module.{name}.", mappings)
+
+    walk(config.get("root_module") or {}, "", {})
+    return result
+
+
+def resource_account_region(entry: dict[str, Any], keys: dict[str, str], roles: dict[str, Any],
+                            unit: UnitIdentity) -> tuple[str, str]:
+    role = roles.get(keys.get(_unindexed_address(str(entry.get("address") or "")), "")) or {}
+    account = role.get("account_id")
+    region = role.get("region")
+    change = entry.get("change") or {}
+    for value in (change.get("after"), change.get("before")):
+        if isinstance(value, dict):
+            for name in ("arn", "id"):
+                arn = str(value.get(name) or "").split(":", 5)
+                if len(arn) == 6 and arn[0] == "arn":
+                    if len(arn[4]) == 12 and arn[4].isdigit():
+                        account = account or arn[4]
+                    region = region or arn[3]
+    return account or unit.account_id, region or unit.region
+
+
 def terraform_plan_to_changeset(
     plan: dict[str, Any],
     *,
@@ -923,6 +979,7 @@ def terraform_plan_to_changeset(
     state: StateSnapshot | None = None,
     mode: ChangeSetMode | None = None,
     targeted: bool = False,
+    provider_roles: dict[str, Any] | None = None,
 ) -> ChangeSet:
     """Normalize a Terraform JSON plan (raw or msp_redacted) into an engine-neutral ChangeSet."""
     from .redact import change_sensitive_digest
@@ -1043,6 +1100,7 @@ def terraform_plan_to_changeset(
             "extra_change": {k: v for k, v in change.items() if k not in ignored_change_keys},
         }
 
+    provider_keys = terraform_resource_provider_keys(plan)
     pending_by_addr = {rc.address: rc for rc in rc_list}
     drift_list: list[DriftEntry] = []
     unactionable: list[str] = []
@@ -1098,6 +1156,9 @@ def terraform_plan_to_changeset(
                 name=str(entry.get("name") or ""),
                 scope_path=entry.get("module_address"),
                 kind=dkind,
+                provider_config_key=provider_keys.get(_unindexed_address(address)),
+                account_id=resource_account_region(entry, provider_keys, provider_roles or {}, resolved_unit)[0],
+                region=resource_account_region(entry, provider_keys, provider_roles or {}, resolved_unit)[1],
                 provider_native_id=_extract_provider_native_id(before, after, None),
                 changes=dchanges,
                 restore_actions=restore.actions if restore else None,
