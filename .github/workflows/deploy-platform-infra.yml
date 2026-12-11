@@ -22,6 +22,8 @@ env:
   AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
   TF_VAR_terraform_repositories: ${{ vars.MSP_TERRAFORM_REPOSITORIES || '{}' }}
   TF_VAR_ci_github_repository: ${{ github.repository }}
+  TF_VAR_central_runner_repo: ${{ github.repository }}
+  TF_VAR_workflows_ref: ${{ github.sha }}
   TF_VAR_state_bucket_name: ${{ vars.TF_STATE_BUCKET }}
   TF_VAR_patcher_model_id: ${{ vars.MSP_PATCHER_MODEL_ID || 'in.moonshotai.kimi-k3.1' }}
   TF_VAR_patcher_bedrock_region: ${{ vars.MSP_PATCHER_BEDROCK_REGION || '' }}

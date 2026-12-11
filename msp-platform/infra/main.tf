@@ -264,6 +264,7 @@ resource "aws_ecs_task_definition" "platform" {
         { name = "MSP_DRIFT_REPORT_BUCKET", value = aws_s3_bucket.drift_reports.bucket },
         { name = "MSP_GITHUB_REPO", value = var.github_repo },
         { name = "MSP_WORKFLOWS_REF", value = var.workflows_ref },
+        { name = "MSP_CENTRAL_RUNNER_REPO", value = var.central_runner_repo },
         { name = "MSP_TERRAFORM_REPOSITORIES", value = jsonencode(var.terraform_repositories) },
         { name = "MSP_TERRAFORM_ROOTS", value = jsonencode(var.terraform_roots) }
         ], local.worker_host == "" ? [] : [

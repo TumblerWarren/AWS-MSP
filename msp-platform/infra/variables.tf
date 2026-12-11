@@ -157,3 +157,9 @@ variable "workflows_ref" {
     error_message = "workflows_ref must be a full commit SHA."
   }
 }
+
+variable "central_runner_repo" {
+  type        = string
+  default     = ""
+  description = "owner/repo of the MSP repository that holds the reusable msp-*.yml workflows (MSP_CENTRAL_RUNNER_REPO)."
+}
