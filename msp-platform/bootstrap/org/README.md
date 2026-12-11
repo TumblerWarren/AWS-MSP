@@ -20,6 +20,15 @@ aws cloudformation create-stack-set --stack-set-name msp-organization-roles --pe
 aws cloudformation create-stack-instances --stack-set-name msp-organization-roles --deployment-targets OrganizationalUnitIds=r-vfyq --regions ap-south-1
 ```
 
+In **PowerShell** a bare comma makes an array, so each `ParameterKey=...,ParameterValue=...` argument must be quoted, or the CLI reports `Parameter 'HubAccountId' must match pattern [0-9]{12}`:
+
+```powershell
+aws cloudformation activate-organizations-access
+aws cloudformation create-stack-set --region ap-south-1 --stack-set-name msp-organization-roles --permission-model SERVICE_MANAGED --auto-deployment "Enabled=true,RetainStacksOnAccountRemoval=false" --template-body file://roles.json --capabilities CAPABILITY_NAMED_IAM --parameters "ParameterKey=HubAccountId,ParameterValue=135443845882" "ParameterKey=OrganizationId,ParameterValue=o-g1ewf4fzkl"
+aws cloudformation create-stack-instances --region ap-south-1 --stack-set-name msp-organization-roles --deployment-targets "OrganizationalUnitIds=r-vfyq" --regions ap-south-1
+```
+
+(`135443845882` is the account MSP runs in and `o-g1ewf4fzkl` the organization ID.)
 For delegated administration add `--call-as DELEGATED_ADMIN` to StackSet commands. Review the operation result before onboarding. Remove the instances before the StackSet; wait for each operation to succeed:
 
 ```sh
