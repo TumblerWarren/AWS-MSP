@@ -160,3 +160,22 @@ every selected finding, not only the first.
   accounts the binding knows. A resolved but unbound provider runs in the target account even when the resource points
   at another account.
 - **member-apply** gets IAM writes only with a permissions boundary (see bootstrap/org/README.md).
+
+### D implementation note: proposals and bulk verification
+
+Discovery extracts account IDs from CI identities, provider account constraints and role ARNs,
+Terraform input defaults and selected variable files. State account hints come from backend
+roles and account IDs embedded in bucket names; backend regions remain separate state-region
+hints. Conflicting account evidence remains visible as needs-input provenance. Repository roles
+are never proposed as execution roles. Multi-account provider proposals carry standard role
+names, while single-account roots omit the provider role map and same-account state roles.
+
+Candidate roles use MSP_HUB_ACCOUNT_ID (falling back to the target account) and MSP_ROLE_PREFIX.
+Derived fields carry `derived from standard role names` provenance. Approval still activates a
+binding; inference and verification do not approve candidates.
+
+`POST /api/onboarding/targets/verify-all` accepts `{ "repo": "owner/name" }` under the existing
+onboarding authentication. It concurrently starts approved and failed targets through the
+single-target verifier, returns each target's status, and leaves already-verifying targets
+running under their existing verification nonce. The onboarding page polls those same targets
+and displays existing mapped failures and account setup links alongside every row.

@@ -478,6 +478,7 @@ def test_unread_configuration_blocks_compatibility():
     ("GET", "/api/onboarding/prerequisites"),
     ("GET", "/api/onboarding/targets"),
     ("POST", "/api/onboarding/check-revisions"),
+    ("POST", "/api/onboarding/targets/verify-all"),
     ("PUT", "/api/onboarding/targets/missing/binding"),
     ("POST", "/api/onboarding/targets/missing/rebind"),
     ("POST", "/api/onboarding/targets/missing/archive"),

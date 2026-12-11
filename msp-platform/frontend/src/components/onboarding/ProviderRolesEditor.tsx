@@ -10,11 +10,13 @@ export interface ProviderRoleRow {
 
 export type ProviderRoles = Record<string, { account_id: string; region?: string; plan_role_arn: string; apply_role_arn: string }>;
 
-/** Standard role ARNs for an account: the hub's CI roles in the hub account, the member roles elsewhere.
- * The target's own account uses the target's plan and apply roles, since the runner session already holds them. */
-export function derivedRoles(account: string, hub: string, own?: { account: string; plan: string; apply: string }): { plan: string; apply: string } {
+/** Standard role ARNs for an account. The target's own account uses the target's plan and apply roles, since the
+ * runner session already holds them. The hub account uses the hub's CI roles (fixed names). Other accounts use the
+ * member roles with MSP_ROLE_PREFIX. */
+export function derivedRoles(account: string, hub: string, own?: { account: string; plan: string; apply: string },
+  prefix = "msp-"): { plan: string; apply: string } {
   if (own && account === own.account && own.plan) return { plan: own.plan, apply: own.apply || own.plan };
-  const [plan, apply] = account === hub ? ["msp-ci-plan-readonly", "msp-ci-apply"] : ["msp-member-plan", "msp-member-apply"];
+  const [plan, apply] = account === hub ? ["msp-ci-plan-readonly", "msp-ci-apply"] : [`${prefix}member-plan`, `${prefix}member-apply`];
   return { plan: `arn:aws:iam::${account}:role/${plan}`, apply: `arn:aws:iam::${account}:role/${apply}` };
 }
 
@@ -51,10 +53,11 @@ export function rowsFromRoles(roles?: ProviderRoles): ProviderRoleRow[] {
 }
 
 /** Rows to the binding field. Empty role ARNs take the derived defaults. Fully empty rows are dropped. */
-export function rolesFromRows(rows: ProviderRoleRow[], hub: string, own?: { account: string; plan: string; apply: string }): ProviderRoles {
+export function rolesFromRows(rows: ProviderRoleRow[], hub: string, own?: { account: string; plan: string; apply: string },
+  prefix = "msp-"): ProviderRoles {
   return Object.fromEntries(rows.filter(row => row.key.trim() || row.account_id.trim()).map(row => {
     const account = row.account_id.trim();
-    const defaults = derivedRoles(account, hub, own);
+    const defaults = derivedRoles(account, hub, own, prefix);
     return [row.key.trim(), {
       account_id: account,
       ...(row.region.trim() ? { region: row.region.trim() } : {}),
@@ -64,9 +67,9 @@ export function rolesFromRows(rows: ProviderRoleRow[], hub: string, own?: { acco
   }));
 }
 
-export function ProviderRolesEditor({ rows, hub, own, error, onChange }: {
-  rows: ProviderRoleRow[]; hub: string; own?: { account: string; plan: string; apply: string }; error?: string;
-  onChange: (rows: ProviderRoleRow[]) => void;
+export function ProviderRolesEditor({ rows, hub, own, prefix = "msp-", error, onChange }: {
+  rows: ProviderRoleRow[]; hub: string; own?: { account: string; plan: string; apply: string }; prefix?: string;
+  error?: string; onChange: (rows: ProviderRoleRow[]) => void;
 }) {
   const id = useId();
   const update = (index: number, patch: Partial<ProviderRoleRow>) =>
@@ -78,7 +81,7 @@ export function ProviderRolesEditor({ rows, hub, own, error, onChange }: {
       Role fields left empty use the standard roles: the MSP hub roles in the hub account, msp-member-plan and msp-member-apply elsewhere.
     </p>
     {rows.map((row, index) => {
-      const defaults = derivedRoles(row.account_id, hub, own);
+      const defaults = derivedRoles(row.account_id, hub, own, prefix);
       const valid = /^[0-9]{12}$/.test(row.account_id);
       return <div key={index} className="console-form-grid">
         <label>Provider configuration

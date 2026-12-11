@@ -123,6 +123,7 @@ export const api = {
     req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/binding`, {
       method: "PUT", body: JSON.stringify({ ...binding, revision }),
     }),
+  verifyAllTargets: (repo: string) => req<OnboardingTarget[]>("/api/onboarding/targets/verify-all", { method: "POST", body: JSON.stringify({ repo }) }),
   verifyTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/verify`, { method: "POST" }),
   refreshTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/refresh`, { method: "POST" }),
   repinTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/repin`, { method: "POST" }),

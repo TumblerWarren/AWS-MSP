@@ -48,17 +48,26 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
     return () => { active = false; };
   }, []);
 
-  const verifyingKey = targets.filter(item => item.status === "verifying").map(item => item.id).sort().join(",");
+  const verifyingKey = JSON.stringify([...new Set(targets.filter(item => item.status === "verifying").map(item => item.repo))].sort());
   useEffect(() => {
-    if (!verifyingKey) return;
+    const repositories = JSON.parse(verifyingKey) as string[];
+    if (!repositories.length) return;
     let stopped = false;
     let timer: number;
+    let delay = 5000;
     async function poll() {
-      const refreshed = await Promise.allSettled(verifyingKey.split(",").map(id => api.refreshTarget(id)));
+      const refreshed = await Promise.allSettled(repositories.map(async repo => {
+        const response = await fetch("/api/onboarding/targets/refresh-repository", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ repo }),
+        });
+        if (!response.ok) throw new Error("Verification status is temporarily unavailable.");
+        return await response.json() as OnboardingTarget[];
+      }));
       if (stopped) return;
-      const updates = new Map(refreshed.flatMap(result => result.status === "fulfilled" ? [[result.value.id, result.value] as const] : []));
+      const updates = new Map(refreshed.flatMap(result => result.status === "fulfilled" ? result.value.map(item => [item.id, item] as const) : []));
       setTargets(items => items.map(item => item.status === "verifying" ? updates.get(item.id) ?? item : item));
-      timer = window.setTimeout(() => void poll(), 5000);
+      delay = Math.min(delay * 2, 30000);
+      timer = window.setTimeout(() => void poll(), delay);
     }
     timer = window.setTimeout(() => void poll(), 5000);
     return () => {
@@ -132,6 +141,14 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
       const updated = await (target.status === "verifying" ? api.refreshTarget(target.id) : api.verifyTarget(target.id));
       setTargets(items => items.map(item => item.id === updated.id ? updated : item));
       select(updated.id);
+    });
+  }
+
+  function verifyAll(repo: string) {
+    void run(async () => {
+      const results = await api.verifyAllTargets(repo);
+      const updates = new Map(results.map(item => [item.id, item]));
+      setTargets(items => items.map(item => updates.get(item.id) ?? item));
     });
   }
 
@@ -231,6 +248,8 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
         <section className="console-container">
           <div className="console-container-header">
             <div><h2>Deployment targets ({visible.length})</h2><p>Verified deployment targets are eligible for drift scans.</p></div>
+            {[...new Set(targets.filter(target => ["approved", "verification_failed"].includes(target.status)).map(target => target.repo))].map(repo =>
+              <button key={repo} className="console-button console-primary" disabled={busy} onClick={() => verifyAll(repo)}>Verify all ({repo})</button>)}
             <label className="flex items-center gap-2"><input type="checkbox" checked={showArchived} onChange={event => setShowArchived(event.target.checked)} />Show archived</label>
           </div>
           <TargetsTable targets={visible} loading={busy} onSelect={select} onVerify={verify} onScan={onScanTarget} scanBusy={scanBusy} />

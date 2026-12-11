@@ -1,5 +1,6 @@
 """Bind a central read-only verification result to the exact approved target."""
 
+import asyncio
 import json
 import time
 from uuid import uuid4
@@ -122,6 +123,33 @@ def router(settings: Settings, store: Store) -> APIRouter:
             pass
         return target
 
+    @routes.post("/verify-all")
+    async def verify_all(body: dict[str, str]) -> list[dict]:
+        repo = body.get("repo", "").lower()
+        if not repo:
+            raise HTTPException(422, "A repository is required.")
+        targets = [target for target in store.list_targets()
+                   if target.get("repo", "").lower() == repo
+                   and target.get("status") in {"approved", "verification_failed", "verifying"}]
+
+        semaphore = asyncio.Semaphore(4)
+
+        async def start(target):
+            async with semaphore:
+                try:
+                    return await start_verification(target["id"], repin=False)
+                except Exception as exc:
+                    latest = current(target["id"])
+                    # A competing request may have won the transition and dispatched.
+                    if isinstance(exc, HTTPException) and exc.status_code == 409 and latest["status"] == "verifying":
+                        return {**latest, "verification_message": "Already verifying"}
+                    message = str(exc.detail) if isinstance(exc, HTTPException) else "Could not start verification. Please retry."
+                    changes = {"status": "verification_failed", "verification_message": message}
+                    saved = store.transition_target(latest["id"], latest, changes)
+                    return saved or {**current(target["id"]), "verification_message": "Already verifying"}
+
+        return await asyncio.gather(*(start(target) for target in targets))
+
     @routes.post("/{target_id}/verify")
     async def verify(target_id: str) -> dict:
         return await start_verification(target_id, repin=False)
@@ -131,15 +159,37 @@ def router(settings: Settings, store: Store) -> APIRouter:
         """Re-run verification and replace the MSP-managed provider pin with a fresh one."""
         return await start_verification(target_id, repin=True)
 
+    @routes.post("/refresh-repository")
+    async def refresh_repository(body: dict[str, str]) -> list[dict]:
+        repo = body.get("repo", "").lower()
+        if not repo:
+            raise HTTPException(422, "A repository is required.")
+        targets = [target for target in store.list_targets()
+                   if target.get("repo", "").lower() == repo and target.get("status") == "verifying"]
+        if not targets:
+            return []
+        gh = client()
+        try:
+            runs = await gh.list_workflow_runs(WORKFLOW, per_page=100)
+        except (GitHubError, httpx.RequestError) as exc:
+            raise HTTPException(502, "GitHub verification status is temporarily unavailable.") from exc
+        return [await refresh_from_runs(target, gh, runs) for target in targets]
+
     @routes.post("/{target_id}/refresh")
     async def refresh(target_id: str) -> dict:
         target = current(target_id)
         if target["status"] != "verifying":
             return target
         gh = client()
-        nonce = target["verification_id"]
         try:
             runs = await gh.list_workflow_runs(WORKFLOW, per_page=100)
+        except (GitHubError, httpx.RequestError) as exc:
+            raise HTTPException(502, "GitHub verification status is temporarily unavailable.") from exc
+        return await refresh_from_runs(target, gh, runs)
+
+    async def refresh_from_runs(target: dict, gh: GitHubClient, runs: list[dict]) -> dict:
+        nonce = target["verification_id"]
+        try:
             run = next((r for r in runs if r.get("event") == "workflow_dispatch"
                         and r.get("display_title") == f"Verify MSP target {nonce}"
                         and r.get("head_branch") == gh.default_branch), None)

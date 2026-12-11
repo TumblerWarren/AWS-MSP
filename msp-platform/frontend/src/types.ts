@@ -429,7 +429,7 @@ export interface BindingProvenance {
 export interface OnboardingTarget extends Partial<OnboardingBinding> {
   binding_fields?: { name: string; label: string; required?: boolean; type?: string; help?: string; enum?: string[] }[];
   provenance?: Record<string, BindingProvenance>;
-  prefill?: { state_bucket?: string; state_key?: string; ci_role_arn?: string; hub_account_id?: string };
+  prefill?: { state_bucket?: string; state_key?: string; ci_role_arn?: string; hub_account_id?: string; role_prefix?: string };
   proposed_secret_vars?: (BindingProvenance & { name: string; fix_hint: string; required?: boolean })[];
   id: string;
   repo: string;

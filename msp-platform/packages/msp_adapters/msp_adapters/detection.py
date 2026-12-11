@@ -170,10 +170,7 @@ def _is_literal_str(val: Any) -> bool:
 def _extract_hcl_prefill(
     dir_path: str, files: list[str], repo_tree: RepoTree, origins: dict[str, Hint] | None = None,
 ) -> dict[str, Any]:
-    """Extract non-auth prefill hints from HCL/Terraform/OpenTofu files.
-
-    Never extracts account_id, plan_role_arn, or apply_role_arn.
-    """
+    """Extract backend and region hints; execution roles are never copied."""
     prefill: dict[str, Any] = {}
     provider_region: str | None = None
     if origins is None:
@@ -883,6 +880,8 @@ def _hcl_environments(
     results = []
     for fields, tf_vars in groups or [({}, {})]:
         provenance = {**base, **fields}
+        from .account_inference import infer_accounts
+        provenance.update(infer_accounts(repo_tree, unit.path, provenance))
         for name in ("engine_version", "underlying_version", "terragrunt_version"):
             version = provenance.get(name)
             if version and version.value and not _SEMVER_RE.fullmatch(version.value):
