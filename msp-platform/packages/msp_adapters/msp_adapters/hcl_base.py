@@ -2377,10 +2377,14 @@ class HclPlanAdapter:
                 runtime_env.update(AWS_CONFIG_FILE="/source/.msp-state-config", AWS_SDK_LOAD_CONFIG="1")
                 # Saved plans retain this reader profile. Apply uses the repository
                 # session directly through the AWS environment provider.
+                # A saved plan explicitly selects msp-state, so the SDK cannot fall back to
+                # its environment provider. credential_source alone requires role_arn.
+                # A process returns the *current* session without persisting credentials.
+                environment_process = r'printf "{\"Version\":1,\"AccessKeyId\":\"%s\",\"SecretAccessKey\":\"%s\",\"SessionToken\":\"%s\"}" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" "$AWS_SESSION_TOKEN"'
                 state_profile.write_text(
                     (f"[profile msp-state]\nrole_arn = {state_role}\ncredential_source = Environment\n"
                      "duration_seconds = 3600\n" if state_role else
-                     "[profile msp-state]\ncredential_source = Environment\n"), encoding="utf-8")
+                     f"[profile msp-state]\ncredential_process = /bin/sh -c '{environment_process}'\n"), encoding="utf-8")
             try:
                 result = run_fn(projection, target, *args, **({"runtime_env": runtime_env} if runtime_env else {}), **kwargs)
             finally:

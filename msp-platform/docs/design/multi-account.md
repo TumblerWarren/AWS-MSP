@@ -5,7 +5,7 @@ MSP never changes AWS directly and owns no customer write role. It reads reposit
 | Role | Account | Access |
 |---|---|---|
 | `<prefix>member-investigator` | Every resource and state account, including the hub | ReadOnlyAccess and CloudTrail read; explicit denies on secrets, parameters, KMS decrypt and S3 object reads. Trusts only the hub backend role. |
-| `<prefix>member-plan` | Every member account | ReadOnlyAccess; trusts the hub read-only plan role. |
+| `<prefix>member-plan` | Every member account | ReadOnlyAccess plus permission to assume only state-reader; trusts the hub read-only plan role. |
 | `<prefix>state-reader` | Every account | Reads only *.tfstate objects and lists buckets in its own account; optional global bucket prefix and explicit customer KMS keys. |
 | Repository pipeline apply role | Repository's deployment account | Existing repository-owned identity, entered by the engineer for Restore AWS. MSP never creates or assumes it. |
 

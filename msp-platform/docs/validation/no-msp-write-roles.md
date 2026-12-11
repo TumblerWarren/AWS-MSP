@@ -11,7 +11,7 @@ Scope: MSP writes GitHub branches/PRs/dispatches and its own report, approval an
 | RoleSet/read_only_only/MSP_ROLE_SET; IsStateAccount/StateBucketNames/LockTableNames; bucket-name rules and second StackSet instance | `rg` over backend/app and bootstrap finds none. The module has one instance resource targeting `target_ids`, with auto-deployment enabled. Global StateBucketPrefix and StateKmsKeyArns replace account-specific inputs. |
 | `readonly-role.json` and its sync test | Deleted; one `roles.json` now serves the root-targeted StackSet and management-account manual exception. |
 | Derived target/provider apply roles and state writer defaults | `_derive_candidate_roles` and `derivedRoles` derive only read-only roles. No standard apply name is proposed. Existing engineer bindings survive rediscovery. |
-| `state_apply_role_arn` binding/API/form/payload/session-policy support | `rg` over runtime backend/adapters/frontend finds no such field. Restore uses its repository apply session for backend access. A saved plan's reader profile is resolved from that session without a writer role hop. |
+| `state_apply_role_arn` binding/API/form/payload/session-policy support | `rg` over runtime backend/adapters/frontend finds no such field. Restore uses its repository apply session for backend access. A saved plan's reader profile uses a non-secret credential process to read that same session without a writer role hop. |
 | MSP_WORKFLOW_MODE, central dispatch branches and workflow aliases | Runtime has no workflow_mode or workflow_aliases. All MSP workflow clients use the target repository and branch. `runner: central` remains a protocol identifier to preserve existing single-account hashes. |
 | central-drift-check.yml, central-pr-plan.yml, central-restore.yml, verify-target.yml | Deleted. The four reusable msp workflows remain, calling central_runner.py/verify_target.py. Caller installation remains a branch/PR operation. |
 | deploy-target-repo.yml | Deleted; each IaC repository's terraform-deploy.yml owns its deployment. |
@@ -38,4 +38,36 @@ Eight tests solely asserting removed roles, modes, bucket-name rules or the stan
 
 ## Validation
 
-Final results recorded below after the full run.
+Commands (PowerShell, from the stated directory):
+
+```powershell
+# msp-platform/backend
+uv sync
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
+# msp-platform/frontend
+npm ci
+npx tsc -b
+npm run lint
+npx vite build
+npx tsc --noUnusedLocals --noUnusedParameters --noEmit -p tsconfig.json
+# root
+git checkout -- msp-platform/frontend/tsconfig.tsbuildinfo
+python -c "import yaml,glob; fs=glob.glob('.github/workflows/*.yml'); [yaml.safe_load(open(f,encoding='utf-8')) for f in fs]; print(len(fs),'ok')"
+git diff --check master...HEAD
+```
+
+Docker checks (from root):
+
+```powershell
+docker run --rm --entrypoint sh -v "${PWD}/msp-platform/bootstrap/org:/work" -w /work hashicorp/terraform:1.10.5 -c "terraform fmt -check && terraform init -backend=false -input=false >/dev/null && terraform validate"
+docker run --rm --entrypoint sh -v "${PWD}/msp-platform/bootstrap:/work" -w /work hashicorp/terraform:1.10.5 -c "terraform fmt -check && terraform init -backend=false -input=false >/dev/null && terraform validate"
+docker run --rm -v "${PWD}/msp-platform/bootstrap/org:/work" -w /work python:3.12-slim sh -c "pip install -q cfn-lint && cfn-lint roles.json"
+```
+
+Both Terraform checks: `Success! The configuration is valid.` CloudFormation lint: exit 0, no diagnostics. Workflow YAML: `7 ok`. Frontend: TypeScript and ESLint exit 0; `✓ built in 15.47s` (Vite); unused-local/parameter check exit 0. `npm ci`: added 181 packages, audited 188, 0 vulnerabilities. Frontend onboarding regression tests: 5 passed. Focused workflow/Restore/IAM checks after the read-only hub-chain fix: `217 passed in 65.69s (0:01:05)`.
+
+Vulture: `uvx vulture msp-platform/backend/app msp-platform/packages msp-platform/scripts --min-confidence 100` exits 0 with no findings. The same command at `--min-confidence 60` was reviewed manually for non-route functions; reflected/framework/exported interfaces were retained. No new subagents or live AWS/GitHub checks were used.
+
+Full backend final result: pending final rerun. Git diff whitespace check: no output.
+
+A network-disabled Docker probe with Terraform 1.10.5 and fake credentials verified the real saved-plan backend profile: the SDK resolved the current apply credentials and reached only the fake `127.0.0.1:9` S3 endpoint (expected connection refused). The previous environment-only profile was rejected by Terraform; the credential-process regression test now executes the profile command and checks the current-session JSON and file cleanup. No credentials are stored in the profile.

@@ -76,7 +76,7 @@ def test_state_profile_phase(tmp_path, monkeypatch, command, expected):
     def run(projection, target, *args, **kwargs):
         content = (projection / ".msp-state-config").read_text()
         assert (f"role_arn = {expected}" in content) if expected else "role_arn" not in content
-        assert "credential_source = Environment" in content
+        assert ("credential_source = Environment" in content) if expected else "credential_process = /bin/sh" in content
         assert (WRITER if expected == READER else READER) not in content
         return subprocess.CompletedProcess(args, 0, b"{}", b"")
     ctx = ExecutionContext(tmp_path, tmp_path, tmp_path, True, metadata={"tf_runner": run})
@@ -190,3 +190,35 @@ def test_state_guidance_only_replaces_errors_for_bound_state_roles(tmp_path, mon
     result = docker_exec.run_container("test", "/source", tmp_path, "init", check=False,
                                        state_access={"account": STATE_ACCOUNT, "bucket": "state", "key": "app.tfstate"})
     assert result.returncode == 1
+
+
+def test_apply_profile_reads_current_session_without_persisting_secrets(tmp_path, monkeypatch):
+    import configparser
+    import os
+    import shlex
+    import shutil
+    shell = shutil.which("sh")
+    git = shutil.which("git")
+    if not shell and git:
+        git_shell = Path(git).resolve().parents[1] / "bin/sh.exe"
+        if git_shell.is_file():
+            shell = str(git_shell)
+    if not shell:
+        pytest.skip("A POSIX shell is needed to exercise the Linux runner credential process")
+    monkeypatch.delenv("MSP_SCOPED_SESSIONS", raising=False)
+    credentials = {"AWS_ACCESS_KEY_ID": "fake-key", "AWS_SECRET_ACCESS_KEY": "fake-secret/+==", "AWS_SESSION_TOKEN": "fake-token/+=="}
+    def run(projection, target, *args, **kwargs):
+        raw = (projection / ".msp-state-config").read_text()
+        assert all(secret not in raw for secret in credentials.values())
+        assert "role_arn" not in raw
+        config = configparser.RawConfigParser()
+        config.read_string(raw)
+        command = shlex.split(config["profile msp-state"]["credential_process"])
+        assert command[:2] == ["/bin/sh", "-c"]
+        result = subprocess.run([shell, *command[1:]], env={**os.environ, **credentials}, capture_output=True, text=True, check=True)
+        assert json.loads(result.stdout) == {"Version": 1, "AccessKeyId": credentials["AWS_ACCESS_KEY_ID"],
+                                           "SecretAccessKey": credentials["AWS_SECRET_ACCESS_KEY"], "SessionToken": credentials["AWS_SESSION_TOKEN"]}
+        return subprocess.CompletedProcess(args, 0, b"{}", b"")
+    ctx = ExecutionContext(tmp_path, tmp_path, tmp_path, True, metadata={"tf_runner": run})
+    get_adapter()._runner_from_ctx(ctx)(tmp_path, central(), "apply")
+    assert not (tmp_path / ".msp-state-config").exists()

@@ -5,6 +5,8 @@
 - **Roadmap:** [ROADMAP-universal-iac.md](../ROADMAP-universal-iac.md)
 - **Target engines:** Terraform, OpenTofu, Terragrunt, AWS CloudFormation (incl. SAM and CDK), Pulumi
 
+Execution and IAM update (2026-12-11): [repo-owned-workflows.md](repo-owned-workflows.md) and [multi-account.md](multi-account.md) define the current topology. MSP has read-only customer AWS access; all AWS changes run in the IaC repository using its own pipeline role. The five hard blocks and two human checkpoints below are unchanged. Earlier references to central runners identify the shared runner protocol, not a separate execution mode.
+
 ---
 
 ## Executive Summary & Safety Invariants
@@ -17,7 +19,7 @@ This design introduces:
 3. **Engine-concrete designs** for Terraform, OpenTofu, Terragrunt, CloudFormation/SAM/CDK, and Pulumi, explicitly documenting credential boundaries, code-execution containment, review-to-apply binding limits, and fail-closed triggers.
 4. **Phase 4 multi-unit blast radius**, planning every onboarded consumer unit and gating each against its own approval (or `compare_unchanged=True` for collateral consumers).
 5. **Onboarding detection, compatibility report schema, UI lifecycle, and per-engine bindings**.
-6. **An incremental migration plan** keeping all existing tests green and using **4 centralized dispatcher workflows with digest-pinned engine containers** rather than per-engine workflow duplication.
+6. **An incremental migration plan** keeping all existing tests green and using **4 repository-owned reusable workflows with digest-pinned engine containers** rather than per-engine workflow duplication.
 
 Every design choice upholds the six roadmap invariants (plus Phase 0A tightenings):
 
@@ -46,7 +48,7 @@ flowchart LR
         ADP["msp_adapters: Registry, TF, OpenTofu, TG, CFN/SAM/CDK, Pulumi"]
     end
 
-    subgraph CentralCI["Central GitHub Actions (4 Dispatcher Workflows)"]
+    subgraph CentralCI["IaC Repository GitHub Actions (4 Reusable Workflows)"]
         PREP["Stage 1: Zero-Cred Prepare/Synth (static checks, consumers, synth)"]
         EXEC["Stage 2: Least-Privilege STS Execute (drift, preview, gate, apply, verify)"]
     end
@@ -1133,7 +1135,7 @@ Engine-specific fields live in `engine_config` and are validated identically by 
 |---|---|---|---|
 | 1 | **Phase 1A** | Add `changeset.py`, `resource_types.py`, `risk.py`, `compatibility.py` to `msp_policy`; refactor `gate.py`/`drift.py`/`redact.py`/`adoption.py`/`workspace.py` to run on `ChangeSet` with `dict` shims. | Full `test_policy.py` + new `test_changeset.py` parity tests pass. |
 | 2 | **Phase 1B** | Create `packages/msp_adapters` with `base.py`, `registry.py`, `docker_exec.py`, `hcl_base.py`, `terraform.py`. Refactor `central_runner.py` and `verify_target.py` to dispatch via `get_adapter(engine)` (default `"terraform"`). | Full `test_central_runner.py`, `test_adoption_coverage.py`, `test_api.py` pass unchanged. |
-| 3 | **Phase 1C** | Add `engine` + `changeset_json` + `state_digest` to `models.py`/`store.py`/`orchestrator.py`/`operations.py`; add optional `engine` input (default `"terraform"`) to the 4 central workflows. | All backend tests + frontend `npm run build` pass. |
+| 3 | **Phase 1C** | Add `engine` + `changeset_json` + `state_digest` to `models.py`/`store.py`/`orchestrator.py`/`operations.py`; add optional `engine` input (default `"terraform"`) to the 4 repository-owned reusable workflows. | All backend tests + frontend `npm run build` pass. |
 | 4 | **Phase 2** | Harden `HclPlanAdapter` (allow-listed `assume_role`, lockfile-pinned ranges, git/private modules, repo-internal `file()`/`templatefile()`, SSM/SM `TF_VAR_*`, state-derived session policies, `terraform_remote_state`) + add `OpenTofuAdapter`. | Terraform + OpenTofu fixture & negative safety tests pass. |
 | 5 | **Phase 3** | Wire `detect_all()` + `compatibility()` + `validate_binding()` into `onboarding.py` & `RepositoryPage.tsx`; add edit/archive/re-discovery carry-over and per-engine binding forms. | Onboarding API tests + compatibility schema tests + frontend build pass. |
 | 6 | **Phase 4** | Upgrade `msp-pr-check.yml` to 3-job matrix (`prepare` → per-consumer `plan-and-gate` → `aggregate-gate`); implement `approval_v2.json` and multi-unit `consumers()` gating. | Multi-unit blast-radius tests + `test_adoption_coverage.py` pass. |
@@ -1141,18 +1143,9 @@ Engine-specific fields live in `engine_config` and are validated identically by 
 | 8 | **Phase 6** | Implement `PulumiAdapter` (zero-code `refresh`, guarded 2-step restore apply, S3+KMS and Pulumi Cloud backends, egress-proxy container). | Pulumi contract, fixture, and negative safety tests pass. |
 | 9 | **Phase 7** | Implement `TerragruntAdapter` (two-stage render + `HclPlanAdapter` composition, `dag graph` consumer resolution, `dependency_state_keys` session policy). | Terragrunt contract, fixture, and negative safety tests pass. |
 
-### 6.3 Central Workflow Design: Single Dispatcher vs Per-Engine Workflows
+### 6.3 Repository-owned reusable workflows
 
-| Criterion | Option A: One Monolithic Workflow per Operation (host installs all CLIs) | Option B: One Workflow File per Engine × Operation (16–24 files) | **Option C (Recommended): 4 Dispatcher Workflows + Digest-Pinned Engine Containers** |
-|---|---|---|---|
-| **Workflow count** | 4 (`verify-target`, `central-drift-check`, `central-pr-plan`, `central-restore`) | 16–24 YAML files | **4** (same filenames as today!) |
-| **Security boilerplate duplication** | Zero (single default-branch guard, OIDC auth, S3 approval, DynamoDB check, env approval gate) | **High** (duplicated across 16–24 files; high regression risk) | **Zero** — all trust-boundary controls live in 4 audited files |
-| **Host runner cleanliness** | Poor (must install Terraform, Tofu, TG, Node, CDK, Pulumi on host) | Moderate (installs per file, still on host) | **Best** — host installs only Python 3.12 + hash-pinned `python-hcl2`/`PyYAML`/`boto3`; every engine runs inside its own digest-pinned container via `docker_exec.py` |
-| **Backend dispatch & run polling** | Single contract | Complex per-engine workflow map in `orchestrator.py` & `onboarding_verification.py` | **Single contract** — `inputs.engine` (default `"terraform"`, cross-checked against `target.engine`) |
-| **Phase 4 heterogeneous monorepo PRs** | Easy via matrix | Very hard (cross-workflow coordination) | **Native** — `msp-pr-check.yml` matrix invokes each consumer unit's adapter container |
-| **Per-engine timeout/concurrency** | Fixed job timeout; concurrency keyed on `unit_state_id` | Customizable per file | Concurrency already keyed on `unit_state_id` (`expected_lineage`); per-adapter subprocess timeout enforced inside `docker_exec.py` |
-
-**Recommendation: Option C.** Keep the exact 4 central workflows (`msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, `msp-restore.yml`), add an optional `engine` input validated against `target.engine`, install only hash-pinned lightweight Python libraries on the host runner, and delegate all engine execution to digest-pinned containers managed by `msp_adapters/docker_exec.py`. Keep legacy `existing` in-repo workflows strictly for backward-compatible Terraform targets; all newly supported engines run exclusively on the central runner.
+The four reusable workflows (`msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, `msp-restore.yml`) run inside each IaC repository. MSP installs pinned callers by PR and dispatches that repository and branch. There is no central execution mode. They retain the shared `central_runner.py` / `verify_target.py` implementation and digest-pinned engine containers. Restore signs in with the repository pipeline's own apply role; MSP provisions and assumes no customer write role. See [repository workflow setup](repo-owned-workflows.md) and [multi-account access](multi-account.md).
 
 ---
 

@@ -94,23 +94,16 @@ MSP writes only GitHub branches, PRs and workflow dispatches, and its own report
 
 1. Apply `bootstrap/` for MSP's state bucket, GitHub OIDC, platform deployment role and read-only plan role.
 2. Apply `infra/` for the backend, report/approval storage, operations table and worker.
-3. Deploy `bootstrap/org` read-only investigator and plan roles in all accounts, including the hub; target the organization root for all present and future member accounts.
+3. Deploy `bootstrap/org` read-only investigator, plan and state-reader roles in all accounts, including the hub; target the organization root for all present and future member accounts.
 4. Set backend authentication, GitHub token, repository and `MSP_WORKFLOWS_REF` to a published MSP SHA. Merge the caller installation PR in each IaC repository.
 5. Configure repository GitHub environments and read-only plan roles. Enter the repository's existing apply role only when enabling Restore AWS; the workflow signs in directly with it.
 6. Discover, review, approve and verify each target, then scan. Repository decisions, Update IaC PR checks and the saved-plan restore gate retain the five hard blocks and two human checkpoints.
 
 ## Verified and not verified
 
-Verified:
-- Backend: 1,255 automated tests pass. Frontend type-check, lint and build pass. All workflow files parse.
-- Terraform `validate` and `fmt` on `bootstrap/org`; `cfn-lint` on the StackSet template.
-- A real Terraform 1.10 run confirmed that the role variable is not stored in a saved plan.
-- Live, single account: onboarding, verify, drift scan, investigation and the logs of a real deployment.
+Automated backend tests, frontend type-check/lint/build, workflow parsing, Terraform fmt/validate and CloudFormation lint are recorded in the [validation record](validation/no-msp-write-roles.md). The single-account binding-hash pins remain unchanged.
 
-Not verified (do these before relying on it):
-- Restore apply and the PR gate end to end against real AWS and GitHub, in repository workflows.
-- Multi-account and central-state roles in real accounts; the StackSet deployment.
-- Pulumi, CloudFormation, SAM and CDK beyond unit tests.
+No live AWS or GitHub calls were made for this change. Exercise installation, organization-wide role deployment, a repository PR check and Restore end to end before relying on the revised deployment. Multi-account state/KMS access and each engine's live pipeline remain operator validation tasks.
 
 ## Known limits
 
