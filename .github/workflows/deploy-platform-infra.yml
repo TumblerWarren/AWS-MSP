@@ -115,11 +115,9 @@ jobs:
               -target=aws_s3_bucket_policy.drift_reports \
               -var="deploy_ecs_service=true" \
               -var="aws_region=${{ env.AWS_REGION }}" \
-              -var="state_bucket_arn=arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}"
           else
             terraform apply -input=false -lock-timeout=300s -auto-approve \
               -var="aws_region=${{ env.AWS_REGION }}" \
-              -var="state_bucket_arn=arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}" \
               -var="deploy_ecs_service=false"
           fi
 
@@ -166,7 +164,6 @@ jobs:
 
           terraform -chdir=${{ env.TF_WORKING_DIR }} apply -input=false -lock-timeout=300s -auto-approve \
             -var="aws_region=${{ env.AWS_REGION }}" \
-            -var="state_bucket_arn=arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}" \
             -var="container_image_tag=$APP_DIGEST" \
             -var="github_repo=${{ github.repository }}" \
             -var="deploy_ecs_service=true"
@@ -198,11 +195,8 @@ jobs:
       - name: Print Outputs to Job Summary
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
-          ROLE_ARN=$(terraform output -raw investigator_role_arn)
           {
             echo "### MSP Platform Infrastructure Outputs"
-            echo "- **Investigator Read-Only Role ARN**:"
-            echo "  \`$ROLE_ARN\`"
             echo "- **ECR Repository**:"
             echo "  \`$(terraform output -raw ecr_repository_url)\`"
             echo "- **Drift report bucket**:"

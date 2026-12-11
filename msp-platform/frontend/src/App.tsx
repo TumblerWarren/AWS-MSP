@@ -360,7 +360,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
 
         {activePage === "credentials" && (
           <CredentialsPage
-            key={config ? `${config.aws_region}:${config.investigator_role_arn ?? ""}` : "creds-empty"}
+            key={config ? config.aws_region : "creds-empty"}
             config={config}
             busy={busyAction !== null}
             onCancel={() => navigate("inbox")}

@@ -228,7 +228,7 @@ def test_binding_round_trip_and_fields():
     assert names == {"underlying_engine", "underlying_version", "terragrunt_version", "state_bucket", "state_key",
                      "dependency_state_keys", "allowed_assume_roles", "secret_var_refs", "stack_generated",
                      "encryption_kms_key_arn", "encryption_passphrase_secret_ref",
-                     "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn"}
+                     "state_region", "state_account_id", "state_role_arn"}
     # The HCL session policy grants GetObject on the unit state and every allow-listed upstream key.
     policy = adapter().session_policy(unit, "preview")
     resources = next(s["Resource"] for s in policy["Statement"] if s.get("Action") == "s3:GetObject" and s["Effect"] == "Allow")

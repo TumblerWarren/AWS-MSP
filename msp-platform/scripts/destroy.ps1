@@ -24,7 +24,6 @@ try {
         -backend-config="region=$Region"
     terraform destroy -auto-approve `
         -var="aws_region=$Region" `
-        -var="state_bucket_arn=arn:aws:s3:::$StateBucket" `
         -var="deploy_ecs_service=$($DeployEcsService.IsPresent.ToString().ToLowerInvariant())"
 } finally {
     Pop-Location

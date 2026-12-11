@@ -377,7 +377,6 @@ ClearableCredentialField = Literal[
     "aws_access_key_id",
     "aws_secret_access_key",
     "aws_session_token",
-    "investigator_role_arn",
     "github_token",
 ]
 
@@ -387,7 +386,6 @@ class UpdateCredentialsRequest(BaseModel):
     aws_secret_access_key: str | None = None
     aws_session_token: str | None = None
     aws_region: str | None = None
-    investigator_role_arn: str | None = None
     github_repo: str | None = None
     github_token: str | None = None
     clear: list[ClearableCredentialField] = PydanticField(default_factory=list)

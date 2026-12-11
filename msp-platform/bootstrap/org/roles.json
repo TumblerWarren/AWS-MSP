@@ -33,25 +33,11 @@
       "Type": "CommaDelimitedList",
       "Default": "msp-*"
     },
-    "PermissionsBoundaryArn": {
-      "Type": "String",
-      "Default": "",
-      "Description": "Boundary that member-apply must attach to roles it creates. Without it, member-apply gets no IAM write permissions and Restore can't change IAM resources in this account."
-    },
     "HubBackendRoleName": {
       "Type": "String",
       "Default": "msp-platform-task-role",
       "AllowedPattern": "[A-Za-z0-9+=,.@_/-]{1,64}",
       "Description": "Hub role the MSP backend runs as. It assumes member-investigator to investigate findings here."
-    },
-    "RoleSet": {
-      "Type": "String",
-      "Default": "all",
-      "AllowedValues": [
-        "all",
-        "readonly"
-      ],
-      "Description": "readonly deploys only <prefix>member-investigator: the read-only role the MSP backend assumes for analysis. Use it when each IaC repository's own pipeline roles do the plans and applies. all also deploys member-plan, member-apply and, in state accounts, state-reader and state-writer."
     }
   },
   "Conditions": {
@@ -67,42 +53,12 @@
         }
       ]
     },
-    "HasBoundary": {
-      "Fn::Not": [
-        {
-          "Fn::Equals": [
-            {
-              "Ref": "PermissionsBoundaryArn"
-            },
-            ""
-          ]
-        }
-      ]
-    },
     "StateAccount": {
       "Fn::Equals": [
         {
           "Ref": "IsStateAccount"
         },
         "true"
-      ]
-    },
-    "FullRoleSet": {
-      "Fn::Equals": [
-        {
-          "Ref": "RoleSet"
-        },
-        "all"
-      ]
-    },
-    "DeployStateRoles": {
-      "Fn::And": [
-        {
-          "Condition": "StateAccount"
-        },
-        {
-          "Condition": "FullRoleSet"
-        }
       ]
     },
     "HasStateBuckets": {
@@ -179,17 +135,6 @@
             }
           ]
         },
-        "PermissionsBoundary": {
-          "Fn::If": [
-            "HasBoundary",
-            {
-              "Ref": "PermissionsBoundaryArn"
-            },
-            {
-              "Ref": "AWS::NoValue"
-            }
-          ]
-        },
         "ManagedPolicyArns": [
           {
             "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
@@ -233,438 +178,11 @@
             }
           }
         ]
-      },
-      "Condition": "FullRoleSet"
-    },
-    "MemberApply": {
-      "Type": "AWS::IAM::Role",
-      "Properties": {
-        "RoleName": {
-          "Fn::Sub": "${RolePrefix}member-apply"
-        },
-        "MaxSessionDuration": 3600,
-        "AssumeRolePolicyDocument": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Effect": "Allow",
-              "Action": "sts:AssumeRole",
-              "Principal": {
-                "AWS": {
-                  "Fn::If": [
-                    "HasOrganization",
-                    "*",
-                    {
-                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
-                    }
-                  ]
-                }
-              },
-              "Condition": {
-                "Fn::If": [
-                  "HasOrganization",
-                  {
-                    "StringEquals": {
-                      "aws:PrincipalOrgID": {
-                        "Ref": "OrganizationId"
-                      }
-                    },
-                    "ArnLike": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/msp-ci-apply"
-                        }
-                      ]
-                    }
-                  },
-                  {
-                    "ArnEquals": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/msp-ci-apply"
-                        }
-                      ]
-                    }
-                  }
-                ]
-              }
-            }
-          ]
-        },
-        "PermissionsBoundary": {
-          "Fn::If": [
-            "HasBoundary",
-            {
-              "Ref": "PermissionsBoundaryArn"
-            },
-            {
-              "Ref": "AWS::NoValue"
-            }
-          ]
-        },
-        "Policies": [
-          {
-            "PolicyName": "MemberAccess",
-            "PolicyDocument": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "ec2:*",
-                    "rds:*",
-                    "ecr:*",
-                    "ecs:*",
-                    "logs:*",
-                    "iam:GetRole",
-                    "iam:GetRolePolicy",
-                    "iam:ListRolePolicies",
-                    "iam:ListAttachedRolePolicies",
-                    "iam:GetInstanceProfile",
-                    "secretsmanager:CreateSecret",
-                    "secretsmanager:DeleteSecret",
-                    "secretsmanager:DescribeSecret",
-                    "secretsmanager:GetResourcePolicy",
-                    "secretsmanager:ListSecretVersionIds",
-                    "secretsmanager:PutSecretValue",
-                    "secretsmanager:TagResource",
-                    "secretsmanager:UpdateSecret",
-                    "kms:CreateGrant",
-                    "kms:DescribeKey"
-                  ],
-                  "Resource": "*"
-                },
-                {
-                  "Sid": "NeverChangeMspRolesOrBoundaries",
-                  "Effect": "Deny",
-                  "Action": [
-                    "iam:DeleteRolePermissionsBoundary",
-                    "iam:PutRolePermissionsBoundary",
-                    "iam:AttachRolePolicy",
-                    "iam:DetachRolePolicy",
-                    "iam:PutRolePolicy",
-                    "iam:DeleteRolePolicy",
-                    "iam:UpdateAssumeRolePolicy",
-                    "iam:DeleteRole"
-                  ],
-                  "Resource": {
-                    "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RolePrefix}*"
-                  }
-                },
-                {
-                  "Fn::If": [
-                    "HasBoundary",
-                    {
-                      "Sid": "CreateRolesOnlyWithBoundary",
-                      "Effect": "Allow",
-                      "Action": [
-                        "iam:AttachRolePolicy",
-                        "iam:CreateRole",
-                        "iam:DeleteRolePolicy",
-                        "iam:DetachRolePolicy",
-                        "iam:PutRolePolicy"
-                      ],
-                      "Resource": "*",
-                      "Condition": {
-                        "StringEquals": {
-                          "iam:PermissionsBoundary": {
-                            "Ref": "PermissionsBoundaryArn"
-                          }
-                        }
-                      }
-                    },
-                    {
-                      "Ref": "AWS::NoValue"
-                    }
-                  ]
-                },
-                {
-                  "Fn::If": [
-                    "HasBoundary",
-                    {
-                      "Sid": "ChangeBoundedRolesAndProfiles",
-                      "Effect": "Allow",
-                      "Action": [
-                        "iam:DeleteRole",
-                        "iam:UpdateAssumeRolePolicy",
-                        "iam:CreateInstanceProfile",
-                        "iam:DeleteInstanceProfile",
-                        "iam:AddRoleToInstanceProfile",
-                        "iam:RemoveRoleFromInstanceProfile",
-                        "iam:TagInstanceProfile",
-                        "iam:TagRole",
-                        "iam:CreateServiceLinkedRole"
-                      ],
-                      "Resource": "*"
-                    },
-                    {
-                      "Ref": "AWS::NoValue"
-                    }
-                  ]
-                },
-                {
-                  "Fn::If": [
-                    "HasBoundary",
-                    {
-                      "Sid": "PassRolesToWorkloadServices",
-                      "Effect": "Allow",
-                      "Action": [
-                        "iam:PassRole"
-                      ],
-                      "Resource": "*",
-                      "Condition": {
-                        "StringEquals": {
-                          "iam:PassedToService": [
-                            "ec2.amazonaws.com",
-                            "ecs-tasks.amazonaws.com",
-                            "rds.amazonaws.com",
-                            "monitoring.rds.amazonaws.com"
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "Ref": "AWS::NoValue"
-                    }
-                  ]
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "sts:AssumeRole"
-                  ],
-                  "Resource": {
-                    "Fn::Sub": "arn:${AWS::Partition}:iam::*:role/${RolePrefix}state-writer"
-                  },
-                  "Condition": {
-                    "Fn::If": [
-                      "HasOrganization",
-                      {
-                        "StringEquals": {
-                          "aws:ResourceOrgID": {
-                            "Ref": "OrganizationId"
-                          }
-                        }
-                      },
-                      {
-                        "StringEquals": {
-                          "aws:ResourceAccount": {
-                            "Ref": "HubAccountId"
-                          }
-                        }
-                      }
-                    ]
-                  }
-                },
-                {
-                  "Fn::If": [
-                    "HasStateBuckets",
-                    {
-                      "Effect": "Allow",
-                      "Action": [
-                        "s3:ListBucket"
-                      ],
-                      "Resource": {
-                        "Fn::Split": [
-                          ",",
-                          {
-                            "Fn::Join": [
-                              "",
-                              [
-                                {
-                                  "Fn::Sub": "arn:${AWS::Partition}:s3:::"
-                                },
-                                {
-                                  "Fn::Join": [
-                                    ",arn:aws:s3:::",
-                                    {
-                                      "Ref": "StateBucketNames"
-                                    }
-                                  ]
-                                },
-                                ""
-                              ]
-                            ]
-                          }
-                        ]
-                      },
-                      "Condition": {
-                        "StringEquals": {
-                          "aws:ResourceAccount": {
-                            "Ref": "AWS::AccountId"
-                          }
-                        }
-                      }
-                    },
-                    {
-                      "Ref": "AWS::NoValue"
-                    }
-                  ]
-                },
-                {
-                  "Fn::If": [
-                    "HasStateBuckets",
-                    {
-                      "Effect": "Allow",
-                      "Action": [
-                        "s3:GetObject",
-                        "s3:GetObjectVersion",
-                        "s3:PutObject"
-                      ],
-                      "Resource": {
-                        "Fn::Split": [
-                          ",",
-                          {
-                            "Fn::Join": [
-                              "",
-                              [
-                                {
-                                  "Fn::Sub": "arn:${AWS::Partition}:s3:::"
-                                },
-                                {
-                                  "Fn::Join": [
-                                    "/*,arn:aws:s3:::",
-                                    {
-                                      "Ref": "StateBucketNames"
-                                    }
-                                  ]
-                                },
-                                "/*"
-                              ]
-                            ]
-                          }
-                        ]
-                      },
-                      "Condition": {
-                        "StringEquals": {
-                          "aws:ResourceAccount": {
-                            "Ref": "AWS::AccountId"
-                          }
-                        }
-                      }
-                    },
-                    {
-                      "Ref": "AWS::NoValue"
-                    }
-                  ]
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "kms:Decrypt",
-                    "kms:Encrypt",
-                    "kms:GenerateDataKey"
-                  ],
-                  "Resource": {
-                    "Fn::Sub": "arn:${AWS::Partition}:kms:*:${AWS::AccountId}:key/*"
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "kms:ViaService": {
-                        "Fn::Sub": "s3.${AWS::Region}.${AWS::URLSuffix}"
-                      }
-                    }
-                  }
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "dynamodb:GetItem",
-                    "dynamodb:DescribeTable",
-                    "dynamodb:PutItem",
-                    "dynamodb:DeleteItem"
-                  ],
-                  "Resource": {
-                    "Fn::Split": [
-                      ",",
-                      {
-                        "Fn::Join": [
-                          "",
-                          [
-                            {
-                              "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/"
-                            },
-                            {
-                              "Fn::Join": [
-                                ",arn:aws:dynamodb:*:*:table/",
-                                {
-                                  "Ref": "LockTableNames"
-                                }
-                              ]
-                            },
-                            ""
-                          ]
-                        ]
-                      }
-                    ]
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      },
-                      "aws:RequestedRegion": {
-                        "Ref": "AWS::Region"
-                      }
-                    }
-                  }
-                },
-                {
-                  "Fn::If": [
-                    "HasStateBuckets",
-                    {
-                      "Effect": "Allow",
-                      "Action": [
-                        "s3:PutObject",
-                        "s3:DeleteObject"
-                      ],
-                      "Resource": {
-                        "Fn::Split": [
-                          ",",
-                          {
-                            "Fn::Join": [
-                              "",
-                              [
-                                {
-                                  "Fn::Sub": "arn:${AWS::Partition}:s3:::"
-                                },
-                                {
-                                  "Fn::Join": [
-                                    "/*.tflock,arn:aws:s3:::",
-                                    {
-                                      "Ref": "StateBucketNames"
-                                    }
-                                  ]
-                                },
-                                "/*.tflock"
-                              ]
-                            ]
-                          }
-                        ]
-                      },
-                      "Condition": {
-                        "StringEquals": {
-                          "aws:ResourceAccount": {
-                            "Ref": "AWS::AccountId"
-                          }
-                        }
-                      }
-                    },
-                    {
-                      "Ref": "AWS::NoValue"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "Condition": "FullRoleSet"
+      }
     },
     "StateReader": {
       "Type": "AWS::IAM::Role",
-      "Condition": "DeployStateRoles",
+      "Condition": "StateAccount",
       "Properties": {
         "RoleName": {
           "Fn::Sub": "${RolePrefix}state-reader"
@@ -718,17 +236,6 @@
                   }
                 ]
               }
-            }
-          ]
-        },
-        "PermissionsBoundary": {
-          "Fn::If": [
-            "HasBoundary",
-            {
-              "Ref": "PermissionsBoundaryArn"
-            },
-            {
-              "Ref": "AWS::NoValue"
             }
           ]
         },
@@ -876,263 +383,6 @@
         ]
       }
     },
-    "StateWriter": {
-      "Type": "AWS::IAM::Role",
-      "Condition": "DeployStateRoles",
-      "Properties": {
-        "RoleName": {
-          "Fn::Sub": "${RolePrefix}state-writer"
-        },
-        "MaxSessionDuration": 3600,
-        "AssumeRolePolicyDocument": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Effect": "Allow",
-              "Action": "sts:AssumeRole",
-              "Principal": {
-                "AWS": {
-                  "Fn::If": [
-                    "HasOrganization",
-                    "*",
-                    {
-                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
-                    }
-                  ]
-                }
-              },
-              "Condition": {
-                "Fn::If": [
-                  "HasOrganization",
-                  {
-                    "StringEquals": {
-                      "aws:PrincipalOrgID": {
-                        "Ref": "OrganizationId"
-                      }
-                    },
-                    "ArnLike": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/msp-ci-apply"
-                        },
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::*:role/${RolePrefix}member-apply"
-                        }
-                      ]
-                    }
-                  },
-                  {
-                    "ArnEquals": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/msp-ci-apply"
-                        }
-                      ]
-                    }
-                  }
-                ]
-              }
-            }
-          ]
-        },
-        "PermissionsBoundary": {
-          "Fn::If": [
-            "HasBoundary",
-            {
-              "Ref": "PermissionsBoundaryArn"
-            },
-            {
-              "Ref": "AWS::NoValue"
-            }
-          ]
-        },
-        "Policies": [
-          {
-            "PolicyName": "StateAccess",
-            "PolicyDocument": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:ListBucket"
-                  ],
-                  "Resource": {
-                    "Fn::Split": [
-                      ",",
-                      {
-                        "Fn::Join": [
-                          "",
-                          [
-                            {
-                              "Fn::Sub": "arn:${AWS::Partition}:s3:::"
-                            },
-                            {
-                              "Fn::Join": [
-                                ",arn:aws:s3:::",
-                                {
-                                  "Ref": "StateBucketNames"
-                                }
-                              ]
-                            },
-                            ""
-                          ]
-                        ]
-                      }
-                    ]
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      }
-                    }
-                  }
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:GetObject",
-                    "s3:GetObjectVersion",
-                    "s3:PutObject"
-                  ],
-                  "Resource": {
-                    "Fn::Split": [
-                      ",",
-                      {
-                        "Fn::Join": [
-                          "",
-                          [
-                            {
-                              "Fn::Sub": "arn:${AWS::Partition}:s3:::"
-                            },
-                            {
-                              "Fn::Join": [
-                                "/*,arn:aws:s3:::",
-                                {
-                                  "Ref": "StateBucketNames"
-                                }
-                              ]
-                            },
-                            "/*"
-                          ]
-                        ]
-                      }
-                    ]
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      }
-                    }
-                  }
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "kms:Decrypt",
-                    "kms:Encrypt",
-                    "kms:GenerateDataKey"
-                  ],
-                  "Resource": {
-                    "Fn::Sub": "arn:${AWS::Partition}:kms:*:${AWS::AccountId}:key/*"
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "kms:ViaService": {
-                        "Fn::Sub": "s3.${AWS::Region}.${AWS::URLSuffix}"
-                      }
-                    }
-                  }
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "dynamodb:GetItem",
-                    "dynamodb:DescribeTable",
-                    "dynamodb:PutItem",
-                    "dynamodb:DeleteItem"
-                  ],
-                  "Resource": {
-                    "Fn::Split": [
-                      ",",
-                      {
-                        "Fn::Join": [
-                          "",
-                          [
-                            {
-                              "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/"
-                            },
-                            {
-                              "Fn::Join": [
-                                ",arn:aws:dynamodb:*:*:table/",
-                                {
-                                  "Ref": "LockTableNames"
-                                }
-                              ]
-                            },
-                            ""
-                          ]
-                        ]
-                      }
-                    ]
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      },
-                      "aws:RequestedRegion": {
-                        "Ref": "AWS::Region"
-                      }
-                    }
-                  }
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:PutObject",
-                    "s3:DeleteObject"
-                  ],
-                  "Resource": {
-                    "Fn::Split": [
-                      ",",
-                      {
-                        "Fn::Join": [
-                          "",
-                          [
-                            {
-                              "Fn::Sub": "arn:${AWS::Partition}:s3:::"
-                            },
-                            {
-                              "Fn::Join": [
-                                "/*.tflock,arn:aws:s3:::",
-                                {
-                                  "Ref": "StateBucketNames"
-                                }
-                              ]
-                            },
-                            "/*.tflock"
-                          ]
-                        ]
-                      }
-                    ]
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      }
-                    }
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      }
-    },
     "MemberInvestigator": {
       "Type": "AWS::IAM::Role",
       "Properties": {
@@ -1188,17 +438,6 @@
             }
           ]
         },
-        "PermissionsBoundary": {
-          "Fn::If": [
-            "HasBoundary",
-            {
-              "Ref": "PermissionsBoundaryArn"
-            },
-            {
-              "Ref": "AWS::NoValue"
-            }
-          ]
-        },
         "ManagedPolicyArns": [
           {
             "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
@@ -1248,17 +487,7 @@
           "MemberPlan",
           "Arn"
         ]
-      },
-      "Condition": "FullRoleSet"
-    },
-    "MemberApplyArn": {
-      "Value": {
-        "Fn::GetAtt": [
-          "MemberApply",
-          "Arn"
-        ]
-      },
-      "Condition": "FullRoleSet"
+      }
     },
     "StateReaderArn": {
       "Value": {
@@ -1267,16 +496,7 @@
           "Arn"
         ]
       },
-      "Condition": "DeployStateRoles"
-    },
-    "StateWriterArn": {
-      "Value": {
-        "Fn::GetAtt": [
-          "StateWriter",
-          "Arn"
-        ]
-      },
-      "Condition": "DeployStateRoles"
+      "Condition": "StateAccount"
     },
     "MemberInvestigatorArn": {
       "Value": {
@@ -1309,23 +529,11 @@
     },
     "StateAccountNamesBuckets": {
       "RuleCondition": {
-        "Fn::And": [
+        "Fn::Equals": [
           {
-            "Fn::Equals": [
-              {
-                "Ref": "IsStateAccount"
-              },
-              "true"
-            ]
+            "Ref": "IsStateAccount"
           },
-          {
-            "Fn::Equals": [
-              {
-                "Ref": "RoleSet"
-              },
-              "all"
-            ]
-          }
+          "true"
         ]
       },
       "Assertions": [

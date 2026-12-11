@@ -8,7 +8,7 @@ The onboarding prerequisites report two checks for each target branch. One repor
 
 ## What the PR shows
 
-`central-pr-plan.yml` plans every affected environment and publishes the result in three places:
+`msp-pr-check.yml` plans every affected environment and publishes the result in three places:
 
 - A check run named **MSP Policy Gate** (needs `checks: write`). Its summary starts with **Needs your review**: risky changes, other environments affected by the PR, and every create, delete and replace. Then it has one section per environment with the resource changes table (address, type, action, changed attributes) and that environment's gate checks. Values are redacted: sensitive attributes show as `(sensitive)` and unknown values as `(known after apply)`.
 - A commit status with the same name, `MSP Policy Gate`, so branch protection that predates check runs keeps working.

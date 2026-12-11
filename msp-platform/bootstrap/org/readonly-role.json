@@ -16,11 +16,6 @@
       "Default": "msp-",
       "AllowedPattern": "[A-Za-z0-9+=,.@_-]{1,40}"
     },
-    "PermissionsBoundaryArn": {
-      "Type": "String",
-      "Default": "",
-      "Description": "Optional permissions boundary to attach to the read-only role."
-    },
     "HubBackendRoleName": {
       "Type": "String",
       "Default": "msp-platform-task-role",
@@ -35,18 +30,6 @@
           "Fn::Equals": [
             {
               "Ref": "OrganizationId"
-            },
-            ""
-          ]
-        }
-      ]
-    },
-    "HasBoundary": {
-      "Fn::Not": [
-        {
-          "Fn::Equals": [
-            {
-              "Ref": "PermissionsBoundaryArn"
             },
             ""
           ]
@@ -107,17 +90,6 @@
                   }
                 ]
               }
-            }
-          ]
-        },
-        "PermissionsBoundary": {
-          "Fn::If": [
-            "HasBoundary",
-            {
-              "Ref": "PermissionsBoundaryArn"
-            },
-            {
-              "Ref": "AWS::NoValue"
             }
           ]
         },

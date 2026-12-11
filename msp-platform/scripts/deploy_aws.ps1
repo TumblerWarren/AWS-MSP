@@ -62,13 +62,11 @@ Invoke-Terraform -WorkDir $BootstrapDir -TfArgs $TfApplyArgs
 $StateBucket = (Invoke-Terraform -WorkDir $BootstrapDir -TfArgs @("output", "-raw", "state_bucket_name") | Select-Object -Last 1).Trim()
 $CiRoleArn = (Invoke-Terraform -WorkDir $BootstrapDir -TfArgs @("output", "-raw", "ci_role_arn") | Select-Object -Last 1).Trim()
 $CiPlanRoleArn = (Invoke-Terraform -WorkDir $BootstrapDir -TfArgs @("output", "-raw", "ci_plan_role_arn") | Select-Object -Last 1).Trim()
-$CiApplyRoleArn = (Invoke-Terraform -WorkDir $BootstrapDir -TfArgs @("output", "-raw", "ci_apply_role_arn") | Select-Object -Last 1).Trim()
 
 Write-Host ""
 Write-Host "Bootstrap complete! Configure these on GitHub repository ($GitHubRepo):" -ForegroundColor Green
 Write-Host "  Repository Secret   AWS_CI_ROLE_ARN       = $CiRoleArn"
 Write-Host "  Repository Secret   AWS_CI_PLAN_ROLE_ARN  = $CiPlanRoleArn"
-Write-Host "  Repository Secret   AWS_CI_APPLY_ROLE_ARN = $CiApplyRoleArn"
 Write-Host "  Repository Variable TF_STATE_BUCKET       = $StateBucket"
 Write-Host "  Repository Variable AWS_REGION            = $Region"
 Write-Host ""

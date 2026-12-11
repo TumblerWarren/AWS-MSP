@@ -36,7 +36,7 @@ COMMIT = "b" * 40
 REVIEWED = "c" * 40
 BUCKET = "approvals-test"
 WORKFLOWS = Path(__file__).resolve().parents[3] / ".github" / "workflows"
-RESTORE_WORKFLOW = WORKFLOWS / "central-restore.yml"
+RESTORE_WORKFLOW = WORKFLOWS / "msp-restore.yml"
 
 
 # ---------------------------------------------------------------------------

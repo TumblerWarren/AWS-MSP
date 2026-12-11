@@ -17,7 +17,7 @@ from .github_client import GitHubClient, GitHubError
 from .repo_workflows import caller_status, install_callers
 from .restore_authorization import check_authorization_store
 
-_WORKFLOWS = ("verify-target.yml", "central-drift-check.yml", "central-pr-plan.yml", "central-restore.yml")
+_WORKFLOWS = ("msp-verify.yml", "msp-drift.yml", "msp-pr-check.yml", "msp-restore.yml")
 _ROLE_VARIABLES = {"MSP_APPROVED_PLAN_ROLES", "MSP_APPROVED_ROLES"}
 _ROLE_SECRETS = {"AWS_CI_PLAN_ROLE_ARN", "AWS_CI_ROLE_ARN"}
 
@@ -234,7 +234,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
         target = store.get_target(target_id)
         if not target:
             raise HTTPException(404, "Unknown target.")
-        if not settings.api_token.strip() or settings.workflow_mode != "repo" or not settings.github_token or settings.dry_run_github:
+        if not settings.api_token.strip() or False or not settings.github_token or settings.dry_run_github:
             raise HTTPException(400, "Configure repository workflow mode and GitHub access first.")
         try:
             fields = await install_callers(settings, target)
@@ -265,7 +265,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 raise HTTPException(422, "Expected target repository in owner/repo form.")
             name = target_repo.lower()
             targets = {(name, target_branch or settings.registered_repositories.get(name, "main"))}
-        if auth and settings.workflow_mode == "repo" and github:
+        if auth and True and github:
             target_checks = []
             worker_checks = []
             async with httpx.AsyncClient(base_url="https://api.github.com", timeout=8, headers=_github_headers(settings.github_token)) as client:
@@ -321,11 +321,11 @@ def router(settings: Settings, store: Store) -> APIRouter:
             target_checks.extend(account_checks(settings, store.list_targets()))
         capabilities = [*_restore_local_checks(settings, store_check), *worker_checks] if auth else []
         return {
-            "ready": all(check["status"] != "fail" if settings.workflow_mode == "repo" else check["status"] == "pass" for check in checks),
+            "ready": all(check["status"] != "fail" for check in checks),
             "checks": [*checks, *target_checks, *capabilities],
             # Restore apply needs the authorization store, agent separation, a dedicated plan role and a kill switch
             # that is not engaged. No shared secret and no GitHub environment reviewers are involved.
-            "restore_apply_ready": auth and (len(capabilities) >= 4 if settings.workflow_mode == "repo" else len(capabilities) == 4) and all(c["status"] == "pass" for c in capabilities),
+            "restore_apply_ready": auth and (len(capabilities) >= 4) and all(c["status"] == "pass" for c in capabilities),
         }
 
     return routes

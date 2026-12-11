@@ -133,7 +133,7 @@ async def test_client_routes_all_workflows_and_reports_to_run_repo(tmp_path, mon
     store.init_db()
     orch = Orchestrator(store, settings)
     target = {"repo": REPO, "branch": "release"}
-    gh = orch._central_gh(target)
+    gh = orch._repo_workflow_client(target)
     calls = []
     def handle(request):
         calls.append(request)

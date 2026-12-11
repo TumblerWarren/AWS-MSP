@@ -188,6 +188,10 @@ def _serialize_finding(
         base["investigations"] = [_serialize_investigation(i) for i in invs]
         base["remediations"] = [_serialize_remediation(r) for r in rems]
         base["audit_events"] = [_serialize_audit(a) for a in store.list_audit(f.id)]
+        target = orch._verified_target_for(f) if orch else store.find_verified_target(target_id=f.target_id, repo=f.repo, root_dir=f.root_dir, workspace=f.workspace)
+        providers = (target or {}).get("provider_roles") or (target or {}).get("engine_config", {}).get("provider_roles") or {}
+        base["restore_unavailable_reason"] = ("Set the apply role your repository's pipeline uses to enable Restore AWS"
+            if target and (not target.get("apply_role_arn") or any(not r.get("apply_role_arn") for r in providers.values())) else "")
         base["decision_surface"] = compile_decision_surface(f, report_payload)
     return base
 
@@ -442,8 +446,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "aws_region": cfg.aws_region,
             "aws_credentials_detected": has_aws_credentials(),
             "aws_credential_mode": aws_credential_mode(),
-            "investigator_role_configured": bool(cfg.investigator_role_arn),
-            "investigator_role_arn": cfg.investigator_role_arn,
             "strands_model_id": investigation_id,
             "patcher_model_id": patcher_id,
             "aws_mcp_enabled": cfg.aws_mcp_enabled,
@@ -488,7 +490,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "aws_access_key_id",
             "aws_secret_access_key",
             "aws_session_token",
-            "investigator_role_arn",
             "github_token",
         ):
             val = getattr(body, field)

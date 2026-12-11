@@ -56,7 +56,7 @@ _CARRY_OVER_FIELDS: tuple[str, ...] = (
     "apply_role_arn",
     "terraform_version",
     "workspace_key_prefix",
-    "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn",
+    "state_region", "state_account_id", "state_role_arn",
     "variable_files",
     "engine_config",
     "managed_lockfile",
@@ -111,7 +111,7 @@ def _map_adapter_error_to_field(message: str) -> str:
             return field
     if "terraform_version" in low or "version must be" in low or "engine_version" in low:
         return "terraform_version"
-    for field in ("state_region", "state_account_id", "state_role_arn", "state_apply_role_arn"):
+    for field in ("state_region", "state_account_id", "state_role_arn"):
         if field in low:
             return field
     if "state_bucket" in low or "state_key" in low or "state_locator" in low:
@@ -165,7 +165,6 @@ class _BaseBinding(BaseModel):
     state_region: str = Field(default="", pattern=r"^(?:|[a-z]{2}(?:-[a-z]+)+-[0-9]+)$")
     state_account_id: str = Field(default="", pattern=r"^(?:|[0-9]{12})$")
     state_role_arn: str = Field(default="", pattern=r"^(?:|arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+)$", max_length=512)
-    state_apply_role_arn: str = Field(default="", pattern=r"^(?:|arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+)$", max_length=512)
     state_locator: str = Field(default="", max_length=1100)
     plan_role_arn: str = Field(pattern=r"^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+$", max_length=512)
     apply_role_arn: str = Field(default="", pattern=r"^(?:|arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+)$", max_length=512)
@@ -175,7 +174,7 @@ class _BaseBinding(BaseModel):
     variable_files: list[str] = Field(default_factory=list, max_length=32)
     engine_config: dict[str, Any] = Field(default_factory=dict)
 
-    @field_validator("state_role_arn", "state_apply_role_arn")
+    @field_validator("state_role_arn")
     @classmethod
     def check_state_role_account(cls, value: str, info: ValidationInfo) -> str:
         account = info.data.get("state_account_id") or info.data.get("account_id")
@@ -646,8 +645,8 @@ def _derive_candidate_roles(record: dict[str, Any], *, hub_account_id: str | Non
         prefill["hub_account_id"] = hub
 
     def roles(acct):
-        names = ("ci-plan-readonly", "ci-apply") if acct == hub else ("member-plan", "member-apply")
-        return [f"arn:aws:iam::{acct}:role/{prefix}{name}" for name in names]
+        name = "ci-plan-readonly" if acct == hub else "member-plan"
+        return f"arn:aws:iam::{acct}:role/{prefix}{name}"
 
     def propose(name, value):
         if not record.get(name):
@@ -656,24 +655,21 @@ def _derive_candidate_roles(record: dict[str, Any], *, hub_account_id: str | Non
         prefill[name] = record[name]
 
     if account:
-        plan, apply = roles(account)
-        propose("plan_role_arn", plan)
-        if "apply_role_arn" not in record:
-            propose("apply_role_arn", apply)
+        propose("plan_role_arn", roles(account))
         state = record.get("state_account_id")
         if (state and state != record["plan_role_arn"].split(":")[4]
                 and not record.get("provenance", {}).get("state_account_id", {}).get("needs_input")):
             propose("state_role_arn", f"arn:aws:iam::{state}:role/{prefix}state-reader")
-            propose("state_apply_role_arn", f"arn:aws:iam::{state}:role/{prefix}state-writer")
     providers = prefill.get("provider_roles")
     if providers:
         for config in providers.values():
             if config.get("account_id"):
-                config["plan_role_arn"], config["apply_role_arn"] = roles(config["account_id"])
+                config["plan_role_arn"] = roles(config["account_id"])
+                config.setdefault("apply_role_arn", "")
         record.setdefault("engine_config", {}).setdefault("provider_roles", providers)
         origins = record.setdefault("provenance", {})
         for key, config in providers.items():
-            for field in ("plan_role_arn", "apply_role_arn"):
+            for field in ("plan_role_arn",):
                 if config.get(field):
                     origins[f"provider_roles.{key}.{field}"] = Hint(
                         config[field], "derived from standard role names").provenance()
@@ -745,7 +741,7 @@ def _validate_binding_with_adapter(
         "variable_files": list(binding.get("variable_files") or []),
         "runner": "central",
     }
-    for field in ("state_region", "state_account_id", "state_role_arn", "state_apply_role_arn"):
+    for field in ("state_region", "state_account_id", "state_role_arn"):
         if binding.get(field):
             raw[field] = binding[field]
     if engine not in {"terraform", "opentofu"}:
@@ -908,7 +904,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 )}
                 for key in ("provenance", "proposed_secret_vars", "region", "state_region", "state_account_id", "state_locator",
                             "terraform_version", "workspace_key_prefix", "variable_files",
-                            "account_id", "environment", "plan_role_arn", "apply_role_arn", "state_role_arn", "state_apply_role_arn", "engine_config"):
+                            "account_id", "environment", "plan_role_arn", "apply_role_arn", "state_role_arn", "engine_config"):
                     if key in record or key in old:
                         changes[key] = record.get(key)
                 store.transition_target(record["id"], old, changes)
@@ -1035,13 +1031,12 @@ def router(settings: Settings, store: Store) -> APIRouter:
         saved = store.approve_target(candidate, new_fields)
         if saved is None:
             raise HTTPException(409, "The deployment target changed or verification is in progress. Refresh and try again.")
-        if settings.workflow_mode == "repo":
-            from .repo_workflows import install_callers
-            try:
-                fields = await install_callers(settings, saved)
-            except (GitHubError, httpx.HTTPError, ValueError):
-                fields = {"workflow_install_status": "pending", "workflow_install_message": "Install MSP workflows: check GitHub permissions and MSP_WORKFLOWS_REF, then retry from prerequisites."}
-            saved = store.transition_target(saved["id"], saved, fields) or saved
+        from .repo_workflows import install_callers
+        try:
+            fields = await install_callers(settings, saved)
+        except (GitHubError, httpx.HTTPError, ValueError):
+            fields = {"workflow_install_status": "pending", "workflow_install_message": "Install MSP workflows: check GitHub permissions and MSP_WORKFLOWS_REF, then retry from prerequisites."}
+        saved = store.transition_target(saved["id"], saved, fields) or saved
         return saved
 
     @result.put("/targets/{target_id}/binding")

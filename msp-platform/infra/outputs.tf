@@ -1,7 +1,3 @@
-output "investigator_role_arn" {
-  value = aws_iam_role.investigator_readonly.arn
-}
-
 output "platform_task_role_arn" {
   value = aws_iam_role.platform_task.arn
 }

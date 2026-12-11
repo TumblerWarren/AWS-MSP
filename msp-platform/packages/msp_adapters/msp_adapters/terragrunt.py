@@ -66,14 +66,14 @@ _ENCRYPTION_PINS = ("encryption_kms_key_arn", "encryption_passphrase_secret_ref"
 _COMMON_KEYS = frozenset({
     "engine", "repo", "branch", "revision", "root", "root_dir", "path", "environment", "account_id", "region",
     "plan_role_arn", "apply_role_arn", "target_id", "runner", "engine_config",
-    "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn",
+    "state_region", "state_account_id", "state_role_arn",
 })
 _CONFIG_KEYS = frozenset({
     "underlying_engine", "underlying_version", "terragrunt_version", "state_bucket", "state_key",
     "dependency_state_keys", "allowed_assume_roles", "secret_var_refs", "stack_generated",
     # Provider identity controls shared with the HCL adapters (needed for cross-account/multi-region providers).
     "allowed_regions", "allowed_assume_role_accounts", "provider_variables",
-    *_ENCRYPTION_PINS, "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn",
+    *_ENCRYPTION_PINS, "state_region", "state_account_id", "state_role_arn",
 })
 _ECHOED_KEYS = frozenset({"region", "state_locator"})  # onboarding copies discovery prefill into engine_config
 
@@ -128,7 +128,7 @@ class TerragruntAdapter:
             if common.get(key) not in (None, ""):
                 flat[key] = common[key]
         for key in ("allowed_assume_roles", "allowed_regions", "allowed_assume_role_accounts", "provider_variables",
-                    *_ENCRYPTION_PINS, "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn"):
+                    *_ENCRYPTION_PINS, "state_region", "state_account_id", "state_role_arn"):
             if cfg.get(key):
                 flat[key] = cfg[key]
         if cfg.get("dependency_state_keys"):
@@ -177,7 +177,6 @@ class TerragruntAdapter:
             {"name": "state_region", "label": "State bucket region (optional)", "type": "string"},
             {"name": "state_account_id", "label": "State account ID (optional)", "type": "string"},
             {"name": "state_role_arn", "label": "State reader role ARN (optional)", "type": "string"},
-            {"name": "state_apply_role_arn", "label": "State writer role ARN (optional)", "type": "string"},
             {"name": "dependency_state_keys", "label": "Allowed upstream state keys", "type": "array",
              "help": "Exact upstream state objects (key, s3://bucket/key or {bucket,key}) the unit's dependency blocks may read."},
             {"name": "allowed_assume_roles", "label": "Allowed provider roles", "type": "array"},
@@ -244,7 +243,7 @@ class TerragruntAdapter:
             "allowed_assume_roles": list(flat.get("allowed_assume_roles", [])),
             "secret_var_refs": dict(sorted(refs.items())), "stack_generated": stack_generated,
         }
-        for key in ("state_region", "state_account_id", "state_role_arn", "state_apply_role_arn"):
+        for key in ("state_region", "state_account_id", "state_role_arn"):
             if flat.get(key):
                 config[key] = flat[key]
         for key in ("allowed_regions", "allowed_assume_role_accounts"):

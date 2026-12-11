@@ -146,7 +146,7 @@ def test_ingested_restore_evidence_dispatches_bound_target(engine, tmp_path, mon
 
         response = client.post("/api/remediations/restore-workspace", headers=auth, json={"selections": selections})
         assert response.status_code == 200, response.text
-        assert dispatch.await_args.args == ("central-restore.yml",)
+        assert dispatch.await_args.args == ("msp-restore.yml",)
         inputs = dispatch.await_args.kwargs["inputs"]
         assert inputs["engine"] == engine
         assert json.loads(inputs["allowed_addresses"]) == sorted(f["address"] for f in findings)

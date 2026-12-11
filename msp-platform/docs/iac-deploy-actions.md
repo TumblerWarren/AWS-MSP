@@ -88,3 +88,7 @@ in the state to verify a target, so create first, then onboard. To test drift, c
 - The edge repository uses registry modules (`terraform-aws-modules/s3-bucket` and `sqs`); the runner downloads them.
 - The IAM policy was checked with IAM Access Analyzer (no errors or warnings). It has not been used for a real
   apply yet. If an apply is denied, CloudTrail shows the missing action; add it to the policy.
+
+## Restore AWS
+
+Bind the same apply role your repository's own pipeline already uses. MSP dispatches `msp-restore.yml` in that repository; its apply job assumes the role directly and applies only the saved gated plan after the engineer's repository decision. Backend state access uses that same session. MSP never assumes the role or changes AWS directly. Without this binding Restore is unavailable; Update IaC opens a branch and PR with the MSP policy check.

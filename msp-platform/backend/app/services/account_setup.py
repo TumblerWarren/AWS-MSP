@@ -33,16 +33,13 @@ def quick_create_url(settings: Settings, account_id: str, region: str, is_state_
         raise HTTPException(503, "Could not publish the private account setup template. Check backend bucket permissions.") from None
     query = urlencode({"templateURL": template_url, "stackName": "msp-account-roles", "param_HubAccountId": hub,
                        "param_OrganizationId": settings.organization_id, "param_RolePrefix": settings.role_prefix,
-                       "param_RoleSet": settings.role_set,
-                       "param_IsStateAccount": str(is_state_account and settings.role_set == "all").lower()})
+                       "param_IsStateAccount": str(is_state_account).lower()})
     return f"https://{region}.console.aws.amazon.com/cloudformation/home?region={region}#/stacks/quickcreate?{query}"
 
 
 def account_checks(settings: Settings, targets: list[dict]) -> list[dict]:
     evidence: dict[tuple[str, str], list[tuple[str, str, bool, float]]] = {}
-    # With role_set=readonly the repositories' own pipeline roles plan and apply, so MSP's plan, apply and state
-    # roles aren't expected and aren't reported. Only the read-only investigator role is checked below.
-    for target in (targets if settings.role_set == "all" else []):
+    for target in targets:
         if target.get("status") in {"archived", "superseded"}:
             continue
         bindings = [(target.get("account_id"), target.get("region"), "member-plan", False, target.get("plan_role_arn")),
@@ -67,7 +64,6 @@ def account_checks(settings: Settings, targets: list[dict]) -> list[dict]:
             started = target.get("verification_started")
             timestamp = float(started) if isinstance(started, (int, float)) else 0.0
             evidence.setdefault((account, suffix), []).append((status, region or settings.aws_region, state, timestamp))
-            evidence.setdefault((account, "state-writer" if state else "member-apply"), []).append(("warn", region or settings.aws_region, state, timestamp))
     checks = []
     for (account, suffix), results in sorted(evidence.items()):
         # Use the newest known assumption result, rather than letting an old failure mask a newer success.

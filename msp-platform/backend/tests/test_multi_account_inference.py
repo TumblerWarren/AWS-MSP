@@ -69,7 +69,8 @@ def test_derived_roles(monkeypatch, hub, prefix, expected):
     _derive_candidate_roles(record)
     assert record["plan_role_arn"] == f"arn:aws:iam::{A}:role/{prefix}{expected}"
     assert record["state_role_arn"] == f"arn:aws:iam::{C}:role/{prefix}state-reader"
-    assert record["state_apply_role_arn"] == f"arn:aws:iam::{C}:role/{prefix}state-writer"
+    assert "state_apply_role_arn" not in record
+    assert "apply_role_arn" not in record
     assert record["engine_config"]["provider_roles"]["aws.shared"]["plan_role_arn"].startswith(f"arn:aws:iam::{B}:")
     assert record["provenance"]["plan_role_arn"]["source"] == "derived from standard role names"
 

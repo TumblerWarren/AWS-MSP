@@ -151,7 +151,6 @@ export const api = {
     aws_secret_access_key?: string;
     aws_session_token?: string;
     aws_region?: string;
-    investigator_role_arn?: string;
     github_repo?: string;
     github_token?: string;
     clear?: string[];

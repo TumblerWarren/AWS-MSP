@@ -12,7 +12,7 @@ Baseline on Windows with `uv sync` and `.venv\Scripts\python -m pytest -q` from 
 
 ### C1. Restore defaults to enabled without evidence of enforceable deployment approval
 
-**Locations** `.github/workflows/central-restore.yml:4`, `:203`, `:209`, `:295` and `msp-platform/bootstrap/main.tf:60`, `:391`.
+**Locations** `.github/workflows/msp-restore.yml:4`, `:203`, `:209`, `:295` and `msp-platform/bootstrap/main.tf:60`, `:391`.
 
 **Defect and scenario.** The mutation job runs unless `MSP_ENABLE_RESTORE` is explicitly `false`. Its only apply-time human control is a reference to the `sandbox` Environment. The repository's apply-role trust accepts that environment subject. The workflow neither verifies reviewer protection nor consumes a separate human approval receipt bound to the reviewed plan. With absent or removed reviewer protection and an otherwise configured apply role, a normal restore dispatch proceeds from a passing plan to mutation without an apply reviewer. GitHub can create the referenced environment without protection rules. The actual environment configuration is **unverified**. [GitHub environment management](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
 
@@ -22,7 +22,7 @@ Baseline on Windows with `uv sync` and `.venv\Scripts\python -m pytest -q` from 
 
 ### H1. Redacted ChangeSets publish Terraform values marked sensitive inside lists
 
-**Locations** `msp-platform/packages/msp_policy/msp_policy/changeset.py:67`, `:967` and `msp-platform/packages/msp_policy/msp_policy/redact.py:37`, `:196`, `:223`, `:253`. Publication at `msp-platform/scripts/central_runner.py:279`, `:513`, `:676` and `.github/workflows/central-pr-plan.yml:245`, `.github/workflows/central-drift-check.yml:123`, `.github/workflows/central-restore.yml:167`.
+**Locations** `msp-platform/packages/msp_policy/msp_policy/changeset.py:67`, `:967` and `msp-platform/packages/msp_policy/msp_policy/redact.py:37`, `:196`, `:223`, `:253`. Publication at `msp-platform/scripts/central_runner.py:279`, `:513`, `:676` and `.github/workflows/msp-pr-check.yml:245`, `.github/workflows/msp-drift.yml:123`, `.github/workflows/msp-restore.yml:167`.
 
 **Defect and scenario.** Conversion turns list-mask indices into string path segments. Redaction rebuilds every branch as a dictionary, while the masking helper applies list masks only when the mask is a list. A provider-marked sensitive field in a repeated block survives in the full before and after objects whenever its key misses the heuristic scrubber. The gate jobs publish that ChangeSet under a filename labeled redacted, including on blocked plans. Masking the derived attribute diff leaves the duplicate in the full objects.
 
@@ -38,7 +38,7 @@ Baseline on Windows with `uv sync` and `.venv\Scripts\python -m pytest -q` from 
 
 ### H3. A successful PR status survives a change to the reviewed base
 
-**Locations** `.github/workflows/central-pr-plan.yml:112`, `:117`, `:213`, `:236` and `msp-platform/scripts/central_runner.py:304`, `:453`.
+**Locations** `.github/workflows/msp-pr-check.yml:112`, `:117`, `:213`, `:236` and `msp-platform/scripts/central_runner.py:304`, `:453`.
 
 **Defect and scenario.** The worker validates and plans the merge against a specific base SHA but publishes success as a commit status keyed by the head SHA. If the base advances while planning or after success, the same head can retain that success when its actual merge tree changes. On a target that requires only this head status and permits merging behind the base, another PR's intervening dependency or configuration edit can make the plan that passed irrelevant to the tree that merges. Target branch protection settings are **unverified**.
 
@@ -70,7 +70,7 @@ Baseline on Windows with `uv sync` and `.venv\Scripts\python -m pytest -q` from 
 
 ### H7. HCL apply sessions are exempt from the runner's resource scoping
 
-**Locations** `.github/workflows/central-restore.yml:295`, `msp-platform/scripts/central_runner.py:562`, `msp-platform/packages/msp_adapters/msp_adapters/hcl_base.py:1846`, `:1863`, `msp-platform/packages/msp_adapters/msp_adapters/docker_exec.py:61` and `msp-platform/packages/msp_adapters/msp_adapters/session_policy.py:580`.
+**Locations** `.github/workflows/msp-restore.yml:295`, `msp-platform/scripts/central_runner.py:562`, `msp-platform/packages/msp_adapters/msp_adapters/hcl_base.py:1846`, `:1863`, `msp-platform/packages/msp_adapters/msp_adapters/docker_exec.py:61` and `msp-platform/packages/msp_adapters/msp_adapters/session_policy.py:580`.
 
 **Defect and scenario.** Only the CloudFormation family emits an apply session policy. HCL gets the target apply role's full permissions in its container, and an HCL provider chaining into another role receives an all-action policy with only further role assumption denied. The state and region restrictions of the preview session are absent. A shared apply or chained role that can modify other workspace state or infrastructure exposes that authority to the apply process even when the reviewed operation belongs to a single workspace. The actual reach depends on the deployment roles and is **unverified**.
 
@@ -112,7 +112,7 @@ Baseline on Windows with `uv sync` and `.venv\Scripts\python -m pytest -q` from 
 
 ### M3. OpenTofu encryption options do not guarantee encryption of the saved plan
 
-**Locations** `msp-platform/packages/msp_adapters/msp_adapters/hcl_base.py:667`, `:685`, `:693` and `.github/workflows/central-restore.yml:195`.
+**Locations** `msp-platform/packages/msp_adapters/msp_adapters/hcl_base.py:667`, `:685`, `:693` and `.github/workflows/msp-restore.yml:195`.
 
 **Defect and scenario.** The validator accepts a supported key provider and method with no plan encryption block. It also accepts `enforced = false`. An OpenTofu binding can pin KMS or a passphrase while its configuration encrypts only state. The resulting saved restore plan follows the normal S3 upload path without a requirement for OpenTofu client-side plan encryption. Bucket-side encryption is a separate control.
 

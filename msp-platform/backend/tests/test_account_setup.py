@@ -44,7 +44,7 @@ def test_endpoint(monkeypatch):
 def test_account_evidence_defensive_and_read_only():
     targets = [{"account_id": MEMBER, "plan_role_arn": f"arn:aws:iam::{MEMBER}:role/msp-member-plan", "state_account_id": "333333333333", "state_role_arn": "arn:aws:iam::333333333333:role/msp-state-reader", "provider_roles": {"aws.other": {"account_id": "444444444444", "plan_role_arn": "arn:aws:iam::444444444444:role/msp-member-plan"}}, "status": "verified"}]
     checks = account_checks(Settings(), targets)
-    assert len(checks) == 9
+    assert len(checks) == 6
     assert all(c["status"] == "warn" for c in checks if c["id"].startswith("investigator-role:"))
     assert all(c["status"] == ("warn" if c["id"].endswith(("apply", "writer")) else "pass") for c in checks if c["id"].startswith("account-role:"))
     targets[0]["status"] = "verification_failed"
@@ -55,7 +55,7 @@ def test_account_evidence_defensive_and_read_only():
     assert account_checks(Settings(), [{"provider_roles": None}]) == []
 
 
-@pytest.mark.parametrize("suffix", ["member-plan", "member-apply", "state-reader", "state-writer"])
+@pytest.mark.parametrize("suffix", ["member-plan", "state-reader"])
 def test_assume_denied_is_safe(monkeypatch, suffix):
     monkeypatch.setattr("msp_adapters.runner_credentials.subprocess.run", lambda *a, **k: Mock(returncode=1, stderr=b"An error occurred (AccessDenied) SECRET TOKEN", stdout=b""))
     with pytest.raises(ValueError) as error:
@@ -69,7 +69,7 @@ def test_assume_denied_is_safe(monkeypatch, suffix):
 def test_template_contract():
     template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
     roles = template["Resources"]
-    assert set(roles) == {"MemberPlan", "MemberApply", "MemberInvestigator", "StateReader", "StateWriter"}
+    assert set(roles) == {"MemberPlan", "MemberInvestigator", "StateReader"}
     for name, resource in roles.items():
         props = resource["Properties"]
         trust = props["AssumeRolePolicyDocument"]["Statement"][0]
@@ -119,7 +119,7 @@ def test_setup_falls_back_to_backend_account():
 
 def test_state_permissions_stay_in_account():
     template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
-    for name in ["StateReader", "StateWriter"]:
+    for name in ["StateReader"]:
         statements = template["Resources"][name]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
         for statement in statements:
             actions = statement["Action"]
@@ -142,43 +142,10 @@ def test_latest_role_evidence_wins():
     assert next(c for c in checks if c["id"].endswith("member-plan"))["status"] == "pass"
 
 
-def test_member_apply_can_write_same_account_state():
-    template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
-    statements = _member_apply_statements(template)
-    writes = [s for s in statements if "s3:PutObject" in s["Action"]]
-    assert writes
-    assert all(s["Condition"]["StringEquals"]["aws:ResourceAccount"] == {"Ref": "AWS::AccountId"} for s in writes)
 
 
-def _member_apply_statements(template, *, with_boundary=True):
-    raw = template["Resources"]["MemberApply"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
-    out = []
-    for item in raw:
-        if "Fn::If" in item:
-            condition, when_true, _ = item["Fn::If"]
-            assert condition in {"HasBoundary", "HasStateBuckets"}
-            # State bucket statements exist only when bucket names are given; the boundary ones follow the flag.
-            if condition == "HasStateBuckets" or with_boundary:
-                out.append(when_true)
-        else:
-            out.append(item)
-    return out
 
 
-def test_member_apply_iam_writes_need_a_boundary_and_spare_msp_roles():
-    template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
-    def actions(statements):
-        return {a for s in statements if s["Effect"] == "Allow" for a in s["Action"]}
-    without = actions(_member_apply_statements(template, with_boundary=False))
-    assert not {a for a in without if a.startswith("iam:") and not a.startswith(("iam:Get", "iam:List"))}
-    bounded = _member_apply_statements(template)
-    create = next(s for s in bounded if s.get("Sid") == "CreateRolesOnlyWithBoundary")
-    assert {"iam:CreateRole", "iam:AttachRolePolicy", "iam:PutRolePolicy"} <= set(create["Action"])
-    assert create["Condition"]["StringEquals"]["iam:PermissionsBoundary"] == {"Ref": "PermissionsBoundaryArn"}
-    passing = next(s for s in bounded if s.get("Sid") == "PassRolesToWorkloadServices")
-    assert "iam:PassedToService" in passing["Condition"]["StringEquals"]
-    deny = next(s for s in bounded if s.get("Sid") == "NeverChangeMspRolesOrBoundaries")
-    assert deny["Effect"] == "Deny" and "iam:AttachRolePolicy" in deny["Action"]
 
 
 def test_state_buckets_must_be_explicit():
@@ -197,14 +164,6 @@ def test_member_investigator_has_the_hub_investigator_guardrails():
     assert {"secretsmanager:GetSecretValue", "ssm:GetParameter", "kms:Decrypt", "s3:GetObject"} <= denies
     assert not [s for p in props["Policies"] for s in p["PolicyDocument"]["Statement"] if s["Effect"] == "Allow"]
 
-def test_member_apply_has_no_state_bucket_statements_without_bucket_names():
-    """An empty StateBucketNames (non-state accounts) must not produce the invalid resource 'arn:aws:s3:::'."""
-    template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
-    assert template["Conditions"]["HasStateBuckets"]["Fn::Not"][0]["Fn::Equals"][1] == ""
-    for item in template["Resources"]["MemberApply"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]:
-        statement = item["Fn::If"][1] if "Fn::If" in item and item["Fn::If"][0] != "HasBoundary" else item
-        if "StateBucketNames" in json.dumps(statement):
-            assert "Fn::If" in item and item["Fn::If"][0] == "HasStateBuckets"
 
 
 def test_standalone_readonly_template_stays_in_sync_with_the_stackset_template():
@@ -223,34 +182,5 @@ def test_standalone_readonly_template_stays_in_sync_with_the_stackset_template()
     assert all(s["Effect"] == "Deny" for p in inline for s in p["PolicyDocument"]["Statement"])
 
 
-def test_readonly_role_set_deploys_only_the_investigator():
-    template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
-    assert template["Parameters"]["RoleSet"]["Default"] == "all"
-    assert template["Parameters"]["RoleSet"]["AllowedValues"] == ["all", "readonly"]
-    conditions = template["Conditions"]
-    assert conditions["FullRoleSet"] == {"Fn::Equals": [{"Ref": "RoleSet"}, "all"]}
-    by_name = {name: res.get("Condition") for name, res in template["Resources"].items()}
-    assert by_name == {"MemberPlan": "FullRoleSet", "MemberApply": "FullRoleSet", "StateReader": "DeployStateRoles",
-                       "StateWriter": "DeployStateRoles", "MemberInvestigator": None}
-    # The state roles are skipped in readonly mode even in a state account, and so are their outputs.
-    assert conditions["DeployStateRoles"] == {"Fn::And": [{"Condition": "StateAccount"}, {"Condition": "FullRoleSet"}]}
-    outputs = {name: out.get("Condition") for name, out in template["Outputs"].items()}
-    assert outputs["MemberInvestigatorArn"] is None and outputs["MemberPlanArn"] == "FullRoleSet"
-    # State bucket names are only required when the state roles are deployed.
-    assert "RoleSet" in json.dumps(template["Rules"]["StateAccountNamesBuckets"]["RuleCondition"])
-    module = (Path(__file__).resolve().parents[2] / "bootstrap/org/main.tf").read_text()
-    assert 'RoleSet                = var.read_only_only ? "readonly" : "all"' in module
 
 
-def test_readonly_role_set_reports_only_the_investigator_and_links_it():
-    settings = Settings(_env_file=None, role_set="readonly", hub_account_id="111111111111")
-    targets = [{"account_id": MEMBER, "plan_role_arn": f"arn:aws:iam::{MEMBER}:role/their-own-pipeline-role",
-                "state_account_id": "333333333333", "status": "verified"}]
-    ids = [c["id"] for c in account_checks(settings, targets)]
-    assert ids == [f"investigator-role:{MEMBER}", "investigator-role:333333333333"]
-    s3, sts = Mock(), Mock()
-    s3.generate_presigned_url.return_value = "https://bucket.example/template"
-    url = quick_create_url(Settings(_env_file=None, role_set="readonly", drift_report_bucket="b", hub_account_id="111111111111"),
-                           MEMBER, "us-east-1", True, s3=s3, sts=sts)
-    query = parse_qs(url.split("quickcreate?", 1)[1])
-    assert query["param_RoleSet"] == ["readonly"] and query["param_IsStateAccount"] == ["false"]

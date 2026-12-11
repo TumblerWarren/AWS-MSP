@@ -124,7 +124,7 @@ _PHASE2_FIELDS = frozenset({
     "provider_roles", "allowed_assume_roles", "allowed_assume_role_accounts", "allowed_regions",
     "provider_variables", "remote_state_keys", "secret_vars", "encryption_kms_key_arn",
     "encryption_passphrase_secret_ref",
-    "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn",
+    "state_region", "state_account_id", "state_role_arn",
 })
 _VAR_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _REGION = r"[a-z]{2}(?:-[a-z]+)+-[0-9]+"
@@ -241,7 +241,7 @@ def parse_target(
             require(isinstance(target[field], str) and re.fullmatch(pattern, target[field]), f"Invalid target {field}")
         elif field in target:
             target.pop(field)
-    for field in ("state_role_arn", "state_apply_role_arn"):
+    for field in ("state_role_arn",):
         if target.get(field):
             require(isinstance(target[field], str) and _ARN_RE.fullmatch(target[field]), f"Invalid target {field}")
             require(target[field].split(":")[4] == target.get("state_account_id", target["account_id"]),
@@ -324,6 +324,8 @@ def validate_phase2_binding(target: dict[str, Any]) -> None:
         require(isinstance(role.get("account_id"), str) and re.fullmatch(r"[0-9]{12}", role["account_id"]), "Invalid provider_roles account_id")
         for phase in ("plan", "apply"):
             arn = role.get(f"{phase}_role_arn")
+            if phase == "apply" and not arn and not require_apply_role:
+                continue
             require(isinstance(arn, str) and _ARN_RE.fullmatch(arn) and arn.split(":")[4] == role["account_id"], "Provider role and expected account disagree")
         require("region" not in role or isinstance(role["region"], str) and re.fullmatch(_REGION, role["region"]), "Invalid provider_roles region")
     accounts = {target["account_id"], *string_list("allowed_assume_role_accounts", r"[0-9]{12}")}
@@ -881,12 +883,11 @@ def config_file_reads(raw: str, *, json_config: bool, warnings: list[str]) -> li
     return refs
 
 
-def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_import_blocks: bool = False,
-                pin_pending: bool = False) -> list[str]:
+def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_import_blocks: bool = False) -> list[str]:
     """Copy the checkout root and its local module closure into a clean directory.
 
     A committed ``.terraform.lock.hcl`` always wins. Without one, the binding's MSP-managed lockfile is written
-    into the projection root. ``pin_pending`` marks Verify access, where MSP creates that pin next.
+    into the projection root. Verify creates that pin next.
     """
     if projection.exists():
         shutil.rmtree(projection)
@@ -1045,7 +1046,7 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
         require(len(encryption_blocks) == 1, "OpenTofu requires one encryption block with enforced state and plan encryption")
     require(len(backends) == 1, "Expected one S3 backend")
     backend = {k: v for k, v in backends[0].items() if k in _SAFE_BACKEND_KEYS - _BACKEND_AUTH_KEYS}
-    if set(backends[0]) & _BACKEND_AUTH_KEYS or target.get("state_role_arn") or target.get("state_apply_role_arn"):
+    if set(backends[0]) & _BACKEND_AUTH_KEYS or target.get("state_role_arn"):
         # Terraform overrides replace the entire backend block, removing repository auth settings.
         (tf_root_in(projection, target) / "zz_msp_backend_override.tf.json").write_text(
             json.dumps({"terraform": {"backend": {"s3": backend}}}), encoding="utf-8")
@@ -1432,8 +1433,8 @@ def run_tf_docker(
         # Terraform error (for example a provider reading another bucket) must reach the engineer.
         state_access={"account": target.get("state_account_id") or target["account_id"],
                       "bucket": target["state_bucket"], "key": effective_state_key(target),
-                      "role": target.get("state_apply_role_arn" if args and args[0] == "apply" else "state_role_arn") or ""}
-        if target.get("state_role_arn") or target.get("state_apply_role_arn") else None,
+                      "role": (None if args and args[0] == "apply" else target.get("state_role_arn")) or ""}
+        if target.get("state_role_arn") else None,
     )
 
 
@@ -1485,7 +1486,7 @@ def init_and_check_state(
         f"-backend-config=key={target['state_key']}",
         f"-backend-config=region={target.get('state_region') or target['region']}",
     ]
-    if target.get("state_role_arn") or target.get("state_apply_role_arn"):
+    if target.get("state_role_arn"):
         init_args.append("-backend-config=profile=msp-state")
     ws_prefix = workspace_key_prefix(target)
     if ws_prefix != "env:":
@@ -2304,7 +2305,6 @@ class HclPlanAdapter:
             projection,
             target,
             allow_import_blocks=revision.allow_import_blocks,
-            pin_pending=pin,
         )
         pinned = None
         if pin and not (tf_root_in(projection, target) / ".terraform.lock.hcl").exists():
@@ -2370,15 +2370,17 @@ class HclPlanAdapter:
                     if chained is not None:
                         runtime_env[f"TF_VAR_{_PROVIDER_POLICY_VAR}"] = json.dumps(chained, separators=(",", ":"))
             state_profile = projection / ".msp-state-config"
-            state_role = target.get("state_apply_role_arn" if apply else "state_role_arn")
-            has_state_role = target.get("state_role_arn") or target.get("state_apply_role_arn")
+            state_role = None if apply else target.get("state_role_arn")
+            has_state_role = target.get("state_role_arn")
             if has_state_role:
-                require(state_role, "Bind both state_role_arn and state_apply_role_arn before restore apply" if apply
-                        else "Bind state_role_arn for read-only state access")
+                require(state_role or apply, "Bind state_role_arn for read-only state access")
                 runtime_env.update(AWS_CONFIG_FILE="/source/.msp-state-config", AWS_SDK_LOAD_CONFIG="1")
+                # Saved plans retain this profile. Without a separate writer, use the
+                # repository apply session directly through the AWS environment provider.
                 state_profile.write_text(
-                    f"[profile msp-state]\nrole_arn = {state_role}\ncredential_source = Environment\n"
-                    "duration_seconds = 3600\n", encoding="utf-8")
+                    (f"[profile msp-state]\nrole_arn = {state_role}\ncredential_source = Environment\n"
+                     "duration_seconds = 3600\n" if state_role else
+                     "[profile msp-state]\ncredential_source = Environment\n"), encoding="utf-8")
             try:
                 result = run_fn(projection, target, *args, **({"runtime_env": runtime_env} if runtime_env else {}), **kwargs)
             finally:

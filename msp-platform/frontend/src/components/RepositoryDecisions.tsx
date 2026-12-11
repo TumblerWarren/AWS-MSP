@@ -46,7 +46,7 @@ export function RepositoryDecisions({ repo, onBack }: { repo: string; onBack: ()
         for (const item of f.items) {
           if (address && (item.terraform_address ?? f.address) !== address) continue;
           const option = item.options.find(o => o.execution_kind === lane && !o.inputs.some(i => i.required && i.default_value == null));
-          if (option) next[key(f.finding_id, item.item_id)] = { item_id: item.item_id, option_id: option.option_id,
+          if (option && !(lane === "restore_aws" && f.restore_unavailable_reason)) next[key(f.finding_id, item.item_id)] = { item_id: item.item_id, option_id: option.option_id,
             inputs: Object.fromEntries(option.inputs.filter(i => i.default_value != null).map(i => [i.name, i.default_value])), note: "" };
         }
       }
@@ -104,7 +104,8 @@ export function RepositoryDecisions({ repo, onBack }: { repo: string; onBack: ()
             const selected = choices[itemKey];
             const option = item.options.find(o => o.option_id === selected?.option_id);
             return <div key={item.item_id} className="border-t border-console-border pt-3 space-y-2">
-              <p className="font-medium">{item.title}</p><p>{item.summary}</p>
+              {f.restore_unavailable_reason && <p>{f.restore_unavailable_reason}</p>}
+                <p className="font-medium">{item.title}</p><p>{item.summary}</p>
               <p className="text-xs break-all">Intended: {item.before_preview} ? Live: {item.after_preview}</p>
               <select aria-label={`Decision for ${f.address}: ${item.title}`} className="bg-console-inset border border-console-border rounded p-2"
                 value={selected?.option_id ?? ""} onChange={e => {
@@ -113,7 +114,7 @@ export function RepositoryDecisions({ repo, onBack }: { repo: string; onBack: ()
                     option_id: e.target.value, note: "", inputs: Object.fromEntries((opt?.inputs ?? []).filter(i => i.default_value != null).map(i => [i.name, i.default_value])) } }));
                 }}>
                 <option value="">Choose Restore, Update or Defer</option>
-                {item.options.filter(o => lanes.some(([lane]) => lane === o.execution_kind)).map(o => <option key={o.option_id} value={o.option_id}>{o.label}</option>)}
+                {item.options.filter(o => lanes.some(([lane]) => lane === o.execution_kind)).map(o => <option key={o.option_id} value={o.option_id} disabled={o.execution_kind === "restore_aws" && !!f.restore_unavailable_reason}>{o.label}</option>)}
               </select>
               {option?.inputs.map(input => <label key={input.name} className="block">{input.label}
                 <input className="bg-console-inset border border-console-border rounded p-2 ml-2" required={input.required}

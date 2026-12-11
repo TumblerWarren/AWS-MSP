@@ -4,8 +4,6 @@ import re
 from pathlib import Path
 from .github_client import GitHubClient
 
-WORKFLOWS = {"verify-target.yml": "msp-verify.yml", "central-drift-check.yml": "msp-drift.yml",
-             "central-pr-plan.yml": "msp-pr-check.yml", "central-restore.yml": "msp-restore.yml"}
 CONTRACTS = json.loads(Path(__file__).with_name("workflow_contracts.json").read_text())
 
 def render_callers(repo: str, sha: str) -> dict[str, str]:

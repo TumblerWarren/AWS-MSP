@@ -44,7 +44,7 @@ def test_bootstrap_plan_role_reads_the_reviewed_plan_within_the_session_policy()
     granted = _allowed_resources(identity, "s3:GetObject", bucket)
 
     download = next(
-        step for step in _workflow("central-restore.yml")["jobs"]["apply"]["steps"]
+        step for step in _workflow("msp-restore.yml")["jobs"]["apply"]["steps"]
         if step.get("name") == "Configure central AWS credentials to download reviewed plan"
     )
     session = json.loads(download["with"]["inline-session-policy"])["Statement"][0]
@@ -123,7 +123,7 @@ def test_ci_roles_read_but_never_write_the_approval_prefixes_and_the_bucket_poli
 
 
 def test_the_plan_role_session_for_the_authorization_is_limited_to_the_one_object_the_role_can_read():
-    steps = _workflow("central-restore.yml")["jobs"]["plan-and-gate"]["steps"]
+    steps = _workflow("msp-restore.yml")["jobs"]["plan-and-gate"]["steps"]
     read = next(step for step in steps if step.get("id") == "authorization-read")
     assert read["with"]["role-to-assume"] == "${{ secrets.AWS_CI_PLAN_ROLE_ARN }}"  # the dedicated plan role, never the legacy one
     assert read["with"]["inline-session-policy"] == "${{ steps.authorization-scope.outputs.policy }}"
@@ -1062,19 +1062,19 @@ def test_cdk_assembly_diff_keys_changed_stacks_by_app(monkeypatch, tmp_path):
 
 
 def test_every_workflow_job_that_runs_adapter_credentials_can_mint_the_oidc_token():
-    for name in ("central-restore.yml", "central-pr-plan.yml", "central-drift-check.yml", "verify-target.yml"):
+    for name in ("msp-restore.yml", "msp-pr-check.yml", "msp-drift.yml", "msp-verify.yml"):
         document = _workflow(name)
         top = (document.get("permissions") or {}).get("id-token")
         for job_id, job in document["jobs"].items():
             effective = (job.get("permissions") or {}).get("id-token", top)
             assert effective == "write", f"{name}:{job_id} cannot request the OIDC token the adapter needs"
-    apply_job = _workflow("central-restore.yml")["jobs"]["apply"]
+    apply_job = _workflow("msp-restore.yml")["jobs"]["apply"]
     assert apply_job["permissions"] == {"id-token": "write", "contents": "read"}
     step = next(s for s in apply_job["steps"] if s.get("name") == "Revalidate and apply the reviewed restore")
     assert step["env"]["MSP_PLAN_ROLE_ARN"] == "${{ steps.inputs.outputs.plan_role_arn }}"
     assert "REVIEWED_RENDERED_SHA" in apply_job["env"]
     # No review manifest artifact or post-plan receipt exists. The plan job's outputs carry what the apply job checks.
-    names = [s.get("name") for s in _workflow("central-restore.yml")["jobs"]["plan-and-gate"]["steps"]]
+    names = [s.get("name") for s in _workflow("msp-restore.yml")["jobs"]["plan-and-gate"]["steps"]]
     assert "Record the gated review manifest" not in names
     for name in ("REVIEWED_ADDRESSES", "REVIEWED_DRIFT_HASH", "REVIEWED_LINEAGE", "REVIEWED_SERIAL"):
         assert name in apply_job["env"]

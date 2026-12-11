@@ -464,7 +464,7 @@ def test_central_workflows_are_valid_steps():
     import yaml
 
     root = Path(__file__).resolve().parents[3]
-    for name in ("central-restore.yml", "central-drift-check.yml", "central-pr-plan.yml", "verify-target.yml"):
+    for name in ("msp-restore.yml", "msp-drift.yml", "msp-pr-check.yml", "msp-verify.yml"):
         document = yaml.safe_load((root / ".github/workflows" / name).read_text())
         for job in document["jobs"].values():
             for step in job["steps"]:
