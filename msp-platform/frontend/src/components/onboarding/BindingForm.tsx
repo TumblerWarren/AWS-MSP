@@ -47,6 +47,13 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
 }) {
   const initial = draft ?? target;
   const engine = engineLabel(target);
+  const [setupAccount, setSetupAccount] = useState(initial.account_id ?? "");
+  const [setupRegion, setSetupRegion] = useState(initial.region || region || "us-east-1");
+  const extra = initial as unknown as { state_account_id?: string; state_region?: string; provider_roles?: Record<string, { account_id?: string; region?: string }> };
+  const otherAccounts = [
+    ...(extra.state_account_id ? [{ account: extra.state_account_id, region: extra.state_region || setupRegion, state: true }] : []),
+    ...Object.values(extra.provider_roles || {}).filter(value => value.account_id).map(value => ({ account: value.account_id!, region: value.region || setupRegion, state: false })),
+  ].filter((value, index, values) => values.findIndex(other => other.account === value.account && other.state === value.state) === index);
   const [workspace, setWorkspace] = useState(initial.workspace ?? "default");
   const prefixNeedsInput = !initial.workspace_key_prefix && target.provenance?.workspace_key_prefix?.needs_input;
   const [prefix, setPrefix] = useState(initial.workspace_key_prefix ?? (prefixNeedsInput ? "" : "env:"));
@@ -129,10 +136,15 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
           {props => <input {...props} required value={workspace} onChange={event => setWorkspace(event.target.value)} />}
         </Field>
         <Field name="account_id" label="AWS account ID" error={errors.account_id} provenance={provenance?.account_id}>
-          {props => <input {...props} required pattern="[0-9]{12}" inputMode="numeric" maxLength={12} defaultValue={initial.account_id} />}
+          {props => <input {...props} required pattern="[0-9]{12}" inputMode="numeric" maxLength={12} defaultValue={initial.account_id} onChange={event => setSetupAccount(event.target.value)} />}
         </Field>
+        {/^[0-9]{12}$/.test(setupAccount) && <div className="console-secondary">
+          <a href={`/api/onboarding/account-setup?${new URLSearchParams({ account_id: setupAccount, region: setupRegion, is_state_account: "true", redirect: "true" })}`} target="_blank" rel="noreferrer">Set up roles in account {setupAccount}</a>
+          <p>Sign into this account first. For Organizations, deploy bootstrap/org to its OU.</p>
+        </div>}
+        {otherAccounts.map(value => <a key={`${value.account}:${value.state}`} href={`/api/onboarding/account-setup?${new URLSearchParams({ account_id: value.account, region: value.region, is_state_account: String(value.state), redirect: "true" })}`} target="_blank" rel="noreferrer">Set up {value.state ? "state" : "provider"} account {value.account}</a>)}
         <Field name="region" label="AWS region" error={errors.region} provenance={provenance?.region}>
-          {props => <input {...props} required defaultValue={initial.region ?? region} />}
+          {props => <input {...props} required defaultValue={initial.region ?? region} onChange={event => setSetupRegion(event.target.value)} />}
         </Field>
         <Field name="state_locator" label="S3 state location" error={errors.state_locator} provenance={provenance?.state_locator}>
           {props => <input {...props} required pattern="s3://[^/]+/.+" placeholder="s3://bucket/key" value={locator} onChange={event => setLocator(event.target.value)} />}

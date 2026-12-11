@@ -207,6 +207,13 @@ data "aws_iam_policy_document" "platform_task_permissions" {
     resources = [aws_iam_role.investigator_readonly.arn]
   }
 
+  # Account setup templates remain private and inherit reports lifecycle/teardown.
+  statement {
+    sid       = "PublishAccountSetupTemplate"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.drift_reports.arn}/drift-reports/bootstrap/*"]
+  }
+
   statement {
     sid       = "ReadDriftReports"
     actions   = ["s3:GetObject"]

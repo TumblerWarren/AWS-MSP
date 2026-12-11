@@ -58,9 +58,11 @@ export function BindingSummary({ target }: { target: OnboardingTarget }) {
 
 export function VerificationResult({ target }: { target: OnboardingTarget }) {
   if (!target.verification_message && !target.verification_url) return null;
+  const setupPath = target.verification_message?.match(/Setup: (\/api\/onboarding\/account-setup\?[A-Za-z0-9_=&%+.-]+)/)?.[1];
   const tone = target.status === "verification_failed" ? "error" : target.status === "verified" ? "success" : "info";
   return <div className={`console-alert ${tone}`} role="status">
     <p>{target.verification_message}</p>
+    {setupPath && <a className="console-resource-link" href={setupPath} target="_blank" rel="noreferrer">Set up missing account role</a>}
     {target.verification_url?.startsWith("https://github.com/") && <a className="console-resource-link" href={target.verification_url} target="_blank" rel="noreferrer">View verification run</a>}
   </div>;
 }
