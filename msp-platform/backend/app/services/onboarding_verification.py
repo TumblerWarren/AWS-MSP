@@ -12,6 +12,7 @@ from ..config import Settings
 from ..store import Store
 from .onboarding import _CLEARED_VERIFICATION_FIELDS, _utcnow_iso, with_pinned_message
 from .github_client import GitHubClient, GitHubError
+from msp_adapters.account_setup import role_setup_error
 from msp_adapters import is_registered
 from msp_adapters.hcl_base import build_managed_lockfile
 from msp_adapters.target_payload import HCL_ENGINES, engine_of, serialize_target
@@ -192,7 +193,12 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 code = receipt.get("code") if isinstance(receipt, dict) and receipt.get("verification_id") == nonce else None
                 if not isinstance(code, str) or code not in _FAILURE_MESSAGES:
                     code = "workflow"
-                changes.update(verification_error_category=code, verification_message=_FAILURE_MESSAGES[code])
+                guidance = None
+                if isinstance(receipt, dict) and receipt.get("verification_id") == nonce:
+                    guidance = role_setup_error(str(receipt.get("aws_error_code") or ""), str(receipt.get("role_arn") or ""),
+                                                target.get("region") or settings.aws_region, settings.role_prefix)
+                changes.update(verification_error_category="aws_auth" if guidance else code,
+                               verification_message=guidance or _FAILURE_MESSAGES[code])
             return update(target, changes)
         except (GitHubError, httpx.RequestError) as exc:
             raise HTTPException(502, "GitHub verification status is temporarily unavailable.") from exc

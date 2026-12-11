@@ -7,9 +7,11 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import RedirectResponse
 
 from ..config import Settings
 from ..store import Store
+from .account_setup import account_checks, quick_create_url
 from .onboarding import _github_headers
 from .restore_authorization import check_authorization_store
 
@@ -207,6 +209,11 @@ async def _merge_review_check(client: httpx.AsyncClient | None, repo: str, branc
 def router(settings: Settings, store: Store) -> APIRouter:
     routes = APIRouter(prefix="/api/onboarding")
 
+    @routes.get("/account-setup")
+    def account_setup(account_id: str, region: str, is_state_account: bool = False, redirect: bool = False):
+        url = quick_create_url(settings, account_id, region, is_state_account)
+        return RedirectResponse(url, status_code=303) if redirect else {"url": url, "account_id": account_id, "expires_in": 3600}
+
     @routes.get("/prerequisites")
     async def prerequisites(target_repo: str | None = None, target_branch: str | None = None) -> dict:
         auth = bool(settings.api_token.strip())
@@ -256,6 +263,9 @@ def router(settings: Settings, store: Store) -> APIRouter:
             ])
         # The first response stays minimal. Restore capabilities appear only for an authenticated caller.
         store_check = await asyncio.to_thread(check_authorization_store, settings) if auth else (False, "")
+        if auth:
+            # Evidence is informational: Verify follows approval and never tests apply access.
+            target_checks.extend(account_checks(settings, store.list_targets()))
         capabilities = [*_restore_local_checks(settings, store_check), *worker_checks] if auth else []
         return {
             "ready": all(check["status"] == "pass" for check in checks),

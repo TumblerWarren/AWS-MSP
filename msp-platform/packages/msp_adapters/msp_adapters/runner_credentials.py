@@ -11,6 +11,7 @@ from typing import Any
 from urllib.request import Request, urlopen
 
 from msp_policy.coverage import approved_module_sources
+from .account_setup import role_setup_error
 from .session_policy import secret_entries, secret_resource_arn
 
 
@@ -64,6 +65,14 @@ def _aws_json(*args: str, env: dict[str, str], document: dict[str, Any] | None =
         code = "timeout"
     except (OSError, ValueError):
         code = "client error"
+    if args[:2] == ("sts", "assume-role"):
+        arn = str((document or {}).get("RoleArn") or "")
+        if "--role-arn" in args:
+            arn = args[args.index("--role-arn") + 1]
+        region = args[args.index("--region") + 1] if "--region" in args else env.get("AWS_REGION", "us-east-1")
+        guidance = role_setup_error(code, arn, region, env.get("MSP_ROLE_PREFIX", "msp-"))
+        if guidance:
+            raise ValueError(guidance)
     raise ValueError(f"Runner AWS operation failed ({args[0]} {args[1]}: {code})")
 
 

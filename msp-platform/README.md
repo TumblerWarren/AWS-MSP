@@ -141,3 +141,13 @@ Inference is read-only: MSP does not run workflows, evaluate arbitrary expressio
 - **CloudFormation, SAM, and CDK** support whole-stack restore when every drifted resource is selected. Update IaC is unavailable for these engines until they have a stack-bound approval format.
 - **Update Terraform** opens a PR in the target repository and validates exact revisions and changed roots via `central-pr-plan.yml`. The gate posts a **MSP Policy Gate** check run and one updating PR comment that start with **Needs your review** (risky changes, other environments affected, creates, deletes and replacements), then show each environment's plan. Only hard-safety violations block. The engineer reviews the PR in GitHub before merging and, if unhappy, asks the agent in MSP to revise it. See [MSP Policy Gate](docs/pr-policy-gate.md).
 - For mixed update/restore decisions on different fields of the same resource, only the update selections enter the Terraform adoption targets. The restore is held until that PR is merged and a fresh scan is reviewed, so it preserves the newly adopted configuration. Collection fields (such as security-group lists) require approval of the complete field value; overlapping or ambiguous sub-item decisions are rejected.
+
+### Multi-account setup
+
+See [the organization setup kit](bootstrap/org/README.md) for StackSets, individual account quick-create links and full teardown. Backend settings:
+
+- `MSP_HUB_ACCOUNT_ID`: hub AWS account ID; empty uses the backend AWS caller's account for setup links.
+- `MSP_ROLE_PREFIX`: standard role prefix, default `msp-`; match `role_prefix` in both bootstrap roots.
+- `MSP_ORGANIZATION_ID`: optional organization ID; empty selects explicit hub-account trust for individual account setup.
+
+The existing `MSP_DRIFT_REPORT_BUCKET` privately hosts the CloudFormation template with one-hour presigned read links. The backend requires PutObject/GetObject on `drift-reports/bootstrap/*`. Set hub bootstrap `enable_multi_account = true` to permit chained STS sessions; its default is false, preserving existing single-account permissions.

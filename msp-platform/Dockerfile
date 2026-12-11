@@ -32,6 +32,7 @@ WORKDIR /app
 COPY packages/msp_policy /app/packages/msp_policy
 COPY packages/msp_adapters /app/packages/msp_adapters
 COPY backend /app/backend
+COPY bootstrap/org/roles.json /app/bootstrap/org/roles.json
 COPY docker_entrypoint.py /app/docker_entrypoint.py
 COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist
 

@@ -93,6 +93,9 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("MSP_AWS_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
     )
     investigator_role_arn: str = ""
+    hub_account_id: str = ""
+    role_prefix: str = "msp-"
+    organization_id: str = ""
 
     # Strands Investigation Agent (AWS Bedrock + pinned AWS Labs MCP servers)
     bedrock_region: str = ""
