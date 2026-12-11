@@ -60,14 +60,17 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
   const [workspace, setWorkspace] = useState(initial.workspace ?? "default");
   const prefixNeedsInput = !initial.workspace_key_prefix && target.provenance?.workspace_key_prefix?.needs_input;
   const [prefix, setPrefix] = useState(initial.workspace_key_prefix ?? (prefixNeedsInput ? "" : "env:"));
+  const [roleEdits, setRoleEdits] = useState({ plan: false, apply: false, reader: false, writer: false });
   const [planRole, setPlanRole] = useState<string | null>(initial.plan_role_arn || null);
-  const [applyRole, setApplyRole] = useState<string | null>(initial.apply_role_arn || null);
+  const preserveEmptyApply = editing || initial.apply_role_arn === "";
+  const [applyRole, setApplyRole] = useState<string | null>(initial.apply_role_arn ?? (editing ? "" : null));
   const defaults = derivedRoles(setupAccount, target.prefill?.hub_account_id || setupAccount, rolePrefix);
   const currentPlanRole = planRole ?? (/^[0-9]{12}$/.test(setupAccount) ? defaults.plan : "");
   const currentApplyRole = applyRole ?? (/^[0-9]{12}$/.test(setupAccount) ? defaults.apply : "");
   const sessionAccount = currentPlanRole.split(":")[4] || setupAccount;
   const [stateAccount, setStateAccount] = useState(initial.state_account_id ?? "");
-  const derivedStateRole = (kind: string) => stateAccount && stateAccount !== sessionAccount
+  const [stateConfirmed, setStateConfirmed] = useState(editing || !target.provenance?.state_account_id?.needs_input);
+  const derivedStateRole = (kind: string) => stateConfirmed && stateAccount && stateAccount !== sessionAccount
     ? `arn:aws:iam::${stateAccount}:role/${rolePrefix}state-${kind}` : "";
   const [stateReader, setStateReader] = useState<string | null>(initial.state_role_arn || null);
   const [stateWriter, setStateWriter] = useState<string | null>(initial.state_apply_role_arn || null);
@@ -149,7 +152,13 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
           {props => <input {...props} required value={workspace} onChange={event => setWorkspace(event.target.value)} />}
         </Field>
         <Field name="account_id" label="AWS account ID" error={errors.account_id} provenance={provenance?.account_id}>
-          {props => <input {...props} required pattern="[0-9]{12}" inputMode="numeric" maxLength={12} defaultValue={initial.account_id} onChange={event => setSetupAccount(event.target.value)} />}
+          {props => <input {...props} required pattern="[0-9]{12}" inputMode="numeric" maxLength={12} defaultValue={initial.account_id} onChange={event => {
+            setSetupAccount(event.target.value);
+            if (!roleEdits.plan) setPlanRole(null);
+            if (!roleEdits.apply) setApplyRole(preserveEmptyApply && !initial.apply_role_arn ? "" : null);
+            if (!roleEdits.reader) setStateReader(null);
+            if (!roleEdits.writer) setStateWriter(null);
+          }} />}
         </Field>
         {/^[0-9]{12}$/.test(setupAccount) && <div className="console-secondary">
           <a href={`/api/onboarding/account-setup?${new URLSearchParams({ account_id: setupAccount, region: setupRegion, is_state_account: "true", redirect: "true" })}`} target="_blank" rel="noreferrer">Set up roles in account {setupAccount}</a>
@@ -166,27 +175,32 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
           {props => <input {...props} pattern="[a-z]{2}(-[a-z]+)+-[0-9]+" defaultValue={initial.state_region} placeholder="Defaults to AWS region" />}
         </Field>
         <Field name="state_account_id" label="State account ID (optional)" error={errors.state_account_id} provenance={provenance?.state_account_id}>
-          {props => <input {...props} pattern="[0-9]{12}" maxLength={12} value={stateAccount} onChange={event => setStateAccount(event.target.value)} placeholder="Defaults to AWS account" />}
+          {props => <input {...props} pattern="[0-9]{12}" maxLength={12} value={stateAccount} onChange={event => {
+            setStateAccount(event.target.value);
+            setStateConfirmed(true);
+            if (!roleEdits.reader) setStateReader(null);
+            if (!roleEdits.writer) setStateWriter(null);
+          }} placeholder="Defaults to AWS account" />}
         </Field>
         <Field name="state_role_arn" label="State reader role ARN (optional)" error={errors.state_role_arn}>
-          {props => <input {...props} value={stateReader ?? derivedStateRole("reader")} onChange={event => setStateReader(event.target.value)} />}
+          {props => <input {...props} value={stateReader ?? derivedStateRole("reader")} onChange={event => { setStateReader(event.target.value); setRoleEdits(edits => ({ ...edits, reader: true })); }} />}
         </Field>
         <Field name="state_apply_role_arn" label="State writer role ARN (optional)" error={errors.state_apply_role_arn}>
-          {props => <input {...props} value={stateWriter ?? derivedStateRole("writer")} onChange={event => setStateWriter(event.target.value)} />}
+          {props => <input {...props} value={stateWriter ?? derivedStateRole("writer")} onChange={event => { setStateWriter(event.target.value); setRoleEdits(edits => ({ ...edits, writer: true })); }} />}
         </Field>
         {hasPrefix && <Field name="workspace_key_prefix" label="Workspace key prefix" error={errors.workspace_key_prefix} provenance={provenance?.workspace_key_prefix}>
           {props => <input {...props} required={prefixNeedsInput} placeholder="env:" value={prefix} onChange={event => setPrefix(event.target.value)} />}
         </Field>}
         <Field name="plan_role_arn" label="Read-only plan role ARN" error={errors.plan_role_arn} provenance={provenance?.plan_role_arn}>
           {props => <>
-            <input {...props} required value={currentPlanRole} onChange={event => setPlanRole(event.target.value)} />
+            <input {...props} required value={currentPlanRole} onChange={event => { setPlanRole(event.target.value); setRoleEdits(edits => ({ ...edits, plan: true })); }} />
             {target.prefill?.ci_role_arn && <p className="console-secondary break-all text-xs">
               CI role <code>{target.prefill.ci_role_arn}</code> from {target.provenance?.ci_role_arn?.source}
             </p>}
           </>}
         </Field>
         <Field name="apply_role_arn" label="Restore apply role ARN (optional)" error={errors.apply_role_arn}>
-          {props => <input {...props} value={currentApplyRole} onChange={event => setApplyRole(event.target.value)} />}
+          {props => <input {...props} value={currentApplyRole} onChange={event => { setApplyRole(event.target.value); setRoleEdits(edits => ({ ...edits, apply: true })); }} />}
         </Field>
         <Field name="terraform_version" label={`${engine} version`} error={errors.terraform_version} provenance={provenance?.terraform_version}>
           {props => <input {...props} defaultValue={initial.terraform_version} placeholder="Worker default" />}

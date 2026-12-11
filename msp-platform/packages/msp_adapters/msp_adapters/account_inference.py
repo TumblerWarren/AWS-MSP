@@ -56,11 +56,11 @@ def infer_accounts(tree: RepoTree, root: str, fields: dict[str, Hint]) -> dict[s
                 for block in _blocks(doc.get("variable")):
                     for key, config in block.items():
                         if "default" in config:
-                            variables.setdefault(key, []).append(Hint(str(config["default"]), path))
+                            variables.setdefault(key, []).append(Hint(str(config["default"]), f"variable default ({path})"))
             elif name in selected_files or name in {"terraform.tfvars", "terraform.tfvars.json"} or ".auto.tfvars" in name:
                 doc = json.loads(raw) if name.endswith(".json") else hcl2.loads(raw)
                 for key, value in doc.items():
-                    variables.setdefault(key, []).append(Hint(str(value), path))
+                    variables.setdefault(key, []).append(Hint(str(value), f"tfvars value ({path})"))
         except Exception:
             continue
 
@@ -88,7 +88,7 @@ def infer_accounts(tree: RepoTree, root: str, fields: dict[str, Hint]) -> dict[s
     target = []
     ci = fields.get("ci_role_arn")
     if ci:
-        hint = account(ci.value, ci.source) if ci.value else Hint(None, ci.source, ci.references)
+        hint = account(ci.value, f"CI role ARN ({ci.source})") if ci.value else Hint(None, f"CI role ARN ({ci.source})", ci.references)
         if hint:
             target.append(hint)
     for name, hints in variables.items():
@@ -104,12 +104,12 @@ def infer_accounts(tree: RepoTree, root: str, fields: dict[str, Hint]) -> dict[s
             key = name + ("." + alias if alias else "")
             hints = []
             for role in _blocks(config.get("assume_role")):
-                if "role_arn" in role and (hint := account(role["role_arn"], path)):
+                if "role_arn" in role and (hint := account(role["role_arn"], f"provider assume_role ARN ({path})")):
                     hints.append(hint)
             allowed = config.get("allowed_account_ids", [])
             if not isinstance(allowed, list):
                 allowed = [allowed]
-            hints.extend(hint for value in allowed if (hint := account(value, path)))
+            hints.extend(hint for value in allowed if (hint := account(value, f"provider allowed_account_ids ({path})")))
             hint = merge_hints(hints)
             if not hints:
                 inherited.add(key)
@@ -136,8 +136,13 @@ def infer_accounts(tree: RepoTree, root: str, fields: dict[str, Hint]) -> dict[s
                                          incomplete=any(h.needs_input for h in provider_values.values()))
     bucket = fields.get("state_bucket")
     state_hints = [fields["state_account_id"]] if "state_account_id" in fields else []
+    explicit_state = bool(state_hints)
     if bucket and bucket.value:
-        state_hints.extend(Hint(value, bucket.source) for value in re.findall(r"(?<![0-9])[0-9]{12}(?![0-9])", bucket.value))
+        state_hints.extend(Hint(value, f"account in bucket name ({bucket.source})")
+                           for value in re.findall(r"(?<![0-9])[0-9]{12}(?![0-9])", bucket.value))
     if state_hints:
-        result["state_account_id"] = merge_hints(state_hints)
+        hint = merge_hints(state_hints)
+        if not explicit_state and (not primary or hint.value != primary.value):
+            hint = Hint(hint.value, hint.source, hint.references, incomplete=True)
+        result["state_account_id"] = hint
     return result

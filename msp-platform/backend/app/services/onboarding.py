@@ -613,6 +613,8 @@ def _build_candidate_record(
                 continue
             if inferred_key and field == "account_id" and account:
                 continue
+            if field == "apply_role_arn" and carry_over.get("status") in _ACTIVE_TARGET_STATUSES and not val:
+                record[field] = ""
             if field in {"plan_role_arn", "apply_role_arn"} and account and carry_over.get("account_id") != account:
                 continue
             if val not in (None, "", []):
@@ -655,9 +657,11 @@ def _derive_candidate_roles(record: dict[str, Any], *, hub_account_id: str | Non
     if account:
         plan, apply = roles(account)
         propose("plan_role_arn", plan)
-        propose("apply_role_arn", apply)
+        if "apply_role_arn" not in record:
+            propose("apply_role_arn", apply)
         state = record.get("state_account_id")
-        if state and state != record["plan_role_arn"].split(":")[4]:
+        if (state and state != record["plan_role_arn"].split(":")[4]
+                and not record.get("provenance", {}).get("state_account_id", {}).get("needs_input")):
             propose("state_role_arn", f"arn:aws:iam::{state}:role/{prefix}state-reader")
             propose("state_apply_role_arn", f"arn:aws:iam::{state}:role/{prefix}state-writer")
     providers = prefill.get("provider_roles")
