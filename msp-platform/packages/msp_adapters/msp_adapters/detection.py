@@ -237,7 +237,7 @@ def _extract_hcl_prefill(
     if provider_region:
         prefill["provider_region"] = provider_region
     if prefill.get("backend_region") or provider_region:
-        prefill["region"] = provider_region or prefill.get("backend_region")
+        prefill["region"] = prefill.get("backend_region") or provider_region
     if prefill.get("state_bucket") and prefill.get("state_key"):
         prefill["state_locator"] = f"s3://{prefill['state_bucket']}/{prefill['state_key']}"
 
@@ -887,7 +887,7 @@ def _hcl_environments(
             version = provenance.get(name)
             if version and version.value and not _SEMVER_RE.fullmatch(version.value):
                 provenance[name] = Hint(None, version.source, version.references)
-        region = next((provenance[key] for key in ("ci_region", "provider_region", "backend_region")
+        region = next((provenance[key] for key in ("backend_region", "ci_region", "provider_region")
                        if key in provenance), Hint(None, ""))
         if region.value and not _AWS_REGION_RE.fullmatch(region.value):
             region = Hint(None, region.source)
