@@ -68,6 +68,7 @@ from .provider_lock import (
     pinned_message,
     pins_satisfy,
 )
+from .provider_roles import write_provider_overrides
 from .runner_credentials import assume_plan_session, fetch_secret_env, module_fetch_env
 from .session_policy import (
     build_apply_session_policy,
@@ -120,7 +121,7 @@ _IGNORED_DISCOVERY_DIRS = frozenset(
     }
 )
 _PHASE2_FIELDS = frozenset({
-    "allowed_assume_roles", "allowed_assume_role_accounts", "allowed_regions",
+    "provider_roles", "allowed_assume_roles", "allowed_assume_role_accounts", "allowed_regions",
     "provider_variables", "remote_state_keys", "secret_vars", "encryption_kms_key_arn",
     "encryption_passphrase_secret_ref",
     "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn",
@@ -128,6 +129,10 @@ _PHASE2_FIELDS = frozenset({
 _VAR_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _REGION = r"[a-z]{2}(?:-[a-z]+)+-[0-9]+"
 _PROVIDER_POLICY_VAR = "msp_provider_session_policy"
+# MSP passes bound provider roles as ephemeral variables with this prefix. Nothing else may set them.
+_MSP_ROLE_VAR_PREFIX = "msp_role_"
+# MSP writes generated projection files with this prefix. A repository file with it is refused.
+_MSP_GENERATED_PREFIX = "zzzz_msp_"
 
 _ALLOWED_BINDING_KEYS = frozenset(
     {
@@ -311,6 +316,16 @@ def validate_phase2_binding(target: dict[str, Any]) -> None:
         ), f"Invalid {field}")
         return values
 
+    roles = target.get("provider_roles", {})
+    require(isinstance(roles, dict), "Invalid provider_roles")
+    for key, role in roles.items():
+        require(isinstance(key, str) and re.fullmatch(r"(?:(?:module\.[A-Za-z_][A-Za-z0-9_-]*\.)*module\.[A-Za-z_][A-Za-z0-9_-]*:)?(?:aws|awscc)(?:\.[A-Za-z_][A-Za-z0-9_]*)?", key), "Invalid provider_roles config key")
+        require(isinstance(role, dict) and not set(role) - {"account_id", "region", "plan_role_arn", "apply_role_arn"}, "Invalid provider_roles entry")
+        require(isinstance(role.get("account_id"), str) and re.fullmatch(r"[0-9]{12}", role["account_id"]), "Invalid provider_roles account_id")
+        for phase in ("plan", "apply"):
+            arn = role.get(f"{phase}_role_arn")
+            require(isinstance(arn, str) and _ARN_RE.fullmatch(arn) and arn.split(":")[4] == role["account_id"], "Provider role and expected account disagree")
+        require("region" not in role or isinstance(role["region"], str) and re.fullmatch(_REGION, role["region"]), "Invalid provider_roles region")
     accounts = {target["account_id"], *string_list("allowed_assume_role_accounts", r"[0-9]{12}")}
     for role in string_list("allowed_assume_roles", _ARN_RE.pattern):
         require(role.split(":")[4] in accounts, "Role account must match account_id or allowed_assume_role_accounts")
@@ -318,7 +333,7 @@ def validate_phase2_binding(target: dict[str, Any]) -> None:
     variables = target.get("provider_variables", {})
     require(isinstance(variables, dict) and all(
         isinstance(name, str) and re.fullmatch(_VAR_NAME, name)
-        and name != _PROVIDER_POLICY_VAR and isinstance(value, str)
+        and name != _PROVIDER_POLICY_VAR and not name.startswith(_MSP_ROLE_VAR_PREFIX) and isinstance(value, str)
         and (_ARN_RE.fullmatch(value) or re.fullmatch(_REGION, value))
         for name, value in variables.items()
     ), "Invalid provider_variables")
@@ -330,7 +345,8 @@ def validate_phase2_binding(target: dict[str, Any]) -> None:
         require(isinstance(entry, dict) and set(entry) == {"name", "source", "ref"}
                 and all(isinstance(value, str) for value in entry.values()), "Invalid secret_vars entry")
         name, source, ref = entry["name"], entry["source"], entry["ref"]
-        require(re.fullmatch(_VAR_NAME, name) and name not in {*names, *variables, _PROVIDER_POLICY_VAR, "TF_ENCRYPTION"},
+        require(re.fullmatch(_VAR_NAME, name) and name not in {*names, *variables, _PROVIDER_POLICY_VAR, "TF_ENCRYPTION"}
+                and not name.startswith(_MSP_ROLE_VAR_PREFIX),
                 "Invalid or duplicate secret_vars name")
         secret_resource_arn(source, ref, target)
         validate_secret_var_allowed(source, ref, target)
@@ -366,6 +382,12 @@ def provider_registries(target: dict[str, Any]) -> tuple[str, ...]:
     return ("registry.terraform.io",)
 
 
+def _bound_provider_key(name: str, cfg: dict[str, Any], target: dict[str, Any], is_root: bool) -> str | None:
+    """The provider_roles key MSP overrides for this root provider block, if any."""
+    key = name + ("." + str(cfg["alias"]) if cfg.get("alias") else "")
+    return key if is_root and key in (target.get("provider_roles") or {}) else None
+
+
 def _validate_aws_provider(
     name: str, cfg: dict[str, Any], target: dict[str, Any], *, is_root: bool,
     region_vars: set[str] | None,
@@ -387,7 +409,7 @@ def _validate_aws_provider(
             region_vars.add(variable)
     require(region is None or region in [target.get("region"), *target.get("allowed_regions", [])],
             f"{name} provider region requires allowed_regions")
-    if "assume_role" not in cfg:
+    if "assume_role" not in cfg or _bound_provider_key(name, cfg, target, is_root):
         return
     roles = cfg["assume_role"]
     if name == "awscc" and isinstance(roles, dict):
@@ -570,6 +592,9 @@ def inspect_tf_doc(
             for p_cfg in (raw_cfg if isinstance(raw_cfg, list) else [raw_cfg]):
                 advise(isinstance(p_cfg, dict), "Invalid provider block structure")
                 if prov_name in ("aws", "awscc"):
+                    bound = _bound_provider_key(prov_name, p_cfg, target, is_root)
+                    advise(not (bound and "assume_role" in p_cfg),
+                           f"Repository {bound} assume_role is a hint; MSP overrides it with the bound phase role")
                     inspect(_validate_aws_provider, prov_name, p_cfg, target, is_root=is_root, region_vars=region_vars)
                 else:
                     advise(set(p_cfg) <= {"alias"}, f"Unsupported configuration in {prov_name} provider block")
@@ -909,6 +934,10 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
         for path in sorted(directory.iterdir()):
             if path.name.lower() in ignored:
                 continue
+            # MSP owns this prefix for its generated provider files. A repository file with it could be
+            # mistaken for MSP's own file and skipped by the provider checks, so it is refused.
+            require(not path.name.lower().startswith(_MSP_GENERATED_PREFIX),
+                    f"{path.name} uses the {_MSP_GENERATED_PREFIX} prefix MSP reserves for generated files. Rename it.")
             contained(path)
             if path.is_dir():
                 copy_tree(path)
@@ -936,6 +965,8 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
             if module == root:
                 for block in doc.get("variable", []):
                     require(not scoped or _PROVIDER_POLICY_VAR not in block, "Reserved MSP variable")
+                    require(not any(str(name).startswith(_MSP_ROLE_VAR_PREFIX) for name in block),
+                            f"Variables named {_MSP_ROLE_VAR_PREFIX}* are reserved for MSP's bound provider roles")
                     root_variables.update(block)
             for block in doc.get("terraform", []):
                 for providers in block.get("required_providers", []):
@@ -1075,6 +1106,8 @@ def validate_tfvars(path: Path, secret_names: set[str]) -> None:
 def validate_tfvars_document(doc: Any, secret_names: set[str]) -> None:
     require(isinstance(doc, dict) and not set(doc).intersection({*secret_names, _PROVIDER_POLICY_VAR}),
             "Variable files may not override secret_vars or MSP session policy")
+    require(not any(str(name).startswith(_MSP_ROLE_VAR_PREFIX) for name in doc),
+            f"Variable files may not set {_MSP_ROLE_VAR_PREFIX}* variables; MSP passes bound provider roles through them")
 
 
 def scan_module_file(fpath: Path, modules_resolved: Path, target: dict[str, Any],
@@ -2294,7 +2327,8 @@ class HclPlanAdapter:
                 return run_fn(projection, target, *args, **kwargs)
             root = tf_root_in(projection, target)
             apply = args[0] == "apply"
-            runtime_env = {}
+            provider_env = write_provider_overrides(root, target, apply=apply, scoped=scoped)
+            runtime_env = dict(provider_env)
             types = set()
             if scoped:
                 if projection not in config_types:
@@ -2410,7 +2444,7 @@ class HclPlanAdapter:
             lineage=lineage_before,
             serial=serial_before,
         )
-        return terraform_plan_to_changeset(raw_plan, unit=unit.identity, state=state, mode="drift")
+        return terraform_plan_to_changeset(raw_plan, unit=unit.identity, provider_roles=target.get("provider_roles"), state=state, mode="drift")
 
     def preview(self, unit: BoundUnit, revision: RevisionSpec, ctx: ExecutionContext) -> PreviewResult:
         require(ctx.aws_credentials_active, "preview() requires active AWS credentials.")
@@ -2452,7 +2486,7 @@ class HclPlanAdapter:
         cs_mode: Literal["restore_plan", "preview"] = "restore_plan" if revision.mode == "restore" else "preview"
         cs = terraform_plan_to_changeset(
             raw_plan,
-            unit=unit.identity,
+            unit=unit.identity, provider_roles=target.get("provider_roles"),
             state=state,
             mode=cs_mode,
             targeted=bool(revision.target_addresses),
@@ -2497,7 +2531,7 @@ class HclPlanAdapter:
             ctx.metadata["last_raw_baseline"] = raw_base
             baseline_cs = terraform_plan_to_changeset(
                 raw_base,
-                unit=unit.identity,
+                unit=unit.identity, provider_roles=target.get("provider_roles"),
                 state=StateSnapshot(commit_sha=revision.baseline_commit_sha, lineage=base_lin, serial=base_ser),
                 mode="preview",
             )
@@ -2545,8 +2579,8 @@ class HclPlanAdapter:
                     "A secret version changed after review; prepare a new restore plan")
         rev_raw = json.loads(runner(projection, target, "show", "-json", "restore.tfplan").stdout)
         fresh_raw = json.loads(runner(projection, target, "show", "-json", "fresh.tfplan").stdout)
-        rev_cs = terraform_plan_to_changeset(rev_raw, unit=unit.identity, state=artifact.state, mode="restore_plan", targeted=bool(target_flags))
-        fresh_cs = terraform_plan_to_changeset(fresh_raw, unit=unit.identity, state=artifact.state, mode="restore_plan", targeted=bool(target_flags))
+        rev_cs = terraform_plan_to_changeset(rev_raw, unit=unit.identity, provider_roles=target.get("provider_roles"), state=artifact.state, mode="restore_plan", targeted=bool(target_flags))
+        fresh_cs = terraform_plan_to_changeset(fresh_raw, unit=unit.identity, provider_roles=target.get("provider_roles"), state=artifact.state, mode="restore_plan", targeted=bool(target_flags))
         require(not artifact.changeset_signature or artifact.changeset_signature == rev_cs.signature(),
                 "Reviewed change-set signature mismatch")
         require(rev_cs.signature() == fresh_cs.signature(), "Terraform plan changed after review. Prepare a new restore plan.")
@@ -2586,7 +2620,7 @@ class HclPlanAdapter:
         ctx.metadata["last_raw_plan"] = raw_plan
         return terraform_plan_to_changeset(
             raw_plan,
-            unit=unit.identity,
+            unit=unit.identity, provider_roles=target.get("provider_roles"),
             state=StateSnapshot(commit_sha=pre_state.commit_sha, lineage=lineage, serial=serial),
             mode="verify",
         )

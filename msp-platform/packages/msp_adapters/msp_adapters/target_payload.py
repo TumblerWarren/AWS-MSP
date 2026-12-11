@@ -16,7 +16,7 @@ DEFAULT_TERRAFORM_VERSION = "1.10.5"
 _HCL_DISPATCH_FIELDS = (
     "engine", "engine_config", "environment", "allowed_regions", "allowed_assume_roles", "allowed_assume_role_accounts",
     "provider_variables", "remote_state_keys", "secret_vars", "encryption_kms_key_arn", "encryption_passphrase_secret_ref",
-    "managed_lockfile",
+    "managed_lockfile", "provider_roles",
 )
 
 

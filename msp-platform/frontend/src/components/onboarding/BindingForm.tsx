@@ -2,6 +2,7 @@ import { useId, useState, type FormEvent, type ReactNode } from "react";
 import type { BindingProvenance, OnboardingBinding, OnboardingTarget } from "../../types";
 import { CopyableCode } from "../ConsoleUI";
 import { engineLabel } from "./targets";
+import { ProviderRolesEditor, providerRolesError, rolesFromRows, rowsFromRoles, type ProviderRoles } from "./ProviderRolesEditor";
 
 type ControlProps = {
   id: string;
@@ -48,11 +49,13 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
   const initial = draft ?? target;
   const engine = engineLabel(target);
   const [setupAccount, setSetupAccount] = useState(initial.account_id ?? "");
+  const [providerError, setProviderError] = useState("");
   const [setupRegion, setSetupRegion] = useState(initial.region || region || "us-east-1");
-  const extra = initial as unknown as { state_account_id?: string; state_region?: string; provider_roles?: Record<string, { account_id?: string; region?: string }> };
+  const [providerRows, setProviderRows] = useState(() => rowsFromRoles(initial.engine_config?.provider_roles as ProviderRoles | undefined));
+  const extra = initial as unknown as { state_account_id?: string; state_region?: string };
   const otherAccounts = [
     ...(extra.state_account_id ? [{ account: extra.state_account_id, region: extra.state_region || setupRegion, state: true }] : []),
-    ...Object.values(extra.provider_roles || {}).filter(value => value.account_id).map(value => ({ account: value.account_id!, region: value.region || setupRegion, state: false })),
+    ...providerRows.filter(row => /^[0-9]{12}$/.test(row.account_id)).map(row => ({ account: row.account_id, region: row.region || setupRegion, state: false })),
   ].filter((value, index, values) => values.findIndex(other => other.account === value.account && other.state === value.state) === index);
   const [workspace, setWorkspace] = useState(initial.workspace ?? "default");
   const prefixNeedsInput = !initial.workspace_key_prefix && target.provenance?.workspace_key_prefix?.needs_input;
@@ -98,7 +101,7 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
       variable_files: value("variable_files").split(/\r?\n/).map(path => path.trim()).filter(Boolean),
       runner: "central",
       engine_config: Object.fromEntries(Object.entries(initial.engine_config ?? {}).filter(([key]) =>
-        !["state_bucket", "state_key", "var_files", "engine_version", "workspace", "workspace_key_prefix", "encryption_kms_key_arn", "encryption_passphrase_secret_ref"].includes(key))),
+        !["provider_roles", "state_bucket", "state_key", "var_files", "engine_version", "workspace", "workspace_key_prefix", "encryption_kms_key_arn", "encryption_passphrase_secret_ref"].includes(key))),
     };
     if (inputs.length) {
       const mappings = inputs.flatMap(({ name }) => {
@@ -115,6 +118,19 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
           .map(key => [key, value(key)])
           .filter(([, content]) => content),
       ) };
+    }
+    if (providerRows.length) {
+      // The hub is MSP_HUB_ACCOUNT_ID when set, otherwise the target account.
+      const problem = providerRolesError(providerRows);
+      if (problem) {
+        setProviderError(problem);
+        return;
+      }
+      setProviderError("");
+      const roles = rolesFromRows(providerRows, target.prefill?.hub_account_id || value("account_id"), {
+        account: value("account_id"), plan: value("plan_role_arn"), apply: value("apply_role_arn"),
+      });
+      if (Object.keys(roles).length) binding.engine_config = { ...binding.engine_config, provider_roles: roles };
     }
     const submitter = (event.nativeEvent as SubmitEvent).submitter;
     if (submitter?.getAttribute("value") === "rebind") onRebind(binding);
@@ -181,6 +197,10 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
         <Field name="variable_files" label="Variable files (optional, one per line)" error={errors.variable_files} provenance={provenance?.variable_files}>
           {props => <textarea {...props} rows={2} defaultValue={initial.variable_files?.join("\n")} />}
         </Field>
+        {["terraform", "opentofu"].includes(target.engine ?? "terraform") &&
+          <ProviderRolesEditor rows={providerRows} hub={target.prefill?.hub_account_id || setupAccount}
+            own={{ account: setupAccount, plan: initial.plan_role_arn ?? "", apply: initial.apply_role_arn ?? "" }}
+            error={providerError || errors.provider_roles} onChange={setProviderRows} />}
         {inputs.map(input => {
           const ref = existingSecrets.find(entry => entry.name === input.name)?.ref;
           return <Field key={input.name} name={`secret.${input.name}`} label={`TF_VAR_${input.name}`}

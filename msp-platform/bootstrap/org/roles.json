@@ -37,6 +37,12 @@
       "Type": "String",
       "Default": "",
       "Description": "Boundary that member-apply must attach to roles it creates. Without it, member-apply gets no IAM write permissions and Restore can't change IAM resources in this account."
+    },
+    "HubBackendRoleName": {
+      "Type": "String",
+      "Default": "msp-platform-task-role",
+      "AllowedPattern": "[A-Za-z0-9+=,.@_/-]{1,64}",
+      "Description": "Hub role the MSP backend runs as. It assumes member-investigator to investigate findings here."
     }
   },
   "Conditions": {
@@ -1056,6 +1062,113 @@
           }
         ]
       }
+    },
+    "MemberInvestigator": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${RolePrefix}member-investigator"
+        },
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "sts:AssumeRole",
+              "Principal": {
+                "AWS": {
+                  "Fn::If": [
+                    "HasOrganization",
+                    "*",
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
+                    }
+                  ]
+                }
+              },
+              "Condition": {
+                "Fn::If": [
+                  "HasOrganization",
+                  {
+                    "StringEquals": {
+                      "aws:PrincipalOrgID": {
+                        "Ref": "OrganizationId"
+                      }
+                    },
+                    "ArnLike": {
+                      "aws:PrincipalArn": [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${HubBackendRoleName}"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "ArnEquals": {
+                      "aws:PrincipalArn": [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${HubBackendRoleName}"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "PermissionsBoundary": {
+          "Fn::If": [
+            "HasBoundary",
+            {
+              "Ref": "PermissionsBoundaryArn"
+            },
+            {
+              "Ref": "AWS::NoValue"
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          {
+            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
+          },
+          {
+            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/AWSCloudTrail_ReadOnlyAccess"
+          }
+        ],
+        "Policies": [
+          {
+            "PolicyName": "InvestigatorGuardrails",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ExplicitDenySecretsAndKeys",
+                  "Effect": "Deny",
+                  "Action": [
+                    "secretsmanager:GetSecretValue",
+                    "ssm:GetParameter",
+                    "ssm:GetParameters",
+                    "ssm:GetParametersByPath",
+                    "kms:Decrypt"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Sid": "ExplicitDenyObjectReads",
+                  "Effect": "Deny",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:GetObjectVersion"
+                  ],
+                  "Resource": "*"
+                }
+              ]
+            }
+          }
+        ]
+      }
     }
   },
   "Outputs": {
@@ -1092,6 +1205,14 @@
         ]
       },
       "Condition": "StateAccount"
+    },
+    "MemberInvestigatorArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "MemberInvestigator",
+          "Arn"
+        ]
+      }
     }
   },
   "Rules": {

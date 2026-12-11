@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorMessage } from "../api";
 import type { FindingDetail, FindingSummary } from "../types";
-import { workspaceKey } from "../utils/findingsFilter";
+import { findingAccounts, workspaceKey } from "../utils/findingsFilter";
 import { CopyableCode, FormErrorBanner } from "./ConsoleUI";
 
 export interface RestoreReviewState {
@@ -54,6 +54,7 @@ export function RestoreReview({
       finding.state_serial === detail.state_serial,
   );
   const checkedFindings = workspaceFindings.filter(({ id }) => reviewing.fingerprints[id]);
+  const selectedAccounts = findingAccounts(checkedFindings.length ? checkedFindings : [detail]);
   const staleSelections = Object.keys(reviewing.fingerprints).some(
     id => !checkedFindings.some(finding => finding.id === id && finding.fingerprint === reviewing.fingerprints[id]),
   );
@@ -104,12 +105,16 @@ export function RestoreReview({
           <dd><CopyableCode value={detail.root_dir || "."} label="Terraform root path" /></dd>
         </div>
         <div>
-          <dt>AWS account</dt>
-          <dd><CopyableCode value={detail.account_id} label="AWS account ID" /></dd>
+          <dt>{selectedAccounts.length > 1 ? "AWS accounts" : "AWS account"}</dt>
+          <dd>
+            {selectedAccounts.map(account => (
+              <div key={account}><CopyableCode value={account} label="AWS account ID" /></div>
+            ))}
+          </dd>
         </div>
         <div>
           <dt>Region</dt>
-          <dd><code>{detail.region}</code></dd>
+          <dd><code>{[...new Set((checkedFindings.length ? checkedFindings : [detail]).map(item => item.region))].join(", ")}</code></dd>
         </div>
         <div>
           <dt>Reviewed revision</dt>

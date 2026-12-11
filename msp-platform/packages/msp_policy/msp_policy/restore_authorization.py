@@ -74,11 +74,13 @@ def bound_fields(
     targeted: bool,
 ) -> dict[str, Any]:
     """The dispatch-visible fields an authorization binds, in canonical form."""
+    provider_roles = target.get("provider_roles") or (target.get("engine_config") or {}).get("provider_roles") or {}
     return {
         "correlation_id": str(correlation_id),
         "finding_id": str(finding_id),
         "engine": str(engine),
         "target_digest": target_digest(target),
+        **({"accounts": sorted({target["account_id"], *(v["account_id"] for v in provider_roles.values())})} if provider_roles else {}),
         "allowed_addresses": sorted(str(a) for a in allowed_addresses),
         "expected_drift_hash": str(expected_drift_hash),
         "expected_commit": str(expected_commit),

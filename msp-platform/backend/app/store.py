@@ -18,6 +18,17 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _target_covers(target: dict[str, Any], account_id: str | None, region: str | None) -> bool:
+    """Whether a finding's account and region belong to this target: its own, or a bound provider_roles account."""
+    if not account_id:
+        return not region or target.get("region") == region
+    if target.get("account_id") == account_id and (not region or target.get("region") == region):
+        return True
+    roles = (target.get("engine_config") or {}).get("provider_roles") or target.get("provider_roles") or {}
+    return any(role.get("account_id") == account_id and (not region or role.get("region", target.get("region")) == region)
+               for role in roles.values())
+
+
 class Store:
     def __init__(self, database_url: str) -> None:
         connect_args = {"check_same_thread": False, "timeout": 30} if database_url.startswith("sqlite") else {}
@@ -314,8 +325,7 @@ class Store:
                     (not repo_norm or (target.get("repo") or "").strip().lower() == repo_norm)
                     and (root_dir is None or target.get("root_dir") == root_dir)
                     and (target.get("workspace") or "default").strip() == ws_norm
-                    and (not account_id or target.get("account_id") == account_id)
-                    and (not region or target.get("region") == region)
+                    and _target_covers(target, account_id, region)
                 ):
                     return target
                 return None

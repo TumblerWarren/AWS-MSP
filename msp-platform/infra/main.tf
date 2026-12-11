@@ -207,6 +207,26 @@ data "aws_iam_policy_document" "platform_task_permissions" {
     resources = [aws_iam_role.investigator_readonly.arn]
   }
 
+  # Member accounts get <prefix>member-investigator from bootstrap/org: read-only, with the same denies on
+  # secrets, keys and object reads. Only that role name, only inside the organization when one is set.
+  dynamic "statement" {
+    for_each = var.member_investigator_enabled ? [1] : []
+    content {
+      sid       = "AllowAssumeMemberInvestigatorRoles"
+      effect    = "Allow"
+      actions   = ["sts:AssumeRole"]
+      resources = ["arn:aws:iam::*:role/${var.role_prefix}member-investigator"]
+      dynamic "condition" {
+        for_each = var.organization_id != "" ? [1] : []
+        content {
+          test     = "StringEquals"
+          variable = "aws:ResourceOrgID"
+          values   = [var.organization_id]
+        }
+      }
+    }
+  }
+
   # Account setup templates remain private and inherit reports lifecycle/teardown.
   statement {
     sid       = "PublishAccountSetupTemplate"

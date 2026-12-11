@@ -2,7 +2,7 @@ import { ConsoleSelect } from "./ConsoleSelect";
 import { useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, Play, RefreshCw, Search } from "lucide-react";
 import type { FindingSummary, ScanProgress } from "../types";
-import { filterAndSortFindings, type InboxFilters } from "../utils/findingsFilter";
+import { deploymentKey, filterAndSortFindings, findingAccounts, type InboxFilters } from "../utils/findingsFilter";
 import { Breadcrumbs, EmptyState, formatTime, PageHeader, Status } from "./ConsoleUI";
 
 export type { InboxFilters };
@@ -34,17 +34,23 @@ export function FindingsPage({
   const [page, setPage] = useState(1);
   const pageSize = 20;
   const repos = useMemo(() => [...new Set(findings.map(f => f.repo))].sort(), [findings]);
-  const roots = useMemo(
-    () => [
-      ...new Set(
-        findings
-          .filter(f => filters.repo === "all" || f.repo === filters.repo)
-          .map(f => JSON.stringify([f.repo, f.root_dir, f.workspace || "default", f.account_id, f.region])),
-      ),
-    ],
-    [findings, filters.repo],
+  const accounts = useMemo(() => findingAccounts(findings), [findings]);
+  // A filter on an account that is no longer listed (or with the select hidden) would silently hide findings.
+  const accountFilter = accounts.length > 1 && accounts.includes(filters.account) ? filters.account : "all";
+  const roots = useMemo(() => {
+    const byKey = new Map<string, { label: string; accounts: Set<string> }>();
+    for (const f of findings.filter(item => filters.repo === "all" || item.repo === filters.repo)) {
+      const key = deploymentKey(f);
+      const ws = f.workspace && f.workspace !== "default" ? ` [${f.workspace}]` : "";
+      const entry = byKey.get(key) ?? { label: `${f.repo} / ${f.root_dir || "."}${ws}`, accounts: new Set<string>() };
+      entry.accounts.add(f.account_id || "Not recorded");
+      byKey.set(key, entry);
+    }
+    return [...byKey].map(([key, { label, accounts: ids }]) => ({ key, label: `${label} · ${[...ids].sort().join(", ")}` }));
+  }, [findings, filters.repo]);
+  const visible = useMemo(
+    () => filterAndSortFindings(findings, { ...filters, account: accountFilter }), [findings, filters, accountFilter],
   );
-  const visible = useMemo(() => filterAndSortFindings(findings, filters), [findings, filters]);
   const pageCount = Math.max(1, Math.ceil(visible.length / pageSize));
   const current = Math.min(page, pageCount);
   const open = findings.filter(f => f.status !== "resolved");
@@ -96,11 +102,7 @@ export function FindingsPage({
         <div>
           <dt>Deployment targets</dt>
           <dd>
-            {
-              new Set(
-                findings.map(f => JSON.stringify([f.repo, f.root_dir, f.workspace || "default", f.account_id, f.region])),
-              ).size
-            }
+            {new Set(findings.map(deploymentKey)).size}
           </dd>
         </div>
         <div>
@@ -129,7 +131,7 @@ export function FindingsPage({
             <Search aria-hidden="true" />
             <input
               aria-label="Find resources"
-              placeholder="Find by resource, repository, root or workspace"
+              placeholder="Find by resource, repository, root, workspace or account"
               value={filters.query}
               onChange={e => patchFilters({ query: e.target.value })}
             />
@@ -178,16 +180,26 @@ export function FindingsPage({
             onChange={e => patchFilters({ workspace: e.target.value })}
           >
             <option value="all">All deployment targets</option>
-            {roots.map(root => {
-              const [repo, path, ws, account, region] = JSON.parse(root) as string[];
-              return (
-                <option key={root} value={root}>
-                  {repo} / {path || "."}
-                  {ws && ws !== "default" ? ` [${ws}]` : ""} · {account} · {region}
-                </option>
-              );
-            })}
+            {roots.map(root => (
+              <option key={root.key} value={root.key}>
+                {root.label}
+              </option>
+            ))}
           </ConsoleSelect>
+          {accounts.length > 1 && (
+            <ConsoleSelect
+              aria-label="Filter by AWS account"
+              value={accountFilter}
+              onChange={e => patchFilters({ account: e.target.value })}
+            >
+              <option value="all">All accounts ({accounts.length})</option>
+              {accounts.map(account => (
+                <option key={account} value={account}>
+                  {account}
+                </option>
+              ))}
+            </ConsoleSelect>
+          )}
         </div>
         {loading ? (
           <EmptyState loading title="Loading findings…" />
@@ -204,7 +216,7 @@ export function FindingsPage({
                 <button
                   type="button"
                   className="console-button"
-                  onClick={() => patchFilters({ query: "", repo: "all", severity: "all", status: "all", workspace: "all" })}
+                  onClick={() => patchFilters({ query: "", repo: "all", severity: "all", status: "all", workspace: "all", account: "all" })}
                 >
                   Clear filters
                 </button>

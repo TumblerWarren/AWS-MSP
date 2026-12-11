@@ -341,7 +341,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
     cs_redacted = redact_changeset(cs)
     raw_plan = ctx.metadata.get("last_raw_plan")
     redacted = redact_plan(raw_plan) if isinstance(raw_plan, dict) else cs_redacted.to_dict()
-    entries = drift_entries(cs_redacted) if raw_plan is None else drift_entries(redacted)
+    entries = drift_entries(cs_redacted) if raw_plan is None or target.get("provider_roles") else drift_entries(redacted)
 
     meta = {
         "workflow": "central-drift-check",
@@ -363,6 +363,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
         "binding_fields": binding_field_digests(unit),
         "terraform_version": redacted.get("terraform_version") or cs.unit.engine_version,
         "drift_count": len(entries),
+        **({"provider_roles_bound": True} if target.get("provider_roles") else {}),
         "generated_at": redacted.get("timestamp") or cs.timestamp,
         "dependencies": dependency_evidence(projection),
         "configuration_warnings": (
@@ -375,7 +376,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
     (out_dir / "changeset.redacted.json").write_text(json.dumps(cs_redacted.to_dict(), separators=(",", ":")), encoding="utf-8")
     (out_dir / "meta.json").write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
     (out_dir / "drift.json").write_text(json.dumps(drift_list, separators=(",", ":")), encoding="utf-8")
-    report = {"plan.redacted.json": redacted, "meta.json": meta, "drift.json": drift_list}
+    report = {"plan.redacted.json": redacted, "changeset.redacted.json": cs_redacted.to_dict(), "meta.json": meta, "drift.json": drift_list}
     (out_dir / "report.json").write_text(json.dumps(report, separators=(",", ":")), encoding="utf-8")
 
 
@@ -1449,6 +1450,10 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         commit_revalidated=commit_revalidated,
         targeted=targeted,
     )
+    if target.get("provider_roles"):
+        selected = set(json.loads(os.environ["ALLOWED_ADDRESSES"]))
+        gate_res["accounts"] = sorted({entry.account_id or target["account_id"]
+                                       for entry in preview_res.changeset.drift_entries if entry.address in selected})
     gate_res["dependencies"] = dependency_evidence(proj)
     gate_res["configuration_warnings"] = configuration_warnings(proj)
     (out_dir / "policy.json").write_text(json.dumps(gate_res, indent=2, default=str), encoding="utf-8")
@@ -1460,6 +1465,8 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         with Path(summary_path).open("a", encoding="utf-8") as stream:
             stream.write(f"## Central Restore Review (`{target['repo']}` · `{target['root']}` · `{target['workspace']}`)\n")
             stream.write(to_markdown(gate_res) + "\n\n")
+            if gate_res.get("accounts"):
+                stream.write("AWS accounts: " + ", ".join(gate_res["accounts"]) + "\n\n")
             stream.write(review_buf.getvalue() + "\n")
     else:
         _review(str(out_dir / "plan.redacted.json"))

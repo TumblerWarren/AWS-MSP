@@ -522,6 +522,10 @@ class DriftEntry:
     before_sensitive_paths: tuple[tuple[str, ...], ...] = ()
     after_sensitive_paths: tuple[tuple[str, ...], ...] = ()
 
+    account_id: str | None = None
+    region: str | None = None
+    provider_config_key: str | None = None
+
     @property
     def type(self) -> str:
         return self.resource_type
@@ -537,6 +541,9 @@ class DriftEntry:
     def to_dict(self) -> dict[str, Any]:
         return {
             "address": self.address,
+            "account_id": self.account_id,
+            "region": self.region,
+            "provider_config_key": self.provider_config_key,
             "type": self.resource_type,
             "resource_type": self.resource_type,
             "canonical_type": self.canonical_type,
@@ -560,6 +567,9 @@ class DriftEntry:
         ra = data.get("restore_actions")
         return cls(
             address=str(data["address"]),
+            account_id=data.get("account_id"),
+            region=data.get("region"),
+            provider_config_key=data.get("provider_config_key"),
             resource_type=str(data.get("resource_type") or data.get("type") or ""),
             canonical_type=str(data.get("canonical_type") or ""),
             name=str(data.get("name") or ""),
@@ -916,6 +926,66 @@ def _extract_provider_native_id(before: Any, after: Any, importing_id: str | Non
     return importing_id
 
 
+def _unindexed_address(address: str) -> str:
+    import re
+    return re.sub(r'\[(?:"(?:[^"\\]|\\.)*"|[^\]]*)\]', '', address)
+
+
+def terraform_resource_provider_keys(plan: dict[str, Any]) -> dict[str, str]:
+    """Configuration keys already resolve module provider passing in Terraform plan JSON.
+
+    Also accept local keys plus module-call provider mappings for older producers.
+    Instance keys are absent from configuration addresses.
+    """
+    config = plan.get("configuration") or {}
+    result: dict[str, str] = {}
+
+    def walk(module: dict[str, Any], prefix: str, passed: dict[str, str]) -> None:
+        for resource in module.get("resources") or []:
+            address = str(resource.get("address") or "")
+            if prefix and not address.startswith(prefix):
+                address = prefix + address
+            key = str(resource.get("provider_config_key") or "")
+            result[_unindexed_address(address)] = passed.get(key, key)
+        for name, call in (module.get("module_calls") or {}).items():
+            mappings = {**passed, **{k: passed.get(v, v) for k, v in (call.get("providers") or {}).items() if isinstance(v, str)}}
+            # Native plans use globally unique provider_config_key values.
+            walk(call.get("module") or {}, prefix + f"module.{name}.", mappings)
+
+    walk(config.get("root_module") or {}, "", {})
+    return result
+
+
+def _binding_key(key: str) -> str:
+    """Plan JSON names a module-owned provider ``x.y:aws.z``. Bindings spell it ``module.x.module.y:aws.z``."""
+    module, sep, provider = key.rpartition(":")
+    return "module." + module.replace(".", ".module.") + ":" + provider if sep and not module.startswith("module.") else key
+
+
+def resource_account_region(entry: dict[str, Any], keys: dict[str, str], roles: dict[str, Any],
+                            unit: UnitIdentity) -> tuple[str, str]:
+    """Account and region of one resource.
+
+    The account comes from the provider config the resource uses (``provider_roles``), then from the account in
+    the resource's own ARN when the binding is multi-account, then from the target. A provider role sets the
+    region only when it names one.
+    """
+    key = keys.get(_unindexed_address(str(entry.get("address") or "")), "")
+    role = roles.get(key) or roles.get(_binding_key(key)) or {}
+    account = role.get("account_id")
+    # Only a resource whose provider config can't be resolved falls back to its ARN, and only to an account
+    # the binding knows. A resolved but unbound provider runs in the target account, even when the resource
+    # points at another account (for example a cross-account event target).
+    known = {unit.account_id, *(r.get("account_id") for r in roles.values())}
+    if roles and not account and not key:
+        change = entry.get("change") or {}
+        for value in (change.get("after"), change.get("before")):
+            arn = str(value.get("arn") or "").split(":", 5) if isinstance(value, dict) else []
+            if len(arn) == 6 and arn[0] == "arn" and arn[4] in known:
+                account = arn[4]
+                break
+    return account or unit.account_id, role.get("region") or unit.region
+
 def terraform_plan_to_changeset(
     plan: dict[str, Any],
     *,
@@ -923,6 +993,7 @@ def terraform_plan_to_changeset(
     state: StateSnapshot | None = None,
     mode: ChangeSetMode | None = None,
     targeted: bool = False,
+    provider_roles: dict[str, Any] | None = None,
 ) -> ChangeSet:
     """Normalize a Terraform JSON plan (raw or msp_redacted) into an engine-neutral ChangeSet."""
     from .redact import change_sensitive_digest
@@ -1043,6 +1114,7 @@ def terraform_plan_to_changeset(
             "extra_change": {k: v for k, v in change.items() if k not in ignored_change_keys},
         }
 
+    provider_keys = terraform_resource_provider_keys(plan)
     pending_by_addr = {rc.address: rc for rc in rc_list}
     drift_list: list[DriftEntry] = []
     unactionable: list[str] = []
@@ -1090,6 +1162,7 @@ def terraform_plan_to_changeset(
             # The plan changes nothing, so neither Restore nor Update IaC has work to do.
             unactionable.append(address)
             continue
+        resource_account = resource_account_region(entry, provider_keys, provider_roles or {}, resolved_unit)
         drift_list.append(
             DriftEntry(
                 address=address,
@@ -1098,6 +1171,9 @@ def terraform_plan_to_changeset(
                 name=str(entry.get("name") or ""),
                 scope_path=entry.get("module_address"),
                 kind=dkind,
+                provider_config_key=provider_keys.get(_unindexed_address(address)),
+                account_id=resource_account[0],
+                region=resource_account[1],
                 provider_native_id=_extract_provider_native_id(before, after, None),
                 changes=dchanges,
                 restore_actions=restore.actions if restore else None,

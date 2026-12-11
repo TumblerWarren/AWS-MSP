@@ -52,6 +52,7 @@ from ..agents.investigator import (
     SYSTEM_PROMPT as INVESTIGATOR_SYSTEM_PROMPT,
     build_investigation_prompt,
     investigate_finding,
+    investigator_role_for,
 )
 from ..agents.patcher import (
     PATCHER_ENGINE,
@@ -346,6 +347,7 @@ class Orchestrator:
             cs_redacted = redact_changeset(
                 terraform_plan_to_changeset(plan, unit=cs_unit, state=cs_state, mode="drift")
             )
+            entries = drift_entries(cs_redacted)
         if trusted_runner:
             notices = [
                 {"path": str(item.get("path", ""))[:300], "message": str(item.get("message", ""))[:500]}
@@ -359,6 +361,8 @@ class Orchestrator:
         for entry in entries:
             if entry.address in clean_addresses:
                 continue
+            resource_account = entry.account_id or account_id
+            resource_region = entry.region or region
             changes_list = [c.to_dict() for c in entry.changes]
             d_hash = drift_hash(cs_redacted if typed else plan, [entry.address])
             fp = fingerprint(
@@ -376,11 +380,11 @@ class Orchestrator:
 
             candidate = Finding(
                 address=entry.address, resource_type=entry.type, resource_name=entry.name,
-                account_id=account_id, region=region, engine=engine, repo=repo, root_dir=root_dir,
+                account_id=resource_account, region=resource_region, engine=engine, repo=repo, root_dir=root_dir,
                 workspace=workspace, target_id=target_id,
                 state_lineage=state_lineage, state_digest=state_digest, drift_hash=d_hash, fingerprint=fp,
             )
-            identity_key = f"{account_id}:{region}:{entry.resource_id}" if entry.resource_id else ""
+            identity_key = f"{resource_account}:{resource_region}:{entry.resource_id}" if entry.resource_id else ""
             existing = self.store.find_open_by_address(candidate)
             if existing:
                 changed_evidence = existing.fingerprint != fp
@@ -434,8 +438,8 @@ class Orchestrator:
                         drift_kind=entry.kind,
                         severity=severity,
                         status="open",
-                        account_id=account_id,
-                        region=region,
+                        account_id=resource_account,
+                        region=resource_region,
                         engine=engine,
                         repo=repo,
                         root_dir=root_dir,
@@ -846,7 +850,7 @@ class Orchestrator:
                             target["error"] = f"No drift report found for run #{run.get('run_number')}."
                             self._log_scan_step(scan, f"{target['label']}: drift report missing for run #{run.get('run_number')}.")
                             continue
-                        plan = files.get("plan.redacted.json")
+                        plan = files.get("changeset.redacted.json") if (files.get("meta.json") or {}).get("provider_roles_bound") else files.get("plan.redacted.json")
                         if not isinstance(plan, dict) or not plan:
                             plan = files.get("changeset.redacted.json")
                         meta = files.get("meta.json") or {}
@@ -989,6 +993,33 @@ class Orchestrator:
                 self.store.transition_target(verified_target["id"], verified_target, {
                     "scan_review_error": {"run_id": str(run.get("id")), "reason": review_error, "at": _utcnow().isoformat()},
                 })
+        if meta.get("provider_roles_bound") and "unit" in plan and "reviewed_identity" in report_meta:
+            # A multi-account scan keeps the typed evidence: the legacy redactor drops provider keys.
+            # A target and address identify the resource even when its account differs from the hub.
+            cs = normalize_typed_evidence(plan, trusted_runner=True)
+            pending = set(verification_unresolved(cs))
+            clean = {row.address: row for row in cs.resource_changes
+                     if row.is_noop and not row.is_state_only and row.provider_native_id
+                     and row.before == row.after and row.address not in pending}
+            if any(address.startswith("output.") for address in pending):
+                clean.clear()
+            try:
+                observed = datetime.fromisoformat(str(cs.timestamp).replace("Z", "+00:00"))
+            except (ValueError, TypeError):
+                observed = None
+            if observed and observed.tzinfo and observed <= _utcnow():
+                for finding in self.store.list_findings() if clean else ():
+                    row = clean.get(finding.address)
+                    if (row and finding.target_id == meta.get("target_id") and finding.repo.lower() == repo.lower()
+                            and finding.root_dir == meta.get("root_dir") and finding.workspace == meta.get("workspace", "default")
+                            and json.loads(finding.reviewed_identity_json or "{}").get("binding_hash") == report_meta["reviewed_identity"].get("binding_hash")
+                            and finding.state_lineage == meta.get("state_lineage") and type(finding.state_serial) is int
+                            and finding.state_serial <= meta["state_serial"] and finding.resource_id == row.provider_native_id
+                            and finding.status != "resolved" and finding.updated_at.replace(tzinfo=timezone.utc) < observed):
+                        self.store.resolve_from_report(finding, meta)
+                        self.operations.observe(self.store.get_finding(finding.id), timestamp=cs.timestamp,
+                                                state_serial=meta["state_serial"])
+            return self.ingest_plan(plan, report_meta, clean_addresses=clean.keys(), trusted_runner=True)
         if not (
             branch and expected_run_branch and run.get("head_branch") == expected_run_branch
             and (not is_central or "reviewed_identity" in report_meta)
@@ -1094,7 +1125,7 @@ class Orchestrator:
                             break
                 if files is None:
                     continue
-                plan = files.get("plan.redacted.json")
+                plan = files.get("changeset.redacted.json") if (files.get("meta.json") or {}).get("provider_roles_bound") else files.get("plan.redacted.json")
                 if not isinstance(plan, dict) or not plan:
                     plan = files.get("changeset.redacted.json")
                 meta = files.get("meta.json") or {}
@@ -1217,6 +1248,14 @@ class Orchestrator:
             self.store.get_model_preferences().investigation
         )
         settings = self.settings.model_copy(update={"strands_model_id": model_id, "bedrock_region": region})
+        target = self._verified_target_for(finding) or {}
+        provider_roles = target.get("provider_roles") or (target.get("engine_config") or {}).get("provider_roles") or {}
+        # Investigate where the resource lives, but only through investigator roles with guardrail denies,
+        # never a plan role. Single-account targets keep the configured investigator role.
+        bound_accounts = {role["account_id"] for role in provider_roles.values()} - {target.get("account_id")}
+        settings = settings.model_copy(update={
+            "investigator_role_arn": investigator_role_for(finding, settings, bound_accounts),
+        })
         finding.status = "investigating"
         self.store.save_finding(finding)
         self.store.record_audit(
@@ -1498,8 +1537,7 @@ class Orchestrator:
                 f.repo,
                 f.root_dir,
                 getattr(f, "workspace", "default") or "default",
-                f.account_id,
-                f.region,
+                f.target_id or (f.account_id, f.region),
                 f.state_lineage,
                 f.state_serial,
                 f.commit_sha,
@@ -1514,12 +1552,12 @@ class Orchestrator:
         ):
             raise HTTPException(status_code=409, detail="Select findings from one workspace and its latest scan.")
         for f in self.store.list_findings():
-            if f.status != "resolved" and (f.account_id, f.region, f.state_lineage) == (first.account_id, first.region, first.state_lineage) and (
+            if f.status != "resolved" and (f.account_id, f.region, f.state_lineage) in {(item.account_id, item.region, item.state_lineage) for item in findings} and (
                 f.repo != first.repo or f.root_dir != first.root_dir
                 or (getattr(f, "workspace", "default") or "default") != (getattr(first, "workspace", "default") or "default")
             ):
                 raise HTTPException(status_code=409, detail="This state is reported by multiple Terraform owners. Resolve the ownership conflict first.")
-            if workspace(f)[:6] == workspace(first)[:6] and self.store.has_active_restore(f.id):
+            if workspace(f)[:5] == workspace(first)[:5] and self.store.has_active_restore(f.id):
                 raise HTTPException(status_code=409, detail="Refresh the workspace's existing restore before starting another.")
 
         plan = persisted_restore_evidence(first)
@@ -1541,6 +1579,7 @@ class Orchestrator:
                 completeness=replace(plan.completeness, targeted=True),
             )
         policy = evaluate(plan_for_gate, mode="restore", allowed=addresses, expected_drift_hash=bound_hash)
+        policy["accounts"] = sorted({f.account_id for f in findings})
         if policy["decision"] == "block":
             reasons = [
                 f"{check['message']} {', '.join(check['addresses'])}".strip()
@@ -3605,8 +3644,7 @@ class Orchestrator:
                             f.repo,
                             f.root_dir,
                             getattr(f, "workspace", "default") or "default",
-                            f.account_id,
-                            f.region,
+                            f.target_id or (f.account_id, f.region),
                             f.state_lineage,
                             f.state_serial,
                             f.commit_sha,
@@ -3615,8 +3653,7 @@ class Orchestrator:
                             finding.repo,
                             finding.root_dir,
                             getattr(finding, "workspace", "default") or "default",
-                            finding.account_id,
-                            finding.region,
+                            finding.target_id or (finding.account_id, finding.region),
                             finding.state_lineage,
                             finding.state_serial,
                             finding.commit_sha,
