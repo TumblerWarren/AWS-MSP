@@ -121,7 +121,7 @@ export function TargetsTable({ targets, loading, onSelect, onVerify, onScan, sca
         </td>
         <td>{target.environment || "—"}{isHclTarget(target) && <code className="console-table-secondary">{target.workspace}</code>}</td>
         <td><code>{target.account_id || "—"}</code><span className="console-table-secondary">{target.region}</span></td>
-        <td><TargetStatus target={target} />{target.branch_moved && <div><BranchMoved target={target} /></div>}</td>
+        <td><TargetStatus target={target} /><VerificationResult target={target} />{target.branch_moved && <div><BranchMoved target={target} /></div>}</td>
         <td><div className="console-actions">
           <button className="console-button" disabled={loading} onClick={() => onSelect(target.id)}>Review</button>
           {["approved", "verification_failed"].includes(target.status) && (

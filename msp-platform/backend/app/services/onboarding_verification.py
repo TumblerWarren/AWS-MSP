@@ -1,5 +1,6 @@
 """Bind a central read-only verification result to the exact approved target."""
 
+import asyncio
 import json
 import time
 from uuid import uuid4
@@ -121,6 +122,23 @@ def router(settings: Settings, store: Store) -> APIRouter:
             # identifies it without retrying a possibly successful dispatch.
             pass
         return target
+
+    @routes.post("/verify-all")
+    async def verify_all(body: dict[str, str]) -> list[dict]:
+        repo = body.get("repo", "").lower()
+        if not repo:
+            raise HTTPException(422, "A repository is required.")
+        targets = [target for target in store.list_targets()
+                   if target.get("repo", "").lower() == repo
+                   and target.get("status") in {"approved", "verification_failed", "verifying"}]
+
+        async def start(target):
+            try:
+                return await start_verification(target["id"], repin=False)
+            except HTTPException as exc:
+                return {**current(target["id"]), "verification_message": str(exc.detail)}
+
+        return await asyncio.gather(*(start(target) for target in targets))
 
     @routes.post("/{target_id}/verify")
     async def verify(target_id: str) -> dict:

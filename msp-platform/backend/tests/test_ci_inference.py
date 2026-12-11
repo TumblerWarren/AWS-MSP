@@ -48,7 +48,7 @@ def test_matrix_discovers_two_ordered_bindings_and_secret_refs(console, matrix_r
         assert record["terraform_version"] == "1.10.5"
         assert record["account_id"] == "123456789012"
         assert record["prefill"]["ci_role_arn"].endswith(":role/deploy")
-        assert record["provenance"]["plan_role_arn"]["needs_input"]
+        assert record["provenance"]["plan_role_arn"]["source"] == "derived from standard role names"
         assert record["provenance"]["state_bucket"]["source"] == ".github/workflows/deploy.yml:33"
         assert record["provenance"]["state_key"]["source"] == "envs/shared/main.tf"
         proposals = {entry["name"]: entry for entry in record["proposed_secret_vars"]}

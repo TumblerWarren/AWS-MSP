@@ -33,7 +33,7 @@ _ENGINES = {"terraform": "terraform", "tofu": "opentofu", "terragrunt": "terragr
 
 @dataclass(frozen=True)
 class Hint:
-    value: str | list[str] | None
+    value: str | list[str] | dict[str, Any] | None
     source: str
     references: tuple[str, ...] = ()
     incomplete: bool = False
@@ -227,7 +227,7 @@ def _backend_options(tree: RepoTree, root: str, args: list[str], source: str) ->
         if separator and not option.startswith(("./", "../")):
             if name in BACKEND_FIELDS:
                 yield BACKEND_FIELDS[name], _hint(value, source)
-            if name == "role_arn":
+            if name in {"role_arn", "assume_role.role_arn"}:
                 yield from _state_account_hint(value, source).items()
             if name == "assume_role":
                 try:

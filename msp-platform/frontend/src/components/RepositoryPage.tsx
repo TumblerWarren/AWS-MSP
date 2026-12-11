@@ -135,6 +135,14 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
     });
   }
 
+  function verifyAll(repo: string) {
+    void run(async () => {
+      const results = await api.verifyAllTargets(repo);
+      const updates = new Map(results.map(item => [item.id, item]));
+      setTargets(items => items.map(item => updates.get(item.id) ?? item));
+    });
+  }
+
   function repin(target: OnboardingTarget) {
     void run(async () => {
       const updated = await api.repinTarget(target.id);
@@ -231,6 +239,8 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
         <section className="console-container">
           <div className="console-container-header">
             <div><h2>Deployment targets ({visible.length})</h2><p>Verified deployment targets are eligible for drift scans.</p></div>
+            {[...new Set(targets.filter(target => ["approved", "verification_failed"].includes(target.status)).map(target => target.repo))].map(repo =>
+              <button key={repo} className="console-button console-primary" disabled={busy} onClick={() => verifyAll(repo)}>Verify all ? {repo}</button>)}
             <label className="flex items-center gap-2"><input type="checkbox" checked={showArchived} onChange={event => setShowArchived(event.target.checked)} />Show archived</label>
           </div>
           <TargetsTable targets={visible} loading={busy} onSelect={select} onVerify={verify} onScan={onScanTarget} scanBusy={scanBusy} />

@@ -2,7 +2,7 @@ import { useId, useState, type FormEvent, type ReactNode } from "react";
 import type { BindingProvenance, OnboardingBinding, OnboardingTarget } from "../../types";
 import { CopyableCode } from "../ConsoleUI";
 import { engineLabel } from "./targets";
-import { ProviderRolesEditor, rolesFromRows, rowsFromRoles, type ProviderRoles } from "./ProviderRolesEditor";
+import { ProviderRolesEditor, derivedRoles, rolesFromRows, rowsFromRoles, type ProviderRoles } from "./ProviderRolesEditor";
 
 type ControlProps = {
   id: string;
@@ -48,6 +48,7 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
 }) {
   const initial = draft ?? target;
   const engine = engineLabel(target);
+  const rolePrefix = target.prefill?.role_prefix || "msp-";
   const [setupAccount, setSetupAccount] = useState(initial.account_id ?? "");
   const [setupRegion, setSetupRegion] = useState(initial.region || region || "us-east-1");
   const [providerRows, setProviderRows] = useState(() => rowsFromRoles(initial.engine_config?.provider_roles as ProviderRoles | undefined));
@@ -59,10 +60,15 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
   const [workspace, setWorkspace] = useState(initial.workspace ?? "default");
   const prefixNeedsInput = !initial.workspace_key_prefix && target.provenance?.workspace_key_prefix?.needs_input;
   const [prefix, setPrefix] = useState(initial.workspace_key_prefix ?? (prefixNeedsInput ? "" : "env:"));
-  const [sessionAccount, setSessionAccount] = useState(initial.plan_role_arn?.split(":")[4] ?? initial.account_id ?? "");
+  const [planRole, setPlanRole] = useState<string | null>(initial.plan_role_arn || null);
+  const [applyRole, setApplyRole] = useState<string | null>(initial.apply_role_arn || null);
+  const defaults = derivedRoles(setupAccount, target.prefill?.hub_account_id || setupAccount, rolePrefix);
+  const currentPlanRole = planRole ?? (/^[0-9]{12}$/.test(setupAccount) ? defaults.plan : "");
+  const currentApplyRole = applyRole ?? (/^[0-9]{12}$/.test(setupAccount) ? defaults.apply : "");
+  const sessionAccount = currentPlanRole.split(":")[4] || setupAccount;
   const [stateAccount, setStateAccount] = useState(initial.state_account_id ?? "");
   const derivedStateRole = (kind: string) => stateAccount && stateAccount !== sessionAccount
-    ? `arn:aws:iam::${stateAccount}:role/msp-state-${kind}` : "";
+    ? `arn:aws:iam::${stateAccount}:role/${rolePrefix}state-${kind}` : "";
   const [stateReader, setStateReader] = useState<string | null>(initial.state_role_arn || null);
   const [stateWriter, setStateWriter] = useState<string | null>(initial.state_apply_role_arn || null);
   const bucket = target.prefill?.state_bucket ?? "";
@@ -120,7 +126,7 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
     }
     if (providerRows.length) {
       // The hub is MSP_HUB_ACCOUNT_ID when set, otherwise the target account.
-      const roles = rolesFromRows(providerRows, target.prefill?.hub_account_id || value("account_id"));
+      const roles = rolesFromRows(providerRows, target.prefill?.hub_account_id || value("account_id"), rolePrefix);
       if (Object.keys(roles).length) binding.engine_config = { ...binding.engine_config, provider_roles: roles };
     }
     const submitter = (event.nativeEvent as SubmitEvent).submitter;
@@ -173,14 +179,14 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
         </Field>}
         <Field name="plan_role_arn" label="Read-only plan role ARN" error={errors.plan_role_arn} provenance={provenance?.plan_role_arn}>
           {props => <>
-            <input {...props} required defaultValue={initial.plan_role_arn} onChange={event => setSessionAccount(event.target.value.split(":")[4] ?? "")} />
+            <input {...props} required value={currentPlanRole} onChange={event => setPlanRole(event.target.value)} />
             {target.prefill?.ci_role_arn && <p className="console-secondary break-all text-xs">
               CI role <code>{target.prefill.ci_role_arn}</code> from {target.provenance?.ci_role_arn?.source}
             </p>}
           </>}
         </Field>
         <Field name="apply_role_arn" label="Restore apply role ARN (optional)" error={errors.apply_role_arn}>
-          {props => <input {...props} defaultValue={initial.apply_role_arn} />}
+          {props => <input {...props} value={currentApplyRole} onChange={event => setApplyRole(event.target.value)} />}
         </Field>
         <Field name="terraform_version" label={`${engine} version`} error={errors.terraform_version} provenance={provenance?.terraform_version}>
           {props => <input {...props} defaultValue={initial.terraform_version} placeholder="Worker default" />}
@@ -189,7 +195,7 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
           {props => <textarea {...props} rows={2} defaultValue={initial.variable_files?.join("\n")} />}
         </Field>
         {["terraform", "opentofu", "terragrunt"].includes(target.engine ?? "terraform") &&
-          <ProviderRolesEditor rows={providerRows} hub={target.prefill?.hub_account_id || setupAccount} error={errors.provider_roles} onChange={setProviderRows} />}
+          <ProviderRolesEditor rows={providerRows} prefix={rolePrefix} hub={target.prefill?.hub_account_id || setupAccount} error={errors.provider_roles} onChange={setProviderRows} />}
         {inputs.map(input => {
           const ref = existingSecrets.find(entry => entry.name === input.name)?.ref;
           return <Field key={input.name} name={`secret.${input.name}`} label={`TF_VAR_${input.name}`}

@@ -496,6 +496,8 @@ def _build_candidate_record(
     ai_note: str,
     carry_over: dict[str, Any] | None,
     multiple_for_workspace: bool = False,
+    hub_account_id: str | None = None,
+    role_prefix: str | None = None,
 ) -> dict[str, Any]:
     unit = discovered.unit
     report_dict = discovered.compatibility.to_dict()
@@ -574,14 +576,15 @@ def _build_candidate_record(
         role = fields.get("ci_role_arn", Hint(None, ""))
         fields["plan_role_arn"] = Hint(None, role.source if role.needs_input else "", role.references)
         account = AWS_ROLE.fullmatch(role.value or "")
-        fields["account_id"] = Hint(account[1] if account else None, role.source, role.references)
+        fields.setdefault("account_id", Hint(account[1] if account else None, role.source, role.references))
+        account = fields["account_id"].value
         fields["environment"] = fields["workspace"] if inferred_key else Hint(None, "")
         for spec in record.get("binding_fields", []):
             if spec.get("required"):
                 fields.setdefault(spec["name"], Hint(record.get("engine_config", {}).get(spec["name"]), ""))
         record["provenance"] = {key: hint.provenance() for key, hint in fields.items()}
         if account:
-            record["account_id"] = account[1]
+            record["account_id"] = account
         if inferred_key:
             record["inferred_key"] = inferred_key
             record["workspace"] = unit.suggested_workspace
@@ -610,7 +613,7 @@ def _build_candidate_record(
                 continue
             if inferred_key and field == "account_id" and account:
                 continue
-            if field in {"plan_role_arn", "apply_role_arn"} and account and carry_over.get("account_id") != account[1]:
+            if field in {"plan_role_arn", "apply_role_arn"} and account and carry_over.get("account_id") != account:
                 continue
             if val not in (None, "", []):
                 if inferred_key and field == "engine_config":
@@ -623,7 +626,54 @@ def _build_candidate_record(
         record["carried_from"] = carry_over["id"]
         record["compatibility"] = with_pinned_message(record["compatibility"], record.get("managed_lockfile"))
 
+    _derive_candidate_roles(record, hub_account_id=hub_account_id, role_prefix=role_prefix)
     return record
+
+
+def _derive_candidate_roles(record: dict[str, Any], *, hub_account_id: str | None = None,
+                            role_prefix: str | None = None) -> None:
+    """Propose standard roles; explicit engineer bindings survive rediscovery."""
+    import os
+    account = record.get("account_id")
+    prefill = record["prefill"]
+    prefix = role_prefix if role_prefix is not None else os.environ.get("MSP_ROLE_PREFIX", "msp-")
+    prefill["role_prefix"] = prefix
+    hub = hub_account_id or os.environ.get("MSP_HUB_ACCOUNT_ID") or account
+    if hub:
+        prefill["hub_account_id"] = hub
+
+    def roles(acct):
+        names = ("ci-plan-readonly", "ci-apply") if acct == hub else ("member-plan", "member-apply")
+        return [f"arn:aws:iam::{acct}:role/{prefix}{name}" for name in names]
+
+    def propose(name, value):
+        if not record.get(name):
+            record[name] = value
+            record.setdefault("provenance", {})[name] = Hint(value, "derived from standard role names").provenance()
+        prefill[name] = record[name]
+
+    if account:
+        plan, apply = roles(account)
+        propose("plan_role_arn", plan)
+        propose("apply_role_arn", apply)
+        state = record.get("state_account_id")
+        if state and state != record["plan_role_arn"].split(":")[4]:
+            propose("state_role_arn", f"arn:aws:iam::{state}:role/{prefix}state-reader")
+            propose("state_apply_role_arn", f"arn:aws:iam::{state}:role/{prefix}state-writer")
+    providers = prefill.get("provider_roles")
+    if providers:
+        for config in providers.values():
+            if config.get("account_id"):
+                config["plan_role_arn"], config["apply_role_arn"] = roles(config["account_id"])
+        record.setdefault("engine_config", {}).setdefault("provider_roles", providers)
+        origins = record.setdefault("provenance", {})
+        for key, config in providers.items():
+            for field in ("plan_role_arn", "apply_role_arn"):
+                if config.get(field):
+                    origins[f"provider_roles.{key}.{field}"] = Hint(
+                        config[field], "derived from standard role names").provenance()
+        origins.setdefault("provider_roles", Hint(providers, "derived from standard role names",
+            incomplete=any(not c.get("account_id") for c in providers.values())).provenance())
 
 
 def _check_proposed_inputs(candidate: dict[str, Any], binding: dict[str, Any]) -> None:
@@ -840,6 +890,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                     ai_note=note,
                     carry_over=carry,
                     multiple_for_workspace=workspace_counts[key] > 1,
+                    hub_account_id=settings.hub_account_id, role_prefix=settings.role_prefix,
                 )
             )
 
@@ -852,7 +903,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 )}
                 for key in ("provenance", "proposed_secret_vars", "region", "state_region", "state_account_id", "state_locator",
                             "terraform_version", "workspace_key_prefix", "variable_files",
-                            "account_id", "environment"):
+                            "account_id", "environment", "plan_role_arn", "apply_role_arn", "state_role_arn", "state_apply_role_arn", "engine_config"):
                     if key in record or key in old:
                         changes[key] = record.get(key)
                 store.transition_target(record["id"], old, changes)
@@ -1150,6 +1201,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
             ai_note="",
             carry_over=target,
             multiple_for_workspace=sum(d.unit.suggested_workspace == matched.unit.suggested_workspace for d in matches) > 1,
+            hub_account_id=settings.hub_account_id, role_prefix=settings.role_prefix,
         )
         if target["status"] in _ACTIVE_TARGET_STATUSES:
             new_record["rebind_target_id"] = target_id

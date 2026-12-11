@@ -11,8 +11,8 @@ export interface ProviderRoleRow {
 export type ProviderRoles = Record<string, { account_id: string; region?: string; plan_role_arn: string; apply_role_arn: string }>;
 
 /** Standard role ARNs for an account: the hub's CI roles in the hub account, the member roles elsewhere. */
-export function derivedRoles(account: string, hub: string): { plan: string; apply: string } {
-  const [plan, apply] = account === hub ? ["msp-ci-plan-readonly", "msp-ci-apply"] : ["msp-member-plan", "msp-member-apply"];
+export function derivedRoles(account: string, hub: string, prefix = "msp-"): { plan: string; apply: string } {
+  const [plan, apply] = account === hub ? [`${prefix}ci-plan-readonly`, `${prefix}ci-apply`] : [`${prefix}member-plan`, `${prefix}member-apply`];
   return { plan: `arn:aws:iam::${account}:role/${plan}`, apply: `arn:aws:iam::${account}:role/${apply}` };
 }
 
@@ -24,10 +24,10 @@ export function rowsFromRoles(roles?: ProviderRoles): ProviderRoleRow[] {
 }
 
 /** Rows to the binding field. Empty role ARNs take the derived defaults. Fully empty rows are dropped. */
-export function rolesFromRows(rows: ProviderRoleRow[], hub: string): ProviderRoles {
+export function rolesFromRows(rows: ProviderRoleRow[], hub: string, prefix = "msp-"): ProviderRoles {
   return Object.fromEntries(rows.filter(row => row.key.trim() || row.account_id.trim()).map(row => {
     const account = row.account_id.trim();
-    const defaults = derivedRoles(account, hub);
+    const defaults = derivedRoles(account, hub, prefix);
     return [row.key.trim(), {
       account_id: account,
       ...(row.region.trim() ? { region: row.region.trim() } : {}),
@@ -37,8 +37,8 @@ export function rolesFromRows(rows: ProviderRoleRow[], hub: string): ProviderRol
   }));
 }
 
-export function ProviderRolesEditor({ rows, hub, error, onChange }: {
-  rows: ProviderRoleRow[]; hub: string; error?: string; onChange: (rows: ProviderRoleRow[]) => void;
+export function ProviderRolesEditor({ rows, hub, prefix = "msp-", error, onChange }: {
+  rows: ProviderRoleRow[]; hub: string; prefix?: string; error?: string; onChange: (rows: ProviderRoleRow[]) => void;
 }) {
   const id = useId();
   const update = (index: number, patch: Partial<ProviderRoleRow>) =>
@@ -50,7 +50,7 @@ export function ProviderRolesEditor({ rows, hub, error, onChange }: {
       Role fields left empty use the standard roles: the MSP hub roles in the hub account, msp-member-plan and msp-member-apply elsewhere.
     </p>
     {rows.map((row, index) => {
-      const defaults = derivedRoles(row.account_id, hub);
+      const defaults = derivedRoles(row.account_id, hub, prefix);
       const valid = /^[0-9]{12}$/.test(row.account_id);
       return <div key={index} className="console-form-grid">
         <label>Provider configuration
