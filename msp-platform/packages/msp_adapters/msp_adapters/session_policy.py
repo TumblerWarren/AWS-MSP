@@ -495,7 +495,7 @@ def build_session_policy_bundle(
             allowed_s3_arns.append(arn)
     s3_resource: str | list[str] = allowed_s3_arns[0] if len(allowed_s3_arns) == 1 else allowed_s3_arns
 
-    regions = [target["region"]]
+    regions = list(dict.fromkeys([target["region"], target.get("state_region") or target["region"]]))
     for r in target.get("allowed_regions") or []:
         if r not in regions:
             regions.append(r)
@@ -535,6 +535,9 @@ def build_session_policy_bundle(
                     "Resource": assume_roles[0] if len(assume_roles) == 1 else assume_roles,
                 }
             )
+
+        if target.get("state_role_arn") and not chained:
+            stmts.append({"Effect": "Allow", "Action": "sts:AssumeRole", "Resource": target["state_role_arn"]})
 
         ssm_arns: list[str] = []
         sm_arns: list[str] = []
@@ -683,7 +686,7 @@ def build_apply_session_policy(
     if actions:
         statements.append(allow(sorted(actions), condition={"StringEquals": {**region, "aws:ResourceAccount": account}}))
 
-    if not chained:
+    if not chained and not target.get("state_apply_role_arn"):
         backend = backend or {}
         bucket = target['state_bucket']
         key = _effective_state_key(target)
@@ -706,8 +709,11 @@ def build_apply_session_policy(
             if any(not _KMS_ARN_RE.fullmatch(arn) or arn.split(":")[4] != account for arn in kms):
                 raise ValueError("Restore requires a pinned KMS key ARN in the target account.")
             statements.append(allow(["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey", "kms:DescribeKey"], sorted(kms)))
-        if target.get("allowed_assume_roles"):
-            statements.append(allow("sts:AssumeRole", sorted(set(target["allowed_assume_roles"]))))
+    if not chained and target.get("allowed_assume_roles"):
+        statements.append(allow("sts:AssumeRole", sorted(set(target["allowed_assume_roles"]))))
+
+    if target.get("state_apply_role_arn") and not chained:
+        statements.append(allow("sts:AssumeRole", target["state_apply_role_arn"]))
 
     if chained:
         statements.append({"Effect": "Deny", "Action": ["sts:AssumeRole", "s3:GetObject", "s3:GetObjectVersion"], "Resource": "*"})

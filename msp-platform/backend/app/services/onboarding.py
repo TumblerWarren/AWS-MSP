@@ -55,6 +55,7 @@ _CARRY_OVER_FIELDS: tuple[str, ...] = (
     "apply_role_arn",
     "terraform_version",
     "workspace_key_prefix",
+    "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn",
     "variable_files",
     "engine_config",
     "managed_lockfile",
@@ -109,6 +110,9 @@ def _map_adapter_error_to_field(message: str) -> str:
             return field
     if "terraform_version" in low or "version must be" in low or "engine_version" in low:
         return "terraform_version"
+    for field in ("state_region", "state_account_id", "state_role_arn", "state_apply_role_arn"):
+        if field in low:
+            return field
     if "state_bucket" in low or "state_key" in low or "state_locator" in low:
         return "state_locator"
     if "workspace_key_prefix" in low:
@@ -157,6 +161,10 @@ class _BaseBinding(BaseModel):
     workspace: str = Field(default="default", pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,89}$")
     account_id: str = Field(pattern=r"^[0-9]{12}$")
     region: str = Field(pattern=r"^[a-z]{2}(-[a-z]+)+-[0-9]+$")
+    state_region: str = Field(default="", pattern=r"^(?:|[a-z]{2}(?:-[a-z]+)+-[0-9]+)$")
+    state_account_id: str = Field(default="", pattern=r"^(?:|[0-9]{12})$")
+    state_role_arn: str = Field(default="", pattern=r"^(?:|arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+)$", max_length=512)
+    state_apply_role_arn: str = Field(default="", pattern=r"^(?:|arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+)$", max_length=512)
     state_locator: str = Field(default="", max_length=1100)
     plan_role_arn: str = Field(pattern=r"^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+$", max_length=512)
     apply_role_arn: str = Field(default="", pattern=r"^(?:|arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+)$", max_length=512)
@@ -165,6 +173,14 @@ class _BaseBinding(BaseModel):
     runner: str = Field(default="central", max_length=32)
     variable_files: list[str] = Field(default_factory=list, max_length=32)
     engine_config: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("state_role_arn", "state_apply_role_arn")
+    @classmethod
+    def check_state_role_account(cls, value: str, info: ValidationInfo) -> str:
+        account = info.data.get("state_account_id") or info.data.get("account_id")
+        if value and value.split(":")[4] != account:
+            raise ValueError("The state role must belong to state_account_id.")
+        return value
 
     @field_validator("runner")
     @classmethod
@@ -530,6 +546,9 @@ def _build_candidate_record(
         record["region"] = prefill["region"]
     if prefill.get("state_locator"):
         record["state_locator"] = prefill["state_locator"]
+    for field in ("state_region", "state_account_id"):
+        if prefill.get(field):
+            record[field] = prefill[field]
     if prefill.get("workspace_key_prefix"):
         record["workspace_key_prefix"] = prefill["workspace_key_prefix"]
     if prefill.get("engine_version"):
@@ -668,6 +687,9 @@ def _validate_binding_with_adapter(
         "variable_files": list(binding.get("variable_files") or []),
         "runner": "central",
     }
+    for field in ("state_region", "state_account_id", "state_role_arn", "state_apply_role_arn"):
+        if binding.get(field):
+            raw[field] = binding[field]
     if engine not in {"terraform", "opentofu"}:
         for field in ("state_locator", "terraform_version", "workspace_key_prefix", "variable_files", "workspace"):
             raw.pop(field, None)

@@ -194,11 +194,23 @@ def _backend_file(tree: RepoTree, path: str) -> dict[str, Hint] | None:
         doc = hcl2.loads(raw)
     except Exception:
         return None
-    return {
+    result = {
         field: _hint(doc[key], path)
         for key, field in BACKEND_FIELDS.items()
         if isinstance(doc.get(key), str)
     }
+    result.update(_state_account_hint(doc.get("role_arn"), path))
+    assumed = doc.get("assume_role")
+    if isinstance(assumed, list):
+        assumed = next(iter(assumed), {})
+    if isinstance(assumed, dict):
+        result.update(_state_account_hint(assumed.get("role_arn"), path))
+    return result
+
+
+def _state_account_hint(role: Any, source: str) -> dict[str, Hint]:
+    match = AWS_ROLE.fullmatch(str(role or ""))
+    return {"state_account_id": Hint(match[1], source)} if match else {}
 
 
 def _options(args: list[str], name: str) -> Iterator[str]:
@@ -215,6 +227,14 @@ def _backend_options(tree: RepoTree, root: str, args: list[str], source: str) ->
         if separator and not option.startswith(("./", "../")):
             if name in BACKEND_FIELDS:
                 yield BACKEND_FIELDS[name], _hint(value, source)
+            if name == "role_arn":
+                yield from _state_account_hint(value, source).items()
+            if name == "assume_role":
+                try:
+                    assumed = hcl2.loads("assume_role = " + value).get("assume_role", {})
+                    yield from _state_account_hint(assumed.get("role_arn"), source).items()
+                except Exception:
+                    pass
             continue
         path = _path(root, option)
         config = _backend_file(tree, path) if path is not None else None
