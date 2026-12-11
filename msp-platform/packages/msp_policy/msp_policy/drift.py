@@ -70,6 +70,8 @@ def drift_entries(plan: ChangeSet | dict[str, Any]) -> list[DriftEntry]:
         if d.is_delete or (d.before is not None and d.after is None):
             kind, changes = "deleted", []
         else:
+            if restore is not None and restore.is_noop:
+                continue  # refreshed values the configuration doesn't manage; the plan changes nothing
             kind, changes = "modified", attribute_changes(d.type, d.before, d.after)
             if not changes:
                 continue  # volatile noise only

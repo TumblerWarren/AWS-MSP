@@ -1045,6 +1045,7 @@ def terraform_plan_to_changeset(
 
     pending_by_addr = {rc.address: rc for rc in rc_list}
     drift_list: list[DriftEntry] = []
+    unactionable: list[str] = []
     sens_digests_by_addr: dict[str, list[str]] = {}
 
     for entry in plan.get("resource_drift") or []:
@@ -1083,6 +1084,12 @@ def terraform_plan_to_changeset(
                 continue
 
         restore = pending_by_addr.get(address)
+        if dkind == "modified" and resolved_mode == "drift" and restore is not None and restore.is_noop:
+            # Terraform refreshed values that the configuration does not manage, such as
+            # attachment counts, rules owned by companion resources or provider defaults.
+            # The plan changes nothing, so neither Restore nor Update IaC has work to do.
+            unactionable.append(address)
+            continue
         drift_list.append(
             DriftEntry(
                 address=address,
@@ -1133,6 +1140,8 @@ def terraform_plan_to_changeset(
         engine_meta["sensitive_digests_by_address"] = {
             addr: sorted(set(digs)) for addr, digs in sens_digests_by_addr.items()
         }
+    if unactionable:
+        engine_meta["unactionable_drift"] = sorted(set(unactionable))
 
     return ChangeSet(
         unit=resolved_unit,
