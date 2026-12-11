@@ -3425,6 +3425,25 @@ class Orchestrator:
         submission_error = None
         summary_parts: list[str] = []
 
+        if repository_plan is not None and pr_items:
+            # The patcher has distinct deterministic preparation paths for live-value adoption
+            # and dedicated imports/creates/custom values. Keep those preparations separate
+            # while collecting both into the repository's one publication workspace.
+            ordinary = [entry for entry in pr_items if not (
+                entry[3] or entry[1].get("creates") or entry[0].get("import_id")
+                or entry[0]["scope_kind"] == "unmanaged_component"
+            )]
+            dedicated = [entry for entry in pr_items if entry not in ordinary]
+            if ordinary and dedicated:
+                for group in (ordinary, dedicated):
+                    subrequest = req.model_copy(update={
+                        "selections": [entry[2] for entry in group],
+                        "approved_full_fields": req.approved_full_fields if group is ordinary else [],
+                    })
+                    await self.execute_decision_plan(finding.id, subrequest, authorized_by=authorized_by,
+                                                     repository_plan=repository_plan)
+                pr_items = []
+
         if pr_items:
             inst_lines = [
                 "Scoped Engineer Reconciliation Plan (apply ONLY the approved terraform_pr items below):"

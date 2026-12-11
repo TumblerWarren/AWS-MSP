@@ -233,3 +233,34 @@ def test_repository_api_lists_all_items_and_rejects_incomplete_submit(tmp_path):
                                json={"request_id": "incomplete", "findings": []})
         assert response.status_code == 422
         assert len(response.json()["detail"]["undecided"]) == 2
+
+
+def test_one_finding_can_mix_adoption_and_custom_update_in_one_batch(tmp_path, monkeypatch):
+    import app.services.orchestrator as orchestration
+    import app.services.repository_decisions as repository
+    store, _, service = setup(tmp_path)
+    f = store.get_finding("f0")
+    f.changes_json = json.dumps(json.loads(f.changes_json) + [{"path": "monitoring", "before": False, "after": True}])
+    store.save_finding(f)
+    compile_surface = orchestration.compile_decision_surface
+    def compile_with_custom(finding, report):
+        surface = compile_surface(finding, report)
+        for item in surface["compiledItems"]:
+            if item["attribute_path"] == "monitoring":
+                template = next(o for o in item["options"] if o["execution_kind"] == "terraform_pr")
+                item["options"].append({**template, "option_id": "customize_value", "inputs": [
+                    {"name": "desired_value", "label": "Desired", "input_type": "text", "required": True}]})
+        return surface
+    monkeypatch.setattr(orchestration, "compile_decision_surface", compile_with_custom)
+    monkeypatch.setattr(repository, "compile_decision_surface", compile_with_custom)
+    req = request(service, "terraform_pr")
+    entry = next(e for e in req.findings if e.finding_id == "f0")
+    item = next(i for i in service.surface(f)["compiledItems"] if i["attribute_path"] == "monitoring")
+    selection = next(s for s in entry.decision.selections if s.item_id == item["item_id"])
+    selection.option_id = "customize_value"
+    selection.inputs = {"desired_value": "false"}
+    publish = AsyncMock(return_value={"url": "https://example.com/pr", "number": 1, "remediation_id": "pr"})
+    monkeypatch.setattr(service, "publish", publish)
+    asyncio.run(service.submit("acme/infra", req, "engineer", None))
+    assert len(publish.call_args.args[1]) == 3
+    assert len([u for u in publish.call_args.args[1] if u["finding_id"] == "f0"]) == 2

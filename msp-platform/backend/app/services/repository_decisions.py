@@ -240,6 +240,8 @@ class RepositoryDecisions:
         first = self.store.get_finding(updates[0]["finding_id"])
         branch = f"msp/drift-fix-{batch.id}"
         approvals, summaries, scope = [], [], set()
+        model, region = self.o.settings.resolve_patcher_model(self.store.get_model_preferences().patcher)
+        patcher_settings = self.o.settings.model_copy(update={"patcher_model_id": model, "patcher_bedrock_region": region})
         from .operations import digest
         rem = Remediation(finding_id=first.id, direction="update_iac", status="running", branch_name=branch,
             decided_by=actor, bound_fingerprint=first.fingerprint, bound_drift_hash=first.drift_hash)
@@ -276,8 +278,11 @@ class RepositoryDecisions:
                             tuple(payload.get("var_files") or []), adoptions,
                             runtime_names=frozenset(payload.get("provider_variables") or {}) | secret_names,
                             secret_names=secret_names)
+                    instructions = update["extra_instructions"]
+                    if update.get("engineer_prompt", "").strip():
+                        instructions += "\nEngineer implementation request within the approved scope:\n" + update["engineer_prompt"].strip()
                     patch = await patch_terraform_workspace(repo_dir=work, finding=f,
-                        settings=self.o.settings, extra_instructions=update["extra_instructions"],
+                        settings=patcher_settings, extra_instructions=instructions,
                         approved_adoptions=adoptions, **prepared)
                     if not patch.modified_files or not patch.diff.strip():
                         raise RuntimeError("Patcher saved no changes for a selected finding")
