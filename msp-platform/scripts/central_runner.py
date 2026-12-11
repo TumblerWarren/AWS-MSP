@@ -91,6 +91,7 @@ from msp_adapters.hcl_base import (  # noqa: E402
 from msp_adapters.session_policy import build_apply_session_policy, reviewed_operations  # noqa: E402
 from msp_adapters.review_identity import (  # noqa: E402
     REVIEW_CHANGED,
+    binding_field_digests,
     binding_identity,
     require_reviewed_binding,
     require_reviewed_state,
@@ -359,6 +360,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
         "state_lineage": cs.state.lineage,
         "state_digest": cs.state.state_digest,
         "reviewed_identity": {**binding_identity(unit), "state": state_identity(cs.state)},
+        "binding_fields": binding_field_digests(unit),
         "terraform_version": redacted.get("terraform_version") or cs.unit.engine_version,
         "drift_count": len(entries),
         "generated_at": redacted.get("timestamp") or cs.timestamp,

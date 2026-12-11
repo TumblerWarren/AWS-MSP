@@ -188,6 +188,8 @@ class Finding(SQLModel, table=True):
     state_lineage: str | None = None
     state_digest: str | None = None
     reviewed_identity_json: str | None = None
+    # A Restore/Update choice waiting for MSP's own refresh scan (JSON).
+    pending_decision_json: str | None = None
 
     drift_hash: str
     fingerprint: str = Field(index=True)

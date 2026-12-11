@@ -25,7 +25,9 @@ import boto3
 import httpx
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
-from msp_adapters.review_identity import REVIEW_CHANGED, require_reviewed_binding, require_reviewed_state
+from msp_adapters.review_identity import (
+    REVIEW_CHANGED, binding_differences, require_reviewed_binding, require_reviewed_state, review_mismatch,
+)
 from msp_adapters.target_payload import serialize_target
 from msp_policy import (
     ChangeSet,
@@ -228,7 +230,8 @@ class Orchestrator:
                 lineage=finding.state_lineage, serial=finding.state_serial, state_digest=finding.state_digest,
             ))
         except (ValueError, KeyError, TypeError) as exc:
-            raise HTTPException(409, REVIEW_CHANGED) from exc
+            reason = (target.get("scan_review_error") or {}).get("reason")
+            raise HTTPException(409, f"{REVIEW_CHANGED} Reason: {reason}." if reason else REVIEW_CHANGED) from exc
         return reviewed
 
     def _consumer_candidates(self, repo: str) -> list[dict[str, Any]]:
@@ -381,6 +384,8 @@ class Orchestrator:
             existing = self.store.find_open_by_address(candidate)
             if existing:
                 changed_evidence = existing.fingerprint != fp
+                previous_fingerprint = existing.fingerprint
+                same_drift = existing.drift_hash == d_hash
                 existing.engine = engine
                 existing.repo = repo
                 existing.workspace = workspace
@@ -402,9 +407,16 @@ class Orchestrator:
                 existing.restore_actions_json = json.dumps(list(entry.restore_actions or []))
                 existing.redacted_plan_json = json.dumps(plan, default=str)
                 existing.changeset_json = changeset_json_str
-                if changed_evidence and existing.status == "investigated":
+                if changed_evidence and not same_drift and existing.status == "investigated":
                     existing.status = "open"
                 finding = self.store.save_finding(existing)
+                if changed_evidence and same_drift:
+                    # A rescan of the same drift (new commit, state serial or target settings) keeps the
+                    # engineer's investigation. The investigation explained the drift, which hasn't changed.
+                    for inv in self.store.list_investigations(finding.id)[:1]:
+                        if inv.status == "completed" and inv.bound_fingerprint == previous_fingerprint:
+                            inv.bound_fingerprint = fp
+                            self.store.save_investigation(inv)
                 self.store.record_audit(
                     finding.id,
                     "drift_updated" if changed_evidence else "drift_reconfirmed",
@@ -844,6 +856,7 @@ class Orchestrator:
                             self._log_scan_step(scan, f"{target['label']}: invalid drift report payload.")
                             continue
                         ingested = self._ingest_workflow_report(plan, meta, repo, run)
+                        await self._resume_pending_decisions(meta.get("target_id"))
                         target["findings_count"] = len(ingested)
                         target["status"] = "synced"
                         self._log_scan_step(
@@ -929,27 +942,53 @@ class Orchestrator:
             plan.get("redacted") is True and isinstance(plan.get("completeness"), dict)
             and plan["completeness"].get("complete") is True and plan["completeness"].get("errored") is False
         )
-        if (is_central and verified_target and meta.get("target_id") == verified_target["id"]
-                and run.get("head_branch") == expected_run_branch and meta.get("ref") == f"refs/heads/{branch}"
-                and run.get("status") == "completed" and run.get("conclusion") == "success"
-                and str(run.get("id")).isdigit() and str(meta.get("run_id")) == str(run["id"])
-                and expected_commit and complete):
+        review_error = ""
+        if is_central and not verified_target:
+            review_error = "no verified target matches this scan (it may have been rebound or archived since)"
+        elif is_central:
+            review_error = next((reason for failed, reason in (
+                (meta.get("target_id") != verified_target["id"], "the scan names a different target"),
+                (run.get("head_branch") != expected_run_branch,
+                 f"the run ran on branch {run.get('head_branch')!r}, expected {expected_run_branch!r}"),
+                (meta.get("ref") != f"refs/heads/{branch}", f"the scan used {meta.get('ref')!r}, expected refs/heads/{branch}"),
+                (run.get("status") != "completed" or run.get("conclusion") != "success", "the run did not succeed"),
+                (not str(run.get("id")).isdigit() or str(meta.get("run_id")) != str(run.get("id")),
+                 "the report belongs to a different run"),
+                (not expected_commit, "the report has no commit"),
+                (not complete, "the plan was incomplete or errored"),
+            ) if failed), "")
+        if is_central and verified_target and not review_error:
             try:
                 unit = blast.bound_unit_from_payload(self._target_payload(verified_target))
-                state = require_reviewed_binding(unit, reviewed)
-                require_reviewed_state(state, StateSnapshot(
-                    lineage=meta.get("state_lineage"), serial=meta.get("state_serial"), state_digest=meta.get("state_digest"),
-                ))
-            except (ValueError, KeyError, TypeError):
-                pass  # Historical scans remain visible and cannot authorize a new operation.
-            else:
+                review_error = review_mismatch(unit, reviewed)
+                if review_error == "the target binding changed after the scan was dispatched":
+                    changed = binding_differences(unit, meta.get("binding_fields"))
+                    if changed:
+                        review_error += f" ({', '.join(changed[:8])})"
+                if not review_error:
+                    state = require_reviewed_binding(unit, reviewed)
+                    require_reviewed_state(state, StateSnapshot(
+                        lineage=meta.get("state_lineage"), serial=meta.get("state_serial"), state_digest=meta.get("state_digest"),
+                    ))
+            except (ValueError, KeyError, TypeError) as exc:
+                review_error = review_error or f"the binding or state evidence did not validate ({exc})"[:300]
+            if not review_error:
                 report_meta["reviewed_identity"] = reviewed
                 # Keep evidence even when this consumer has no findings.
                 run_order = (int(run["id"]), int(run.get("run_attempt") or 1))
                 if run_order > tuple(verified_target.get("reviewed_scan_run") or (0, 0)):
                     self.store.transition_target(verified_target["id"], verified_target, {
                         "reviewed_scan_run": list(run_order), "reviewed_scan_identity": reviewed,
+                        "scan_review_error": None,
                     })
+        if is_central and review_error:
+            # Historical scans stay visible but cannot authorize a new operation. Say why.
+            logger.warning("Scan run %s for target %s cannot authorize actions: %s",
+                           run.get("id"), meta.get("target_id"), review_error)
+            if verified_target:
+                self.store.transition_target(verified_target["id"], verified_target, {
+                    "scan_review_error": {"run_id": str(run.get("id")), "reason": review_error, "at": _utcnow().isoformat()},
+                })
         if not (
             branch and expected_run_branch and run.get("head_branch") == expected_run_branch
             and (not is_central or "reviewed_identity" in report_meta)
@@ -1074,6 +1113,7 @@ class Orchestrator:
                     continue
                 seen_targets.add(matched)
                 ingested = self._ingest_workflow_report(plan, meta, matched[0], completed)
+                await self._resume_pending_decisions(meta.get("target_id"))
                 all_findings.extend(ingested)
                 summaries.append(f"{matched[1]} (#{completed['run_number']}: {len(ingested)})")
                 if len(seen_targets) == len(wanted):
@@ -3023,6 +3063,150 @@ class Orchestrator:
                 coerced[name] = str(val)
         return coerced
 
+    # ------------------------------------------------------------------
+    # Stale evidence never blocks a fix: MSP refreshes it and continues.
+    # ------------------------------------------------------------------
+
+    def _review_error(self, finding: Finding, target: dict[str, Any] | None) -> str:
+        """Why the finding's scan can't authorize an operation now. Empty when it can."""
+        if not target or target.get("runner", "central") != "central":
+            return ""
+        try:
+            self.reviewed_identity(finding, target)
+        except HTTPException:
+            return ((target.get("scan_review_error") or {}).get("reason")
+                    or "the target settings changed after the last scan")
+        return ""
+
+    async def _dispatch_target_scan(self, target: dict[str, Any], finding: Finding, correlation_id: str) -> None:
+        await self._start_scan_specs(
+            [{
+                "repo": target["repo"],
+                "root_dir": target["root_dir"],
+                "workspace": target.get("workspace") or "default",
+                "runner_repo": self.settings.resolved_central_runner_repo,
+                "workflow_file": "central-drift-check.yml",
+                "ref": None,
+                "inputs": {
+                    "target": json.dumps(self._target_payload(target)),
+                    "engine": str(target.get("engine") or finding.engine or "terraform"),
+                },
+                "target_id": target["id"],
+            }],
+            correlation_id,
+            _utcnow().isoformat(),
+        )
+
+    def _background(self, coro: Any) -> None:
+        tasks = self.__dict__.setdefault("_background_tasks", set())
+        task = asyncio.create_task(coro)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    async def _watch_refresh_scan(self, correlation_id: str, *, interval: float = 10.0, attempts: int = 90) -> None:
+        """Drive a refresh scan to completion without the UI polling it; ingestion resumes the decision."""
+        for _ in range(attempts):
+            await asyncio.sleep(interval)
+            try:
+                scan = await self.poll_scan_status(correlation_id)
+            except Exception:  # noqa: BLE001 - a later scan or UI poll still resumes the decision
+                logger.warning("Refresh scan %s polling failed", correlation_id, exc_info=True)
+                return
+            if scan.get("status") in ("completed", "partial_failure", "failed"):
+                return
+
+    async def _queue_for_fresh_scan(
+        self, finding: Finding, req: ExecuteDecisionSurfaceRequest, authorized_by: str | None,
+    ) -> dict[str, Any] | None:
+        """Hold the engineer's choice while MSP re-scans with the target's current settings.
+
+        Only a fix that is already running or waiting for this finding stops a new one.
+        """
+        target = self._verified_target_for(finding)
+        reason = self._review_error(finding, target)
+        if not reason or target is None:
+            return None
+        if finding.pending_decision_json:
+            raise HTTPException(409, "A fix for this finding is already waiting for MSP's refresh scan. It continues automatically.")
+        if self.store.has_active_restore(finding.id):
+            raise HTTPException(409, "A restore for this finding is already running.")
+        correlation_id = f"refresh-{finding.id}-{uuid4().hex[:6]}"
+        finding.pending_decision_json = json.dumps({
+            "request": req.model_dump(mode="json"), "authorized_by": authorized_by,
+            "drift_hash": finding.drift_hash, "correlation_id": correlation_id,
+            "created_at": _utcnow().isoformat(),
+        })
+        finding = self.store.save_finding(finding)
+        try:
+            await self._dispatch_target_scan(target, finding, correlation_id)
+        except Exception:
+            finding.pending_decision_json = None
+            self.store.save_finding(finding)
+            raise
+        self.store.record_audit(
+            finding.id, "decision_waiting_for_scan",
+            f"Refreshing evidence before continuing: {reason}.",
+            actor=req.decided_by, details={"correlation_id": correlation_id, "reason": reason},
+        )
+        self._background(self._watch_refresh_scan(correlation_id))
+        return {
+            "finding": finding,
+            "executed_lanes": ["refresh_scan"],
+            "split_sequence": False,
+            "next_steps": ["MSP is re-scanning with the current target settings. If the drift is unchanged, "
+                           "your choice continues automatically."],
+            "submission_error": None,
+            "summary": f"Refreshing evidence first ({reason}).",
+        }
+
+    def _current_decision_version(self, finding: Finding) -> str:
+        fresh_inv = self.latest_fresh_investigation(finding)
+        report = None
+        if fresh_inv and fresh_inv.report_json and fresh_inv.report_json != "{}":
+            try:
+                report = json.loads(fresh_inv.report_json)
+            except json.JSONDecodeError:
+                report = None
+        return compile_decision_surface(finding, report)["decisionVersion"]
+
+    async def _resume_pending_decisions(self, target_id: str | None) -> None:
+        """After a scan lands, continue choices that were waiting for it."""
+        waiting = [f for f in self.store.list_findings()
+                   if f.pending_decision_json and (not target_id or f.target_id == target_id)]
+        for finding in waiting:
+            pending = json.loads(finding.pending_decision_json or "{}")
+            finding.pending_decision_json = None
+            finding = self.store.save_finding(finding)
+            details = {"correlation_id": pending.get("correlation_id")}
+
+            def note(event: str, summary: str) -> None:
+                self.store.record_audit(finding.id, event, summary, details=details)
+
+            if finding.status == "resolved":
+                note("decision_not_needed", "The refresh scan found no remaining drift. Nothing to fix.")
+                continue
+            if finding.drift_hash != pending.get("drift_hash"):
+                note("decision_needs_review", "The drift changed since the choice was made. Review it and choose again.")
+                continue
+            reason = self._review_error(finding, self._verified_target_for(finding))
+            if reason:
+                note("decision_blocked", f"The refresh scan still can't be used as evidence: {reason}.")
+                continue
+            try:
+                req = ExecuteDecisionSurfaceRequest(**{
+                    **pending.get("request", {}),
+                    "expected_fingerprint": finding.fingerprint,
+                    "decision_version": self._current_decision_version(finding),
+                })
+                await self.execute_decision_plan(finding.id, req, authorized_by=pending.get("authorized_by"))
+            except HTTPException as exc:
+                note("decision_blocked", f"Couldn't continue the choice: {exc.detail}")
+            except Exception as exc:  # noqa: BLE001 - record and keep resuming the others
+                logger.warning("Resuming decision for %s failed", finding.id, exc_info=True)
+                note("decision_blocked", f"Couldn't continue the choice: {type(exc).__name__}.")
+            else:
+                note("decision_resumed", "Continued the engineer's choice with the refreshed evidence.")
+
     async def execute_decision_plan(
         self, finding_id: str, req: ExecuteDecisionSurfaceRequest, *, authorized_by: str | None = None,
     ) -> dict[str, Any]:
@@ -3091,6 +3275,11 @@ class Orchestrator:
 
         if not (pr_items or restore_items or defer_items or manual_items):
             raise HTTPException(status_code=422, detail="Select at least one non-skip action to execute.")
+
+        if (restore_items or pr_items) and self.settings.github_configured:
+            queued = await self._queue_for_fresh_scan(finding, req, authorized_by)
+            if queued is not None:
+                return queued
 
         atomic_paths = {
             change["path"] for change in json.loads(finding.changes_json or "[]")
