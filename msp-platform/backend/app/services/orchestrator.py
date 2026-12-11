@@ -285,7 +285,14 @@ class Orchestrator:
             gh.default_branch = branch
         return gh
 
-    def _central_gh(self) -> GitHubClient:
+    def _central_gh(self, target: dict | None = None) -> GitHubClient:
+        if self.settings.workflow_mode == "repo":
+            if not target:
+                raise ValueError("A bound target is required for repository workflow dispatch.")
+            from .repo_workflows import WORKFLOWS
+            gh = GitHubClient(target["repo"], self.settings.github_token, target.get("branch") or "main")
+            gh.workflow_aliases = WORKFLOWS
+            return gh
         central_repo = self.settings.resolved_central_runner_repo
         branch = self.settings.registered_repositories.get(central_repo, self.settings.github_default_branch)
         return GitHubClient(
@@ -629,6 +636,13 @@ class Orchestrator:
     async def _start_scan_specs(
         self, specs: list[dict[str, Any]], correlation_id: str, started_at: str,
     ) -> dict[str, Any]:
+        if self.settings.workflow_mode == "repo":
+            from .repo_workflows import WORKFLOWS
+            specs = [dict(spec) for spec in specs]
+            for spec in specs:
+                if spec.get("workflow_file") in WORKFLOWS:
+                    target = self.store.get_target(spec["target_id"])
+                    spec.update(runner_repo=target["repo"], workflow_file=WORKFLOWS[spec["workflow_file"]], ref=target["branch"])
         results = []
         scan_targets: list[dict[str, Any]] = []
         central_repo = self.settings.resolved_central_runner_repo
@@ -778,14 +792,14 @@ class Orchestrator:
                             continue
                         title = str(candidate.get("display_title") or "")
                         if f"[{target_cid}]" in title or f"({target_cid})" in title:
-                            if wf_file.startswith("central-") or not target["root_dir"] or target["root_dir"] in title:
+                            if wf_file.startswith(("central-", "msp-")) or not target["root_dir"] or target["root_dir"] in title:
                                 run = candidate
                                 break
                         elif wf_file.startswith("drift-check") and (f"[{correlation_id}]" in title or f"({correlation_id})" in title):
                             if not target["root_dir"] or target["root_dir"] in title:
                                 run = candidate
                                 break
-                if run is None and not correlation_id.startswith("verify-") and not wf_file.startswith("central-"):
+                if run is None and not correlation_id.startswith("verify-") and not wf_file.startswith(("central-", "msp-")):
                     # Fallback for older workflow runs without correlation_id in run-name:
                     # match runs created shortly before/after scan start for this root_dir
                     for candidate in runs:
@@ -937,7 +951,7 @@ class Orchestrator:
         central_branch = self.settings.registered_repositories.get(
             self.settings.resolved_central_runner_repo, self.settings.github_default_branch
         )
-        expected_run_branch = central_branch if is_central else branch
+        expected_run_branch = central_branch if is_central and self.settings.workflow_mode == "central" else branch
         expected_commit = meta.get("commit_sha") if is_central else run.get("head_sha")
         reviewed = report_meta.pop("reviewed_identity", None)
         complete = (
@@ -959,6 +973,11 @@ class Orchestrator:
                 (not str(run.get("id")).isdigit() or str(meta.get("run_id")) != str(run.get("id")),
                  "the report belongs to a different run"),
                 (not expected_commit, "the report has no commit"),
+                (self.settings.workflow_mode == "repo" and
+                 (not re.fullmatch(r"[0-9a-f]{40}", str(expected_commit))
+                  or run.get("head_sha") and expected_commit != run["head_sha"]), "the report commit differs from the IaC repository run"),
+                (self.settings.workflow_mode == "repo" and str(meta.get("repo") or "").lower() != repo.lower(),
+                 "the report names a different repository"),
                 (not complete, "the plan was incomplete or errored"),
             ) if failed), "")
         if is_central and verified_target and not review_error:
@@ -1092,8 +1111,21 @@ class Orchestrator:
             raise HTTPException(status_code=400, detail="GitHub token/repo not configured.")
         verified_central = [t for t in self.store.list_verified_targets() if t.get("runner") == "central"]
         if verified_central and (repo is None or repo.strip().lower() in {t["repo"].strip().lower() for t in verified_central}):
-            central_gh = self._central_gh()
-            runs = await central_gh.list_workflow_runs("central-drift-check.yml", per_page=40)
+            run_clients = {}
+            if self.settings.workflow_mode == "repo":
+                runs = []
+                clients = {(t["repo"], t["branch"]): self._central_gh(t) for t in verified_central
+                           if repo is None or t["repo"].lower() == repo.strip().lower()}
+                for gh in clients.values():
+                    for run in await gh.list_workflow_runs("central-drift-check.yml", per_page=40):
+                        if run.get("head_branch") == gh.default_branch:
+                            runs.append(run)
+                            run_clients[run["id"]] = gh
+                runs.sort(key=lambda r: r["id"], reverse=True)
+                central_gh = next(iter(clients.values()))
+            else:
+                central_gh = self._central_gh()
+                runs = await central_gh.list_workflow_runs("central-drift-check.yml", per_page=40)
             completed_runs = [r for r in runs if r.get("status") == "completed" and r.get("conclusion") == "success"]
             wanted = {
                 (t["repo"].strip().lower(), t["root_dir"], t.get("workspace") or "default"): t
@@ -1105,6 +1137,7 @@ class Orchestrator:
             all_findings: list[Finding] = []
             summaries: list[str] = []
             for completed in completed_runs:
+                central_gh = run_clients.get(completed["id"], central_gh)
                 files = None
                 artifacts = await central_gh.list_run_artifacts(completed["id"])
                 drift_art = next(
@@ -1252,7 +1285,7 @@ class Orchestrator:
         provider_roles = target.get("provider_roles") or (target.get("engine_config") or {}).get("provider_roles") or {}
         # Investigate where the resource lives, but only through investigator roles with guardrail denies,
         # never a plan role. Single-account targets keep the configured investigator role.
-        bound_accounts = {role["account_id"] for role in provider_roles.values()} - {target.get("account_id")}
+        bound_accounts = {role["account_id"] for role in provider_roles.values()} | {target.get("account_id"), target.get("state_account_id")}
         settings = settings.model_copy(update={
             "investigator_role_arn": investigator_role_for(finding, settings, bound_accounts),
         })
@@ -1323,6 +1356,11 @@ class Orchestrator:
             report, engine_name, mcp_servers = await investigate_finding(
                 finding, settings, tf_context, trace_events=trace_events
             )
+            if target and mcp_servers:
+                latest = self.store.get_target(target["id"])
+                evidence = dict(latest.get("investigator_access") or {})
+                evidence[finding.account_id] = {"status": "pass", "role_arn": settings.investigator_role_arn, "at": _utcnow().isoformat()}
+                self.store.transition_target(target["id"], latest, {"investigator_access": evidence})
             inv.status = "completed"
             inv.engine = engine_name
             inv.mcp_servers_json = json.dumps(mcp_servers)
@@ -1594,7 +1632,7 @@ class Orchestrator:
         for finding in findings[1:]:
             if self.reviewed_identity(finding, central_target) != reviewed:
                 raise HTTPException(409, REVIEW_CHANGED)
-        gh = self._central_gh()
+        gh = self._central_gh(central_target)
         correlation_id = f"restore-{uuid4().hex}"
         workflow_name = "central-restore.yml"
         workflow_inputs = {
@@ -1709,7 +1747,7 @@ class Orchestrator:
             raise HTTPException(status_code=404, detail="Restore finding not found.")
         restore_ci = (json.loads(rem.policy_result_json or "{}").get("restore_ci") or {})
         use_central = restore_ci.get("runner") == "central"
-        gh = self._central_gh() if use_central else self._gh(first.repo)
+        gh = self._central_gh(self._verified_target_for(first)) if use_central else self._gh(first.repo)
         wf_file = "central-restore.yml" if use_central else "restore.yml"
         expected_title = f"Central Restore {rem.correlation_id}" if use_central else f"Restore {rem.correlation_id}"
         missing_run_404 = False
@@ -2534,7 +2572,7 @@ class Orchestrator:
         target = self._verified_target_for(finding)
         if not target or target.get("runner") != "central":
             return
-        await self._central_gh().dispatch_workflow(
+        await self._central_gh(target).dispatch_workflow(
             "central-pr-plan.yml",
             inputs=self._pr_plan_inputs(finding, target, pr_number, head_sha, base_sha, branch),
         )
@@ -2969,7 +3007,7 @@ class Orchestrator:
             wf_disp = "central-pr-plan.yml" if use_central else "pr-plan.yml"
             try:
                 if use_central:
-                    await self._central_gh().dispatch_workflow(
+                    await self._central_gh(target_obj).dispatch_workflow(
                         "central-pr-plan.yml",
                         inputs=self._pr_plan_inputs(finding, target_obj, rem.pr_number, head_sha, base_sha, branch),
                     )
@@ -3017,7 +3055,7 @@ class Orchestrator:
                 or rem.error == STALE_BASE or not blast.is_v2(record)):
             return None
         try:
-            return await blast.fetch_gate_report(self._central_gh(), rem.pr_number, rem.head_sha, rem.base_sha)
+            return await blast.fetch_gate_report(self._central_gh(self._verified_target_for(self.store.get_finding(rem.finding_id))), rem.pr_number, rem.head_sha, rem.base_sha)
         except (GitHubError, httpx.RequestError):
             return None
 

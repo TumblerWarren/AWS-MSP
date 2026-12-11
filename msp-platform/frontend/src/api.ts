@@ -114,6 +114,7 @@ export interface HistoryRow {
 export const api = {
   history: () => req<HistoryRow[]>("/api/remediations/history"),
   onboardingTargets: () => req<OnboardingTarget[]>("/api/onboarding/targets?include_archived=true"),
+  installWorkflows: (id: string) => req<{ workflow_install_url?: string }>(`/api/onboarding/workflow-install/${encodeURIComponent(id)}`, { method: "POST" }),
   onboardingPrerequisites: () => req<OnboardingPrerequisites>("/api/onboarding/prerequisites"),
   checkTargetRevisions: () => req<OnboardingTarget[]>("/api/onboarding/check-revisions", { method: "POST" }),
   rebindTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/rebind`, { method: "POST" }),

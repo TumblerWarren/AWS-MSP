@@ -151,3 +151,21 @@ See [the organization setup kit](bootstrap/org/README.md) for StackSets, individ
 - `MSP_ORGANIZATION_ID`: optional organization ID; empty selects explicit hub-account trust for individual account setup.
 
 The existing `MSP_DRIFT_REPORT_BUCKET` privately hosts the CloudFormation template with one-hour presigned read links. The backend requires PutObject/GetObject on `drift-reports/bootstrap/*`. Set hub bootstrap `enable_multi_account = true` to permit chained STS sessions; its default is false, preserving existing single-account permissions.
+
+## Workflows in IaC repositories
+
+For repository-owned execution, publish MSP's reusable workflows and set `MSP_WORKFLOWS_REF` to their full
+40-character commit SHA, then set backend `MSP_WORKFLOW_MODE=repo` (`central` remains the default).
+Add IaC repository names to bootstrap `onboarded_github_repositories`, deploy the hub and organization roles,
+and keep infra `member_investigator_enabled=true` for every non-hub target/state/provider account.
+Create `msp-onboarding` and `sandbox` environments in each IaC repository. Configure runner variables,
+including plan/apply role ARNs, allowlists and the hub reports/approvals buckets there. Plan roles are read-only;
+only restore apply uses `sandbox`. MSP needs contents, pull requests, actions, workflows and checks write
+permissions (plus commit statuses write when using a GitHub App). Repository maintainers are trusted as with
+other CI; no customized OIDC subject is needed.
+
+Approve a target, merge MSP's workflow installation PR on its branch (and the default branch), then Verify.
+Missing callers block Verify; modified callers only warn. After changing the pinned SHA, open an update PR with
+`POST /api/onboarding/workflow-install/<target-id>`. See
+[manual setup and cutover](docs/design/repo-owned-workflows.md#implementation-and-manual-setup) for role,
+environment, secrets, update and rollback details.

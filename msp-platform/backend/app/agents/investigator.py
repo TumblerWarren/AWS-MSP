@@ -103,7 +103,7 @@ def investigator_role_for(finding: Finding, settings: Settings, bound_accounts: 
     """The read-only investigator role for the finding's account.
 
     The configured investigator role (with its guardrail denies) is used unless the finding's resource lives in
-    another account that the target binds through ``provider_roles``. Only then MSP uses that account's
+    another account that the target binds through its target, state, or provider accounts. Only then MSP uses that account's
     ``<prefix>member-investigator``, which bootstrap/org deploys with the same denies. Plan roles are never used:
     they can read state and secrets.
     """
@@ -111,7 +111,7 @@ def investigator_role_for(finding: Finding, settings: Settings, bound_accounts: 
     parts = role.split(":") if role else []
     account = finding.account_id or ""
     if role and len(parts) > 4 and account != parts[4] and account in bound_accounts:
-        return f"arn:aws:iam::{account}:role/{os.environ.get('MSP_ROLE_PREFIX', 'msp-')}member-investigator"
+        return f"arn:aws:iam::{account}:role/{getattr(settings, 'role_prefix', 'msp-')}member-investigator"
     return role
 
 

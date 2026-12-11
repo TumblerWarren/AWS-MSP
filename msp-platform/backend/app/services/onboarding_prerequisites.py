@@ -13,6 +13,8 @@ from ..config import Settings
 from ..store import Store
 from .account_setup import account_checks, quick_create_url
 from .onboarding import _github_headers
+from .github_client import GitHubClient, GitHubError
+from .repo_workflows import caller_status, install_callers
 from .restore_authorization import check_authorization_store
 
 _WORKFLOWS = ("verify-target.yml", "central-drift-check.yml", "central-pr-plan.yml", "central-restore.yml")
@@ -218,6 +220,19 @@ def router(settings: Settings, store: Store) -> APIRouter:
         url = quick_create_url(settings, account_id, region, is_state_account)
         return RedirectResponse(url, status_code=303) if redirect else {"url": url, "account_id": account_id, "expires_in": 3600}
 
+    @routes.post("/workflow-install/{target_id}")
+    async def workflow_install(target_id: str) -> dict:
+        target = store.get_target(target_id)
+        if not target:
+            raise HTTPException(404, "Unknown target.")
+        if not settings.api_token.strip() or settings.workflow_mode != "repo" or not settings.github_token or settings.dry_run_github:
+            raise HTTPException(400, "Configure repository workflow mode and GitHub access first.")
+        try:
+            fields = await install_callers(settings, target)
+        except (GitHubError, httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(502, "Could not open workflow install PR; check MSP_WORKFLOWS_REF and GitHub permissions.") from exc
+        return store.transition_target(target_id, target, fields) or target
+
     @routes.get("/prerequisites")
     async def prerequisites(target_repo: str | None = None, target_branch: str | None = None) -> dict:
         auth = bool(settings.api_token.strip())
@@ -241,7 +256,32 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 raise HTTPException(422, "Expected target repository in owner/repo form.")
             name = target_repo.lower()
             targets = {(name, target_branch or settings.registered_repositories.get(name, "main"))}
-        if auth and repo and github:
+        if auth and settings.workflow_mode == "repo" and github:
+            target_checks = []
+            worker_checks = []
+            async with httpx.AsyncClient(base_url="https://api.github.com", timeout=8, headers=_github_headers(settings.github_token)) as client:
+                for name, branch in sorted(targets):
+                    target = next((t for t in store.list_targets() if t.get("repo") == name and t.get("branch") == branch), {"repo": name, "branch": branch})
+                    status = {}
+                    try:
+                        status = await caller_status(settings, target, GitHubClient(name, settings.github_token, branch))
+                        checks.append(_check(f"repo-workflows:{name}:{branch}", f"{name}: MSP workflows", "fail" if status["missing"] else "warn" if status["changed"] else "pass", status["message"], f"POST /api/onboarding/workflow-install/{target.get('id', '<target-id>')} to open an install or update PR."))
+                    except (GitHubError, httpx.HTTPError, ValueError):
+                        checks.append(_check(f"repo-workflows:{name}:{branch}", f"{name}: MSP workflows", "warn", "Workflow access is unknown. Configure MSP_WORKFLOWS_REF and repository permissions."))
+                    if target.get("id") and status.get("status") != "installed":
+                        checks[-1]["install_target_id"] = target["id"]
+                    guidance = "MSP needs contents, pull requests, actions, workflows and checks write access. Commit status publishing also needs statuses write (GitHub App) or repo scope (classic PAT)."
+                    try:
+                        response = await client.get(f"/repos/{name}")
+                        permissions = response.json().get("permissions", {}) if response.status_code == 200 else {}
+                    except (httpx.HTTPError, ValueError):
+                        permissions = {}
+                    missing = [key for key in ("contents", "pull_requests", "actions", "workflows", "checks") if key in permissions and permissions[key] not in (True, "write", "admin")]
+                    checks.append(_check(f"repo-permissions:{name}", f"{name}: GitHub token permissions", "warn", guidance + (" Missing: " + ", ".join(missing) if missing else " API does not confirm all token scopes; check the token settings manually.")))
+                    target_checks.extend([await _strict_gate_check(client, name, branch), await _merge_review_check(client, name, branch)])
+                    checks.append(await _roles_check(client, name))
+                    worker_checks.extend(await _restore_worker_checks(client, name))
+        elif auth and repo and github:
             async with httpx.AsyncClient(
                 base_url="https://api.github.com", timeout=8, headers=_github_headers(settings.github_token),
             ) as client:

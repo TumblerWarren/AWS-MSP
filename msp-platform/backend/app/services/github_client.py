@@ -22,7 +22,31 @@ class GitHubClient:
         self.repo = repo.strip()
         self.token = token.strip()
         self.default_branch = default_branch
+        self.workflow_aliases: dict[str, str] = {}
         self.base_url = f"https://api.github.com/repos/{self.repo}"
+
+    async def read_file(self, path: str, ref: str) -> str | None:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(f"{self.base_url}/contents/{path}", headers=self._headers(), params={"ref": ref})
+            if response.status_code == 404:
+                return None
+            if response.status_code != 200:
+                raise GitHubError("Could not read workflow file.", status_code=response.status_code)
+            return base64.b64decode(response.json()["content"]).decode("utf-8", errors="replace")
+
+    async def commit_workflow_files(self, branch: str, files: dict[str, str]) -> None:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            async def request(method, route, payload=None):
+                response = await client.request(method, self.base_url + route, headers=self._headers(), json=payload)
+                if response.status_code not in (200, 201):
+                    raise GitHubError("Could not install workflow files.", status_code=response.status_code)
+                return response.json()
+            head = await self.get_branch_head(self.default_branch)
+            commit = await request("GET", f"/git/commits/{head}")
+            tree = await request("POST", "/git/trees", {"base_tree": commit["tree"]["sha"], "tree": [
+                {"path": path, "mode": "100644", "type": "blob", "content": content} for path, content in files.items()]})
+            new = await request("POST", "/git/commits", {"message": "Install MSP workflows", "tree": tree["sha"], "parents": [head]})
+            await request("POST", "/git/refs", {"ref": "refs/heads/" + branch, "sha": new["sha"]})
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -37,6 +61,7 @@ class GitHubClient:
         inputs: dict[str, str],
         ref: str | None = None,
     ) -> dict[str, Any] | None:
+        workflow_file = self.workflow_aliases.get(workflow_file, workflow_file)
         url = f"{self.base_url}/actions/workflows/{workflow_file}/dispatches"
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
@@ -63,6 +88,7 @@ class GitHubClient:
         per_page: int = 10,
         page: int = 1,
     ) -> list[dict[str, Any]]:
+        workflow_file = self.workflow_aliases.get(workflow_file, workflow_file)
         url = f"{self.base_url}/actions/workflows/{workflow_file}/runs"
         params = {"per_page": per_page} if page <= 1 else {"per_page": per_page, "page": page}
         async with httpx.AsyncClient(timeout=30.0) as client:

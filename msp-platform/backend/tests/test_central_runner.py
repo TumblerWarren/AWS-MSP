@@ -167,11 +167,12 @@ def test_dynamic_bedrock_settings_and_onboarding_approval():
 
 
 @pytest.mark.asyncio
-async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path):
+@pytest.mark.parametrize("mode", ["central", "repo"])
+async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path, mode):
     store = Store(f"sqlite:///{tmp_path / 'central.db'}")
     store.init_db()
     settings = Settings(
-        _env_file=None,
+        _env_file=None, workflow_mode=mode,
         github_repo="msp-org/msp-control",
         github_token="tok",
         github_default_branch="main",
@@ -206,13 +207,13 @@ async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path)
 
     with patch("app.services.github_client.GitHubClient.dispatch_workflow", new=fake_dispatch):
         scan_res = await orch.trigger_scan()
-        assert dispatched[0][0] == "msp-org/msp-control"
-        assert dispatched[0][1] == "central-drift-check.yml"
+        assert dispatched[0][0] == ("acme/customer-infra" if mode == "repo" else "msp-org/msp-control")
+        assert dispatched[0][1] == ("msp-drift.yml" if mode == "repo" else "central-drift-check.yml")
         target_in = json.loads(dispatched[0][2]["target"])
         assert target_in["repo"] == "acme/customer-infra"
         assert target_in["root"] == "."
         assert target_in["workspace"] == "staging"
-        assert scan_res["scan"]["targets"][0]["workflow_file"] == "central-drift-check.yml"
+        assert scan_res["scan"]["targets"][0]["workflow_file"] == ("msp-drift.yml" if mode == "repo" else "central-drift-check.yml")
 
         finding = orch.ingest_plan(
             {
@@ -266,7 +267,7 @@ async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path)
 
         dispatched.clear()
         await orch._dispatch_central_pr_plan(finding, 42, "d" * 40, "c" * 40, "msp/drift-fix-1")
-        assert dispatched[0][0] == "msp-org/msp-control"
+        assert dispatched[0][0] == ("acme/customer-infra" if mode == "repo" else "msp-org/msp-control")
         assert dispatched[0][1] == "central-pr-plan.yml"
         assert dispatched[0][2]["pr_number"] == "42"
 
@@ -276,7 +277,7 @@ async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path)
             "restore",
             targeted=True,
         )
-        assert dispatched[0][0] == "msp-org/msp-control"
+        assert dispatched[0][0] == ("acme/customer-infra" if mode == "repo" else "msp-org/msp-control")
         assert dispatched[0][1] == "central-restore.yml"
         assert dispatched[0][2]["targeted"] == "true"
         assert json.loads(rem.policy_result_json)["restore_ci"]["runner"] == "central"

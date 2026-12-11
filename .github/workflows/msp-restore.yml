@@ -1,0 +1,583 @@
+name: Central Restore AWS
+run-name: Central Restore ${{ inputs.correlation_id }}
+
+on:
+  workflow_call:
+    inputs:
+      finding_id:
+        description: Primary MSP finding ID
+        type: string
+        required: true
+      correlation_id:
+        description: MSP restore request ID
+        type: string
+        required: true
+      target:
+        description: Verified deployment target JSON
+        type: string
+        required: true
+      allowed_addresses:
+        description: JSON array of resource instances reviewed for restore
+        type: string
+        required: true
+      expected_drift_hash:
+        description: Reviewed drift evidence hash
+        type: string
+        required: true
+      expected_commit:
+        description: Reviewed commit
+        type: string
+        required: true
+      expected_lineage:
+        description: Reviewed state lineage
+        type: string
+        required: true
+      expected_serial:
+        description: Reviewed state serial
+        type: string
+        required: true
+      targeted:
+        description: Run guarded targeted restore strictly for allowed_addresses
+        type: string
+        required: false
+        default: "false"
+      engine:
+        description: IaC engine adapter (default terraform)
+        required: false
+        type: string
+        default: "terraform"
+      authorization_sha256:
+        description: SHA-256 of the engineer's restore authorization that MSP wrote to restore-authorizations/<correlation_id>.json when Restore AWS was selected
+        required: false
+        type: string
+        default: ""
+
+    secrets:
+      AWS_CI_APPLY_ROLE_ARN:
+        required: false
+      AWS_CI_PLAN_ROLE_ARN:
+        required: false
+      AWS_CI_ROLE_ARN:
+        required: false
+      MSP_GITHUB_PAT:
+        required: false
+      MSP_MODULE_GIT_TOKENS:
+        required: false
+      MSP_MODULE_REGISTRY_TOKENS:
+        required: false
+      MSP_ONBOARDING_READ_TOKEN:
+        required: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: terraform-central-restore-${{ inputs.expected_lineage || inputs.finding_id }}
+  cancel-in-progress: false
+
+env:
+  MSP_TARGET: ${{ inputs.target }}
+  MSP_CORRELATION_ID: ${{ inputs.correlation_id }}
+  MSP_FINDING_ID: ${{ inputs.finding_id }}
+  MSP_DISPATCH_COMMIT: ${{ inputs.expected_commit }}
+  MSP_ENGINE: ${{ inputs.engine || 'terraform' }}
+  MSP_SCOPED_SESSIONS: ${{ vars.MSP_SCOPED_SESSIONS || '' }}
+  MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
+  MSP_APPROVED_MODULE_SOURCES: ${{ vars.MSP_APPROVED_MODULE_SOURCES || '' }}
+  MSP_APPROVED_SECRET_PREFIXES: ${{ vars.MSP_APPROVED_SECRET_PREFIXES || '' }}
+  MSP_OPENTOFU_IMAGE: ${{ vars.MSP_OPENTOFU_IMAGE || '' }}
+  MSP_TERRAGRUNT_IMAGE: ${{ vars.MSP_TERRAGRUNT_IMAGE || '' }}
+  MSP_TERRAGRUNT_ALLOWED_ENV: ${{ vars.MSP_TERRAGRUNT_ALLOWED_ENV || '' }}
+  MSP_TERRAGRUNT_GENERATE_PATTERNS: ${{ vars.MSP_TERRAGRUNT_GENERATE_PATTERNS || '' }}
+  MSP_PULUMI_IMAGE: ${{ vars.MSP_PULUMI_IMAGE || '' }}
+  MSP_PULUMI_PLUGIN_DIR: ${{ vars.MSP_PULUMI_PLUGIN_DIR || '' }}
+  MSP_PULUMI_EGRESS_NETWORK: ${{ vars.MSP_PULUMI_EGRESS_NETWORK || '' }}
+  MSP_PULUMI_EGRESS_PROXY: ${{ vars.MSP_PULUMI_EGRESS_PROXY || '' }}
+  MSP_PULUMI_REGISTRY_NETWORK: ${{ vars.MSP_PULUMI_REGISTRY_NETWORK || '' }}
+  MSP_PULUMI_REGISTRY_PROXY: ${{ vars.MSP_PULUMI_REGISTRY_PROXY || '' }}
+  MSP_PULUMI_APPROVED_VERSIONS: ${{ vars.MSP_PULUMI_APPROVED_VERSIONS || '' }}
+  MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY || '' }}
+  MSP_ENABLE_PULUMI_RESTORE: ${{ vars.MSP_ENABLE_PULUMI_RESTORE || 'false' }}
+  ALLOWED_ADDRESSES: ${{ inputs.allowed_addresses }}
+  EXPECTED_DRIFT_HASH: ${{ inputs.expected_drift_hash }}
+  EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+  EXPECTED_LINEAGE: ${{ inputs.expected_lineage }}
+  EXPECTED_SERIAL: ${{ inputs.expected_serial }}
+  TARGETED_RESTORE: ${{ inputs.targeted }}
+  MSP_RESTORE_AUTHORIZATION_SHA256: ${{ inputs.authorization_sha256 }}
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+
+jobs:
+  plan-and-gate:
+    name: Plan & Deterministic Policy Gate
+    environment: msp-onboarding
+    runs-on: ${{ inputs.engine == 'cdk' && vars.MSP_CDK_RUNNER || inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    outputs:
+      validated_commit: ${{ steps.plan.outputs.validated_commit }}
+      key: ${{ steps.save.outputs.key }}
+      apply_enabled: ${{ steps.restore-mode.outputs.apply_enabled }}
+      sha: ${{ steps.plan.outputs.sha }}
+      plan_addresses: ${{ steps.plan.outputs.plan_addresses }}
+      plan_drift_hash: ${{ steps.plan.outputs.plan_drift_hash }}
+      plan_lineage: ${{ steps.plan.outputs.plan_lineage }}
+      plan_serial: ${{ steps.plan.outputs.plan_serial }}
+      operations: ${{ steps.plan.outputs.operations }}
+      dependency_digest: ${{ steps.plan.outputs.dependency_digest }}
+      secret_version_digest: ${{ steps.plan.outputs.secret_version_digest }}
+      rendered_sha: ${{ steps.plan.outputs.rendered_sha }}
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF_TYPE" = "branch"
+
+      # MSP_ENABLE_RESTORE is an operator kill switch. Restore apply is on unless it is set to false. A dispatch
+      # without the engineer's authorization hash can only produce a plan.
+      - id: restore-mode
+        name: Check the operator kill switch and the engineer authorization
+        env:
+          MSP_ENABLE_RESTORE: ${{ vars.MSP_ENABLE_RESTORE }}
+          HAS_AUTHORIZATION: ${{ inputs.authorization_sha256 != '' }}
+        run: |
+          switch="$(printf '%s' "$MSP_ENABLE_RESTORE" | tr '[:upper:]' '[:lower:]')"
+          case "$switch" in
+            false|0|no|off|disabled) echo "apply_enabled=false" >> "$GITHUB_OUTPUT" ;;
+            *)
+              if [[ "$HAS_AUTHORIZATION" == "true" ]]; then
+                echo "apply_enabled=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "apply_enabled=false" >> "$GITHUB_OUTPUT"
+              fi ;;
+          esac
+
+      - name: Validate engine input against allow-list
+        run: |
+          case "$MSP_ENGINE" in
+            terraform|opentofu|terragrunt|cloudformation|sam|cdk|pulumi) ;;
+            *) echo "Unsupported engine: $MSP_ENGINE" >&2; exit 1 ;;
+          esac
+
+      - name: Resolve MSP reusable workflow commit
+        id: msp-workflow
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken('msp-workflow-checkout');
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+            const ref = claims.job_workflow_ref;
+            const sha = claims.job_workflow_sha;
+            if (!/^[0-9a-f]{40}$/.test(sha || '') || !ref || !ref.includes('/.github/workflows/msp-')) {
+              throw new Error('Missing reusable workflow identity');
+            }
+            core.setOutput('repo', ref.split('/.github/workflows/')[0]);
+            core.setOutput('sha', sha);
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.msp-workflow.outputs.repo }}
+          ref: ${{ steps.msp-workflow.outputs.sha }}
+          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned HCL parser in trusted workspace
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
+          python-hcl2==7.3.1 --hash=sha256:6bf6036d3dffac04e05e6aa58ff6e9a3710bba2171325584dfd7b3f8c99c6d4d
+          lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
+          regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
+          REQ
+
+      - name: Install pinned CloudFormation client and parser
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
+
+      - id: inputs
+        name: Validate target binding and roles
+        env:
+          MSP_APPROVED_ROLE: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          MSP_APPROVED_APPLY_ROLE: ${{ (vars.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_APPLY_ROLE_ARN) || '' }}
+          MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_APPLY_ROLES: ${{ vars.MSP_APPROVED_APPLY_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-inputs
+
+      # The authorization is a write-once object that only the MSP backend can write (bucket policy). The plan role
+      # reads it through a session limited to that one object. The credentials reach the fetch step as step outputs
+      # and never enter the job environment, so the candidate checkout and preparation below hold no AWS credentials.
+      - id: authorization-scope
+        name: Scope a read of the engineer's restore authorization
+        if: ${{ steps.restore-mode.outputs.apply_enabled == 'true' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-authorization-scope
+
+      - id: authorization-read
+        name: Assume the plan role limited to the authorization object
+        if: ${{ steps.restore-mode.outputs.apply_enabled == 'true' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          aws-region: ${{ env.AWS_REGION }}
+          inline-session-policy: ${{ steps.authorization-scope.outputs.policy }}
+          output-credentials: true
+          output-env-credentials: false
+          role-session-name: msp-restore-authorization-${{ github.run_id }}
+
+      - name: Fetch and verify the engineer's restore authorization before planning
+        if: ${{ steps.restore-mode.outputs.apply_enabled == 'true' }}
+        env:
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ steps.authorization-read.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.authorization-read.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.authorization-read.outputs.aws-session-token }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-verify-authorization
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.inputs.outputs.repo }}
+          ref: ${{ steps.inputs.outputs.branch }}
+          fetch-depth: 0
+          path: candidate
+          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
+          persist-credentials: false
+          lfs: false
+          submodules: false
+
+      - name: Prepare the reviewed revision without AWS credentials
+        env:
+          MSP_RESTORE_STAGE: restore
+          MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
+          MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
+          MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK }}
+          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY }}
+          MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
+          aws-region: ${{ steps.inputs.outputs.region }}
+          allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
+          inline-session-policy: ${{ steps.inputs.outputs.policy }}
+          role-session-name: msp-restore-plan-${{ github.run_id }}
+
+      - id: plan
+        name: Preview and gate the restore
+        env:
+          MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-plan
+
+      - name: Upload redacted restore plan & policy verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: central-restore-plan-${{ inputs.correlation_id }}
+          path: |
+            out/plan.redacted.json
+            out/changeset.redacted.json
+            out/policy.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Configure central AWS credentials to store reviewed plan
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          aws-region: ${{ env.AWS_REGION }}
+          unset-current-credentials: true
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject",
+            "Resource":["arn:aws:s3:::*/restore-plans/*"]}]}
+
+      - id: save
+        name: Store approved candidate plan in private S3
+        env:
+          PLAN_PATH: ${{ steps.plan.outputs.plan_path }}
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
+          TARGET_REPO: ${{ steps.inputs.outputs.repo }}
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="${MSP_DRIFT_REPORT_BUCKET:-msp-drift-reports-${ACCOUNT_ID}-${AWS_REGION}}"
+          KEY="restore-plans/${TARGET_REPO,,}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}.tfplan"
+          aws s3api put-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
+            --key "$KEY" --body "$PLAN_PATH" --no-cli-pager >/dev/null
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+  apply:
+    name: Apply Approved Restore Plan
+    needs: plan-and-gate
+    if: needs.plan-and-gate.outputs.apply_enabled == 'true'
+    runs-on: ${{ inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    # The target apply role's OIDC trust matches the `environment:sandbox` subject claim (see bootstrap/main.tf).
+    # The environment exists only for that claim. It needs no required reviewers and none is checked: the
+    # engineer's selection in MSP is the authorization.
+    environment: sandbox
+    # The Pulumi preflight preview and Terragrunt render call assume_plan_session in the adapter and need the OIDC token.
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      MSP_ENABLE_RESTORE: ${{ vars.MSP_ENABLE_RESTORE }}
+      REVIEWED_KEY: ${{ needs.plan-and-gate.outputs.key }}
+      REVIEWED_SHA: ${{ needs.plan-and-gate.outputs.sha }}
+      REVIEWED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
+      REVIEWED_ADDRESSES: ${{ needs.plan-and-gate.outputs.plan_addresses }}
+      REVIEWED_DRIFT_HASH: ${{ needs.plan-and-gate.outputs.plan_drift_hash }}
+      REVIEWED_LINEAGE: ${{ needs.plan-and-gate.outputs.plan_lineage }}
+      REVIEWED_SERIAL: ${{ needs.plan-and-gate.outputs.plan_serial }}
+      REVIEWED_OPERATIONS: ${{ needs.plan-and-gate.outputs.operations }}
+      REVIEWED_DEPENDENCY_DIGEST: ${{ needs.plan-and-gate.outputs.dependency_digest }}
+      REVIEWED_SECRET_VERSION_DIGEST: ${{ needs.plan-and-gate.outputs.secret_version_digest }}
+      REVIEWED_RENDERED_SHA: ${{ needs.plan-and-gate.outputs.rendered_sha }}
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF_TYPE" = "branch"
+
+      - name: Validate engine input against allow-list
+        run: |
+          case "$MSP_ENGINE" in
+            terraform|opentofu|terragrunt|cloudformation|sam|cdk|pulumi) ;;
+            *) echo "Unsupported engine: $MSP_ENGINE" >&2; exit 1 ;;
+          esac
+
+      - name: Resolve MSP reusable workflow commit
+        id: msp-workflow
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken('msp-workflow-checkout');
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+            const ref = claims.job_workflow_ref;
+            const sha = claims.job_workflow_sha;
+            if (!/^[0-9a-f]{40}$/.test(sha || '') || !ref || !ref.includes('/.github/workflows/msp-')) {
+              throw new Error('Missing reusable workflow identity');
+            }
+            core.setOutput('repo', ref.split('/.github/workflows/')[0]);
+            core.setOutput('sha', sha);
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.msp-workflow.outputs.repo }}
+          ref: ${{ steps.msp-workflow.outputs.sha }}
+          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned HCL parser in trusted workspace
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
+          python-hcl2==7.3.1 --hash=sha256:6bf6036d3dffac04e05e6aa58ff6e9a3710bba2171325584dfd7b3f8c99c6d4d
+          lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
+          regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
+          REQ
+
+      - name: Install pinned CloudFormation client and parser
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
+
+      - id: inputs
+        name: Validate target binding and roles
+        env:
+          MSP_APPROVED_ROLE: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          MSP_APPROVED_APPLY_ROLE: ${{ (vars.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_APPLY_ROLE_ARN) || '' }}
+          MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_APPLY_ROLES: ${{ vars.MSP_APPROVED_APPLY_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-inputs
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.inputs.outputs.repo }}
+          ref: ${{ needs.plan-and-gate.outputs.validated_commit }}
+          path: candidate
+          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
+          persist-credentials: false
+          lfs: false
+          submodules: false
+
+      - name: Prepare pinned dependencies without AWS credentials
+        env:
+          EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
+          MSP_RESTORE_STAGE: restore-apply
+          MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
+          MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
+
+      - name: Configure central AWS credentials to download reviewed plan
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          aws-region: ${{ env.AWS_REGION }}
+          unset-current-credentials: true
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject",
+            "Resource":["arn:aws:s3:::*/restore-plans/*"]}]}
+
+      - name: Download the reviewed plan
+        env:
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
+        run: |
+          set -euo pipefail
+          [[ "$MSP_CORRELATION_ID" =~ ^restore-[0-9a-f]{32}$ ]]
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="${MSP_DRIFT_REPORT_BUCKET:-msp-drift-reports-${ACCOUNT_ID}-${AWS_REGION}}"
+          aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
+            --key "$REVIEWED_KEY" --no-cli-pager "$RUNNER_TEMP/reviewed.tfplan" >/dev/null
+
+      # Fetch the authorization again, hash it again and check the gated plan against it before apply credentials exist.
+      - id: authorization-scope
+        name: Scope a read of the engineer's restore authorization
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-authorization-scope
+
+      - id: authorization-read
+        name: Assume the plan role limited to the authorization object
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          aws-region: ${{ env.AWS_REGION }}
+          unset-current-credentials: true
+          inline-session-policy: ${{ steps.authorization-scope.outputs.policy }}
+          output-credentials: true
+          output-env-credentials: false
+          role-session-name: msp-restore-authorization-${{ github.run_id }}
+
+      - id: authorization
+        name: Verify the engineer's restore authorization and scope the apply role
+        env:
+          MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ steps.authorization-read.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.authorization-read.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.authorization-read.outputs.aws-session-token }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-authorize
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ steps.inputs.outputs.apply_role_arn }}
+          aws-region: ${{ steps.inputs.outputs.region }}
+          allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
+          inline-session-policy: ${{ steps.authorization.outputs.policy }}
+          unset-current-credentials: true
+          role-session-name: msp-restore-apply-${{ github.run_id }}
+
+      - name: Revalidate and apply the reviewed restore
+        env:
+          EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
+          REVIEWED_DEPENDENCY_DIGEST: ${{ needs.plan-and-gate.outputs.dependency_digest }}
+          REVIEWED_SECRET_VERSION_DIGEST: ${{ needs.plan-and-gate.outputs.secret_version_digest }}
+          REVIEWED_RENDERED_SHA: ${{ needs.plan-and-gate.outputs.rendered_sha }}
+          MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
+          MSP_PLAN_ROLE_ARN: ${{ steps.inputs.outputs.plan_role_arn }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-apply
+
+  verify:
+    name: Verify Restored Resources
+    needs: [apply, plan-and-gate]
+    runs-on: ${{ inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    environment: msp-onboarding
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF_TYPE" = "branch"
+
+      - name: Validate engine input against allow-list
+        run: |
+          case "$MSP_ENGINE" in
+            terraform|opentofu|terragrunt|cloudformation|sam|cdk|pulumi) ;;
+            *) echo "Unsupported engine: $MSP_ENGINE" >&2; exit 1 ;;
+          esac
+
+      - name: Resolve MSP reusable workflow commit
+        id: msp-workflow
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken('msp-workflow-checkout');
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+            const ref = claims.job_workflow_ref;
+            const sha = claims.job_workflow_sha;
+            if (!/^[0-9a-f]{40}$/.test(sha || '') || !ref || !ref.includes('/.github/workflows/msp-')) {
+              throw new Error('Missing reusable workflow identity');
+            }
+            core.setOutput('repo', ref.split('/.github/workflows/')[0]);
+            core.setOutput('sha', sha);
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.msp-workflow.outputs.repo }}
+          ref: ${{ steps.msp-workflow.outputs.sha }}
+          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned HCL parser in trusted workspace
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
+          python-hcl2==7.3.1 --hash=sha256:6bf6036d3dffac04e05e6aa58ff6e9a3710bba2171325584dfd7b3f8c99c6d4d
+          lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
+          regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
+          REQ
+
+      - name: Install pinned CloudFormation client and parser
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
+
+      - id: inputs
+        name: Validate target binding and roles
+        env:
+          MSP_APPROVED_ROLE: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          MSP_APPROVED_APPLY_ROLE: ${{ (vars.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_APPLY_ROLE_ARN) || '' }}
+          MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+          MSP_APPROVED_APPLY_ROLES: ${{ vars.MSP_APPROVED_APPLY_ROLES || vars.MSP_APPROVED_ROLES || '' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-inputs
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.inputs.outputs.repo }}
+          ref: ${{ needs.plan-and-gate.outputs.validated_commit }}
+          path: candidate
+          token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
+          persist-credentials: false
+          lfs: false
+          submodules: false
+
+      - name: Prepare pinned dependencies without AWS credentials
+        env:
+          EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
+          MSP_RESTORE_STAGE: restore-verify
+          MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
+          MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
+          aws-region: ${{ steps.inputs.outputs.region }}
+          allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
+          inline-session-policy: ${{ steps.inputs.outputs.verify_policy || steps.inputs.outputs.policy }}
+          role-session-name: msp-restore-verify-${{ github.run_id }}
+
+      - name: Verify restored resources with fresh drift detection
+        env:
+          MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
+        run: python -I trusted/msp-platform/scripts/central_runner.py restore-verify

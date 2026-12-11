@@ -78,11 +78,11 @@ def router(settings: Settings, store: Store) -> APIRouter:
             raise HTTPException(409, "Target changed. Reload its current review.")
         return result
 
-    def client() -> GitHubClient:
+    def client(target: dict) -> GitHubClient:
         if not (settings.resolved_central_runner_repo and settings.github_token.strip() and not settings.dry_run_github):
             raise HTTPException(400, "Configure the central GitHub repository and credentials first.")
-        central_repo = settings.resolved_central_runner_repo
-        branch = settings.registered_repositories.get(central_repo, settings.github_default_branch)
+        central_repo = target["repo"] if settings.workflow_mode == "repo" else settings.resolved_central_runner_repo
+        branch = target.get("branch") if settings.workflow_mode == "repo" else settings.registered_repositories.get(central_repo, settings.github_default_branch)
         return GitHubClient(central_repo, settings.github_token, branch)
 
     async def start_verification(target_id: str, *, repin: bool) -> dict:
@@ -97,7 +97,16 @@ def router(settings: Settings, store: Store) -> APIRouter:
             raise HTTPException(409, "This engine is not yet enabled for verification.")
         if repin and engine_of(target) not in HCL_ENGINES:
             raise HTTPException(409, "Only Terraform and OpenTofu targets use MSP-managed provider pins.")
-        gh = client()
+        gh = client(target)
+        if settings.workflow_mode == "repo":
+            from .repo_workflows import caller_status
+            try:
+                status = await caller_status(settings, target, gh)
+            except ValueError as exc:
+                return update(target, {"status": "verification_failed", "verification_message": str(exc)})
+            if status["missing"]:
+                return update(target, {"status": "verification_failed", "verification_message": status["message"]})
+            target = update(target, {"workflow_warning": status["message"] if status["changed"] else ""})
         nonce = uuid4().hex
         inputs = _inputs({**target, "verification_repin": repin}, settings.default_terraform_version)
         target = update(target, {**_CLEARED_VERIFICATION_FIELDS, "status": "verifying", "verification_id": nonce,
@@ -106,7 +115,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                                  "verification_message": "Waiting for the central verification workflow."})
         try:
             await gh.dispatch_workflow(
-                WORKFLOW,
+                ("msp-verify.yml" if settings.workflow_mode == "repo" else WORKFLOW),
                 {
                     "verification_id": nonce,
                     "target": json.dumps(inputs),
@@ -168,9 +177,11 @@ def router(settings: Settings, store: Store) -> APIRouter:
                    if target.get("repo", "").lower() == repo and target.get("status") == "verifying"]
         if not targets:
             return []
-        gh = client()
+        if settings.workflow_mode == "repo":
+            return [await refresh(target["id"]) for target in targets]
+        gh = client(targets[0])
         try:
-            runs = await gh.list_workflow_runs(WORKFLOW, per_page=100)
+            runs = await gh.list_workflow_runs(("msp-verify.yml" if settings.workflow_mode == "repo" else WORKFLOW), per_page=100)
         except (GitHubError, httpx.RequestError) as exc:
             raise HTTPException(502, "GitHub verification status is temporarily unavailable.") from exc
         return [await refresh_from_runs(target, gh, runs) for target in targets]
@@ -180,9 +191,9 @@ def router(settings: Settings, store: Store) -> APIRouter:
         target = current(target_id)
         if target["status"] != "verifying":
             return target
-        gh = client()
+        gh = client(target)
         try:
-            runs = await gh.list_workflow_runs(WORKFLOW, per_page=100)
+            runs = await gh.list_workflow_runs(("msp-verify.yml" if settings.workflow_mode == "repo" else WORKFLOW), per_page=100)
         except (GitHubError, httpx.RequestError) as exc:
             raise HTTPException(502, "GitHub verification status is temporarily unavailable.") from exc
         return await refresh_from_runs(target, gh, runs)
@@ -227,7 +238,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                     if "managed_lockfile" in receipt and managed is None:
                         changes["verification_message"] = "The workflow receipt carried an invalid provider lockfile."
                         return update(target, changes)
-                    changes.update(status="verified", verification_message="Read-only plan verified.",
+                    changes.update(status="verified", verification_message="Read-only plan verified." + (" " + target["workflow_warning"] if target.get("workflow_warning") else ""),
                                    verification_repin=False,
                                    state_lineage=receipt["state_lineage"], state_digest=receipt.get("state_digest"))
                     if managed is not None:

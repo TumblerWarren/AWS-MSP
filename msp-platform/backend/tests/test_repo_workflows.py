@@ -1,0 +1,190 @@
+"""Offline coverage of repository-owned workflows and compatibility routing."""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+import yaml
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.services import onboarding, onboarding_verification, repo_workflows
+from app.services.github_client import GitHubClient
+from app.services.orchestrator import Orchestrator
+from app.store import Store
+from test_onboarding import BINDING, REVISION, STATE, REPO, action, discover
+
+SHA = "c" * 40
+ROOT = Path(__file__).resolve().parents[3]
+
+@pytest.fixture
+def repo_console(tmp_path, monkeypatch):
+    settings = Settings(_env_file=None, api_token="token", github_repo="example/worker", github_token="fake",
+                        github_default_branch="main", workflow_mode="repo", workflows_ref=SHA)
+    store = Store(f"sqlite:///{tmp_path / 'repo.db'}")
+    store.init_db()
+    app = FastAPI()
+    app.include_router(onboarding.router(settings, store))
+    app.include_router(onboarding_verification.router(settings, store))
+    monkeypatch.setattr(onboarding, "inventory_tree", AsyncMock(return_value=(42, REVISION, {"main.tf"}, {"main.tf": STATE})))
+    monkeypatch.setattr("app.services.onboarding_ai.interpret_inventory", AsyncMock(return_value={}))
+    with TestClient(app) as client:
+        yield client, store, settings
+
+
+def test_render_and_validate():
+    files = repo_workflows.render_callers("example/worker", SHA)
+    assert len(files) == 4
+    for path, text in files.items():
+        data = yaml.safe_load(text)
+        assert data[True]["workflow_dispatch"]["inputs"]
+        assert data["jobs"]["msp"]["uses"] == f"example/worker/{path}@{SHA}"
+        assert "secrets" not in data["jobs"]["msp"]
+        assert repo_workflows.validate_caller(text.replace("\n", "\r\n"), text)
+        assert not repo_workflows.validate_caller(None, text)
+        assert not repo_workflows.validate_caller(text + "# edited\n", text)
+        assert not repo_workflows.validate_caller(text.replace(SHA, "d" * 40), text)
+    with pytest.raises(ValueError):
+        repo_workflows.render_callers("example/worker", "main")
+
+
+def test_reusable_workflows_check_out_their_own_commit():
+    for name in repo_workflows.CONTRACTS:
+        data = yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
+        assert "workflow_call" in data[True]
+        for job in data["jobs"].values():
+            for step in job.get("steps", []):
+                if step.get("with", {}).get("path") == "trusted":
+                    assert step["with"]["repository"] == "${{ steps.msp-workflow.outputs.repo }}"
+                    assert step["with"]["ref"] == "${{ steps.msp-workflow.outputs.sha }}"
+                    identity = next(s for s in job["steps"] if s.get("id") == "msp-workflow")
+                    assert "claims.job_workflow_sha" in identity["with"]["script"]
+    restore = yaml.safe_load((ROOT / ".github/workflows/msp-restore.yml").read_text())
+    assert restore["jobs"]["apply"]["environment"] == "sandbox"
+    assert all(j.get("environment") != "sandbox" for k, j in restore["jobs"].items() if k != "apply")
+
+
+def approve(client):
+    [candidate] = discover(client)
+    response = action(client, candidate, "approve", json={**BINDING, "revision": REVISION})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_approval_installs_pr_and_missing_callers_block_verify(repo_console, monkeypatch):
+    client, store, settings = repo_console
+    monkeypatch.setattr(GitHubClient, "read_file", AsyncMock(return_value=None))
+    monkeypatch.setattr(GitHubClient, "find_branch_pull_request", AsyncMock(return_value=None))
+    commit = AsyncMock()
+    pr = AsyncMock(return_value={"html_url": "https://github.com/example/infra/pull/3"})
+    dispatch = AsyncMock()
+    monkeypatch.setattr(GitHubClient, "commit_workflow_files", commit)
+    monkeypatch.setattr(GitHubClient, "open_pull_request", pr)
+    monkeypatch.setattr(GitHubClient, "dispatch_workflow", dispatch)
+    target = approve(client)
+    assert target["workflow_install_url"].endswith("/3")
+    assert commit.await_args.args[0] == f"msp/install-workflows-{SHA[:12]}"
+    assert len(commit.await_args.args[1]) == 4
+    result = action(client, target, "verify").json()
+    assert result["status"] == "verification_failed"
+    assert result["verification_message"] == "Install MSP workflows: merge PR https://github.com/example/infra/pull/3"
+    dispatch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_verify_dispatches_target_repo_and_warns_on_edits(repo_console, monkeypatch, edited):
+    client, store, settings = repo_console
+    async def read(self, path, ref):
+        assert self.repo == REPO and ref == "main"
+        return repo_workflows.render_callers("example/worker", SHA)[path] + ("# maintainer edit\n" if edited else "")
+    monkeypatch.setattr(GitHubClient, "read_file", read)
+    monkeypatch.setattr(GitHubClient, "find_branch_pull_request", AsyncMock(return_value={"html_url": "https://github.com/example/infra/pull/3"}))
+    target = approve(client)
+    dispatched = []
+    async def dispatch(self, workflow, inputs, ref):
+        dispatched.append((self.repo, workflow, ref, inputs))
+    monkeypatch.setattr(GitHubClient, "dispatch_workflow", dispatch)
+    verifying = action(client, target, "verify").json()
+    assert verifying["status"] == "verifying"
+    assert dispatched[0][:3] == (REPO, "msp-verify.yml", "main")
+    assert bool(verifying.get("workflow_warning")) == edited
+    nonce = verifying["verification_id"]
+    async def runs(self, workflow, **kwargs):
+        assert self.repo == REPO and workflow == "msp-verify.yml"
+        return [{"event": "workflow_dispatch", "display_title": f"Verify MSP target {nonce}", "head_branch": "main",
+                 "id": 15, "html_url": f"https://github.com/{REPO}/actions/runs/15", "status": "completed", "conclusion": "success"}]
+    monkeypatch.setattr(GitHubClient, "list_workflow_runs", runs)
+    monkeypatch.setattr(GitHubClient, "list_run_artifacts", AsyncMock(return_value=[{"id": 2, "name": f"target-verification-{nonce}"}]))
+    monkeypatch.setattr(GitHubClient, "download_artifact_files", AsyncMock(return_value={"verification.json": {
+        "verification_id": nonce, "target": json.loads(dispatched[0][3]["target"]), "actual_account_id": BINDING["account_id"], "state_lineage": "lin"}}))
+    verified = action(client, target, "refresh").json()
+    assert verified["status"] == "verified"
+    assert ("differ from the expected" in verified["verification_message"]) == edited
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["central", "repo"])
+async def test_client_routes_all_workflows_and_reports_to_run_repo(tmp_path, monkeypatch, mode):
+    settings = Settings(_env_file=None, github_repo="example/worker", github_token="fake", workflow_mode=mode, workflows_ref=SHA)
+    store = Store(f"sqlite:///{tmp_path / 'routing.db'}")
+    store.init_db()
+    orch = Orchestrator(store, settings)
+    target = {"repo": REPO, "branch": "release"}
+    gh = orch._central_gh(target)
+    calls = []
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(204 if request.method == "POST" else 200, json={} if request.method != "POST" else None)
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handle), **kw))
+    for old, new in repo_workflows.WORKFLOWS.items():
+        await gh.dispatch_workflow(old, {})
+        assert f"/repos/{REPO if mode == 'repo' else 'example/worker'}/actions/workflows/{new if mode == 'repo' else old}/dispatches" == calls[-1].url.path
+        if mode == "repo":
+            assert json.loads(calls[-1].content)["ref"] == "release"
+        await gh.list_workflow_runs(old)
+        assert calls[-1].url.path.endswith(f"/{new if mode == 'repo' else old}/runs")
+    await gh.list_run_artifacts(123)
+    assert f"/repos/{REPO if mode == 'repo' else 'example/worker'}/actions/runs/123/artifacts" == calls[-1].url.path
+
+
+@pytest.mark.parametrize("account", ["222222222222", "333333333333", "444444444444", "111111111111"])
+def test_investigator_target_state_provider_and_hub(account):
+    from app.agents.investigator import investigator_role_for
+    settings = Settings(_env_file=None, investigator_role_arn="arn:aws:iam::111111111111:role/msp-investigator-readonly")
+    bound = {"222222222222", "333333333333", "444444444444"}
+    role = investigator_role_for(SimpleNamespace(account_id=account), settings, bound)
+    assert role == (settings.investigator_role_arn if account == "111111111111" else f"arn:aws:iam::{account}:role/msp-member-investigator")
+
+
+def test_iam_repository_and_environment_trust_preserves_approval_denies():
+    hub = (ROOT / "msp-platform/bootstrap/main.tf").read_text()
+    assert "var.onboarded_github_repositories" in hub
+    assert '"repo:${repo}:environment:sandbox"' in hub
+    assert "token.actions.githubusercontent.com:job_workflow_ref" not in hub
+    assert "DenyApprovalPrefixDeletesExceptTeardown" in (ROOT / "msp-platform/infra/drift-reports.tf").read_text()
+    member = json.loads((ROOT / "msp-platform/bootstrap/org/roles.json").read_text())
+    assert "MemberInvestigator" in member["Resources"]
+
+@pytest.mark.parametrize("tamper", [None, "run_id", "ref", "commit_sha", "reviewed_identity", "repo"])
+def test_repo_report_validation_uses_target_run_branch_and_identity(tmp_path, tamper):
+    from test_stale_scan_refresh import _setup, _ingest
+    cfg, store, orch, target = _setup(tmp_path)
+    cfg.workflow_mode = "repo"
+    cfg.github_default_branch = "master"  # MSP's branch must not be required on the target run.
+    original = orch._ingest_workflow_report
+    def ingest(plan, meta, repo, run):
+        if tamper:
+            meta[tamper] = {} if tamper == "reviewed_identity" else "wrong"
+        return original(plan, meta, repo, run)
+    orch._ingest_workflow_report = ingest
+    _ingest(orch, orch._target_payload(target), 17)
+    saved = store.get_target(target["id"])
+    if tamper:
+        assert saved.get("scan_review_error")
+    else:
+        assert saved.get("reviewed_scan_identity")
+        assert not saved.get("scan_review_error")

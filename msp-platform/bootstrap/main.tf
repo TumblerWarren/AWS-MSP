@@ -42,6 +42,12 @@ variable "additional_github_repositories" {
   description = "Optional additional Terraform repositories allowed to assume the CI roles."
 }
 
+variable "onboarded_github_repositories" {
+  type        = set(string)
+  default     = []
+  description = "IaC repositories trusted as their own CI (owner/repo). Apply requires the sandbox GitHub environment."
+}
+
 variable "state_bucket_name" {
   type        = string
   default     = ""
@@ -56,12 +62,12 @@ locals {
     "repo:${var.github_repo}:*",
     "repo:${local.repo_parts[0]}@*/${local.repo_parts[1]}@*:*",
     var.platform_github_repo != "" ? "repo:${var.platform_github_repo}:*" : ""
-  ], [for repo in var.additional_github_repositories : "repo:${repo}:*"]))
+  ], [for repo in setunion(var.additional_github_repositories, var.onboarded_github_repositories) : "repo:${repo}:*"]))
   allowed_apply_subs = distinct(compact(concat([
     "repo:${var.github_repo}:environment:sandbox",
     "repo:${local.repo_parts[0]}@*/${local.repo_parts[1]}@*:environment:sandbox",
     var.platform_github_repo != "" ? "repo:${var.platform_github_repo}:environment:sandbox" : ""
-  ], [for repo in var.additional_github_repositories : "repo:${repo}:environment:sandbox"])))
+  ], [for repo in setunion(var.additional_github_repositories, var.onboarded_github_repositories) : "repo:${repo}:environment:sandbox"])))
 }
 
 # --- Terraform State Bucket (native S3 lockfile locking in TF >= 1.10) ---
