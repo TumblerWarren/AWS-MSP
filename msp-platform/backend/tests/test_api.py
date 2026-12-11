@@ -364,7 +364,7 @@ def test_workspace_restores_group_five_findings_into_two_plans(tmp_path: Path):
             assert response.status_code == 200
             assert client.get(url).json()["latest_remediation"]["direction"] == "defer"
         assert prepare(a).status_code == 409
-        assert [(call.args[0].repo, call.args[0].default_branch) for call in dispatch.await_args_list] == [(primary, "master"), (primary, "master")]
+        assert [(call.args[0].repo, call.args[0].default_branch) for call in dispatch.await_args_list] == [("example/compute", "main"), (primary, "master")]
         assert [len(json.loads(call.kwargs["inputs"]["allowed_addresses"])) for call in dispatch.await_args_list] == [3, 2]
 
         remediation = prepared.json()["remediation"]
@@ -1754,14 +1754,12 @@ def test_credentials_blank_secrets_unchanged_and_explicit_clear(tmp_path: Path, 
                 "aws_secret_access_key": "secret-key",
                 "aws_session_token": "session-tok",
                 "aws_region": "ap-south-1",
-                "investigator_role_arn": "arn:aws:iam::111122223333:role/inv",
                 "github_token": "ghp_secret",
             },
         )
         assert r1.status_code == 200
         assert r1.json()["github_configured"] is True
         assert r1.json()["aws_credential_mode"] == "temporary_session"
-        assert r1.json()["investigator_role_configured"] is True
 
         # Saving blank strings must NOT wipe existing secrets; region-only change takes effect
         r2 = client.post(
@@ -1771,7 +1769,6 @@ def test_credentials_blank_secrets_unchanged_and_explicit_clear(tmp_path: Path, 
                 "aws_secret_access_key": "",
                 "aws_session_token": "",
                 "aws_region": "us-west-2",
-                "investigator_role_arn": "",
                 "github_token": "",
             },
         )
@@ -1779,16 +1776,14 @@ def test_credentials_blank_secrets_unchanged_and_explicit_clear(tmp_path: Path, 
         assert r2.json()["aws_region"] == "us-west-2"
         assert r2.json()["github_configured"] is True
         assert r2.json()["aws_credential_mode"] == "temporary_session"
-        assert r2.json()["investigator_role_arn"] == "arn:aws:iam::111122223333:role/inv"
 
         # Explicit clear clears only the requested fields
         r3 = client.post(
             "/api/config/credentials",
-            json={"clear": ["aws_session_token", "investigator_role_arn", "github_token"]},
+            json={"clear": ["aws_session_token", "github_token"]},
         )
         assert r3.status_code == 200
         assert r3.json()["aws_credential_mode"] == "access_key"
-        assert r3.json()["investigator_role_configured"] is False
         assert r3.json()["github_configured"] is False
 
         r4 = client.post(

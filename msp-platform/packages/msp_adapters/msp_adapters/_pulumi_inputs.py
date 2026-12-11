@@ -117,9 +117,6 @@ def parse_secrets(value, *, account, partition):
     return "awskms", canonical, reference if arn and arn.group(1) == "key" else None
 
 
-def bound_secrets(cfg):
-    """Return (kind, key ARN or None) for an already validated engine_config."""
-    return ("passphrase", None) if cfg["secrets_provider"] == "passphrase" else ("awskms", cfg["kms_key_arn"])
 
 
 def kms_region(cfg) -> str | None:

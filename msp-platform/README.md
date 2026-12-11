@@ -3,9 +3,9 @@
 Application and platform infrastructure for the AWS AI Infrastructure Drift Investigation & Reconciliation Platform.
 
 ## Structure
-- `bootstrap/` — One-time AWS bootstrap Terraform creating the Terraform S3 state bucket, GitHub OIDC provider, and CI roles (`msp-ci-terraform`, `msp-ci-plan-readonly`, `msp-ci-apply`).
+- `bootstrap/` — One-time AWS bootstrap Terraform creating the Terraform S3 state bucket, GitHub OIDC provider, and CI roles (`msp-ci-terraform`, `msp-ci-plan-readonly`).
 - `packages/msp_policy/` — Stdlib-only deterministic Terraform plan parser, redactor, evidence fingerprinter, adoption coverage analyzer, and remediation policy gate.
-- `infra/` — Application infrastructure Terraform: creates `msp-investigator-readonly` IAM role (`ReadOnlyAccess` + `AWSCloudTrail_ReadOnlyAccess` + Bedrock inference + explicit **Deny** on Secrets Manager, SSM Parameter Store, KMS Decrypt, and the Terraform state S3 bucket), ECS Fargate service, ECR repositories, managed Docker worker, `msp-platform-operations` DynamoDB table, and private S3 drift-reports bucket.
+- `infra/` — Application infrastructure Terraform: creates ECS Fargate service, ECR repositories, managed Docker worker, `msp-platform-operations` DynamoDB table, and private S3 drift-reports bucket.
 - `backend/` — FastAPI + SQLModel (SQLite) backend:
   - `app/agents/investigator.py` — **AWS Strands Agents SDK** (`BedrockModel`) mounting official AWS Labs MCP servers (`awslabs.aws-api-mcp-server` in `READ_OPERATIONS_ONLY=true` mode + `awslabs.cloudtrail-mcp-server`) under the read-only STS role.
   - `app/agents/patcher.py` — **OpenAI Agents SDK SandboxAgent** with built-in coding tools on an isolated checkout for **Update Terraform** PRs.
@@ -150,15 +150,13 @@ See [the organization setup kit](bootstrap/org/README.md) for StackSets, individ
 - `MSP_ROLE_PREFIX`: standard role prefix, default `msp-`; match `role_prefix` in both bootstrap roots.
 - `MSP_ORGANIZATION_ID`: optional organization ID; empty selects explicit hub-account trust for individual account setup.
 
-The existing `MSP_DRIFT_REPORT_BUCKET` privately hosts the CloudFormation template with one-hour presigned read links. The backend requires PutObject/GetObject on `drift-reports/bootstrap/*`. Set hub bootstrap `enable_multi_account = true` to permit chained STS sessions; its default is false, preserving existing single-account permissions.
+The existing `MSP_DRIFT_REPORT_BUCKET` privately hosts the CloudFormation template with one-hour presigned read links. The backend requires PutObject/GetObject on `drift-reports/bootstrap/*`. The hub read-only role may assume member-plan across the organization.
 
 ## Workflows in IaC repositories
 
-For repository-owned execution, publish MSP's reusable workflows and set `MSP_WORKFLOWS_REF` to their full
+Publish MSP's reusable workflows and set `MSP_WORKFLOWS_REF` to their full 40-character commit SHA.
 Add IaC repository names to bootstrap `onboarded_github_repositories`, deploy the hub and organization roles,
-and keep infra `member_investigator_enabled=true`. Deploy `bootstrap/org/readonly-role.json` (the read-only
-`msp-member-investigator` role) in every target, state and provider account, **including the account MSP runs in**:
-investigation always uses that role.
+and keep infra `member_investigator_enabled=true`. Deploy the organization-root StackSet from `bootstrap/org` to every member account, including the hub. Install the same template manually in the management account if needed: StackSets skip it. Investigation always uses member-investigator.
 Create `msp-onboarding` and `sandbox` environments in each IaC repository. Configure runner variables,
 including plan/apply role ARNs, allowlists and the hub reports/approvals buckets there. Plan roles are read-only;
 only restore apply uses `sandbox`. MSP needs contents, pull requests, actions, workflows and checks write
@@ -168,5 +166,7 @@ other CI; no customized OIDC subject is needed.
 Approve a target, merge MSP's workflow installation PR on its branch (and the default branch), then Verify.
 Missing callers block Verify; modified callers only warn. After changing the pinned SHA, open an update PR with
 `POST /api/onboarding/workflow-install/<target-id>`. See
-[manual setup and cutover](docs/design/repo-owned-workflows.md#implementation-and-manual-setup) for role,
+[repository setup](docs/design/repo-owned-workflows.md) for role,
 environment, secrets, update and rollback details.
+
+MSP never changes customer AWS directly: it writes GitHub branches/PRs/dispatches and its own reports, approvals and operations records. Restore runs in the IaC repository using its existing pipeline apply role. Without that engineer-entered binding Restore is unavailable. Deploy the three read-only roles organization-wide with [bootstrap/org](bootstrap/org/README.md); no MSP apply roles or fallback investigator identity exist.

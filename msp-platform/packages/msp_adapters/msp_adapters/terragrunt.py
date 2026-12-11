@@ -795,4 +795,3 @@ class TerragruntAdapter:
         inner, inner_unit, digest = self._credentialed(unit, ctx, "update")
         result = inner.verify(inner_unit, expected_addresses, dataclasses.replace(pre_state, state_digest=None), ctx)
         return self._outer_changeset(result, unit.identity, digest)
-

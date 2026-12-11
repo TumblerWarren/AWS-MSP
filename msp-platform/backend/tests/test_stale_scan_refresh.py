@@ -40,6 +40,7 @@ def _setup(tmp_path):
     target = {
         "id": "target", "repo": "acme/infra", "root_dir": ".", "workspace": "default", "account_id": "123456789012",
         "region": "us-east-1", "plan_role_arn": "arn:aws:iam::123456789012:role/plan",
+             "apply_role_arn": "arn:aws:iam::123456789012:role/repository-apply",
         "state_locator": "s3://state-test/app.tfstate", "terraform_version": "1.10.5", "engine": "terraform",
         "status": "verified", "runner": "central", "revision": REV_NEW, "branch": "main",
     }

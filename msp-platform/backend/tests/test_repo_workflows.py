@@ -126,7 +126,7 @@ def test_verify_dispatches_target_repo_and_warns_on_edits(repo_console, monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["central", "repo"])
+@pytest.mark.parametrize("mode", ["repo"])
 async def test_client_routes_all_workflows_and_reports_to_run_repo(tmp_path, monkeypatch, mode):
     settings = Settings(_env_file=None, github_repo="example/worker", github_token="fake", workflow_mode=mode, workflows_ref=SHA)
     store = Store(f"sqlite:///{tmp_path / 'routing.db'}")
@@ -140,7 +140,8 @@ async def test_client_routes_all_workflows_and_reports_to_run_repo(tmp_path, mon
         return httpx.Response(204 if request.method == "POST" else 200, json={} if request.method != "POST" else None)
     original = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handle), **kw))
-    for old, new in repo_workflows.WORKFLOWS.items():
+    for old in repo_workflows.CONTRACTS:
+        new = old
         await gh.dispatch_workflow(old, {})
         assert f"/repos/{REPO if mode == 'repo' else 'example/worker'}/actions/workflows/{new if mode == 'repo' else old}/dispatches" == calls[-1].url.path
         if mode == "repo":
@@ -178,7 +179,7 @@ def test_missing_investigator_role_fails_with_setup_guidance(monkeypatch):
 def test_iam_repository_and_environment_trust_preserves_approval_denies():
     hub = (ROOT / "msp-platform/bootstrap/main.tf").read_text()
     assert "var.onboarded_github_repositories" in hub
-    assert '"repo:${repo}:environment:sandbox"' in hub
+    assert "msp-ci-apply" not in hub
     assert "token.actions.githubusercontent.com:job_workflow_ref" not in hub
     assert "DenyApprovalPrefixDeletesExceptTeardown" in (ROOT / "msp-platform/infra/drift-reports.tf").read_text()
     member = json.loads((ROOT / "msp-platform/bootstrap/org/roles.json").read_text())
@@ -188,7 +189,6 @@ def test_iam_repository_and_environment_trust_preserves_approval_denies():
 def test_repo_report_validation_uses_target_run_branch_and_identity(tmp_path, tamper):
     from test_stale_scan_refresh import _setup, _ingest
     cfg, store, orch, target = _setup(tmp_path)
-    cfg.workflow_mode = "repo"
     cfg.github_default_branch = "master"  # MSP's branch must not be required on the target run.
     original = orch._ingest_workflow_report
     def ingest(plan, meta, repo, run):
@@ -211,7 +211,7 @@ async def test_repo_prerequisite_accepts_dedicated_plan_role_variable():
         name = request.url.path.split("/")[-1]
         return httpx.Response(200, json={"value": "arn:aws:iam::123456789012:role/plan" if name == "AWS_CI_PLAN_ROLE_ARN" else "true"})
     async with httpx.AsyncClient(base_url="https://api.github.com", transport=httpx.MockTransport(handle)) as client:
-        checks = await _restore_worker_checks(client, REPO, repo_mode=True)
+        checks = await _restore_worker_checks(client, REPO)
     assert all(c["status"] == "pass" for c in checks)
 
 

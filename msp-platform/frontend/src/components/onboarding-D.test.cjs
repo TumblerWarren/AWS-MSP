@@ -57,11 +57,11 @@ test('candidate roles follow accounts until individually edited; editing keeps a
     const props = { target: { account_id: account, plan_role_arn: `arn:aws:iam::${account}:role/msp-ci-plan-readonly`,
       prefill: {} }, editing, errors: {} };
     let tree = h.render('BindingForm', props);
-    assert.equal(input(tree, 'apply_role_arn').value, editing ? '' : `arn:aws:iam::${account}:role/msp-ci-apply`);
+    assert.equal(input(tree, 'apply_role_arn').value, '');
     input(tree, 'account_id').onChange({ target: { value: next } });
     tree = h.render('BindingForm', props);
     assert.equal(input(tree, 'plan_role_arn').value, `arn:aws:iam::${next}:role/msp-ci-plan-readonly`);
-    assert.equal(input(tree, 'apply_role_arn').value, editing ? '' : `arn:aws:iam::${next}:role/msp-ci-apply`);
+    assert.equal(input(tree, 'apply_role_arn').value, '');
     input(tree, 'plan_role_arn').onChange({ target: { value: 'custom-plan' } });
     input(tree, 'apply_role_arn').onChange({ target: { value: '' } });
     tree = h.render('BindingForm', props);
@@ -100,7 +100,6 @@ test('unconfirmed bucket account does not derive state roles before confirmation
     provenance: { state_account_id: { needs_input: true, references: [] } } }, editing: false, errors: {} };
   let tree = h.render('BindingForm', props);
   assert.equal(input(tree, 'state_role_arn').value, '');
-  assert.equal(input(tree, 'state_apply_role_arn').value, '');
   input(tree, 'state_account_id').onChange({ target: { value: next } });
   tree = h.render('BindingForm', props);
   assert.equal(input(tree, 'state_role_arn').value, `arn:aws:iam::${next}:role/msp-state-reader`);
@@ -109,7 +108,6 @@ test('unconfirmed bucket account does not derive state roles before confirmation
   input(tree, 'state_account_id').onChange({ target: { value: '333333333333' } });
   tree = h.render('BindingForm', props);
   assert.equal(input(tree, 'state_role_arn').value, 'custom-reader');
-  assert.equal(input(tree, 'state_apply_role_arn').value, 'arn:aws:iam::333333333333:role/msp-state-writer');
 });
 
 test('a rediscovered candidate preserves an explicitly absent apply role', () => {

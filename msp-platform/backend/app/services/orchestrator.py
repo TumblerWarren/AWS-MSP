@@ -204,7 +204,7 @@ class Orchestrator:
 
     @staticmethod
     def _require_restore_role(target: dict[str, Any]) -> None:
-        providers = target.get("provider_roles") or target.get("engine_config", {}).get("provider_roles") or {}
+        providers = target.get("provider_roles") or (target.get("engine_config") or {}).get("provider_roles") or {}
         if not target.get("apply_role_arn") or any(not role.get("apply_role_arn") for role in providers.values()):
             raise HTTPException(409, "Set the apply role your repository's pipeline uses to enable Restore AWS")
 
@@ -565,7 +565,6 @@ class Orchestrator:
             repo_norm = repo.strip().lower()
             verified = [t for t in verified if (t.get("repo") or "").strip().lower() == repo_norm]
         if verified:
-            central_repo = self.settings.resolved_central_runner_repo
             specs: list[dict[str, Any]] = []
             for t in verified:
                 if t.get("runner") == "central":
@@ -634,7 +633,6 @@ class Orchestrator:
     ) -> dict[str, Any]:
         results = []
         scan_targets: list[dict[str, Any]] = []
-        central_repo = self.settings.resolved_central_runner_repo
         for idx, spec in enumerate(specs):
             repo = spec["repo"]
             root = spec.get("root_dir")
@@ -757,7 +755,6 @@ class Orchestrator:
                 by_runner.setdefault((runner_repo, wf_file), []).append(t)
 
         started_dt = datetime.fromisoformat(scan["started_at"])
-        central_repo = self.settings.resolved_central_runner_repo
         for (runner_repo, wf_file), pending_targets in by_runner.items():
             gh = self._gh(runner_repo)
             try:
@@ -1562,6 +1559,9 @@ class Orchestrator:
             )
 
         first = findings[0]
+        target = self._verified_target_for(first)
+        if target:
+            self._require_restore_role(target)
         if not first.state_lineage or first.state_serial is None or not first.commit_sha or any(
             workspace(f) != workspace(first) for f in findings
         ):
@@ -1658,7 +1658,7 @@ class Orchestrator:
                     else "No approvals bucket is configured, so the restore stops after the plan.")}
             ),
         }
-        default_run_url = f"https://github.com/{gh.repo}/actions/workflows/{gh.workflow_aliases.get(workflow_name, workflow_name)}"
+        default_run_url = f"https://github.com/{gh.repo}/actions/workflows/{workflow_name}"
         remediations = []
         for finding in findings:
             finding.status = "remediating"
@@ -3141,9 +3141,9 @@ class Orchestrator:
                 "repo": target["repo"],
                 "root_dir": target["root_dir"],
                 "workspace": target.get("workspace") or "default",
-                "runner_repo": self.settings.resolved_central_runner_repo,
+                "runner_repo": target["repo"],
                 "workflow_file": "msp-drift.yml",
-                "ref": t.get("branch"),
+                "ref": target.get("branch"),
                 "inputs": {
                     "target": json.dumps(self._target_payload(target)),
                     "engine": str(target.get("engine") or finding.engine or "terraform"),
@@ -3870,9 +3870,9 @@ class Orchestrator:
                             "repo": target_obj["repo"],
                             "root_dir": target_obj["root_dir"],
                             "workspace": target_obj.get("workspace") or "default",
-                            "runner_repo": self.settings.resolved_central_runner_repo,
+                            "runner_repo": target_obj["repo"],
                             "workflow_file": "msp-drift.yml",
-                            "ref": t.get("branch"),
+                            "ref": target_obj.get("branch"),
                             "inputs": {
                                 "target": json.dumps(self._target_payload(target_obj)),
                                 "engine": str(target_obj.get("engine") or finding.engine or "terraform"),

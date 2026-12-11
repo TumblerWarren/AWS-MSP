@@ -264,10 +264,7 @@ def test_drift_plan_writes_redacted_report_through_the_shared_path(tmp_path, mon
 
 
 def test_apply_reads_only_the_receipt_path_the_restore_workflow_provides():
-    workflow = (REPO_ROOT / ".github/workflows/central-restore.yml").read_text(encoding="utf-8")
+    workflow = (REPO_ROOT / ".github/workflows/msp-restore.yml").read_text(encoding="utf-8")
     assert "$RUNNER_TEMP/reviewed.tfplan" in workflow
     assert "REVIEWED_PLAN_PATH" not in workflow
     assert "REVIEWED_PLAN_PATH" not in Path(runner.__file__).read_text(encoding="utf-8")
-
-
-

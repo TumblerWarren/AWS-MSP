@@ -102,7 +102,7 @@ def run_container(
         backend_command = action_label in ("init", "state", "workspace")
         if role_failure and state_access.get("account") and (backend_command or
                 state_access.get("role") and state_access["role"].lower().encode() in error):
-            role = "msp-state-writer" if action_label == "apply" else "msp-state-reader"
+            role = "msp-state-reader"
             raise RuntimeError(f"Account {state_access['account']} has no {role} role MSP can assume. Deploy the MSP StackSet to the state account.")
         if backend_command or b"s3" in error or b"kms" in error:
             raise RuntimeError(f"Access denied to state s3://{state_access['bucket']}/{state_access['key']}. A bucket or key policy may deny the role.")

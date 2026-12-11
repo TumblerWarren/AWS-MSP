@@ -82,7 +82,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
         if not (settings.resolved_central_runner_repo and settings.github_token.strip() and not settings.dry_run_github):
             raise HTTPException(400, "Configure the central GitHub repository and credentials first.")
         central_repo = target["repo"]
-        branch = target.get("branch")
+        branch = target.get("branch") or settings.registered_repositories.get(target["repo"], "main")
         return GitHubClient(central_repo, settings.github_token, branch)
 
     async def start_verification(target_id: str, *, repin: bool) -> dict:
@@ -176,7 +176,18 @@ def router(settings: Settings, store: Store) -> APIRouter:
                    if target.get("repo", "").lower() == repo and target.get("status") == "verifying"]
         if not targets:
             return []
-        return [await refresh(target["id"]) for target in targets]
+        results = []
+        groups = {}
+        for target in targets:
+            gh = client(target)
+            groups.setdefault((gh.repo, gh.default_branch), (gh, []))[1].append(target)
+        for gh, grouped in groups.values():
+            try:
+                runs = await gh.list_workflow_runs("msp-verify.yml", per_page=100)
+            except (GitHubError, httpx.RequestError) as exc:
+                raise HTTPException(502, "GitHub verification status is temporarily unavailable.") from exc
+            results.extend([await refresh_from_runs(target, gh, runs) for target in grouped])
+        return results
     @routes.post("/{target_id}/refresh")
     async def refresh(target_id: str) -> dict:
         target = current(target_id)

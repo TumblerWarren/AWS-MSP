@@ -167,7 +167,7 @@ def test_dynamic_bedrock_settings_and_onboarding_approval():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["central", "repo"])
+@pytest.mark.parametrize("mode", ["repo"])
 async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path, mode):
     store = Store(f"sqlite:///{tmp_path / 'central.db'}")
     store.init_db()
@@ -458,7 +458,7 @@ async def test_multi_repo_scan_correlation_and_sync_isolation(tmp_path: Path):
         "account_id": "123456789012", "region": "us-west-2", "commit_sha": "c" * 40,
         "ref": "refs/heads/release", "run_id": 500, "state_serial": 1, "state_lineage": "lin-b",
     }
-    runs = [{"id": 500, "run_number": 50, "status": "completed", "conclusion": "success", "head_branch": "main", "html_url": "https://gh/500"}]
+    runs = [{"id": 500, "run_number": 50, "status": "completed", "conclusion": "success", "head_branch": "release", "html_url": "https://gh/500"}]
     with (
         patch("app.services.github_client.GitHubClient.list_workflow_runs", AsyncMock(return_value=runs)),
         patch("app.services.github_client.GitHubClient.list_run_artifacts", AsyncMock(return_value=[{"id": 9, "name": "drift-report-1", "expired": False}])),
@@ -861,4 +861,3 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
     assert "acknowledged_high_risk" not in gate_kwargs[0]
     policy_out = json.loads((work / "out" / "policy.json").read_text(encoding="utf-8"))
     assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "review" for c in policy_out["checks"])
-

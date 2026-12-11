@@ -104,9 +104,9 @@ def investigator_role_for(finding: Finding, settings: Settings) -> str:
     """The read-only role MSP assumes to investigate a finding: ``<prefix>member-investigator`` in the finding's account.
 
     The same role is used in every account, including the account MSP runs in, so investigation never depends on
-    any other role. It comes from bootstrap/org/readonly-role.json (ReadOnlyAccess plus CloudTrail read, with
+    any other role. It comes from bootstrap/org/roles.json (ReadOnlyAccess plus CloudTrail read, with
     secrets, parameters, KMS decrypt and S3 object reads denied). Plan roles are never used: they can read state and
-    secrets. Only a finding without a real account ID (the offline demo) falls back to the configured role.
+    secrets. A finding without a real account ID (the offline demo) receives no AWS tools.
     """
     account = finding.account_id or ""
     if re.fullmatch(r"\d{12}", account):

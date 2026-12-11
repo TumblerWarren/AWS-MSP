@@ -1,6 +1,6 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "MSP member and optional state roles. Deploy once in each account.",
+  "Description": "Organization-wide read-only plan, state-reader and investigator roles",
   "Parameters": {
     "HubAccountId": {
       "Type": "String",
@@ -16,28 +16,23 @@
       "Default": "msp-",
       "AllowedPattern": "[A-Za-z0-9+=,.@_-]{1,40}"
     },
-    "IsStateAccount": {
-      "Type": "String",
-      "Default": "false",
-      "AllowedValues": [
-        "true",
-        "false"
-      ]
-    },
-    "StateBucketNames": {
-      "Type": "CommaDelimitedList",
-      "Default": "",
-      "Description": "Exact state bucket names in this account. Required when IsStateAccount is true; '*' is not allowed."
-    },
-    "LockTableNames": {
-      "Type": "CommaDelimitedList",
-      "Default": "msp-*"
-    },
     "HubBackendRoleName": {
       "Type": "String",
       "Default": "msp-platform-task-role",
       "AllowedPattern": "[A-Za-z0-9+=,.@_/-]{1,64}",
       "Description": "Hub role the MSP backend runs as. It assumes member-investigator to investigate findings here."
+    },
+    "StateKmsKeyArns": {
+      "Type": "CommaDelimitedList",
+      "Default": "",
+      "Description": "Customer-managed KMS key ARNs for state objects; empty needs no KMS permission."
+    },
+    "StateBucketPrefix": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^[a-z0-9.-]*$",
+      "MaxLength": 40,
+      "Description": "Prefix shared by all state bucket names; empty allows all buckets in this account."
     }
   },
   "Conditions": {
@@ -53,15 +48,7 @@
         }
       ]
     },
-    "StateAccount": {
-      "Fn::Equals": [
-        {
-          "Ref": "IsStateAccount"
-        },
-        "true"
-      ]
-    },
-    "HasStateBuckets": {
+    "HasStateKmsKeys": {
       "Fn::Not": [
         {
           "Fn::Equals": [
@@ -69,7 +56,7 @@
               "Fn::Join": [
                 "",
                 {
-                  "Ref": "StateBucketNames"
+                  "Ref": "StateKmsKeyArns"
                 }
               ]
             },
@@ -180,209 +167,6 @@
         ]
       }
     },
-    "StateReader": {
-      "Type": "AWS::IAM::Role",
-      "Condition": "StateAccount",
-      "Properties": {
-        "RoleName": {
-          "Fn::Sub": "${RolePrefix}state-reader"
-        },
-        "MaxSessionDuration": 3600,
-        "AssumeRolePolicyDocument": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Effect": "Allow",
-              "Action": "sts:AssumeRole",
-              "Principal": {
-                "AWS": {
-                  "Fn::If": [
-                    "HasOrganization",
-                    "*",
-                    {
-                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
-                    }
-                  ]
-                }
-              },
-              "Condition": {
-                "Fn::If": [
-                  "HasOrganization",
-                  {
-                    "StringEquals": {
-                      "aws:PrincipalOrgID": {
-                        "Ref": "OrganizationId"
-                      }
-                    },
-                    "ArnLike": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/msp-ci-plan-readonly"
-                        },
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::*:role/${RolePrefix}member-plan"
-                        }
-                      ]
-                    }
-                  },
-                  {
-                    "ArnEquals": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/msp-ci-plan-readonly"
-                        }
-                      ]
-                    }
-                  }
-                ]
-              }
-            }
-          ]
-        },
-        "Policies": [
-          {
-            "PolicyName": "StateAccess",
-            "PolicyDocument": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:ListBucket"
-                  ],
-                  "Resource": {
-                    "Fn::Split": [
-                      ",",
-                      {
-                        "Fn::Join": [
-                          "",
-                          [
-                            {
-                              "Fn::Sub": "arn:${AWS::Partition}:s3:::"
-                            },
-                            {
-                              "Fn::Join": [
-                                ",arn:aws:s3:::",
-                                {
-                                  "Ref": "StateBucketNames"
-                                }
-                              ]
-                            },
-                            ""
-                          ]
-                        ]
-                      }
-                    ]
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      }
-                    }
-                  }
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:GetObject",
-                    "s3:GetObjectVersion"
-                  ],
-                  "Resource": {
-                    "Fn::Split": [
-                      ",",
-                      {
-                        "Fn::Join": [
-                          "",
-                          [
-                            {
-                              "Fn::Sub": "arn:${AWS::Partition}:s3:::"
-                            },
-                            {
-                              "Fn::Join": [
-                                "/*,arn:aws:s3:::",
-                                {
-                                  "Ref": "StateBucketNames"
-                                }
-                              ]
-                            },
-                            "/*"
-                          ]
-                        ]
-                      }
-                    ]
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      }
-                    }
-                  }
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "kms:Decrypt"
-                  ],
-                  "Resource": {
-                    "Fn::Sub": "arn:${AWS::Partition}:kms:*:${AWS::AccountId}:key/*"
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "kms:ViaService": {
-                        "Fn::Sub": "s3.${AWS::Region}.${AWS::URLSuffix}"
-                      }
-                    }
-                  }
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "dynamodb:GetItem",
-                    "dynamodb:DescribeTable"
-                  ],
-                  "Resource": {
-                    "Fn::Split": [
-                      ",",
-                      {
-                        "Fn::Join": [
-                          "",
-                          [
-                            {
-                              "Fn::Sub": "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/"
-                            },
-                            {
-                              "Fn::Join": [
-                                ",arn:aws:dynamodb:*:*:table/",
-                                {
-                                  "Ref": "LockTableNames"
-                                }
-                              ]
-                            },
-                            ""
-                          ]
-                        ]
-                      }
-                    ]
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      },
-                      "aws:RequestedRegion": {
-                        "Ref": "AWS::Region"
-                      }
-                    }
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      }
-    },
     "MemberInvestigator": {
       "Type": "AWS::IAM::Role",
       "Properties": {
@@ -478,6 +262,132 @@
           }
         ]
       }
+    },
+    "StateReader": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${RolePrefix}state-reader"
+        },
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "sts:AssumeRole",
+              "Principal": {
+                "AWS": {
+                  "Fn::If": [
+                    "HasOrganization",
+                    "*",
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
+                    }
+                  ]
+                }
+              },
+              "Condition": {
+                "Fn::If": [
+                  "HasOrganization",
+                  {
+                    "StringEquals": {
+                      "aws:PrincipalOrgID": {
+                        "Ref": "OrganizationId"
+                      }
+                    },
+                    "ArnLike": {
+                      "aws:PrincipalArn": [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/msp-ci-plan-readonly"
+                        },
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::*:role/${RolePrefix}member-plan"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "ArnEquals": {
+                      "aws:PrincipalArn": [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/msp-ci-plan-readonly"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "ReadState",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:s3:::${StateBucketPrefix}*/*.tfstate"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceAccount": {
+                        "Ref": "AWS::AccountId"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:ListBucket",
+                    "s3:GetBucketLocation"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:s3:::${StateBucketPrefix}*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceAccount": {
+                        "Ref": "AWS::AccountId"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Fn::If": [
+                    "HasStateKmsKeys",
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "kms:Decrypt",
+                        "kms:DescribeKey"
+                      ],
+                      "Resource": {
+                        "Ref": "StateKmsKeyArns"
+                      },
+                      "Condition": {
+                        "StringLike": {
+                          "kms:ViaService": "s3.*.amazonaws.com"
+                        }
+                      }
+                    },
+                    {
+                      "Ref": "AWS::NoValue"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
     }
   },
   "Outputs": {
@@ -489,15 +399,6 @@
         ]
       }
     },
-    "StateReaderArn": {
-      "Value": {
-        "Fn::GetAtt": [
-          "StateReader",
-          "Arn"
-        ]
-      },
-      "Condition": "StateAccount"
-    },
     "MemberInvestigatorArn": {
       "Value": {
         "Fn::GetAtt": [
@@ -505,54 +406,14 @@
           "Arn"
         ]
       }
-    }
-  },
-  "Rules": {
-    "StateBucketsAreExplicit": {
-      "Assertions": [
-        {
-          "Assert": {
-            "Fn::Not": [
-              {
-                "Fn::Contains": [
-                  {
-                    "Ref": "StateBucketNames"
-                  },
-                  "*"
-                ]
-              }
-            ]
-          },
-          "AssertDescription": "StateBucketNames must list exact bucket names, not '*'."
-        }
-      ]
     },
-    "StateAccountNamesBuckets": {
-      "RuleCondition": {
-        "Fn::Equals": [
-          {
-            "Ref": "IsStateAccount"
-          },
-          "true"
+    "StateReaderArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "StateReader",
+          "Arn"
         ]
-      },
-      "Assertions": [
-        {
-          "Assert": {
-            "Fn::Not": [
-              {
-                "Fn::Contains": [
-                  {
-                    "Ref": "StateBucketNames"
-                  },
-                  ""
-                ]
-              }
-            ]
-          },
-          "AssertDescription": "A state account must list its state bucket names in StateBucketNames."
-        }
-      ]
+      }
     }
   }
 }

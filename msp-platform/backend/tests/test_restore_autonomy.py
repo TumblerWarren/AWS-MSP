@@ -535,7 +535,7 @@ def test_the_apply_job_keeps_the_sandbox_environment_only_for_the_oidc_subject_c
     text = RESTORE_WORKFLOW.read_text(encoding="utf-8")
     assert "needs no required reviewers" in text and "OIDC trust" in text
     bootstrap = (Path(__file__).resolve().parents[2] / "bootstrap" / "main.tf").read_text(encoding="utf-8")
-    assert "environment:sandbox" in bootstrap  # the apply role's trust is why the name stays
+    assert "msp-ci-apply" not in bootstrap  # repository pipeline owns the apply trust
 
 
 def test_the_authorization_is_verified_before_the_candidate_runs_and_before_apply_credentials():
@@ -553,7 +553,7 @@ def test_the_authorization_is_verified_before_the_candidate_runs_and_before_appl
     read = next(i for i, step in enumerate(plan_steps) if step.get("id") == "authorization-read")
     assert scope < read < check < candidate
     assert plan_steps[read]["with"]["inline-session-policy"] == "${{ steps.authorization-scope.outputs.policy }}"
-    assert plan_steps[read]["with"]["role-to-assume"] == "${{ secrets.AWS_CI_PLAN_ROLE_ARN }}"
+    assert plan_steps[read]["with"]["role-to-assume"] == "${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}"
     assert plan_steps[read]["with"]["output-env-credentials"] is False and plan_steps[read]["with"]["output-credentials"] is True
     assert plan_steps[check]["env"]["AWS_ACCESS_KEY_ID"] == "${{ steps.authorization-read.outputs.aws-access-key-id }}"
     apply_steps = jobs["apply"]["steps"]
@@ -585,7 +585,7 @@ def test_the_shared_receipt_secret_is_removed_everywhere():
 
 def test_the_workflow_takes_only_the_authorization_hash_as_a_dispatch_input_and_feeds_the_runner():
     workflow = yaml.safe_load(RESTORE_WORKFLOW.read_text(encoding="utf-8"))
-    inputs = (workflow.get(True) or workflow["on"])["workflow_dispatch"]["inputs"]
+    inputs = (workflow.get(True) or workflow["on"])["workflow_call"]["inputs"]
     assert inputs["authorization_sha256"]["required"] is False and inputs["authorization_sha256"]["default"] == ""
     assert "authorization" not in inputs  # no token travels through the dispatch
     assert workflow["env"]["MSP_RESTORE_AUTHORIZATION_SHA256"] == "${{ inputs.authorization_sha256 }}"
@@ -654,9 +654,10 @@ def settings(tmp_path, **overrides):
 
 def seed(cfg):
     store = Store(cfg.database_url)
-    store.insert_targets([TF_TARGET])
+    target = {**TF_TARGET, "apply_role_arn": "arn:aws:iam::123456789012:role/repository-apply"}
+    store.insert_targets([target])
     orch = Orchestrator(store, cfg)
-    identity = reviewed_identity(orch._target_payload(TF_TARGET), "lineage", 1, None)
+    identity = reviewed_identity(orch._target_payload(target), "lineage", 1, None)
     findings = list(orch._ingest_workflow_report(
         redact_plan(ec2_tag_drift_plan()),
         {"engine": "terraform", "target_id": "target", "repo": "acme/infra", "root_dir": ".", "workspace": "default",

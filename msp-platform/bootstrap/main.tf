@@ -63,11 +63,7 @@ locals {
     "repo:${local.repo_parts[0]}@*/${local.repo_parts[1]}@*:*",
     var.platform_github_repo != "" ? "repo:${var.platform_github_repo}:*" : ""
   ], [for repo in setunion(var.additional_github_repositories, var.onboarded_github_repositories) : "repo:${repo}:*"]))
-  allowed_apply_subs = distinct(compact(concat([
-    "repo:${var.github_repo}:environment:sandbox",
-    "repo:${local.repo_parts[0]}@*/${local.repo_parts[1]}@*:environment:sandbox",
-    var.platform_github_repo != "" ? "repo:${var.platform_github_repo}:environment:sandbox" : ""
-  ], [for repo in setunion(var.additional_github_repositories, var.onboarded_github_repositories) : "repo:${repo}:environment:sandbox"])))
+
 }
 
 # --- Terraform State Bucket (native S3 lockfile locking in TF >= 1.10) ---
@@ -430,11 +426,6 @@ output "account_id" {
   value = data.aws_caller_identity.current.account_id
 }
 
-# Opt in only after deploying the spoke roles; defaults preserve single-account bootstrap.
-variable "enable_multi_account" {
-  type    = bool
-  default = false
-}
 variable "organization_id" {
   type    = string
   default = ""
@@ -445,7 +436,7 @@ variable "role_prefix" {
 }
 
 data "aws_iam_policy_document" "spoke_assume" {
-  for_each = var.enable_multi_account ? toset(["plan"]) : toset([])
+  for_each = toset(["plan"])
   statement {
     actions = ["sts:AssumeRole"]
     resources = [

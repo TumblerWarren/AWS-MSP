@@ -50,3 +50,42 @@ def test_platform_task_permissions_are_storage_and_investigation_only():
 def test_guard_rejects_customer_writes(action, resource):
     with pytest.raises(AssertionError):
         assert_backend_permissions([{"actions": [action], "resources": [resource]}])
+
+
+def test_org_template_has_exactly_three_read_only_roles():
+    import json
+    doc = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
+    assert set(doc["Resources"]) == {"MemberPlan", "StateReader", "MemberInvestigator"}
+    assert set(doc["Parameters"]) == {"HubAccountId", "OrganizationId", "RolePrefix", "HubBackendRoleName", "StateKmsKeyArns", "StateBucketPrefix"}
+    for name, role in doc["Resources"].items():
+        props = role["Properties"]
+        assert all(p["Fn::Sub"].rsplit("/", 1)[-1] in {"ReadOnlyAccess", "AWSCloudTrail_ReadOnlyAccess"} for p in props.get("ManagedPolicyArns", []))
+        for policy in props.get("Policies", []):
+            for raw in policy["PolicyDocument"]["Statement"]:
+                statement = raw["Fn::If"][1] if "Fn::If" in raw else raw
+                if statement["Effect"] != "Allow":
+                    continue
+                actions = statement["Action"]
+                if name == "MemberPlan":
+                    assert actions == ["sts:AssumeRole"]
+                    assert statement["Resource"]["Fn::Sub"].endswith("${RolePrefix}state-reader")
+                else:
+                    assert name == "StateReader"
+                    if actions[0].startswith("s3:"):
+                        assert set(actions) <= {"s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"}
+                        assert statement["Condition"] == {"StringEquals": {"aws:ResourceAccount": {"Ref": "AWS::AccountId"}}}
+                        assert statement["Resource"]["Fn::Sub"] in {"arn:aws:s3:::${StateBucketPrefix}*/*.tfstate", "arn:aws:s3:::${StateBucketPrefix}*"}
+                    else:
+                        assert actions == ["kms:Decrypt", "kms:DescribeKey"]
+                        assert raw["Fn::If"][0] == "HasStateKmsKeys"
+                        assert statement["Resource"] == {"Ref": "StateKmsKeyArns"}
+                        assert statement["Condition"] == {"StringLike": {"kms:ViaService": "s3.*.amazonaws.com"}}
+
+
+@pytest.mark.parametrize("prefix, expected", [("", "arn:aws:s3:::*/*.tfstate"), ("tf-state", "arn:aws:s3:::tf-state*/*.tfstate")])
+def test_state_bucket_prefix_renders_the_object_scope(prefix, expected):
+    import json
+    doc = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
+    assert doc["Parameters"]["StateBucketPrefix"]["Default"] == ""
+    statements = doc["Resources"]["StateReader"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    assert statements[0]["Resource"]["Fn::Sub"].replace("${StateBucketPrefix}", prefix) == expected

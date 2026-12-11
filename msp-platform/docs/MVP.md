@@ -94,7 +94,7 @@ MSP writes only GitHub branches, PRs and workflow dispatches, and its own report
 
 1. Apply `bootstrap/` for MSP's state bucket, GitHub OIDC, platform deployment role and read-only plan role.
 2. Apply `infra/` for the backend, report/approval storage, operations table and worker.
-3. Deploy `bootstrap/org` read-only investigator and plan roles in all accounts, including the hub; configure explicit state buckets for state-reader in state accounts.
+3. Deploy `bootstrap/org` read-only investigator and plan roles in all accounts, including the hub; target the organization root for all present and future member accounts.
 4. Set backend authentication, GitHub token, repository and `MSP_WORKFLOWS_REF` to a published MSP SHA. Merge the caller installation PR in each IaC repository.
 5. Configure repository GitHub environments and read-only plan roles. Enter the repository's existing apply role only when enabling Restore AWS; the workflow signs in directly with it.
 6. Discover, review, approve and verify each target, then scan. Repository decisions, Update IaC PR checks and the saved-plan restore gate retain the five hard blocks and two human checkpoints.
@@ -141,3 +141,9 @@ Not verified (do these before relying on it):
 | `docs/design/` | Decisions and designs; `docs/research/` the scenario matrix |
 
 Tests: `cd backend; uv sync; .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider`.
+
+## Encrypted state
+
+Default S3 encryption needs no KMS configuration. For a customer-managed key, set its ARN in StackSet `StateKmsKeyArns` (Terraform `state_kms_key_arns`; CLI `'ParameterKey=StateKmsKeyArns,ParameterValue="arn1,arn2"'`) and update the StackSet. The key policy must enable account-root IAM policies or explicitly allow `arn:aws:iam::<account>:role/<prefix>state-reader` to `kms:Decrypt`/`kms:DescribeKey`; see the [example key-policy statement](../bootstrap/org/README.md#encrypted-state).
+
+State-reader can read any `*.tfstate` object in any bucket of its own account; state can contain secrets. Set `StateBucketPrefix` (`state_bucket_prefix`) to narrow bucket names, for example `tf-state`; empty matches all buckets. The prefix must match every state bucket you use, and changes require a StackSet update.

@@ -97,17 +97,6 @@ def drift_entries(plan: ChangeSet | dict[str, Any]) -> list[DriftEntry]:
     return out
 
 
-def _sensitive_digests_by_address(plan: dict[str, Any]) -> dict[str, list[str]]:
-    already_redacted = bool(plan.get("msp_redacted"))
-    by_addr: dict[str, list[str]] = {}
-    for entry in plan.get("resource_drift") or []:
-        if entry.get("mode", "managed") != "managed" or "address" not in entry:
-            continue
-        change = entry.get("change") or {}
-        digest = change.get("msp_sensitive_digest") if already_redacted else change_sensitive_digest(change)
-        if isinstance(digest, str) and digest:
-            by_addr.setdefault(str(entry["address"]), []).append(digest)
-    return {addr: sorted(set(digests)) for addr, digests in by_addr.items()}
 
 
 def drift_hash(plan: ChangeSet | dict[str, Any], addresses: Iterable[str]) -> str:

@@ -100,6 +100,7 @@ def test_ingested_restore_evidence_dispatches_bound_target(engine, tmp_path, mon
         evidence = ec2_tag_drift_plan()
         target = {"repo": "acme/infra", "root_dir": ".", "workspace": "default", "account_id": "123456789012",
                   "region": "us-east-1", "plan_role_arn": "arn:aws:iam::123456789012:role/plan",
+                  "apply_role_arn": "arn:aws:iam::123456789012:role/repo-apply",
                   "state_locator": "s3://state-test/app.tfstate", "terraform_version": "1.10.5"}
         lineage, serial = "lineage", 1
         digest = None

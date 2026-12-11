@@ -52,7 +52,7 @@ def session_provider_keys(target: dict[str, Any]) -> set[str]:
     keys = set()
     for key, role in roles.items():
         pair = (role["plan_role_arn"], role.get("apply_role_arn", ""))
-        if pair[0] == held[0] and (not held[1] or pair[1] == held[1]):
+        if pair[0] == held[0] and (not pair[1] or not held[1] or pair[1] == held[1]):
             keys.add(key)
         elif pair[0] == held[0] or (held[1] and pair[1] == held[1]) or any(is_hub_role(arn, target) for arn in pair):
             raise ValueError(

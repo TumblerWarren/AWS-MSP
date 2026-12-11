@@ -7,54 +7,45 @@ terraform {
     }
   }
 }
-
-provider "aws" {
-  region = var.region
-}
-
+provider "aws" { region = var.region }
 variable "region" {
   type    = string
   default = "ap-south-1"
 }
-variable "hub_account_id" {
-  type = string
-}
-variable "organization_id" {
-  type = string
-}
-variable "ou_ids" {
-  type = set(string)
-}
-variable "state_account_ids" {
-  type    = set(string)
-  default = []
+variable "hub_account_id" { type = string }
+variable "organization_id" { type = string }
+variable "target_ids" {
+  description = "Organization root or OU IDs. Target the root to cover every current and future member account."
+  type        = set(string)
 }
 variable "role_prefix" {
   type    = string
   default = "msp-"
 }
-variable "state_bucket_names" {
-  description = "Exact state bucket names in the state accounts. Required when state_account_ids is set."
-  type        = list(string)
-  default     = []
-  validation {
-    condition     = !contains(var.state_bucket_names, "*") && alltrue([for name in var.state_bucket_names : name != ""])
-    error_message = "List exact state bucket names. '*' would let the state roles read and write every bucket in the account."
-  }
+variable "hub_backend_role_name" {
+  type    = string
+  default = "msp-platform-task-role"
 }
-variable "lock_table_names" {
+variable "state_kms_key_arns" {
   type    = list(string)
-  default = ["msp-*"]
+  default = []
+}
+variable "state_bucket_prefix" {
+  type    = string
+  default = ""
+  validation {
+    condition     = length(var.state_bucket_prefix) <= 40 && can(regex("^[a-z0-9.-]*$", var.state_bucket_prefix))
+    error_message = "State bucket prefix must be at most 40 lowercase letters, digits, dots or hyphens."
+  }
 }
 variable "call_as" {
   type    = string
   default = "SELF"
   validation {
     condition     = contains(["SELF", "DELEGATED_ADMIN"], var.call_as)
-    error_message = "Use SELF in management or DELEGATED_ADMIN in a registered delegated administrator."
+    error_message = "Use SELF or DELEGATED_ADMIN."
   }
 }
-
 resource "aws_cloudformation_stack_set" "roles" {
   name             = "msp-organization-roles"
   permission_model = "SERVICE_MANAGED"
@@ -62,50 +53,22 @@ resource "aws_cloudformation_stack_set" "roles" {
   capabilities     = ["CAPABILITY_NAMED_IAM"]
   template_body    = file("${path.module}/roles.json")
   parameters = {
-    HubAccountId     = var.hub_account_id
-    OrganizationId   = var.organization_id
-    RolePrefix       = var.role_prefix
-    IsStateAccount   = "false"
-    StateBucketNames = join(",", var.state_bucket_names)
-    LockTableNames   = join(",", var.lock_table_names)
+    HubAccountId       = var.hub_account_id
+    OrganizationId     = var.organization_id
+    RolePrefix         = var.role_prefix
+    HubBackendRoleName = var.hub_backend_role_name
+    StateKmsKeyArns    = join(",", var.state_kms_key_arns)
+    StateBucketPrefix  = var.state_bucket_prefix
   }
   auto_deployment {
     enabled                          = true
     retain_stacks_on_account_removal = false
   }
 }
-
 resource "aws_cloudformation_stack_set_instance" "members" {
   stack_set_name = aws_cloudformation_stack_set.roles.name
   region         = var.region
   call_as        = var.call_as
   retain_stack   = false
-  deployment_targets {
-    organizational_unit_ids = var.ou_ids
-    accounts                = length(var.state_account_ids) > 0 ? var.state_account_ids : null
-    account_filter_type     = length(var.state_account_ids) > 0 ? "DIFFERENCE" : "NONE"
-  }
-}
-
-resource "aws_cloudformation_stack_set_instance" "state" {
-  count          = length(var.state_account_ids) > 0 ? 1 : 0
-  stack_set_name = aws_cloudformation_stack_set.roles.name
-  region         = var.region
-  call_as        = var.call_as
-  retain_stack   = false
-  parameter_overrides = {
-    IsStateAccount = "true"
-  }
-  deployment_targets {
-    organizational_unit_ids = var.ou_ids
-    accounts                = var.state_account_ids
-    account_filter_type     = "INTERSECTION"
-  }
-  depends_on = [aws_cloudformation_stack_set_instance.members]
-  lifecycle {
-    precondition {
-      condition     = length(var.state_bucket_names) > 0
-      error_message = "Set state_bucket_names to the exact state bucket names in the state accounts."
-    }
-  }
+  deployment_targets { organizational_unit_ids = var.target_ids }
 }

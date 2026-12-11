@@ -10,7 +10,7 @@ The engineer's repository-level decision and subsequent PR merge remain the two 
 
 The backend needs GitHub contents, pull requests, actions, workflows and checks write access to read code, prepare branches/PRs, install callers and dispatch/read runs. Reports are redacted and stored in MSP's own report bucket; approvals and operations remain in MSP storage.
 
-Deploy `bootstrap/org` read-only roles in every resource and state account. Investigation always uses member-investigator in the finding's account. Configure `organization_id` on infra to constrain cross-account trust. State-reader permissions require exact bucket names. No central execution mode or fallback investigator identity exists.
+Deploy `bootstrap/org` read-only roles in every resource and state account. Investigation always uses member-investigator in the finding's account. Configure `organization_id` on infra to constrain cross-account trust. The narrow state-reader handles cross-account state reads, restricted to *.tfstate, the configured bucket prefix and explicit customer KMS keys. No central execution mode or fallback investigator identity exists.
 
 The reusable workflows still call `central_runner.py` and `verify_target.py`: those names identify the runner implementation. Existing `runner: central` bindings identify the runner protocol and retain their hashes; they do not route execution to MSP's repository. OIDC `job_workflow_sha` and `job_workflow_ref` identify the called workflow's checkout revision.
 

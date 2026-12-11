@@ -8,11 +8,9 @@ export interface ProviderRoleRow {
   apply_role_arn: string;
 }
 
-export type ProviderRoles = Record<string, { account_id: string; region?: string; plan_role_arn: string; apply_role_arn: string }>;
+export type ProviderRoles = Record<string, { account_id: string; region?: string; plan_role_arn: string; apply_role_arn?: string }>;
 
-/** Standard role ARNs for an account. The target's own account uses the target's plan and apply roles, since the
- * runner session already holds them. The hub account uses the hub's CI roles (fixed names). Other accounts use the
- * member roles with MSP_ROLE_PREFIX. */
+/** Derive only read-only plan identities. Apply identities come from engineer bindings. */
 export function derivedRoles(account: string, hub: string, own?: { account: string; plan: string; apply: string },
   prefix = "msp-"): { plan: string; apply: string } {
   if (own && account === own.account && own.plan) return { plan: own.plan, apply: own.apply || "" };
@@ -48,11 +46,11 @@ export function providerRolesError(rows: ProviderRoleRow[]): string {
 export function rowsFromRoles(roles?: ProviderRoles): ProviderRoleRow[] {
   return Object.entries(roles ?? {}).map(([key, role]) => ({
     key, account_id: role.account_id, region: role.region ?? "",
-    plan_role_arn: role.plan_role_arn, apply_role_arn: role.apply_role_arn,
+    plan_role_arn: role.plan_role_arn, apply_role_arn: role.apply_role_arn ?? "",
   }));
 }
 
-/** Rows to the binding field. Empty role ARNs take the derived defaults. Fully empty rows are dropped. */
+/** Rows to the binding field. Empty plan role ARNs take read-only defaults; apply roles stay empty. Fully empty rows are dropped. */
 export function rolesFromRows(rows: ProviderRoleRow[], hub: string, own?: { account: string; plan: string; apply: string },
   prefix = "msp-"): ProviderRoles {
   return Object.fromEntries(rows.filter(row => row.key.trim() || row.account_id.trim()).map(row => {

@@ -189,7 +189,7 @@ def _serialize_finding(
         base["remediations"] = [_serialize_remediation(r) for r in rems]
         base["audit_events"] = [_serialize_audit(a) for a in store.list_audit(f.id)]
         target = orch._verified_target_for(f) if orch else store.find_verified_target(target_id=f.target_id, repo=f.repo, root_dir=f.root_dir, workspace=f.workspace)
-        providers = (target or {}).get("provider_roles") or (target or {}).get("engine_config", {}).get("provider_roles") or {}
+        providers = (target or {}).get("provider_roles") or ((target or {}).get("engine_config") or {}).get("provider_roles") or {}
         base["restore_unavailable_reason"] = ("Set the apply role your repository's pipeline uses to enable Restore AWS"
             if target and (not target.get("apply_role_arn") or any(not r.get("apply_role_arn") for r in providers.values())) else "")
         base["decision_surface"] = compile_decision_surface(f, report_payload)
@@ -792,4 +792,3 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 app = create_app()
-

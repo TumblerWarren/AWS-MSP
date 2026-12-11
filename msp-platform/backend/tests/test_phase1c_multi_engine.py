@@ -105,7 +105,7 @@ def test_central_workflows_have_engine_dispatch_input_and_allowlist():
         wf = yaml.safe_load((repo_root / ".github" / "workflows" / wf_name).read_text(encoding="utf-8"))
         # PyYAML parses `on:` as boolean True key in YAML 1.1
         on_section = wf.get("on") or wf.get(True)
-        inputs = on_section["workflow_dispatch"]["inputs"]
+        inputs = on_section["workflow_call"]["inputs"]
         assert "engine" in inputs, f"{wf_name} missing engine input"
         assert inputs["engine"]["required"] is False
         assert inputs["engine"]["default"] == "terraform"
@@ -294,4 +294,3 @@ async def test_orchestrator_and_verification_pass_engine_dispatch_input(tmp_path
             )
             assert dispatched[0][0] == "msp-restore.yml"
             assert dispatched[0][1]["engine"] == "terraform"
-

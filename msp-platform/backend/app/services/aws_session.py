@@ -5,7 +5,7 @@ Supports three credential modes out of the box:
 2. Temporary STS Session Credentials (`AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` + `AWS_SESSION_TOKEN`)
 3. Standard AWS credential chain (env vars, `~/.aws/credentials`, instance/ECS task role)
 
-When `MSP_INVESTIGATOR_ROLE_ARN` is set, assumes that read-only IAM role via STS so
+Assumes the finding account member-investigator read-only IAM role via STS so
 the AWS Labs MCP server subprocesses run strictly under read-only permissions.
 """
 

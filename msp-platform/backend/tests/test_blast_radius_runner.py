@@ -37,9 +37,9 @@ def test_aggregate_rechecks_live_pr_immediately_before_posting(tmp_path, base_re
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is required to execute the workflow's github-script step")
-    workflow = Path(__file__).resolve().parents[3] / ".github/workflows/central-pr-plan.yml"
+    workflow = Path(__file__).resolve().parents[3] / ".github/workflows/msp-pr-check.yml"
     steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["aggregate-gate"]["steps"]
-    script = next(step["with"]["script"] for step in steps if step.get("uses") == "actions/github-script@v7")
+    script = next(step["with"]["script"] for step in steps if step.get("uses") == "actions/github-script@v7" and "createCommitStatus" in step["with"]["script"])
     base, head = "b" * 40, "a" * 40
     (tmp_path / "out").mkdir()
     report = tmp_path / "out" / "aggregate.json"
@@ -466,7 +466,7 @@ def test_aggregate_blocks_when_prepare_failed_or_the_report_is_missing(pr, monke
 def test_pr_workflow_is_prepare_matrix_aggregate():
     import yaml
 
-    wf = yaml.safe_load((Path(__file__).resolve().parents[3] / ".github/workflows/central-pr-plan.yml").read_text(encoding="utf-8"))
+    wf = yaml.safe_load((Path(__file__).resolve().parents[3] / ".github/workflows/msp-pr-check.yml").read_text(encoding="utf-8"))
     jobs = wf["jobs"]
     assert set(jobs) == {"approval", "prepare", "plan-and-gate", "aggregate-gate"}
     assert jobs["prepare"]["needs"] == "approval" and set(jobs["plan-and-gate"]["needs"]) == {"approval", "prepare"}
@@ -475,15 +475,15 @@ def test_pr_workflow_is_prepare_matrix_aggregate():
     assert "always()" in jobs["aggregate-gate"]["if"]
     for job in jobs.values():
         assert isinstance(job["timeout-minutes"], int)
-    text = (Path(__file__).resolve().parents[3] / ".github/workflows/central-pr-plan.yml").read_text(encoding="utf-8")
+    text = (Path(__file__).resolve().parents[3] / ".github/workflows/msp-pr-check.yml").read_text(encoding="utf-8")
     assert text.count("context: 'MSP Policy Gate'") == 1
     assert "MSP_MAX_CONSUMER_UNITS" in text
     # The check run needs checks: write. No consumer approval input or S3 object remains.
     # Least privilege: only the aggregate job, which publishes it, can write checks.
-    assert "checks" not in wf["permissions"]
+    assert wf["permissions"]["checks"] == "write"
     assert wf["jobs"]["aggregate-gate"]["permissions"]["checks"] == "write"
     assert [name for name, job in wf["jobs"].items() if "checks" in (job.get("permissions") or {})] == ["aggregate-gate"]
-    assert "consumer_approvals" not in (wf.get(True) or wf["on"])["workflow_dispatch"]["inputs"]
+    assert "consumer_approvals" not in (wf.get(True) or wf["on"])["workflow_call"]["inputs"]
     assert "MSP_CONSUMER_APPROVALS" not in text and ".consumers/" not in text
 
 
@@ -569,7 +569,7 @@ def _run_publish_step(tmp_path, *, comments, final=None, me=None, step_name="com
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is required to execute the workflow's github-script step")
-    workflow = Path(__file__).resolve().parents[3] / ".github/workflows/central-pr-plan.yml"
+    workflow = Path(__file__).resolve().parents[3] / ".github/workflows/msp-pr-check.yml"
     steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["aggregate-gate"]["steps"]
     wanted = "Publish the MSP Policy Gate check run" if step_name == "check" else "Publish the MSP Policy Gate commit status and the PR comment"
     script = next(step["with"]["script"] for step in steps if step.get("name") == wanted)
