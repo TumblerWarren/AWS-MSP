@@ -91,6 +91,7 @@ def _serialize_remediation(rem: Remediation | None) -> dict[str, Any] | None:
         "branch_name": rem.branch_name,
         "patch_summary": rem.patch_summary,
         "patch_diff": rem.patch_diff,
+        "edit_plan": json.loads(rem.edit_plan_json) if rem.edit_plan_json else None,
         "policy_result": json.loads(rem.policy_result_json) if rem.policy_result_json else None,
         "error": rem.error,
         "created_at": rem.created_at.isoformat(),

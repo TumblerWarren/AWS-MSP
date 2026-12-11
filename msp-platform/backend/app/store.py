@@ -50,6 +50,7 @@ class Store:
                 "base_sha": "TEXT",
                 "decision_version": "TEXT",
                 "approval_record_json": "TEXT",
+                "edit_plan_json": "TEXT",
             },
         }
         with self.engine.begin() as conn:

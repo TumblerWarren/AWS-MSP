@@ -14,6 +14,15 @@ from lark.exceptions import LarkError
 from msp_policy import redact_plan
 from msp_policy.adoption import MISSING, at, evidence_equivalent, path_label
 from .prompt_budget import bounded_context
+from .terraform_inputs import InputResolver
+
+
+def edit_plan_files(plan: list[dict]) -> set[str]:
+    return {edit["file"] for row in plan for edit in row["edits"]}
+
+
+def edit_plan_markdown(plan: list[dict]) -> str:
+    return "### Terraform edit plan\n\n```json\n" + json.dumps(plan, indent=2).replace("`", "\\u0060") + "\n```"
 
 
 def adoption_targets(approvals: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -145,7 +154,7 @@ def literal_adoption_errors(
         if path.parent != PurePosixPath(root) or not name.endswith((".tf", ".tf.json")):
             continue
         try:
-            document = json.loads(content) if name.endswith(".tf.json") else hcl2.loads(content.decode("utf-8"))
+            document = json.loads(content) if name.endswith(".tf.json") else hcl2.loads(content.decode("utf-8-sig").replace("\r\n", "\n"))
             resources = document.get("resource", [])
             if isinstance(resources, dict):
                 resources = [resources]
@@ -179,4 +188,22 @@ def literal_adoption_errors(
             and not _nested_block_matches(candidate, item["live"], item.get("intended"), path)
         ):
             errors.append(f"Configured literal does not match approved_target_value: {label}")
+    return errors
+
+
+def effective_adoption_errors(
+    before: InputResolver, candidate: InputResolver, approvals: list[dict],
+) -> list[str]:
+    """Check statically known effective values when the source agrees with scan evidence."""
+    errors = []
+    for item in approvals:
+        path = tuple(item["path"])
+        original = before.resolved_value(item)
+        if original is MISSING or not evidence_equivalent(original, item["intended"], path):
+            continue
+        value = candidate.resolved_value(item)
+        if value is MISSING or value is None or not _literal(value):
+            continue
+        if not evidence_equivalent(value, item["live"], path) and not _conversion_requires_plan(value, item["live"]):
+            errors.append(f"Effective input does not match approved_target_value: {path_label(item['address'], path)}")
     return errors

@@ -41,8 +41,10 @@ from msp_policy import (
 )
 from msp_policy.adoption import evidence_value, json_collection, known, leaves, unknown_at
 from msp_policy.stacks import CANONICAL_ROOTS, validate_root_dir
-from msp_policy.static_check import agent_file_diff, validate_changed_paths
+from msp_policy.static_check import agent_file_diff
 from starlette.concurrency import run_in_threadpool
+from ..agents.patcher_targets import edit_plan_files, edit_plan_markdown
+from ..agents.patcher_workspace import prepare_adoption, validate_edit_paths
 
 from ..agents.investigator import (
     SYSTEM_PROMPT as INVESTIGATOR_SYSTEM_PROMPT,
@@ -1727,7 +1729,8 @@ class Orchestrator:
         return next(record for record in records if record.id == remediation_id)
 
     def _validate_and_scan_patch_files(
-        self, work_dir: Path, root_dir: str, *, protect_adoption: bool = False
+        self, work_dir: Path, root_dir: str, *, protect_adoption: bool = False,
+        allowed_files: set[str] | None = None,
     ) -> tuple[set[str], list[str]]:
         """Enforce path containment, no symlinks, regular file modes, and static HCL safety rules."""
         raw_out = subprocess.check_output(
@@ -1750,7 +1753,7 @@ class Orchestrator:
         if not files:
             raise RuntimeError("Patcher agent modified no files.")
 
-        paths = validate_changed_paths(files, allowed_roots=[root_dir], work_dir=work_dir)
+        paths = validate_edit_paths(files, root_dir, allowed_files=allowed_files, work_dir=work_dir)
         warnings.extend([*paths["errors"], *paths["warnings"]])
         for rel in sorted(files):
             if not rel.endswith((".tf", ".tofu", ".tf.json", ".tofu.json", ".terraform.lock.hcl")):
@@ -2029,8 +2032,22 @@ class Orchestrator:
                     update={"patcher_model_id": patch_model_id, "patcher_bedrock_region": patch_region}
                 )
                 patch_finding.root_dir = finding.root_dir
+                adoptions = meta.get("approved_adoptions")
+                patch_kwargs = {}
+                edit_plan = None
+                if adoptions:
+                    target_payload = self._target_payload(target_obj) if target_obj else {}
+                    secret_names = frozenset(entry["name"] for entry in (target_payload.get("secret_vars") or []))
+                    runtime_names = frozenset(target_payload.get("provider_variables") or {}) | secret_names
+                    prepared = await run_in_threadpool(
+                        prepare_adoption, work_dir, resolved_rel, tuple(target_payload.get("var_files") or []), adoptions,
+                        runtime_names=runtime_names, secret_names=secret_names,
+                    )
+                    edit_plan = prepared.plan
+                    rem.edit_plan_json = json.dumps(edit_plan)
+                    patch_kwargs["prepared_adoption"] = prepared
                 patch_prompt = build_patch_prompt(
-                    patch_finding, extra_instructions, approved_adoptions=meta.get("approved_adoptions"),
+                    patch_finding, extra_instructions, approved_adoptions=adoptions, edit_plan=edit_plan,
                 )
                 patch_trace = self.store.save_model_trace(
                     ModelTrace(
@@ -2052,7 +2069,8 @@ class Orchestrator:
                         finding=patch_finding,
                         settings=patcher_settings,
                         extra_instructions=extra_instructions,
-                        approved_adoptions=meta.get("approved_adoptions"),
+                        approved_adoptions=adoptions,
+                        **patch_kwargs,
                     )
                 except Exception as patch_exc:
                     patch_trace.status = "failed"
@@ -2086,7 +2104,8 @@ class Orchestrator:
                     raise RuntimeError(no_patch_error)
 
                 verified_files, boundary_warnings = self._validate_and_scan_patch_files(
-                    work_dir, finding.root_dir, protect_adoption=not dedicated_approval
+                    work_dir, finding.root_dir, protect_adoption=not dedicated_approval,
+                    allowed_files=edit_plan_files(edit_plan) if edit_plan is not None else None,
                 )
                 warning_note = ("\nWarnings: " + "; ".join(boundary_warnings)) if boundary_warnings else ""
                 self._check_patch_revision(finding, operation_key, operation)
@@ -2099,7 +2118,9 @@ class Orchestrator:
                         finding,
                         decided_by=decided_by,
                         rationale=rationale,
-                        patch_summary=patch.summary + warning_note,
+                        patch_summary=patch.summary + warning_note + (
+                            "\n\n" + edit_plan_markdown(edit_plan) if edit_plan is not None else ""
+                        ),
                         verified_files=verified_files,
                         scoped_addresses=scoped_addresses,
                         allow_scoped_changes=allow_scoped_changes,

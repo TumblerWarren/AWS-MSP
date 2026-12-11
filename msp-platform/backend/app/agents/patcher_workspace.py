@@ -14,8 +14,11 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
+from msp_policy.static_check import validate_changed_paths
+from msp_policy.redact import SENSITIVE_KEY_RE
 
 from .patcher_sandbox import SANDBOX_REPO, SANDBOX_USER
+from .terraform_inputs import InputResolver, variable_paths
 
 MAX_FILES = 5000
 MAX_REPO_BYTES = 32 * 1024 * 1024
@@ -35,6 +38,12 @@ _PRIVATE_NAME = re.compile(
 )
 _INVALID_PATH = re.compile(r'[\\:<>"|?*\x00-\x1f\x7f]')
 _PRIVATE_KEY = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_CREDENTIAL = re.compile(rb"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9]{30,}\b")
+_LITERAL_CREDENTIAL = re.compile(
+    rb'(?im)(?:^|[\s{,])["\']?[\w.-]*(?:password|passwd|secret_key|secret_access_key|session_token|client_secret|'
+    rb'api_key|access_token|private_key|credentials|token)["\']?\s*[:=]\s*["\'][^"\'$\r\n]+'
+)
+_VAR_SUFFIXES = (".tfvars", ".tfvars.json")
 
 # Executed by the controller in the container after the model exits. Descriptor-relative
 # reads prevent a background process from changing inspected files into symlinks or FIFOs.
@@ -93,6 +102,14 @@ class _File:
     content: bytes
 
 
+@dataclass(frozen=True)
+class PreparedAdoption:
+    files: dict[str, _File]
+    plan: list[dict]
+    inputs: list[str]
+    runtime_names: frozenset[str]
+
+
 def _git(
     repo: Path, *args: str, data: bytes | None = None, check: bool = True
 ) -> subprocess.CompletedProcess[bytes]:
@@ -114,8 +131,28 @@ def _path(name: str) -> PurePosixPath:
     return path
 
 
-def _is_private(path: PurePosixPath) -> bool:
-    return any(p.casefold() in _PRIVATE_DIRS or _PRIVATE_NAME.search(p) for p in path.parts)
+def _is_private(path: PurePosixPath, *, bound_input: bool = False) -> bool:
+    parts = list(path.parts)
+    if bound_input and parts[-1].endswith(_VAR_SUFFIXES):
+        parts[-1] = parts[-1].split(".tfvars", 1)[0]
+    return any(p.casefold() in _PRIVATE_DIRS or _PRIVATE_NAME.search(p) for p in parts)
+
+
+def _private_content(content: bytes) -> bool:
+    if _PRIVATE_KEY.search(content) or _CREDENTIAL.search(content) or _LITERAL_CREDENTIAL.search(content):
+        return True
+    if content.lstrip().startswith(b"{"):
+        try:
+            obj = json.loads(content)
+        except ValueError:
+            return False
+        if isinstance(obj, dict):
+            return (
+                {"terraform_version", "serial", "lineage"} <= obj.keys()
+                or {"format_version", "planned_values"} <= obj.keys()
+                or any(SENSITIVE_KEY_RE.search(key) for key in obj)
+            )
+    return False
 
 
 def _regular_path(repo: Path, path: PurePosixPath) -> Path:
@@ -145,16 +182,22 @@ def _check_case(name: str, entries: dict[str, str]) -> None:
             raise ValueError("Checkout paths differ only in case or Unicode normalization.")
 
 
-def snapshot_checkout(repo: Path, root: str) -> dict[str, _File]:
+def _tracked(repo: Path):
+    for entry in _git(repo, "ls-files", "--stage", "-z").stdout.decode("utf-8").split("\0"):
+        if entry:
+            metadata, name = entry.split("\t", 1)
+            mode, _, stage = metadata.split()
+            yield name, mode, stage
+
+
+def snapshot_checkout(repo: Path, root: str, *, inputs: list[str] | None = None) -> dict[str, _File]:
     files: dict[str, _File] = {}
     case_entries: dict[str, str] = {}
     total = 0
-    for entry in _git(repo, "ls-files", "--stage", "-z").stdout.decode("utf-8").split("\0"):
-        if not entry:
-            continue
-        metadata, name = entry.split("\t", 1)
-        mode, _, stage = metadata.split()
-        if mode in _MODE_IGNORED or _is_private(PurePosixPath(name)):
+    input_names = set(inputs or ())
+    for name, mode, stage in _tracked(repo):
+        bound_input = name in input_names
+        if mode in _MODE_IGNORED or _is_private(PurePosixPath(name), bound_input=bound_input):
             continue
         if stage != "0" or mode not in {"100644", "100755"}:
             raise ValueError("The Terraform checkout contains unresolved or unsupported Git entries.")
@@ -166,16 +209,36 @@ def snapshot_checkout(repo: Path, root: str) -> dict[str, _File]:
                 content = source.read(min(MAX_SOURCE_BYTES, MAX_REPO_BYTES - total) + 1)
         except FileNotFoundError:
             continue  # Existing local deletion is outside the sandbox's baseline.
-        if _PRIVATE_KEY.search(content):
-            continue
         total += len(content)
         if len(content) > MAX_SOURCE_BYTES or total > MAX_REPO_BYTES or len(files) >= MAX_FILES:
             raise ValueError("The Terraform checkout exceeds the sandbox transfer limits.")
+        if _private_content(content):
+            continue
+        if bound_input and SENSITIVE_KEY_RE.search(content.decode("utf-8", errors="replace")):
+            continue
         files[name] = _File(int(mode[-3:], 8), content)
     approved_root = PurePosixPath(".") if root.strip() in ("", ".", "./") else _path(root)
     if not any(_is_terraform(name) and _path(name).parent == approved_root for name in files):
         raise ValueError("No tracked Terraform configuration in the approved stack root.")
     return files
+
+
+def prepare_adoption(
+    repo: Path, root: str, variable_files: tuple[str, ...], approvals: list[dict],
+    *, runtime_names: frozenset[str] = frozenset(), secret_names: frozenset[str] = frozenset(),
+) -> PreparedAdoption:
+    for name in variable_files:
+        if not _path(name).as_posix().endswith(_VAR_SUFFIXES):
+            raise ValueError("Expected a bound Terraform variable file.")
+    inputs = variable_paths(root, variable_files, (name for name, _, _ in _tracked(repo)))
+    files = snapshot_checkout(repo, root, inputs=inputs)
+    resolver = InputResolver({name: file.content for name, file in files.items()}, root, inputs, runtime_names)
+    hidden = resolver.sensitive_inputs(secret_names) | resolver.sensitive_defaults(secret_names)
+    hidden.update(name for name in inputs if name not in resolver.inputs)
+    if hidden.intersection(files):
+        files = {name: file for name, file in files.items() if name not in hidden}
+        resolver = InputResolver({name: file.content for name, file in files.items()}, root, inputs, runtime_names)
+    return PreparedAdoption(files, resolver.plan(approvals), inputs, runtime_names)
 
 
 def _is_terraform(name: str) -> bool:
@@ -211,15 +274,15 @@ async def seed_workspace(session: BaseSandboxSession, files: dict[str, _File]) -
     )
 
 
-async def read_workspace(session: BaseSandboxSession) -> dict[str, _File]:
+async def read_workspace(session: BaseSandboxSession, *, inputs: set[str] | None = None) -> dict[str, _File]:
     payload = await _exec(
         session, "/usr/bin/python3", "-I", "-c", _EXPORT, SANDBOX_REPO, "/workspace/input-paths.json",
         str(MAX_SOURCE_BYTES), str(MAX_REPO_BYTES), str(MAX_FILES),
     )
-    return _read_archive(payload)
+    return _read_archive(payload, inputs=inputs)
 
 
-def _read_archive(payload: bytes) -> dict[str, _File]:
+def _read_archive(payload: bytes, *, inputs: set[str] | None = None) -> dict[str, _File]:
     if len(payload) > MAX_REPO_BYTES + MAX_FILES * 4096:
         raise ValueError("Terraform sandbox output exceeds the transfer limit.")
     files: dict[str, _File] = {}
@@ -231,7 +294,8 @@ def _read_archive(payload: bytes) -> dict[str, _File]:
             _check_case(name, case_entries)
             total += item.size
             if (
-                item.type != tarfile.REGTYPE or name in files or _is_private(_path(name))
+                item.type != tarfile.REGTYPE or name in files
+                or _is_private(_path(name), bound_input=name in (inputs or ()))
                 or not 0 <= item.size <= MAX_SOURCE_BYTES or total > MAX_REPO_BYTES or len(files) >= MAX_FILES
             ):
                 raise ValueError("Invalid file in Terraform sandbox output.")
@@ -241,7 +305,22 @@ def _read_archive(payload: bytes) -> dict[str, _File]:
     return files
 
 
-def _verified_changes(repo: Path, before: dict[str, _File], after: dict[str, _File]) -> list[str]:
+def validate_edit_paths(changed, root: str, *, allowed_files: set[str] | None = None, work_dir: Path | None = None):
+    """Path findings for an agent patch. Callers report these for review; they are not hard blocks."""
+    if allowed_files is None:
+        return validate_changed_paths(changed, allowed_roots=[root], work_dir=work_dir)
+    outside = sorted(set(changed) - allowed_files)
+    directories = {str(_path(name).parent) for name in changed}
+    result = validate_changed_paths(changed, allowed_roots=directories, work_dir=work_dir)
+    if outside:
+        result["errors"] = [
+            "Changed files outside the Terraform edit plan: " + ", ".join(outside[:20]), *result["errors"],
+        ]
+    return result
+
+
+def _verified_changes(repo: Path, before: dict[str, _File], after: dict[str, _File],
+                      allowed_files: set[str] | None = None) -> list[str]:
     all_names = before.keys() | after.keys()
     case_entries: dict[str, str] = {}
     for name in all_names:
@@ -254,17 +333,19 @@ def _verified_changes(repo: Path, before: dict[str, _File], after: dict[str, _Fi
     }
     for name in changed:
         path = _path(name)
-        if _is_private(path):
+        if _is_private(path, bound_input=allowed_files is not None and name in allowed_files):
             raise ValueError("The sandbox proposed a private file.")
         target = _regular_path(repo, path)
         original = before.get(name)
         candidate = after.get(name)
         if any(file.mode != 0o644 or len(file.content) > MAX_PATCH_FILE_BYTES
-               or b"\0" in file.content or _PRIVATE_KEY.search(file.content) for file in (original, candidate) if file):
+               or b"\0" in file.content or _private_content(file.content) for file in (original, candidate) if file):
             raise ValueError("Patched Terraform files must be non-executable UTF-8 text within the file size limit.")
         for file in (original, candidate):
             if file:
-                file.content.decode("utf-8")
+                content = file.content.decode("utf-8")
+                if name.endswith(_VAR_SUFFIXES) and SENSITIVE_KEY_RE.search(content):
+                    raise ValueError("Sensitive variable files cannot be transferred.")
         if (
             name in dirty
             or (original is None and target.exists())
@@ -279,9 +360,10 @@ def _verified_changes(repo: Path, before: dict[str, _File], after: dict[str, _Fi
 
 
 def apply_workspace_changes(
-    repo: Path, root: str, before: dict[str, _File], after: dict[str, _File]
+    repo: Path, root: str, before: dict[str, _File], after: dict[str, _File],
+    *, allowed_files: set[str] | None = None,
 ) -> tuple[str, list[str]]:
-    changed = _verified_changes(repo, before, after)
+    changed = _verified_changes(repo, before, after, allowed_files)
     if not changed:
         return "", []
     # Calculate the diff with trusted Git in a disposable repository. Sandbox Git

@@ -238,6 +238,7 @@ class Remediation(SQLModel, table=True):
 
     patch_summary: str | None = None
     patch_diff: str | None = None
+    edit_plan_json: str | None = None
     policy_result_json: str | None = None
     error: str | None = None
 

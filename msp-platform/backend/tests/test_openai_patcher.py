@@ -292,6 +292,11 @@ def test_concurrent_target_edits_are_preserved(tmp_path):
 @pytest.mark.parametrize(("correct_retry", "retry_exception"), [(True, False), (False, False), (False, True)])
 async def test_adoption_corrects_wrong_literal_once_before_host_changes(tmp_path, monkeypatch, correct_retry, retry_exception):
     _checkout(tmp_path)
+    database = tmp_path / "infra/database.tf"
+    original = b'resource "aws_db_instance" "main" {\nvpc_security_group_ids = ["sg-original"]\nbackup_retention_period = 7\n}\n'
+    database.write_bytes(original)
+    _git(tmp_path, "add", "infra/database.tf")
+    _git(tmp_path, "-c", "user.name=Test", "-c", "user.email=t@local", "commit", "-qm", "Add database fixture")
     sandbox = _OfflineSandbox()
     groups = ["sg-extra-a", "sg-extra-b", "sg-original"]
     approval = {"address": "aws_db_instance.main", "path": ["vpc_security_group_ids"],
@@ -331,11 +336,71 @@ async def test_adoption_corrects_wrong_literal_once_before_host_changes(tmp_path
     else:
         with pytest.raises(RuntimeError, match="during correction" if retry_exception else "after two attempts"):
             await patcher.patch_terraform_workspace(**args)
-        assert not (tmp_path / "infra/database.tf").exists()
+        assert database.read_bytes() == original
         assert not _git(tmp_path, "status", "--porcelain")
     assert len(prompts) == 2 and sandbox.closed
     assert '"approved_target_value"' in prompts[0] and '"intended"' not in prompts[0]
     assert "Trusted offline target check rejected" in prompts[1][-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound_input", [True, False])
+async def test_agent_edits_bound_tfvars_and_retries_wrong_effective_value(tmp_path, monkeypatch, bound_input):
+    _checkout(tmp_path)
+    if not bound_input:
+        _git(tmp_path, "rm", "infra/terraform.tfvars")
+    source = tmp_path / "infra/prod.tfvars"
+    source.write_bytes(b"size = 8\n")
+    resource = tmp_path / "infra/main.tf"
+    resource.write_bytes(resource.read_bytes() + b'''
+variable "size" { default = 8 }
+resource "aws_ebs_volume" "extra" { size = var.size }
+''')
+    _git(tmp_path, "add", "infra/prod.tfvars", "infra/main.tf")
+    _git(tmp_path, "-c", "user.name=Test", "-c", "user.email=t@local", "commit", "-qm", "Add input fixture")
+    target = {"address": "aws_ebs_volume.extra", "path": ["size"], "intended": 8, "live": 10}
+    prepared = patcher_workspace.prepare_adoption(tmp_path, "infra", ("prod.tfvars",) if bound_input else (), [target])
+    calls = []
+
+    class BoundInputSandbox(_OfflineSandbox):
+        async def hydrate_workspace(self, data):
+            self.files = {
+                name.removeprefix("repo/"): file for name, file in patcher_workspace._read_archive(
+                    data.read(), inputs={"repo/infra/prod.tfvars"},
+                ).items()
+            }
+            assert "shared/main.tf" in self.files
+            assert ("infra/prod.tfvars" in self.files) == bound_input
+            assert not any(b"fixture" in file.content for file in self.files.values())
+
+    sandbox = BoundInputSandbox()
+
+    @asynccontextmanager
+    async def offline_sandbox(_):
+        yield sandbox
+
+    async def run(_agent, prompt, **_kwargs):
+        calls.append(prompt)
+        value = b"9" if len(calls) == 1 else b"10"
+        if bound_input:
+            sandbox.files["infra/prod.tfvars"] = _File(0o644, b"size = " + value + b"\n")
+        else:
+            sandbox.files["infra/main.tf"] = _File(0o644, resource.read_bytes().replace(b"default = 8", b"default = " + value))
+        return SimpleNamespace(final_output="Updated the prod input.", to_input_list=lambda: [
+            {"role": "user", "content": calls[0]},
+        ])
+
+    monkeypatch.setattr(patcher, "patcher_sandbox", offline_sandbox)
+    monkeypatch.setattr(patcher, "_bedrock_credentials", lambda *_: Credentials("example-access", "example-secret"))
+    monkeypatch.setattr(patcher.Runner, "run", AsyncMock(side_effect=run))
+    result = await patcher.patch_terraform_workspace(
+        repo_dir=tmp_path, finding=_finding(), settings=Settings(_env_file=None),
+        approved_adoptions=[target], prepared_adoption=prepared,
+    )
+    assert "Terraform edit plan" in calls[0]
+    assert "Effective input does not match" in calls[1][-1]["content"]
+    assert result.modified_files == ["infra/prod.tfvars" if bound_input else "infra/main.tf"]
+    assert (source.read_text() == "size = 10\n") if bound_input else ("default = 10" in resource.read_text())
 
 
 @pytest.mark.asyncio
