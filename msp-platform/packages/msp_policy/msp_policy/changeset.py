@@ -514,9 +514,6 @@ class DriftEntry:
     scope_path: str | None
     kind: DriftKind
     provider_native_id: str | None = None
-    account_id: str | None = None
-    region: str | None = None
-    provider_config_key: str | None = None
     changes: tuple[AttrChange, ...] = ()
     restore_actions: tuple[str, ...] | None = None
     restore_reason: str | None = None
@@ -524,6 +521,10 @@ class DriftEntry:
     sensitive_digest: str | None = None
     before_sensitive_paths: tuple[tuple[str, ...], ...] = ()
     after_sensitive_paths: tuple[tuple[str, ...], ...] = ()
+
+    account_id: str | None = None
+    region: str | None = None
+    provider_config_key: str | None = None
 
     @property
     def type(self) -> str:

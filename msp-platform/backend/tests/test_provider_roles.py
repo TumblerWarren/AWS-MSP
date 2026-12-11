@@ -30,6 +30,18 @@ def test_override_uses_ephemeral_role_per_phase(tmp_path):
     assert "repo-deploy" not in generated
 
 
+def test_repository_deploy_role_is_only_a_warning(tmp_path):
+    from test_hcl_phase2 import repo, target
+    from msp_adapters.hcl_base import copy_config, configuration_warnings
+    checkout = repo(tmp_path, 'provider "aws" {\n alias = "shared"\n assume_role { role_arn = var.repo_deploy_role }\n}')
+    projection = tmp_path / "projection"
+    binding = target(provider_roles=ROLES)
+    copy_config(checkout, projection, binding)
+    assert any("hint" in row["message"] for row in configuration_warnings(projection))
+    env = write_provider_overrides(projection, binding)
+    assert list(env.values()) == [ROLES["aws.shared"]["plan_role_arn"]]
+
+
 def test_override_collision_and_single_account(tmp_path):
     assert write_provider_overrides(tmp_path, {}) == {}
     path = tmp_path / "zzzz_msp_bound_providers_override.tf"
@@ -106,7 +118,7 @@ def test_ingestion_and_restore_ownership_use_each_resource_account(tmp_path):
     from fastapi import HTTPException
     from app.config import Settings
     from app.demo_fixtures import combined_demo_plan
-    from app.models import RestoreSelection
+    from app.models import RestoreSelection, Finding
     from app.services.orchestrator import Orchestrator
     from app.store import Store
 
@@ -124,14 +136,14 @@ def test_ingestion_and_restore_ownership_use_each_resource_account(tmp_path):
                         account_id="111111111111", region="us-east-1", state_id="state")
     cs = terraform_plan_to_changeset(raw, unit=unit, state=StateSnapshot(lineage="lin", serial=1), provider_roles=ROLES)
     findings = orch.ingest_plan(cs.to_dict(), {"account_id": unit.account_id, "region": unit.region,
-                                             "repo": unit.repo, "root_dir": ".", "state_lineage": "lin",
+                                             "repo": unit.repo, "root_dir": ".", "target_id": "multi", "state_lineage": "lin",
                                              "state_serial": 1, "commit_sha": "a" * 40})
     assert findings[0].account_id == ACCOUNT and findings[0].region == "eu-west-1"
     assert len({f.account_id for f in findings}) == 2
     selections = [RestoreSelection(finding_id=f.id, fingerprint=f.fingerprint) for f in findings]
     with pytest.raises(HTTPException, match="central runner"):
         asyncio.run(orch._prepare_workspace_restore(selections, "", "engineer"))
-    conflict = findings[0].model_copy(update={"id": "other-owner", "root_dir": "other"})
+    conflict = Finding(**{**findings[0].model_dump(), "id": "other-owner", "root_dir": "other"})
     store.save_finding(conflict)
     with pytest.raises(HTTPException, match="multiple Terraform owners"):
         asyncio.run(orch._prepare_workspace_restore(selections, "", "engineer"))

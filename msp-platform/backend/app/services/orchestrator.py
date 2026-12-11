@@ -1507,6 +1507,7 @@ class Orchestrator:
                 f.repo,
                 f.root_dir,
                 getattr(f, "workspace", "default") or "default",
+                f.target_id or (f.account_id, f.region),
                 f.state_lineage,
                 f.state_serial,
                 f.commit_sha,
@@ -1526,7 +1527,7 @@ class Orchestrator:
                 or (getattr(f, "workspace", "default") or "default") != (getattr(first, "workspace", "default") or "default")
             ):
                 raise HTTPException(status_code=409, detail="This state is reported by multiple Terraform owners. Resolve the ownership conflict first.")
-            if workspace(f)[:4] == workspace(first)[:4] and self.store.has_active_restore(f.id):
+            if workspace(f)[:5] == workspace(first)[:5] and self.store.has_active_restore(f.id):
                 raise HTTPException(status_code=409, detail="Refresh the workspace's existing restore before starting another.")
 
         plan = persisted_restore_evidence(first)
