@@ -1551,7 +1551,9 @@ def target_to_bound_unit(target: dict[str, Any], *, engine: EngineKind = "terraf
         "var_files": list(parsed["var_files"]),
     }
     engine_cfg.update({key: parsed[key] for key in _PHASE2_FIELDS if key in parsed})
-    if target.get("workspace_key_prefix"):
+    # Read the parsed target: the runner passes an already-parsed target and the backend a raw payload, and both
+    # must produce the same binding. The default prefix is left out so it can't change the binding hash.
+    if workspace_key_prefix(parsed) != "env:":
         engine_cfg["workspace_key_prefix"] = workspace_key_prefix(parsed)
     if parsed.get("managed_lockfile"):
         engine_cfg["managed_lockfile"] = parsed["managed_lockfile"]

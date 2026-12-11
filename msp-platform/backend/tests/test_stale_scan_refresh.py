@@ -148,3 +148,27 @@ def test_a_current_scan_does_not_trigger_a_refresh(tmp_path, monkeypatch):
     monkeypatch.setattr(orch, "_start_scan_specs", dispatched)
     assert asyncio.run(orch._queue_for_fresh_scan(finding, _request(finding), None)) is None
     dispatched.assert_not_called()
+
+
+@pytest.mark.parametrize("engine_config, record", [
+    ({"workspace_key_prefix": "env:"}, {}),
+    ({"workspace_key_prefix": "env:", "workspace": "default"}, {"workspace_key_prefix": "env:"}),
+    ({"workspace_key_prefix": "tenants"}, {"workspace_key_prefix": "tenants"}),
+])
+def test_runner_and_backend_compute_the_same_binding(tmp_path, engine_config, record):
+    """Live case: a target whose engine_config held the default prefix "env:" got a different binding hash in the
+    runner than in the backend, so no scan could ever authorize Restore or Update IaC."""
+    import os
+    import sys
+    from pathlib import Path
+    from msp_adapters.review_identity import binding_identity
+    os.environ.setdefault("RUNNER_TEMP", str(tmp_path))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    import central_runner as runner
+
+    _, _, orch, target = _setup(tmp_path)
+    payload = orch._target_payload({**target, **record, "engine_config": engine_config})
+    raw = json.loads(json.dumps(payload))
+    raw["engine"] = runner._resolve_engine(raw)
+    in_runner = runner.target_to_bound_unit(runner.parse_target(raw, engine=raw["engine"]), engine=raw["engine"])
+    assert binding_identity(in_runner) == binding_identity(bound_unit_from_payload(payload))
