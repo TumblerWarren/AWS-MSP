@@ -224,7 +224,7 @@ async def patch_terraform_workspace(
     inputs = {name for name in before if name.endswith((".tfvars", ".tfvars.json"))}
     before_resolver = InputResolver(
         {name: file.content for name, file in before.items()}, root, prepared_adoption.inputs, prepared_adoption.runtime_names,
-    ) if prepared_adoption and inputs else None
+    ) if prepared_adoption else None
     async with patcher_sandbox(settings) as sandbox:
         await seed_workspace(sandbox, before)
         credentials = await asyncio.to_thread(_bedrock_credentials, settings, region)

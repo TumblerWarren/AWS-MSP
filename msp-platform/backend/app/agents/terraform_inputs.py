@@ -13,10 +13,13 @@ import hcl2
 from lark import Tree
 from lark.exceptions import LarkError
 from msp_policy.adoption import MISSING, evidence_equivalent
+from msp_policy.redact import SENSITIVE_KEY_RE
 
 
 def parse_body(content: bytes) -> Tree:
-    return hcl2.parses(content.decode("utf-8-sig")).children[0]
+    # python-hcl2's reconstruction grammar does not accept CRLF. Replacing
+    # CR with whitespace keeps every source offset aligned with the checkout.
+    return hcl2.parses(content.decode("utf-8-sig").replace("\r\n", " \n")).children[0]
 
 
 def _nodes(node: Tree) -> list[Tree]:
@@ -138,7 +141,18 @@ class _Site:
 
     def record(self) -> dict:
         meta = self.node.meta
+        is_json = self.file.endswith(".json")
+        pointer = None
+        if is_json:
+            # tfvars JSON has no HCL coordinates. Preserve an exact RFC 6901
+            # location, including dots, slashes and tildes inside map keys.
+            head, _, tail = self.label.partition("[")
+            keys = [head, *(json.loads(key) for key in re.findall(r'\[((?:"(?:[^"\\]|\\.)*"|\d+))\]', "[" + tail))]
+            pointer = "/" + "/".join(str(key).replace("~", "~0").replace("/", "~1") for key in keys)
         return {"file": self.file, "label": self.label, "kind": self.kind,
+                "json_pointer": pointer,
+                "start_offset": None if is_json else meta.start_pos,
+                "end_offset": None if is_json else meta.end_pos,
                 "line": None if self.file.endswith(".json") else meta.line,
                 "column": None if self.file.endswith(".json") else meta.column,
                 "end_line": None if self.file.endswith(".json") else meta.end_line,
@@ -228,10 +242,11 @@ class InputResolver:
                 sensitive.add(labels[1])
         return {name for name, fields in self.inputs.items() if sensitive.intersection(fields)}
 
-    def sensitive_defaults(self) -> set[str]:
+    def sensitive_defaults(self, secret_names: frozenset[str] = frozenset()) -> set[str]:
         return {block[0].file for variables in self.blocks.values() for labels, block in variables.items()
                 if labels[0] == "variable" and block and "default" in _attributes(block[1])
-                and self._sensitive_variable(block)}
+                and (self._sensitive_variable(block) or labels[1] in secret_names
+                     or SENSITIVE_KEY_RE.search(labels[1]))}
 
     def _sensitive_variable(self, block) -> bool:
         attributes = _attributes(block[1])
@@ -384,6 +399,7 @@ class InputResolver:
         for item in approvals:
             address, path = item["address"], tuple(item["path"])
             row = {"address": address, "path": list(path), "strategy": "unresolved",
+                   "resolution": "unresolved",
                    "reason": "No matching declaration in the parsed local module closure.",
                    "trace": [], "edits": [], "shared_effects": []}
             result.append(row)
@@ -398,6 +414,7 @@ class InputResolver:
             caller_overrides = []
             for site, suffix in sites:
                 trace = self._trace(site, suffix, frames, instance)
+                row["resolution"] = "literal" if trace.value is not MISSING else "computed_or_unresolvable"
                 row["trace"].extend(entry.record() for entry in trace.sites)
                 row["shared_effects"].extend(sorted(trace.shared))
                 end = trace.sites[-1]

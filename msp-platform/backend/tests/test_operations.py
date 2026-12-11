@@ -206,7 +206,13 @@ async def test_initial_workflow_rejects_scan_changed_during_generation(registry,
     finding.drift_hash = drift_hash(plan, [finding.address])
     store.save_finding(finding)
     orchestrator = Orchestrator(store, settings)
-    def prepare(work, *_): (work / "infra").mkdir(parents=True)
+    def prepare(work, *_):
+        (work / "infra").mkdir(parents=True)
+        (work / "infra/main.tf").write_text('resource "aws_db_instance" "main" { backup_retention_period = 1 }\n')
+        subprocess.run(["git", "init", "-q", str(work)], check=True)
+        subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(work), "-c", "user.name=Test", "-c", "user.email=t@local",
+                        "commit", "-qm", "fixture"], check=True)
     async def generate(**_):
         latest = store.get_finding(finding.id)
         latest.status = "resolved"

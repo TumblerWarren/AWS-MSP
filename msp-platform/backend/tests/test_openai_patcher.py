@@ -332,19 +332,22 @@ async def test_adoption_corrects_wrong_literal_once_before_host_changes(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_agent_edits_bound_tfvars_and_retries_wrong_effective_value(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bound_input", [True, False])
+async def test_agent_edits_bound_tfvars_and_retries_wrong_effective_value(tmp_path, monkeypatch, bound_input):
     _checkout(tmp_path)
+    if not bound_input:
+        _git(tmp_path, "rm", "infra/terraform.tfvars")
     source = tmp_path / "infra/prod.tfvars"
     source.write_bytes(b"size = 8\n")
     resource = tmp_path / "infra/main.tf"
     resource.write_bytes(resource.read_bytes() + b'''
-variable "size" { default = 2 }
+variable "size" { default = 8 }
 resource "aws_ebs_volume" "extra" { size = var.size }
 ''')
     _git(tmp_path, "add", "infra/prod.tfvars", "infra/main.tf")
     _git(tmp_path, "-c", "user.name=Test", "-c", "user.email=t@local", "commit", "-qm", "Add input fixture")
     target = {"address": "aws_ebs_volume.extra", "path": ["size"], "intended": 8, "live": 10}
-    prepared = patcher_workspace.prepare_adoption(tmp_path, "infra", ("prod.tfvars",), [target])
+    prepared = patcher_workspace.prepare_adoption(tmp_path, "infra", ("prod.tfvars",) if bound_input else (), [target])
     calls = []
 
     class BoundInputSandbox(_OfflineSandbox):
@@ -354,7 +357,8 @@ resource "aws_ebs_volume" "extra" { size = var.size }
                     data.read(), inputs={"repo/infra/prod.tfvars"},
                 ).items()
             }
-            assert set(self.files) >= {"infra/prod.tfvars", "shared/main.tf"}
+            assert "shared/main.tf" in self.files
+            assert ("infra/prod.tfvars" in self.files) == bound_input
             assert not any(b"fixture" in file.content for file in self.files.values())
 
     sandbox = BoundInputSandbox()
@@ -365,7 +369,11 @@ resource "aws_ebs_volume" "extra" { size = var.size }
 
     async def run(_agent, prompt, **_kwargs):
         calls.append(prompt)
-        sandbox.files["infra/prod.tfvars"] = _File(0o644, b"size = 9\n" if len(calls) == 1 else b"size = 10\n")
+        value = b"9" if len(calls) == 1 else b"10"
+        if bound_input:
+            sandbox.files["infra/prod.tfvars"] = _File(0o644, b"size = " + value + b"\n")
+        else:
+            sandbox.files["infra/main.tf"] = _File(0o644, resource.read_bytes().replace(b"default = 8", b"default = " + value))
         return SimpleNamespace(final_output="Updated the prod input.", to_input_list=lambda: [
             {"role": "user", "content": calls[0]},
         ])
@@ -377,10 +385,10 @@ resource "aws_ebs_volume" "extra" { size = var.size }
         repo_dir=tmp_path, finding=_finding(), settings=Settings(_env_file=None),
         approved_adoptions=[target], prepared_adoption=prepared,
     )
-    assert "infra/prod.tfvars" in calls[0]
+    assert "Terraform edit plan" in calls[0]
     assert "Effective input does not match" in calls[1][-1]["content"]
-    assert result.modified_files == ["infra/prod.tfvars"]
-    assert source.read_bytes() == b"size = 10\n"
+    assert result.modified_files == ["infra/prod.tfvars" if bound_input else "infra/main.tf"]
+    assert (source.read_text() == "size = 10\n") if bound_input else ("default = 10" in resource.read_text())
 
 
 @pytest.mark.asyncio

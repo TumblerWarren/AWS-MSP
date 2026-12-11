@@ -1,5 +1,6 @@
 import json
 import subprocess
+import os
 from textwrap import dedent
 
 import pytest
@@ -11,6 +12,81 @@ from app.agents.terraform_inputs import InputResolver
 
 def approval(address, path, intended, live):
     return {"address": address, "path": path, "intended": intended, "live": live}
+
+
+def test_exact_json_and_hcl_locations():
+    files = {"main.tf": b'variable "tags" {}\nresource "terraform_data" "x" { input = var.tags }\n',
+             "prod.tfvars.json": b'{"tags": {"a.b/~": "old"}}'}
+    target = approval("terraform_data.x", ["input", "a.b/~"], "old", "new")
+    row, = InputResolver(files, ".", ["prod.tfvars.json"]).plan([target])
+    assert row["resolution"] == "literal"
+    assert row["edits"][0]["json_pointer"] == "/tags/a.b~1~0"
+    site = row["trace"][0]
+    assert files["main.tf"].decode()[site["start_offset"]:site["end_offset"]] == "input = var.tags"
+
+
+def test_crlf_locations_and_effective_default_validation():
+    from app.agents.patcher_targets import effective_adoption_errors, literal_adoption_errors
+    source = b'\r\nvariable "value" { default = "old" }\r\nresource "terraform_data" "x" { input = var.value }\r\n'
+    target = approval("terraform_data.x", ["input"], "old", "new")
+    before = InputResolver({"main.tf": source}, ".", [])
+    row, = before.plan([target])
+    site = row["edits"][0]
+    assert source.decode()[site["start_offset"]:site["end_offset"]] == 'default = "old"'
+    assert effective_adoption_errors(before, before, [target])
+    after = InputResolver({"main.tf": source.replace(b'"old"', b'"new"')}, ".", [])
+    assert not effective_adoption_errors(before, after, [target])
+    literal = source.replace(b'input = var.value', b'input = "old"')
+    assert "Configured literal does not match" in literal_adoption_errors({"main.tf": literal}, ".", [target])[0]
+
+
+@pytest.mark.skipif(not os.environ.get("MSP_TEST_TERRAFORM"), reason="Set MSP_TEST_TERRAFORM for offline CLI integration")
+def test_offline_plan_preserves_instances_and_module_callers(tmp_path):
+    """Execute a representative fake agent patch with Terraform's built-in provider only."""
+    cli = os.environ["MSP_TEST_TERRAFORM"]
+    root = tmp_path / "env"
+    module = tmp_path / "module"
+    root.mkdir()
+    module.mkdir()
+    (root / "main.tf").write_text('''
+variable "sizes" { default = { api = "small", worker = "medium" } }
+resource "terraform_data" "keyed" {
+  for_each = toset(["api", "worker"])
+  input = var.sizes[each.key]
+}
+resource "terraform_data" "counted" {
+  count = 2
+  input = "small"
+}
+module "selected" { source = "../module" }
+module "sibling" { source = "../module" }
+''')
+    (module / "main.tf").write_text('resource "terraform_data" "x" { input = "old" }\n')
+    def run(*args):
+        result = subprocess.run([cli, f"-chdir={root}", *args], capture_output=True, text=True, timeout=60,
+                                env={**os.environ, "CHECKPOINT_DISABLE": "1", "TF_IN_AUTOMATION": "1"})
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+    run("init", "-backend=false", "-input=false")
+    run("apply", "-auto-approve", "-input=false")
+    sources = {p.relative_to(tmp_path).as_posix(): p.read_bytes() for p in (root / "main.tf", module / "main.tf")}
+    targets = [approval('terraform_data.keyed["api"]', ["input"], "small", "large"),
+               approval("terraform_data.counted[1]", ["input"], "small", "large"),
+               approval("module.selected.terraform_data.x", ["input"], "old", "new")]
+    plan = InputResolver(sources, "env", []).plan(targets)
+    assert [row["strategy"] for row in plan] == ["edit_input", "instance_override", "module_input"]
+    assert edit_plan_files(plan) == set(sources)
+    source = (root / "main.tf").read_text().replace('api = "small"', 'api = "large"')
+    source = source.replace('input = "small"', 'input = count.index == 1 ? "large" : "small"')
+    source = source.replace('module "selected" { source = "../module" }',
+                            'module "selected" {\n source = "../module"\n override = "new"\n}')
+    (root / "main.tf").write_text(source)
+    (module / "main.tf").write_text('variable "override" { default = "old" }\nresource "terraform_data" "x" { input = var.override }\n')
+    run("plan", "-input=false", "-refresh=false", "-out=probe.tfplan")
+    changes = json.loads(run("show", "-json", "probe.tfplan"))["resource_changes"]
+    changed = {item["address"] for item in changes if item["change"]["actions"] != ["no-op"]}
+    assert changed == {target["address"] for target in targets}
+    assert {item["change"]["after"]["input"] for item in changes if item["address"] in changed} == {"large", "new"}
 
 
 @pytest.fixture
@@ -175,6 +251,8 @@ def test_snapshot_and_diff_allow_only_planned_inputs_and_modules(tmp_path, files
         "env/prod/unbound.tfvars": b'size = "unused"\n',
         "env/prod/opaque.tfvars": b'opaque = "fixture"\n',
         "env/prod/sensitive.tf": b'variable "opaque" { sensitive = true }\n',
+        "env/prod/defaults.tf": b'variable "database_password" { default = "fixture" }\n',
+        "env/prod/registered.tf": b'variable "injected" { default = "fixture" }\n',
         "env/prod/terraform.tfstate": b"STATE",
         "env/prod/.terraform/manifest.json": b"STATE",
         "env/prod/.aws/credentials": b"CREDENTIAL",
@@ -193,11 +271,12 @@ def test_snapshot_and_diff_allow_only_planned_inputs_and_modules(tmp_path, files
     ), [
         approval("module.network.terraform_data.example", ["input"], "large", "larger"),
         approval("module.network.module.leaf.aws_vpc.this", ["enable_dns_support"], True, False),
-    ])
+    ], secret_names=frozenset({"injected"}))
     before, plan = prepared.files, prepared.plan
     assert prepared.inputs[:2] == ["env/prod/terraform.tfvars", "env/prod/zz.auto.tfvars"]
     assert not {"env/prod/" + name for name in (
         "credentials.tfvars", "unbound.tfvars", "opaque.tfvars", "terraform.tfstate",
+        "defaults.tf", "registered.tf",
         ".terraform/manifest.json", ".aws/credentials", "renamed.json",
     )} & before.keys()
     assert "modules/network/leaf/main.tf" in before

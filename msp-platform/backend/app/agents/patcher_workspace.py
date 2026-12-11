@@ -233,7 +233,7 @@ def prepare_adoption(
     inputs = variable_paths(root, variable_files, (name for name, _, _ in _tracked(repo)))
     files = snapshot_checkout(repo, root, inputs=inputs)
     resolver = InputResolver({name: file.content for name, file in files.items()}, root, inputs, runtime_names)
-    hidden = resolver.sensitive_inputs(secret_names) | resolver.sensitive_defaults()
+    hidden = resolver.sensitive_inputs(secret_names) | resolver.sensitive_defaults(secret_names)
     hidden.update(name for name in inputs if name not in resolver.inputs)
     if hidden.intersection(files):
         files = {name: file for name, file in files.items() if name not in hidden}

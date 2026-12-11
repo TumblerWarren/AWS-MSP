@@ -2057,10 +2057,10 @@ class Orchestrator:
                 edit_plan = None
                 if adoptions:
                     target_payload = self._target_payload(target_obj) if target_obj else {}
-                    secret_names = frozenset(entry["name"] for entry in target_payload.get("secret_vars", []))
-                    runtime_names = frozenset(target_payload.get("provider_variables", {})) | secret_names
+                    secret_names = frozenset(entry["name"] for entry in (target_payload.get("secret_vars") or []))
+                    runtime_names = frozenset(target_payload.get("provider_variables") or {}) | secret_names
                     prepared = await run_in_threadpool(
-                        prepare_adoption, work_dir, resolved_rel, tuple(target_payload.get("var_files", [])), adoptions,
+                        prepare_adoption, work_dir, resolved_rel, tuple(target_payload.get("var_files") or []), adoptions,
                         runtime_names=runtime_names, secret_names=secret_names,
                     )
                     edit_plan = prepared.plan
