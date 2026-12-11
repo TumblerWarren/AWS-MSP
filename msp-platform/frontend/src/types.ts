@@ -374,6 +374,10 @@ export interface OnboardingBinding {
   workspace: string;
   account_id: string;
   region: string;
+  state_region?: string;
+  state_account_id?: string;
+  state_role_arn?: string;
+  state_apply_role_arn?: string;
   state_locator: string;
   plan_role_arn: string;
   apply_role_arn?: string;

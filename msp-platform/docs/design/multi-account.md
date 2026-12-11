@@ -98,3 +98,15 @@ restore scoping, the investigator's CloudTrail lookups and the UI group by that 
   `msp-platform/bootstrap/org/`, hub role `sts:AssumeRole` permissions, quick-create links,
   prerequisite checks, and AccessDenied-to-guidance error mapping.
 - **D. Inference and Verify all** (after A): account inference, derived role ARNs and bulk verify.
+
+### A implementation note: saved-plan backend credentials
+
+Terraform 1.10 loads the backend configuration embedded in the saved plan during apply
+(`Meta.BackendForLocalPlan`). Re-initializing with a writer `assume_role.role_arn` cannot
+replace the reader ARN in that plan. A bound state role therefore uses the fixed MSP-owned
+`msp-state` backend profile and runner-supplied `AWS_CONFIG_FILE=/source/.msp-state-config`.
+The runner writes a non-secret AWS profile with `credential_source=Environment` and the
+bound reader ARN for read commands, or the writer ARN for the saved-plan apply command;
+it removes the file after each command. Repository profiles and backend role settings are
+replaced in the projection. This uses the SDK's standard role chaining without changing
+saved-plan bytes, and works with the older supported S3 backend versions as well.

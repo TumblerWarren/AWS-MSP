@@ -36,6 +36,7 @@ def run_container(
     network_none: bool = False,
     error_prefix: str = "Terraform",
     entrypoint: str | None = None,
+    state_access: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run an engine CLI command inside a hardened, read-only-rootfs Docker container."""
     cmd = [
@@ -92,6 +93,16 @@ def run_container(
         res = subprocess.run(cmd, capture_output=True, timeout=timeout_s, env=proc_env)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{error_prefix} {action_label} timed out after {timeout_s}s") from exc
+    if state_access and res.returncode != 0 and b"accessdenied" in res.stderr.lower().replace(b" ", b""):
+        error = res.stderr.lower()
+        role_failure = b"assumerole" in error or b"assume role" in error or b"cannot assume" in error
+        backend_command = action_label in ("init", "state", "workspace")
+        if role_failure and state_access.get("account") and (backend_command or
+                state_access.get("role") and state_access["role"].lower().encode() in error):
+            role = "msp-state-writer" if action_label == "apply" else "msp-state-reader"
+            raise RuntimeError(f"Account {state_access['account']} has no {role} role MSP can assume. Deploy the MSP StackSet to the state account.")
+        if backend_command or b"s3" in error or b"kms" in error:
+            raise RuntimeError(f"Access denied to state s3://{state_access['bucket']}/{state_access['key']}. A bucket or key policy may deny the role.")
     if secret_env_vars and res.returncode != 0:
         # Diagnostics can contain escaped, transformed, or split secret values.
         res.stderr = b"Container diagnostics omitted for a credential-bearing command."

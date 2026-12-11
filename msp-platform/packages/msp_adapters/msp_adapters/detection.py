@@ -198,6 +198,16 @@ def _extract_hcl_prefill(
                         if _is_literal_str(value):
                             prefill[field] = value.strip()
                             origins[field] = Hint(value.strip(), rel)
+                    role = s3.get("role_arn")
+                    assumed = s3.get("assume_role")
+                    if isinstance(assumed, list):
+                        assumed = next(iter(assumed), {})
+                    if isinstance(assumed, dict):
+                        role = assumed.get("role_arn", role)
+                    match = re.fullmatch(r"arn:aws:iam::([0-9]{12}):role/[A-Za-z0-9_+=,.@/-]+", str(role or ""))
+                    if match:
+                        prefill["state_account_id"] = match[1]
+                        origins["state_account_id"] = Hint(match[1], rel)
                 req_ver = blk.get("required_version")
                 if _is_literal_str(req_ver):
                     prefill.setdefault("required_version", req_ver.strip())
@@ -861,7 +871,7 @@ def _hcl_environments(
         # Preserve those hints while adding CI origins and backend overrides.
         origins = {name: Hint(value, ", ".join(unit.evidence_files))
                    for name, value in unit.prefill.items()
-                   if name in {"state_bucket", "state_key", "region", "underlying_version", "terragrunt_version"}}
+                   if name in {"state_bucket", "state_key", "region", "state_region", "state_account_id", "underlying_version", "terragrunt_version"}}
         if "region" in origins:
             origins["backend_region"] = origins["region"]
         metadata = {("underlying_version" if name == "engine_version" else name): hint
@@ -881,6 +891,10 @@ def _hcl_environments(
                        if key in provenance), Hint(None, ""))
         if region.value and not _AWS_REGION_RE.fullmatch(region.value):
             region = Hint(None, region.source)
+        if "backend_region" in provenance:
+            state_region = provenance["backend_region"]
+            provenance["state_region"] = (state_region if not state_region.value or _AWS_REGION_RE.fullmatch(state_region.value)
+                                           else Hint(None, state_region.source))
         provenance["region"] = region
         prefill = dict(unit.prefill)
         for name, hint in provenance.items():
