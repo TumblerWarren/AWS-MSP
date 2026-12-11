@@ -331,16 +331,23 @@ def _workflow_job(
             return token
 
         run = _EXPRESSION.sub(placeholder, step["run"])
+        shell_env = step_env.copy()
         for offset, tokens in _commands(run):
             source = _source(path, step, "run", offset + 1 if literal_block else 0)
-            command_env = step_env.copy()
+            command_env = shell_env.copy()
             args = [
-                re.sub(r"\x01\d+\x02", lambda match: expressions[match[0]], _shell_value(token, step_env))
+                re.sub(r"\x01\d+\x02", lambda match: expressions[match[0]], _shell_value(token, shell_env))
                 for token in tokens
             ]
+            exported = bool(args and args[0] == "export")
+            if exported:
+                args.pop(0)
             while args and re.match(r"^[A-Za-z_]\w*=", args[0]):
                 name, value = args.pop(0).split("=", 1)
                 command_env[name] = _hint(value, source)
+            if exported or not args:
+                shell_env = command_env
+                continue
             if cwd is None or not args:
                 continue
             if args[0] == "cd" and len(args) == 2:
@@ -352,6 +359,11 @@ def _workflow_job(
             root = cwd
             if args[0].startswith(("-chdir=", "--terragrunt-working-dir=", "--working-dir=")):
                 root = _path(cwd, args.pop(0).split("=", 1)[1])
+            elif args[0] in {"-chdir", "--terragrunt-working-dir", "--working-dir"} and len(args) > 1:
+                args.pop(0)
+                root = _path(cwd, args.pop(0))
+            if engine == "terragrunt" and args[:2] == ["run", "--"]:
+                args = args[2:]
             if root is None or not args:
                 continue
             verb, *options = args
@@ -371,8 +383,12 @@ def _workflow_job(
             fields = {**backend, **aws, "workspace": workspace}
             if engine in versions:
                 fields["engine_version"] = versions[engine]
+            elif engine == "terragrunt" and len(versions) == 1:
+                underlying, pin = next(iter(versions.items()))
+                fields["underlying_version"] = pin
+                fields["underlying_engine"] = Hint(underlying, pin.source)
             tf_vars = {
-                name[7:]: Hint(None, hint.source, hint.references)
+                name[7:]: Hint(None, hint.source, hint.references, incomplete=hint.needs_input)
                 for name, hint in command_env.items() if re.fullmatch(r"TF_VAR_[A-Za-z_]\w*", name)
             }
             if verb in {"plan", "apply"}:

@@ -538,6 +538,9 @@ def _build_candidate_record(
         record["variable_files"] = list(prefill["var_files"])
     if unit.engine not in {"terraform", "opentofu"}:
         record["engine_config"] = dict(prefill)
+        if unit.engine == "terragrunt":
+            specs = {spec["name"] for spec in record.get("binding_fields", [])}
+            record["engine_config"] = {key: value for key, value in prefill.items() if key in specs}
 
     account = None
     if discovered.provenance:
@@ -551,6 +554,9 @@ def _build_candidate_record(
         account = AWS_ROLE.fullmatch(role.value or "")
         fields["account_id"] = Hint(account[1] if account else None, role.source, role.references)
         fields["environment"] = fields["workspace"] if inferred_key else Hint(None, "")
+        for spec in record.get("binding_fields", []):
+            if spec.get("required"):
+                fields.setdefault(spec["name"], Hint(record.get("engine_config", {}).get(spec["name"]), ""))
         record["provenance"] = {key: hint.provenance() for key, hint in fields.items()}
         if account:
             record["account_id"] = account[1]
@@ -564,7 +570,7 @@ def _build_candidate_record(
                 record["environment"] = environment
         if discovered.tf_vars:
             record["proposed_secret_vars"] = [
-                {"name": name, **hint.provenance(),
+                {"name": name, **hint.provenance(), "required": hint.incomplete or bool(hint.references),
                  "fix_hint": "Map this input to an SSM parameter path or Secrets Manager ARN."}
                 for name, hint in sorted(discovered.tf_vars.items())
             ]
@@ -604,8 +610,17 @@ def _check_proposed_inputs(candidate: dict[str, Any], binding: dict[str, Any]) -
         entry.get("name") for entry in entries
         if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry.get("ref")
     } if isinstance(entries, list) else set()
+    if candidate.get("engine") == "terragrunt":
+        fields = candidate.get("provenance", {})
+        if candidate.get("workspace", "default") != "default" or fields.get("workspace", {}).get("needs_input"):
+            raise _field_error("engine_config", "The Terragrunt runner only supports the default workspace; CI uses another or unresolved workspace.")
+        if candidate.get("variable_files") or fields.get("var_files", {}).get("needs_input"):
+            raise _field_error("engine_config", "The Terragrunt runner does not yet accept explicit CI variable files.")
+        refs = binding["engine_config"].get("secret_var_refs")
+        if isinstance(refs, dict):
+            mapped.update(name for name, ref in refs.items() if ref)
     for proposal in candidate.get("proposed_secret_vars") or []:
-        if proposal["references"] and proposal["name"] not in mapped:
+        if proposal.get("required", bool(proposal["references"])) and proposal["name"] not in mapped:
             raise _field_error("secret_vars", f"Map TF_VAR_{proposal['name']} to its AWS parameter or secret.")
 
 

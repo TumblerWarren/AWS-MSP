@@ -268,3 +268,104 @@ jobs:
     assert onboarding._should_fetch_for_discovery("configs/stage.tfbackend")
     assert not onboarding._should_fetch_for_discovery(".github/actions/build/action.yml")
     assert not onboarding._should_fetch_for_discovery(".github/workflows/archive/deploy.yml")
+
+
+def test_shell_assignments_are_step_scoped_and_never_expose_tf_vars():
+    source = tree({
+        WORKFLOW: """
+jobs:
+  deploy:
+    steps:
+      - run: |
+          export TF_WORKSPACE=prod BUCKET=from-export
+          export TF_VAR_password="${{ secrets.DB_PASSWORD }}"
+          terraform init -backend-config=bucket=$BUCKET
+          terraform plan -var-file=prod.tfvars
+      - run: terraform plan
+""",
+        "main.tf": PARTIAL,
+        "prod.tfvars": "",
+    })
+    prod, default = list(infer_workflows(source))
+    assert prod.fields["workspace"].value == "prod"
+    assert prod.fields["state_bucket"].value == "from-export"
+    assert prod.fields["var_files"].value == ["prod.tfvars"]
+    assert prod.tf_vars["password"].value is None
+    assert prod.tf_vars["password"].references == ("secrets.DB_PASSWORD",)
+    assert default.fields["workspace"].value == "default"
+    assert not default.tf_vars
+
+
+def test_backend_input_file_overrides_hcl_literal():
+    [candidate] = discover_repo(tree({
+        "main.tf": PARTIAL,
+        "prod.tfbackend": 'bucket = "production"\nkey = "actual.tfstate"\nregion = "eu-west-1"',
+    }))
+    assert candidate.unit.prefill["state_locator"] == "s3://production/actual.tfstate"
+    assert candidate.unit.prefill["region"] == "eu-west-1"
+    assert candidate.provenance["state_key"].source == "prod.tfbackend"
+
+
+def test_terragrunt_ci_hints_reach_discovery_and_form(console):
+    files = {
+        WORKFLOW: """
+jobs:
+  deploy:
+    steps:
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/deploy
+          aws-region: us-east-1
+      - run: |
+          terragrunt --working-dir live run -- init -backend-config=bucket=ci-state -backend-config=key=live.tfstate
+          terragrunt --working-dir live run -- plan
+        env:
+          TF_VAR_password: ${{ secrets.DB_PASSWORD }}
+""",
+        "live/terragrunt.hcl": 'terraform { source = "../modules/network" }',
+        "modules/network/main.tf": 'resource "aws_vpc" "main" {}',
+    }
+    candidates = [item for item in discover_repo(tree(files)) if item.unit.engine == "terragrunt"]
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert candidate.unit.prefill["state_bucket"] == "ci-state"
+    assert candidate.unit.prefill["underlying_version"] == "1.10.5"
+    assert candidate.tf_vars["password"].references == ("secrets.DB_PASSWORD",)
+    client, _, inventory = console
+    inventory.return_value = (42, REVISION, set(files), files)
+    record = next(item for item in discover(client) if item["engine"] == "terragrunt")
+    assert record["engine_config"]["state_key"] == "live.tfstate"
+    assert "ci_role_arn" not in record["engine_config"]
+    assert record["provenance"]["terragrunt_version"]["needs_input"]
+    assert record["proposed_secret_vars"][0]["references"] == ["secrets.DB_PASSWORD"]
+
+
+def test_unresolved_tf_var_without_named_reference_requires_mapping(console, matrix_repo):
+    client, _, inventory = console
+    matrix_repo[WORKFLOW] = matrix_repo[WORKFLOW].replace(
+        "${{ secrets.DB_PASSWORD }}", "${{ inputs.password }}"
+    )
+    inventory.return_value = (42, REVISION, set(matrix_repo), matrix_repo)
+    record = discover(client)[0]
+    proposal = next(item for item in record["proposed_secret_vars"] if item["name"] == "db_password")
+    assert proposal["required"]
+    assert proposal["references"] == []
+    response = client.post(f"/api/onboarding/targets/{record['id']}/approve", json={
+        **BINDING, "revision": REVISION, "variable_files": record["variable_files"],
+    })
+    assert response.status_code == 422
+    assert "TF_VAR_db_password" in response.text
+
+
+def test_terragrunt_unsupported_ci_inputs_are_not_silently_discarded():
+    from fastapi import HTTPException
+    for candidate in (
+        {"workspace": "prod"},
+        {"workspace": "default", "variable_files": ["prod.tfvars"]},
+    ):
+        with pytest.raises(HTTPException) as raised:
+            onboarding._check_proposed_inputs({"engine": "terragrunt", **candidate}, {"engine_config": {}})
+        assert raised.value.status_code == 422

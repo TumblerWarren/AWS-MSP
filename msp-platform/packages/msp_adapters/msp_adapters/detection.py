@@ -838,8 +838,10 @@ def _group_environments(
                 current.setdefault(name, hint)
         for name, hint in candidate.tf_vars.items():
             previous = tf_vars.get(name)
-            if previous and previous.references != hint.references:
-                hint = Hint(None, previous.source, tuple(sorted(set(previous.references + hint.references))))
+            if previous:
+                hint = Hint(None, ", ".join(sorted({previous.source, hint.source})),
+                            tuple(sorted(set(previous.references + hint.references))),
+                            previous.incomplete or hint.incomplete)
             tf_vars[name] = hint
     for fields, _ in groups.values():
         for project in atlantis:
@@ -852,15 +854,29 @@ def _hcl_environments(
     unit: DetectedUnit, report: CompatibilityReport, supported: bool, repo_tree: RepoTree,
     origins: dict[str, Hint], ci: list[EnvironmentHints], atlantis: list[EnvironmentHints],
 ) -> list[DiscoveredUnit]:
-    metadata = infer_root_metadata(repo_tree, unit.path, unit.engine)
-    base = {**metadata, **origins}
+    metadata_engine = unit.prefill.get("underlying_engine", "terraform") if unit.engine == "terragrunt" else unit.engine
+    metadata = infer_root_metadata(repo_tree, unit.path, metadata_engine)
+    if unit.engine == "terragrunt":
+        # The Terragrunt adapter already reads include chains and version files.
+        # Preserve those hints while adding CI origins and backend overrides.
+        origins = {name: Hint(value, ", ".join(unit.evidence_files))
+                   for name, value in unit.prefill.items()
+                   if name in {"state_bucket", "state_key", "region", "underlying_version", "terragrunt_version"}}
+        if "region" in origins:
+            origins["backend_region"] = origins["region"]
+        metadata = {("underlying_version" if name == "engine_version" else name): hint
+                    for name, hint in metadata.items()}
+    # Backend input files override the backend block, just as init does. Exact
+    # root version pins still win over inherited metadata.
+    base = {**origins, **metadata}
     groups = _group_environments(ci, atlantis, unit.prefill.get("var_files", []))
     results = []
     for fields, tf_vars in groups or [({}, {})]:
         provenance = {**base, **fields}
-        version = provenance.get("engine_version")
-        if version and version.value and not _SEMVER_RE.fullmatch(version.value):
-            provenance["engine_version"] = Hint(None, version.source)
+        for name in ("engine_version", "underlying_version", "terragrunt_version"):
+            version = provenance.get(name)
+            if version and version.value and not _SEMVER_RE.fullmatch(version.value):
+                provenance[name] = Hint(None, version.source, version.references)
         region = next((provenance[key] for key in ("backend_region", "ci_region", "provider_region")
                        if key in provenance), Hint(None, ""))
         if region.value and not _AWS_REGION_RE.fullmatch(region.value):
@@ -985,7 +1001,7 @@ def discover_repo(repo_tree: RepoTree) -> list[DiscoveredUnit]:
             else:
                 report = unsupported_engine_compatibility(unit, repo_tree)
 
-            if engine in ("terraform", "opentofu"):
+            if engine in ("terraform", "opentofu", "terragrunt"):
                 results.extend(_hcl_environments(
                     unit, report, is_supported, repo_tree, origins,
                     ci_by_root.get((engine, unit.path), []), atlantis_by_root.get(unit.path, []),

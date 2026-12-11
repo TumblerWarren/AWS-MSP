@@ -426,7 +426,7 @@ export interface OnboardingTarget extends Partial<OnboardingBinding> {
   binding_fields?: { name: string; label: string; required?: boolean; type?: string; help?: string; enum?: string[] }[];
   provenance?: Record<string, BindingProvenance>;
   prefill?: { state_bucket?: string; state_key?: string; ci_role_arn?: string };
-  proposed_secret_vars?: (BindingProvenance & { name: string; fix_hint: string })[];
+  proposed_secret_vars?: (BindingProvenance & { name: string; fix_hint: string; required?: boolean })[];
   id: string;
   repo: string;
   branch: string;

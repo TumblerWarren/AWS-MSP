@@ -19,7 +19,7 @@ export function Field({ name, label, error, provenance, children }: {
     provenance.needs_input ? "Needs input" : "",
     provenance.references.join(", "),
     provenance.source ? `from ${provenance.source}` : "",
-  ].filter(Boolean).join(" · ");
+  ].filter(Boolean).join("; ");
   return <div>
     <label htmlFor={id}>{label}</label>
     {children({
@@ -150,9 +150,9 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
         {inputs.map(input => {
           const ref = existingSecrets.find(entry => entry.name === input.name)?.ref;
           return <Field key={input.name} name={`secret.${input.name}`} label={`TF_VAR_${input.name}`}
-            provenance={{ ...input, needs_input: !ref && input.references.length > 0 }}>
+            provenance={{ ...input, needs_input: !ref && (input.required ?? input.references.length > 0) }}>
             {props => <>
-              <input {...props} required={input.references.length > 0} defaultValue={ref} placeholder="/parameter/path or secret ARN" />
+              <input {...props} required={input.required ?? input.references.length > 0} defaultValue={ref} placeholder="/parameter/path or secret ARN" />
               <p className="console-secondary text-xs">{input.fix_hint}</p>
             </>}
           </Field>;
@@ -227,13 +227,21 @@ export function GenericBindingForm({ target, busy, errors, draft, canRebind, onS
         {[
           ["environment", "Environment"], ["account_id", "AWS account ID"], ["region", "AWS region"],
           ["plan_role_arn", "Read-only plan role ARN"], ["apply_role_arn", "Restore apply role ARN (optional)"],
-        ].map(([name, label]) => <Field key={name} name={name} label={label} error={errors[name]}>
+        ].map(([name, label]) => <Field key={name} name={name} label={label} error={errors[name]} provenance={target.provenance?.[name]}>
           {props => <input {...props} required={name !== "apply_role_arn"} defaultValue={String(initial[name as keyof typeof initial] ?? "")} />}
         </Field>)}
+        {target.prefill?.ci_role_arn && <p className="console-secondary break-all text-xs">
+          CI role <code>{target.prefill.ci_role_arn}</code> from {target.provenance?.ci_role_arn?.source}
+        </p>}
+        {(target.proposed_secret_vars ?? []).map(input => <p key={input.name}
+          className={`text-xs ${input.required ? "text-console-warning" : "console-secondary"}`}>
+          TF_VAR_{input.name}: {input.references.join(", ") || "value omitted"} from {input.source}.
+          Map this input in Secret variable references.
+        </p>)}
         {specs.length ? specs.map(spec => {
           const raw = initial.engine_config?.[spec.name];
           const value = raw == null ? "" : typeof raw === "string" ? raw : JSON.stringify(raw);
-          return <Field key={spec.name} name={`config.${spec.name}`} label={spec.label} error={errors[spec.name] ?? errors[`engine_config.${spec.name}`]}>
+          return <Field key={spec.name} name={`config.${spec.name}`} label={spec.label} error={errors[spec.name] ?? errors[`engine_config.${spec.name}`]} provenance={target.provenance?.[spec.name]}>
             {props => <div>
               {spec.enum ? <select {...props} required={spec.required} defaultValue={value}>
                 <option value="">Select a value</option>{spec.enum.map(option => <option key={option}>{option}</option>)}
