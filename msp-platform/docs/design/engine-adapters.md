@@ -1265,3 +1265,6 @@ Supersedes the hostile-repository threat model used for the Phase 2 projection a
 - **Plan credentials:** the plan role is read-only. MSP does not narrow it further with a per-service session policy unless the operator opts in.
 - **Everything else** that used to block becomes information on the finding, on the PR check, or in the compatibility report.
 - **Stale evidence never blocks an engineer (product owner, 2026-12-11).** Scanning and starting a fix are routine for any engineer or team. If a finding's scan predates the target's current settings (rebind, re-verify, new lockfile, new commit), MSP records why, re-scans with the current settings itself, and continues the engineer's choice when the selected drift is unchanged. If the drift changed, the engineer is asked to choose again. The only operational block is a fix that is already running or waiting for the same finding or state.
+
+- **Repository decisions (product owner, 2026-12-11):** every open item across the repository's targets must be Restore AWS, Update IaC or Defer before submission. Updates share one branch and PR; restores run once per state workspace.
+- A restore on the same resource as an update waits for merge, then MSP refreshes evidence and continues it automatically only if the selected drift still matches. Restores on other resources can run immediately alongside the PR.

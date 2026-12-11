@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import hmac
 import json
 import os
@@ -37,6 +39,7 @@ from .models import (
     UpdateModelsRequest,
     VerifyRequest,
 )
+from .models import RepositoryDecisionRequest
 from .services.a2ui_compiler import compile_decision_surface
 from .services.aws_session import aws_credential_mode, has_aws_credentials
 from .services.orchestrator import Orchestrator
@@ -209,7 +212,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cfg.agent_token.strip() and hmac.compare_digest(cfg.agent_token.strip().encode(), cfg.api_token.strip().encode()):
             raise RuntimeError("MSP_AGENT_TOKEN must be distinct from MSP_API_TOKEN.")
         store.init_db()
-        yield
+        from .services.repository_decisions import RepositoryDecisions
+        watcher = asyncio.create_task(RepositoryDecisions(orch).watch())
+        try:
+            yield
+        finally:
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
 
     app = FastAPI(title="MSP Drift Investigation & Reconciliation API", version="0.1.0", lifespan=lifespan)
 
@@ -515,6 +527,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         from .services.pr_sync import sync_pr_statuses
 
         pr_notices = await sync_pr_statuses(cfg, s, o.verify_finding)
+        from .services.repository_decisions import RepositoryDecisions
+        await RepositoryDecisions(o).advance()
         repos = list(dict.fromkeys([
             *cfg.registered_repositories.keys(),
             *(t["repo"].strip().lower() for t in s.list_verified_targets() if t.get("repo")),
@@ -701,6 +715,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                          or revision(finding) != document.get("revision"),
                 "branch": operation["remediation"].get("branch_name"), "pr": operation.get("receipt"),
                 "error": operation.get("error")}
+
+    @app.get("/api/repositories/{owner}/{repo}/decisions", dependencies=[Depends(require_api_token)])
+    def repository_decisions(owner: str, repo: str, o: Orchestrator = Depends(get_orch)):
+        from .services.repository_decisions import RepositoryDecisions
+        return RepositoryDecisions(o).view(f"{owner}/{repo}")
+
+    @app.post("/api/repositories/{owner}/{repo}/decisions")
+    async def submit_repository_decisions(owner: str, repo: str, request: Request,
+        body: RepositoryDecisionRequest, auth_actor: str | None = Depends(require_api_token),
+        o: Orchestrator = Depends(get_orch)):
+        from .services.repository_decisions import RepositoryDecisions
+        return await RepositoryDecisions(o).submit(f"{owner}/{repo}", body,
+            auth_actor or "local-engineer", engineer_session_actor(request))
 
     @app.post("/api/findings/{finding_id}/reconcile")
     async def reconcile_finding(

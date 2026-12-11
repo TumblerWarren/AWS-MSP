@@ -396,3 +396,28 @@ class UpdateCredentialsRequest(BaseModel):
 class OnboardingRecord(SQLModel, table=True):
     id: str = Field(primary_key=True)
     payload: str
+
+
+class RepositoryDecisionBatch(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: uuid4().hex, primary_key=True)
+    repo: str = Field(index=True)
+    request_id: str
+    # Unique while active; NULL permits historical terminal batches.
+    active_repo: str | None = Field(default=None, unique=True)
+    status: str = "running"
+    request_json: str = "{}"
+    evidence_json: str = "{}"
+    lanes_json: str = "{}"
+    audit_json: str = "[]"
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow)
+
+
+class RepositoryFindingDecision(BaseModel):
+    finding_id: str
+    decision: ExecuteDecisionSurfaceRequest
+
+
+class RepositoryDecisionRequest(BaseModel):
+    request_id: str = PydanticField(min_length=1, max_length=128)
+    findings: list[RepositoryFindingDecision] = PydanticField(default_factory=list, max_length=1000)

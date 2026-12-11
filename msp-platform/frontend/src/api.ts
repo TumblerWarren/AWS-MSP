@@ -240,3 +240,12 @@ export const api = {
     }),
   refreshRemediation: (remId: string) => req<Remediation>(`/api/remediations/${remId}/refresh`),
 };
+
+
+export function repositoryDecisions(repo: string) {
+  return req<import("./types").RepositoryDecisionView>(`/api/repositories/${repo.split("/").map(encodeURIComponent).join("/")}/decisions`);
+}
+export function submitRepositoryDecisions(repo: string, body: unknown) {
+  return req<import("./types").RepositoryDecisionResult>(`/api/repositories/${repo.split("/").map(encodeURIComponent).join("/")}/decisions`,
+    { method: "POST", body: JSON.stringify(body) });
+}
