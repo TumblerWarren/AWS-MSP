@@ -1449,6 +1449,10 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         commit_revalidated=commit_revalidated,
         targeted=targeted,
     )
+    if target.get("provider_roles"):
+        selected = set(json.loads(os.environ["ALLOWED_ADDRESSES"]))
+        gate_res["accounts"] = sorted({entry.account_id or target["account_id"]
+                                       for entry in preview_res.changeset.drift_entries if entry.address in selected})
     gate_res["dependencies"] = dependency_evidence(proj)
     gate_res["configuration_warnings"] = configuration_warnings(proj)
     (out_dir / "policy.json").write_text(json.dumps(gate_res, indent=2, default=str), encoding="utf-8")
@@ -1460,6 +1464,8 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         with Path(summary_path).open("a", encoding="utf-8") as stream:
             stream.write(f"## Central Restore Review (`{target['repo']}` · `{target['root']}` · `{target['workspace']}`)\n")
             stream.write(to_markdown(gate_res) + "\n\n")
+            if gate_res.get("accounts"):
+                stream.write("AWS accounts: " + ", ".join(gate_res["accounts"]) + "\n\n")
             stream.write(review_buf.getvalue() + "\n")
     else:
         _review(str(out_dir / "plan.redacted.json"))
