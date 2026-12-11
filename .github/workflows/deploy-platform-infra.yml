@@ -107,14 +107,10 @@ jobs:
               -target=aws_iam_role.ecs_execution \
               -target=aws_iam_role_policy_attachment.ecs_execution_default \
               -target=aws_iam_role.platform_task \
-              -target=aws_iam_role.investigator_readonly \
-              -target=aws_iam_role_policy_attachment.readonly \
-              -target=aws_iam_role_policy_attachment.cloudtrail_readonly \
-              -target=aws_iam_role_policy.investigator_guardrails \
               -target=aws_iam_role_policy.platform_task_permissions \
               -target=aws_s3_bucket_policy.drift_reports \
               -var="deploy_ecs_service=true" \
-              -var="aws_region=${{ env.AWS_REGION }}" \
+              -var="aws_region=${{ env.AWS_REGION }}"
           else
             terraform apply -input=false -lock-timeout=300s -auto-approve \
               -var="aws_region=${{ env.AWS_REGION }}" \
