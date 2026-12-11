@@ -156,8 +156,9 @@ def _member_apply_statements(template, *, with_boundary=True):
     for item in raw:
         if "Fn::If" in item:
             condition, when_true, _ = item["Fn::If"]
-            assert condition == "HasBoundary"
-            if with_boundary:
+            assert condition in {"HasBoundary", "HasStateBuckets"}
+            # State bucket statements exist only when bucket names are given; the boundary ones follow the flag.
+            if condition == "HasStateBuckets" or with_boundary:
                 out.append(when_true)
         else:
             out.append(item)
