@@ -29,14 +29,46 @@ def write_provider_overrides(root: Path, target: dict[str, Any], *, apply: bool 
 
     suffixes = ("*.tf", "*.tf.json", "*.tofu", "*.tofu.json")
     configs = set()
+    ambient = {key for key, role in roles.items()
+               if role["plan_role_arn"] == target.get("plan_role_arn")
+               and role["apply_role_arn"] == target.get("apply_role_arn")}
     for path in sorted(path for suffix in suffixes for path in root.glob(suffix)):
         if path.name.startswith("zzzz_msp_"):
             continue
         blocks = providers(path)
+        # The hub's OIDC roles do not trust themselves for another AssumeRole hop.
+        # When both phase roles are the runner roles, use its already-selected session.
+        # Only the projection is rewritten; the repository and PR diff remain untouched.
+        if ambient:
+            raw = path.read_text(encoding="utf-8")
+            flattened = [(name, cfg) for block in blocks for name, cfg in block.items()]
+            if path.name.endswith(".json"):
+                doc = json.loads(raw)
+                for name, values in doc.get("provider", {}).items():
+                    for cfg in values if isinstance(values, list) else [values]:
+                        key = name + ("." + cfg["alias"] if cfg.get("alias") else "")
+                        if key in ambient:
+                            cfg.pop("assume_role", None)
+                path.write_text(json.dumps(doc), encoding="utf-8")
+            else:
+                nodes = [node for node in hcl2.parses(raw).children[0].children
+                         if getattr(node, "data", None) == "block"
+                         and str(node.children[0].children[0]) == "provider"]
+                edits = []
+                for node, (name, cfg) in zip(nodes, flattened):
+                    key = name + ("." + cfg["alias"] if cfg.get("alias") else "")
+                    if key in ambient:
+                        for child in node.children[-1].children:
+                            if getattr(child, "data", None) in ("block", "attribute") and str(child.children[0].children[0]) == "assume_role":
+                                edits.append((child.meta.start_pos, child.meta.end_pos))
+                for start, end in sorted(edits, reverse=True):
+                    raw = raw[:start] + raw[end:]
+                if edits:
+                    path.write_text(raw, encoding="utf-8")
         for block in blocks:
             for name, cfg in block.items():
                 if name in ("aws", "awscc"):
-                    if "assume_role" in cfg:
+                    if "assume_role" in cfg and name + ("." + cfg["alias"] if cfg.get("alias") else "") not in ambient:
                         configs.add(name + ("." + cfg["alias"] if cfg.get("alias") else ""))
     # Local and downloaded modules can own credentials. Root overrides cannot override those.
     for path in (path for suffix in suffixes for path in root.rglob(suffix)):
@@ -48,7 +80,7 @@ def write_provider_overrides(root: Path, target: dict[str, Any], *, apply: bool 
             raise ValueError(f"Child module owns AWS assume_role ({path.relative_to(root)}). Pass a root provider alias into the module to use provider_roles.")
     if any(":" in key for key in roles):
         raise ValueError("Child-module-owned provider_roles require moving the provider configuration to the root and passing its alias to the module.")
-    configs.update(roles)
+    configs.update(set(roles) - ambient)
     env: dict[str, str] = {}
     blocks = []
     for key in sorted(configs):

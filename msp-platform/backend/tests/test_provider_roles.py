@@ -7,6 +7,7 @@ from msp_adapters.hcl_base import parse_target
 from msp_adapters.provider_roles import write_provider_overrides
 from msp_policy.changeset import terraform_plan_to_changeset, terraform_resource_provider_keys
 from msp_policy.drift import drift_entries
+from msp_policy import redact_changeset
 from msp_adapters.session_policy import build_session_policy_bundle, build_apply_session_policy
 from msp_policy.restore_authorization import bound_fields
 
@@ -48,6 +49,17 @@ def test_override_collision_and_single_account(tmp_path):
     path.write_text("# repository owned")
     with pytest.raises(ValueError, match="collides"):
         write_provider_overrides(tmp_path, {"terraform_version": "1.10.5", "provider_roles": ROLES})
+
+
+def test_hub_provider_uses_active_runner_session(tmp_path):
+    role = ROLES["aws.shared"]
+    source = tmp_path / "main.tf"
+    source.write_text('provider "aws" {\n alias = "shared"\n assume_role { role_arn = "repo-deploy" }\n}')
+    target = {"terraform_version": "1.10.5", "provider_roles": ROLES,
+              "plan_role_arn": role["plan_role_arn"], "apply_role_arn": role["apply_role_arn"]}
+    assert write_provider_overrides(tmp_path, target) == {}
+    assert "assume_role" not in source.read_text()
+    assert write_provider_overrides(tmp_path, target, apply=True) == {}
 
 
 def test_child_owned_credentials_reported(tmp_path):
@@ -147,3 +159,43 @@ def test_ingestion_and_restore_ownership_use_each_resource_account(tmp_path):
     store.save_finding(conflict)
     with pytest.raises(HTTPException, match="multiple Terraform owners"):
         asyncio.run(orch._prepare_workspace_restore(selections, "", "engineer"))
+
+
+def test_typed_multi_account_scan_resolves_adopted_resource(tmp_path):
+    from datetime import datetime, timezone
+    from dataclasses import replace
+    from app.config import Settings
+    from app.services.orchestrator import Orchestrator
+    from app.store import Store
+    from test_restore_autonomy import TF_TARGET, REVIEWED
+    from test_central_runner import reviewed_identity
+    from msp_adapters import get_adapter
+    from msp_policy.changeset import StateSnapshot
+
+    cfg = Settings(_env_file=None, database_url=f"sqlite:///{tmp_path / 'scan.db'}",
+                   github_repo="acme/worker", github_default_branch="main", github_token="test")
+    store = Store(cfg.database_url)
+    store.init_db()
+    target = {**TF_TARGET, "engine_config": {"provider_roles": ROLES}}
+    store.insert_targets([target])
+    orch = Orchestrator(store, cfg)
+    payload = orch._target_payload(target)
+    unit = get_adapter().validate_binding(payload)
+    raw = ec2_tag_drift_plan()
+    address = raw["resource_drift"][0]["address"]
+    raw["configuration"] = {"root_module": {"resources": [{"address": address, "provider_config_key": "aws.shared"}]}}
+    cs = redact_changeset(terraform_plan_to_changeset(raw, unit=unit.identity, state=StateSnapshot(lineage="lin", serial=1), provider_roles=ROLES))
+    meta = {"provider_roles_bound": True, "target_id": target["id"], "repo": target["repo"], "root_dir": ".",
+            "workspace": "default", "account_id": target["account_id"], "region": target["region"],
+            "state_lineage": "lin", "state_serial": 1, "commit_sha": REVIEWED, "workflow": "central-drift-check",
+            "run_id": "17", "ref": "refs/heads/main", "reviewed_identity": reviewed_identity(payload, "lin", 1, None)}
+    run = {"head_branch": "main", "id": 17, "status": "completed", "conclusion": "success"}
+    finding = orch._ingest_workflow_report(cs.to_dict(), meta, target["repo"], run)[0]
+    assert finding.account_id == ACCOUNT
+    assert orch._verified_target_for(finding)["id"] == target["id"]
+    finding.updated_at = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    store.save_finding(finding)
+    clean = replace(cs, timestamp=datetime.now(timezone.utc).isoformat(), drift_entries=(), resource_changes=tuple(
+        replace(row, actions=("no-op",), before=row.after, attr_diffs=()) for row in cs.resource_changes))
+    assert orch._ingest_workflow_report(clean.to_dict(), meta, target["repo"], run) == []
+    assert store.get_finding(finding.id).status == "resolved"

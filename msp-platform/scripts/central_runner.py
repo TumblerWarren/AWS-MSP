@@ -363,6 +363,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
         "binding_fields": binding_field_digests(unit),
         "terraform_version": redacted.get("terraform_version") or cs.unit.engine_version,
         "drift_count": len(entries),
+        **({"provider_roles_bound": True} if target.get("provider_roles") else {}),
         "generated_at": redacted.get("timestamp") or cs.timestamp,
         "dependencies": dependency_evidence(projection),
         "configuration_warnings": (

@@ -536,7 +536,7 @@ class Orchestrator:
             in_prog = sum(1 for t in targets if t["status"] == "in_progress")
             scan["status"] = "running"
             scan["message"] = (
-                f"Scanning {len(targets)} stack(s) · {len(done)}/{len(targets)} complete"
+                f"Scanning {len(targets)} stack(s) ﾂｷ {len(done)}/{len(targets)} complete"
                 + (f" ({in_prog} running)" if in_prog else " (queued on GitHub Actions)")
             )
         return scan
@@ -719,7 +719,7 @@ class Orchestrator:
         return {
             "mode": "github_actions",
             "correlation_id": correlation_id,
-            "message": " · ".join(results),
+            "message": " ﾂｷ ".join(results),
             "scan": scan,
         }
 
@@ -840,7 +840,7 @@ class Orchestrator:
                         continue
                     target["status"] = "syncing"
                     self._log_scan_step(
-                        scan, f"{target['label']}: run #{run.get('run_number')} succeeded — fetching redacted drift report..."
+                        scan, f"{target['label']}: run #{run.get('run_number')} succeeded 窶・fetching redacted drift report..."
                     )
                     try:
                         files = await self._load_run_report(gh, run, repo)
@@ -849,9 +849,9 @@ class Orchestrator:
                             target["error"] = f"No drift report found for run #{run.get('run_number')}."
                             self._log_scan_step(scan, f"{target['label']}: drift report missing for run #{run.get('run_number')}.")
                             continue
-                        plan = files.get("changeset.redacted.json")
+                        plan = files.get("changeset.redacted.json") if (files.get("meta.json") or {}).get("provider_roles_bound") else files.get("plan.redacted.json")
                         if not isinstance(plan, dict) or not plan:
-                            plan = files.get("plan.redacted.json")
+                            plan = files.get("changeset.redacted.json")
                         meta = files.get("meta.json") or {}
                         if not isinstance(plan, dict) or not plan or not isinstance(meta, dict):
                             target["status"] = "failed"
@@ -992,6 +992,33 @@ class Orchestrator:
                 self.store.transition_target(verified_target["id"], verified_target, {
                     "scan_review_error": {"run_id": str(run.get("id")), "reason": review_error, "at": _utcnow().isoformat()},
                 })
+        if meta.get("provider_roles_bound") and "unit" in plan and "reviewed_identity" in report_meta:
+            # A multi-account scan keeps the typed evidence: the legacy redactor drops provider keys.
+            # A target and address identify the resource even when its account differs from the hub.
+            cs = normalize_typed_evidence(plan, trusted_runner=True)
+            pending = set(verification_unresolved(cs))
+            clean = {row.address: row for row in cs.resource_changes
+                     if row.is_noop and not row.is_state_only and row.provider_native_id
+                     and row.before == row.after and row.address not in pending}
+            if any(address.startswith("output.") for address in pending):
+                clean.clear()
+            try:
+                observed = datetime.fromisoformat(str(cs.timestamp).replace("Z", "+00:00"))
+            except (ValueError, TypeError):
+                observed = None
+            if observed and observed.tzinfo and observed <= _utcnow():
+                for finding in self.store.list_findings() if clean else ():
+                    row = clean.get(finding.address)
+                    if (row and finding.target_id == meta.get("target_id") and finding.repo.lower() == repo.lower()
+                            and finding.root_dir == meta.get("root_dir") and finding.workspace == meta.get("workspace", "default")
+                            and json.loads(finding.reviewed_identity_json or "{}").get("binding_hash") == report_meta["reviewed_identity"].get("binding_hash")
+                            and finding.state_lineage == meta.get("state_lineage") and type(finding.state_serial) is int
+                            and finding.state_serial <= meta["state_serial"] and finding.resource_id == row.provider_native_id
+                            and finding.status != "resolved" and finding.updated_at.replace(tzinfo=timezone.utc) < observed):
+                        self.store.resolve_from_report(finding, meta)
+                        self.operations.observe(self.store.get_finding(finding.id), timestamp=cs.timestamp,
+                                                state_serial=meta["state_serial"])
+            return self.ingest_plan(plan, report_meta, clean_addresses=clean.keys(), trusted_runner=True)
         if not (
             branch and expected_run_branch and run.get("head_branch") == expected_run_branch
             and (not is_central or "reviewed_identity" in report_meta)
@@ -1097,9 +1124,9 @@ class Orchestrator:
                             break
                 if files is None:
                     continue
-                plan = files.get("changeset.redacted.json")
+                plan = files.get("changeset.redacted.json") if (files.get("meta.json") or {}).get("provider_roles_bound") else files.get("plan.redacted.json")
                 if not isinstance(plan, dict) or not plan:
-                    plan = files.get("plan.redacted.json")
+                    plan = files.get("changeset.redacted.json")
                 meta = files.get("meta.json") or {}
                 if not isinstance(plan, dict) or not plan or not isinstance(meta, dict):
                     continue
@@ -2128,7 +2155,7 @@ class Orchestrator:
                     self.store.save_model_trace(patch_trace)
                     raise
                 has_patch = bool(patch.diff.strip() and patch.modified_files)
-                no_patch_error = "The coding agent saved no Terraform changes. Open Activity → Model Traces for its final report."
+                no_patch_error = "The coding agent saved no Terraform changes. Open Activity 竊・Model Traces for its final report."
                 patch_trace.status = "completed" if has_patch else "failed"
                 if not has_patch:
                     patch_trace.error = no_patch_error
@@ -2481,7 +2508,7 @@ class Orchestrator:
             f"- **Resource:** `{finding.address}` (`{finding.resource_id or 'n/a'}`)\n"
             f"- **Approved Evidence Fingerprint:** `{finding.fingerprint}`\n"
             f"- **Decision Version:** `{approval_record.get('decision_version') or 'legacy'}`\n"
-            f"- **Base / Head Revision:** `{base_sha[:8]}` → `{commit_head_sha[:8]}`\n"
+            f"- **Base / Head Revision:** `{base_sha[:8]}` 竊・`{commit_head_sha[:8]}`\n"
             f"- **Approved Scope:** `{scope_summary}`\n"
             + (f"- **Approved Import IDs:** `{', '.join(imp_ids)}`\n" if imp_ids else "")
             + f"- **Engineer Rationale:** {rationale or '_none provided_'}\n\n"
@@ -2563,7 +2590,7 @@ class Orchestrator:
                 title=f"Reconcile drift on {finding.address} ({record['finding_id']})", head=branch,
                 body=(f"## Drift Reconciliation PR\n\n- **Finding:** `{record['finding_id']}`\n"
                       f"- **Decision Version:** `{record.get('decision_version') or 'legacy'}`\n"
-                      f"- **Base / Head Revision:** `{base[:8]}` → `{head[:8]}`\n"
+                      f"- **Base / Head Revision:** `{base[:8]}` 竊・`{head[:8]}`\n"
                       f"- **Approved Evidence Fingerprint:** `{record['expected_fingerprint']}`\n"
                       f"- **Operation:** `{op['id']}`\n- **Engineer Rationale:** {publication['rationale'] or '_none provided_'}\n\n"
                       f"### Patch Summary\n{publication['summary']}\n\n"
@@ -3492,7 +3519,7 @@ class Orchestrator:
             if excluded or omitted_no_action:
                 inst_lines.extend(["", "### Explicitly Excluded (DO NOT adopt into HCL)"])
                 for it, opt, sel, _ in excluded:
-                    note_txt = f" — note: {sel.note.strip()}" if sel.note.strip() else ""
+                    note_txt = f" 窶・note: {sel.note.strip()}" if sel.note.strip() else ""
                     inst_lines.append(
                         f"- `{it['title']}` -> chosen `{opt['label']}` ({opt['execution_kind']}){note_txt}"
                     )
@@ -3692,7 +3719,7 @@ class Orchestrator:
         if manual_items:
             checklist_lines = ["Manual Handoff Items (not auto-executed by platform):"]
             for it, opt, sel, c_inputs in manual_items:
-                checklist_lines.append(f"- **{it['title']}**: {opt['label']} — {opt['description']}")
+                checklist_lines.append(f"- **{it['title']}**: {opt['label']} 窶・{opt['description']}")
                 for step in opt.get("manual_steps") or []:
                     checklist_lines.append(f"  - [ ] {step}")
                 if c_inputs:
