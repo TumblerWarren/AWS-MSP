@@ -698,7 +698,7 @@ def build_apply_session_policy(
             statements.append(allow(["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], f"{state}.tflock"))
         table = backend.get("dynamodb_table")
         if table:
-            arn = f"arn:aws:dynamodb:{target['region']}:{account}:table/{table}"
+            arn = f"arn:aws:dynamodb:{target.get('state_region') or target['region']}:{account}:table/{table}"
             statements.extend([
                 allow("dynamodb:DescribeTable", arn),
                 allow(["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"], arn,
