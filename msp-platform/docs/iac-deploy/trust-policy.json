@@ -16,7 +16,7 @@
           "token.actions.githubusercontent.com:sub": [
             "repo:TumblerWarren/msp-iac-compute-security:ref:refs/heads/main",
             "repo:TumblerWarren/msp-iac-edge-platform:ref:refs/heads/main",
-            "repo:TumblerWarren/msp-iac-microservices-monorepo:ref:refs/heads/release"
+            "repo:TumblerWarren/msp-iac-microservices-monorepo:ref:refs/heads/main"
           ]
         }
       }
