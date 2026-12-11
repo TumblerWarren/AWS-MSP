@@ -536,7 +536,7 @@ class Orchestrator:
             in_prog = sum(1 for t in targets if t["status"] == "in_progress")
             scan["status"] = "running"
             scan["message"] = (
-                f"Scanning {len(targets)} stack(s) ﾂｷ {len(done)}/{len(targets)} complete"
+                f"Scanning {len(targets)} stack(s) · {len(done)}/{len(targets)} complete"
                 + (f" ({in_prog} running)" if in_prog else " (queued on GitHub Actions)")
             )
         return scan
@@ -719,7 +719,7 @@ class Orchestrator:
         return {
             "mode": "github_actions",
             "correlation_id": correlation_id,
-            "message": " ﾂｷ ".join(results),
+            "message": " · ".join(results),
             "scan": scan,
         }
 
@@ -840,7 +840,7 @@ class Orchestrator:
                         continue
                     target["status"] = "syncing"
                     self._log_scan_step(
-                        scan, f"{target['label']}: run #{run.get('run_number')} succeeded 窶・fetching redacted drift report..."
+                        scan, f"{target['label']}: run #{run.get('run_number')} succeeded —fetching redacted drift report..."
                     )
                     try:
                         files = await self._load_run_report(gh, run, repo)
@@ -2155,7 +2155,7 @@ class Orchestrator:
                     self.store.save_model_trace(patch_trace)
                     raise
                 has_patch = bool(patch.diff.strip() and patch.modified_files)
-                no_patch_error = "The coding agent saved no Terraform changes. Open Activity 竊・Model Traces for its final report."
+                no_patch_error = "The coding agent saved no Terraform changes. Open Activity →Model Traces for its final report."
                 patch_trace.status = "completed" if has_patch else "failed"
                 if not has_patch:
                     patch_trace.error = no_patch_error
@@ -2508,7 +2508,7 @@ class Orchestrator:
             f"- **Resource:** `{finding.address}` (`{finding.resource_id or 'n/a'}`)\n"
             f"- **Approved Evidence Fingerprint:** `{finding.fingerprint}`\n"
             f"- **Decision Version:** `{approval_record.get('decision_version') or 'legacy'}`\n"
-            f"- **Base / Head Revision:** `{base_sha[:8]}` 竊・`{commit_head_sha[:8]}`\n"
+            f"- **Base / Head Revision:** `{base_sha[:8]}` →`{commit_head_sha[:8]}`\n"
             f"- **Approved Scope:** `{scope_summary}`\n"
             + (f"- **Approved Import IDs:** `{', '.join(imp_ids)}`\n" if imp_ids else "")
             + f"- **Engineer Rationale:** {rationale or '_none provided_'}\n\n"
@@ -2590,7 +2590,7 @@ class Orchestrator:
                 title=f"Reconcile drift on {finding.address} ({record['finding_id']})", head=branch,
                 body=(f"## Drift Reconciliation PR\n\n- **Finding:** `{record['finding_id']}`\n"
                       f"- **Decision Version:** `{record.get('decision_version') or 'legacy'}`\n"
-                      f"- **Base / Head Revision:** `{base[:8]}` 竊・`{head[:8]}`\n"
+                      f"- **Base / Head Revision:** `{base[:8]}` →`{head[:8]}`\n"
                       f"- **Approved Evidence Fingerprint:** `{record['expected_fingerprint']}`\n"
                       f"- **Operation:** `{op['id']}`\n- **Engineer Rationale:** {publication['rationale'] or '_none provided_'}\n\n"
                       f"### Patch Summary\n{publication['summary']}\n\n"
@@ -3519,7 +3519,7 @@ class Orchestrator:
             if excluded or omitted_no_action:
                 inst_lines.extend(["", "### Explicitly Excluded (DO NOT adopt into HCL)"])
                 for it, opt, sel, _ in excluded:
-                    note_txt = f" 窶・note: {sel.note.strip()}" if sel.note.strip() else ""
+                    note_txt = f" —note: {sel.note.strip()}" if sel.note.strip() else ""
                     inst_lines.append(
                         f"- `{it['title']}` -> chosen `{opt['label']}` ({opt['execution_kind']}){note_txt}"
                     )
@@ -3719,7 +3719,7 @@ class Orchestrator:
         if manual_items:
             checklist_lines = ["Manual Handoff Items (not auto-executed by platform):"]
             for it, opt, sel, c_inputs in manual_items:
-                checklist_lines.append(f"- **{it['title']}**: {opt['label']} 窶・{opt['description']}")
+                checklist_lines.append(f"- **{it['title']}**: {opt['label']} —{opt['description']}")
                 for step in opt.get("manual_steps") or []:
                     checklist_lines.append(f"  - [ ] {step}")
                 if c_inputs:
