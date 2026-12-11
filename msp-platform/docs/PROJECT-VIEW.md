@@ -213,7 +213,7 @@ a StackSet in `msp-platform/bootstrap/org/roles.json`. The role prefix defaults 
 | Role | Where | What it can do (from the docs and code) |
 |---|---|---|
 | `msp-ci-terraform` | Hub | MSP's own platform role for deploy and teardown. The validation record keeps it for "MSP platform deployment/teardown". `iac-deploy-actions.md` describes it as `AdministratorAccess`. Policy content not verified. |
-| `msp-ci-plan-readonly` | Hub | `ReadOnlyAccess`, read and list on the state bucket, and may assume `msp-member-plan` and `msp-state-reader`. Used as the read-only plan role. |
+| `msp-ci-plan-readonly` | Hub | `ReadOnlyAccess`, read and list on the state bucket, and may assume `msp-member-plan` and `msp-state-reader`. Used as the read-only plan role. Created by the platform deploy workflow (`infra/ci_plan_role.tf`). |
 | `msp-platform-task-role` | Hub (ECS task) | The backend's runtime role. Per the validation record, it may use only MSP's own storage, Bedrock, logs and `member-investigator` assumptions. The docs do not name it; the name is from `infra/main.tf`. |
 | `msp-member-plan` | Every account | `ReadOnlyAccess`. May assume only `msp-state-reader`. Trusts the hub `msp-ci-plan-readonly` role. |
 | `msp-state-reader` | Every account | Reads `*.tfstate` objects and lists buckets in its own account. Optional bucket-name prefix and customer KMS key list. No writes, lock files or DynamoDB. |

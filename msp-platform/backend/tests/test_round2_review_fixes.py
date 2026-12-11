@@ -24,7 +24,7 @@ def _workflow(name: str) -> dict:
 
 def _allowed_resources(statements, action: str, bucket_arn: str) -> list[str]:
     return [
-        resource.replace("${local.drift_report_bucket_arn}", bucket_arn)
+        resource.replace("${local.drift_report_bucket_arn}", bucket_arn).replace("${local.reports_bucket_arn}", bucket_arn)
         for statement in statements
         if statement.get("effect", "Allow") == "Allow" and action in statement["actions"]
         for resource in statement["resources"]
@@ -33,7 +33,7 @@ def _allowed_resources(statements, action: str, bucket_arn: str) -> list[str]:
 
 def test_bootstrap_plan_role_reads_the_reviewed_plan_within_the_session_policy():
     hcl2 = pytest.importorskip("hcl2")
-    with (REPO_ROOT / "msp-platform/bootstrap/main.tf").open(encoding="utf-8") as stream:
+    with (REPO_ROOT / "msp-platform/infra/ci_plan_role.tf").open(encoding="utf-8") as stream:
         document = hcl2.load(stream)
     identity = next(
         doc["aws_iam_policy_document"]["ci_plan_s3_and_lock"]["statement"]
@@ -76,7 +76,7 @@ def test_ci_roles_read_but_never_write_the_approval_prefixes_and_the_bucket_poli
                     if "aws_iam_policy_document" in doc and name in doc["aws_iam_policy_document"])
 
     for name in ("ci_plan_s3_and_lock", "ci_terraform_permissions"):  # the plan role, and the legacy and apply roles
-        granted = statements("msp-platform/bootstrap/main.tf", name)
+        granted = statements("msp-platform/infra/ci_plan_role.tf" if name == "ci_plan_s3_and_lock" else "msp-platform/bootstrap/main.tf", name)
         for arn in protected:
             reads = _allowed_resources(granted, "s3:GetObject", bucket)
             assert any(fnmatch.fnmatchcase(arn, pattern) for pattern in reads), (name, arn)

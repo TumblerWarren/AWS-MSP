@@ -304,108 +304,6 @@ resource "aws_iam_role_policy" "ci_terraform" {
   policy = data.aws_iam_policy_document.ci_terraform_permissions.json
 }
 
-# Staged split roles (cutover: set AWS_CI_PLAN_ROLE_ARN and AWS_CI_APPLY_ROLE_ARN secrets, then retire msp-ci-terraform)
-resource "aws_iam_role" "ci_plan_readonly" {
-  name               = "msp-ci-plan-readonly"
-  assume_role_policy = data.aws_iam_policy_document.github_assume.json
-}
-
-resource "aws_iam_role_policy_attachment" "ci_plan_readonly" {
-  role       = aws_iam_role.ci_plan_readonly.name
-  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
-}
-
-data "aws_iam_policy_document" "ci_plan_s3_and_lock" {
-  statement {
-    sid    = "TerraformStateList"
-    effect = "Allow"
-    actions = [
-      "s3:ListBucket",
-    ]
-    resources = [
-      aws_s3_bucket.tfstate.arn,
-    ]
-  }
-
-  statement {
-    sid    = "TerraformStateReadOnly"
-    effect = "Allow"
-    actions = [
-      "s3:GetObject",
-    ]
-    resources = [
-      "${aws_s3_bucket.tfstate.arn}/*",
-    ]
-  }
-
-  statement {
-    sid    = "TerraformStateLockfileOnly"
-    effect = "Allow"
-    actions = [
-      "s3:PutObject",
-      "s3:DeleteObject",
-    ]
-    resources = [
-      "${aws_s3_bucket.tfstate.arn}/*.tflock",
-    ]
-  }
-
-  statement {
-    sid     = "PublishReportsAndCandidatePlans"
-    effect  = "Allow"
-    actions = ["s3:PutObject"]
-    resources = [
-      "${local.drift_report_bucket_arn}/drift-reports/*",
-      "${local.drift_report_bucket_arn}/restore-plans/*",
-      "${local.drift_report_bucket_arn}/deploy-plans/*",
-    ]
-  }
-
-  statement {
-    sid       = "ReadPatchOperationRegistry"
-    actions   = ["dynamodb:GetItem"]
-    resources = ["arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/msp-platform-operations"]
-  }
-
-  # Read only. Only the MSP backend role may write approvals/* and restore-authorizations/*. Central restore reads the
-  # engineer's authorization with a session policy limited to restore-authorizations/<correlation_id>.json.
-  statement {
-    sid     = "ReadApprovalRecordsAndRestoreAuthorizations"
-    effect  = "Allow"
-    actions = ["s3:GetObject"]
-    resources = [
-      "${local.drift_report_bucket_arn}/approvals/*",
-      "${local.drift_report_bucket_arn}/restore-authorizations/*",
-    ]
-  }
-
-  # Central restore downloads the reviewed plan with a session policy limited to this prefix.
-  statement {
-    sid       = "ReadReviewedRestorePlans"
-    effect    = "Allow"
-    actions   = ["s3:GetObject"]
-    resources = ["${local.drift_report_bucket_arn}/restore-plans/*"]
-  }
-
-  statement {
-    sid    = "DenySecretsDecryption"
-    effect = "Deny"
-    actions = [
-      "secretsmanager:GetSecretValue",
-      "ssm:GetParameter",
-      "ssm:GetParameters",
-      "ssm:GetParametersByPath",
-    ]
-    resources = ["*"]
-  }
-}
-
-resource "aws_iam_role_policy" "ci_plan_s3_and_lock" {
-  name   = "msp-ci-plan-s3-and-lock"
-  role   = aws_iam_role.ci_plan_readonly.id
-  policy = data.aws_iam_policy_document.ci_plan_s3_and_lock.json
-}
-
 output "state_bucket_name" {
   value = aws_s3_bucket.tfstate.bucket
 }
@@ -418,44 +316,8 @@ output "ci_role_arn" {
   value = aws_iam_role.ci_terraform.arn
 }
 
-output "ci_plan_role_arn" {
-  value = aws_iam_role.ci_plan_readonly.arn
-}
-
 output "account_id" {
   value = data.aws_caller_identity.current.account_id
 }
 
-variable "organization_id" {
-  type    = string
-  default = ""
-}
-variable "role_prefix" {
-  type    = string
-  default = "msp-"
-}
 
-data "aws_iam_policy_document" "spoke_assume" {
-  for_each = toset(["plan"])
-  statement {
-    actions = ["sts:AssumeRole"]
-    resources = [
-      "arn:aws:iam::*:role/${var.role_prefix}member-plan",
-      "arn:aws:iam::*:role/${var.role_prefix}state-reader",
-    ]
-    dynamic "condition" {
-      for_each = var.organization_id != "" ? [var.organization_id] : []
-      content {
-        test     = "StringEquals"
-        variable = "aws:ResourceOrgID"
-        values   = [condition.value]
-      }
-    }
-  }
-}
-resource "aws_iam_role_policy" "spoke_assume" {
-  for_each = data.aws_iam_policy_document.spoke_assume
-  name     = "msp-assume-spoke-roles"
-  role     = aws_iam_role.ci_plan_readonly.id
-  policy   = each.value.json
-}

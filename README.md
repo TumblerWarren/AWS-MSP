@@ -4,7 +4,7 @@ This repository contains the MSP platform application, its AWS infrastructure, t
 
 | Directory | Role |
 |---|---|
-| [`msp-platform/bootstrap/`](./msp-platform/bootstrap) | One-time AWS bootstrap Terraform (S3 state bucket + GitHub OIDC provider and CI roles `msp-ci-terraform`, `msp-ci-plan-readonly`). |
+| [`msp-platform/bootstrap/`](./msp-platform/bootstrap) | One-time AWS bootstrap Terraform (S3 state bucket + GitHub OIDC provider and CI role `msp-ci-terraform`). The read-only `msp-ci-plan-readonly` role is created by the platform deploy workflow (`msp-platform/infra/ci_plan_role.tf`). |
 | [`msp-platform/infra/`](./msp-platform/infra) | Platform AWS infrastructure Terraform (ECS Fargate cluster/service, ECR repositories, managed coding worker, `msp-platform-operations` DynamoDB table, private S3 drift-reports bucket). |
 | [`msp-platform/`](./msp-platform) | Shared `msp_policy` safety core, FastAPI backend, **AWS Strands** Investigation Agent (with official AWS Labs MCP servers), **OpenAI Agents SDK** Terraform Patcher on Amazon Bedrock, React UI, and central runner scripts. |
 | [`.github/workflows/`](./.github/workflows) | Platform deploy/destroy workflows (`deploy-platform-infra.yml`, `destroy-platform-infra.yml`), repository-owned reusable workflows (`msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, `msp-restore.yml`), and artifact maintenance (`cleanup-operation-artifacts.yml`). |

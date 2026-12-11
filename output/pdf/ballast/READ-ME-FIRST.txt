@@ -1,0 +1,12 @@
+UPLOAD MAP
+Additional file: Ballast-Submission-Package.zip
+Architecture: Ballast-Architecture.pdf (PNG alternative included)
+HLD: Ballast-High-Level-Design.pdf
+Testing: Ballast-Judge-Testing-Guide.pdf
+Form text: Ballast-Submission-Answers.txt
+
+REQUIRED BEFORE SUBMISSION
+Supply AWS account ID, hosted demo URL and judge credentials. Verify private repository and judge access. Confirm residence, survey responses and eligibility declarations. Run live acceptance checks; offline demo is not evidence of runtime AWS AI use. AgentCore managed deployment is not confirmed. No real credentials are included.
+
+Source code: https://github.com/TumblerWarren/AWS-MSP
+Documentation snapshot: 390c8f7, 12 December 2026.

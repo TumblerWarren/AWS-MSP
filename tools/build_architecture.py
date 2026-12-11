@@ -8,14 +8,15 @@ from reportlab.lib import colors
 from reportlab.lib.utils import ImageReader
 
 ROOT=Path(__file__).resolve().parents[1]
-OUT=ROOT/'output/pdf'
+OUT=ROOT/'output/pdf/ballast'
 ASSETS=ROOT/'tools/assets/aws'
 W,H=1600,1160
 NAVY='#172E45'
 
 def build():
-    c=canvas.Canvas(str(OUT/'MSP-Architecture.pdf'),pagesize=(W,H))
-    c.setTitle('MSP - AWS architecture and trust boundaries')
+    OUT.mkdir(parents=True, exist_ok=True)
+    c=canvas.Canvas(str(OUT/'Ballast-Architecture.pdf'),pagesize=(W,H))
+    c.setTitle('Ballast - AWS architecture and trust boundaries')
     def text(x,y,s,size=12,bold=False,color=NAVY):
         c.setFillColor(colors.HexColor(color));c.setFont('Helvetica-Bold' if bold else 'Helvetica',size);c.drawString(x,H-y,s)
     def rect(x,y,w,h,fill='#FFFFFF',stroke='#C7D2DD',radius=8):
@@ -41,15 +42,15 @@ def build():
         for ang in (a-.4,a+.4):p.lineTo(u-10*math.cos(ang),H-v+10*math.sin(ang))
         p.close();c.setFillColor(colors.HexColor(color));c.drawPath(p,stroke=0,fill=1)
         if label: text(lx,ly,label,11,color=color)
-    text(36,44,'MSP | AWS infrastructure drift investigation and reconciliation',27,True)
+    text(36,44,'Ballast | AWS infrastructure drift investigation and reconciliation',27,True)
     text(36,70,'AWS hosting and AI services, application components, and repository-owned execution | Implementation snapshot: 390c8f7',13)
     rect(300,100,1250,580,'#F6F8FA','#64798B')
-    text(322,126,'AWS Cloud - MSP platform account',14,True)
+    text(322,126,'AWS Cloud - Ballast platform account',14,True)
     node(36,158,225,125,'Engineer / browser',['React + TypeScript console','Review evidence and reports','Approve remediation decisions'])
     node(335,158,405,145,'Amazon ECS on AWS Fargate',['FastAPI API and orchestration','Auth, decisions, policy and GitHub integration','SQLite: task-local history and model traces'], 'Amazon-Elastic-Container-Service','Application runtime')
     icon('AWS-Fargate',680,175,40)
     node(810,158,300,145,'Amazon S3',['Redacted scan reports','Approvals and recovery artifacts','Private platform bucket'],'Amazon-Simple-Storage-Service','Evidence storage')
-    node(1180,158,335,145,'Amazon DynamoDB',['Shared operation coordination','Idempotency, leases and recovery','MSP operations registry'],'Amazon-DynamoDB','Operation state')
+    node(1180,158,335,145,'Amazon DynamoDB',['Shared operation coordination','Idempotency, leases and recovery','Ballast operations registry'],'Amazon-DynamoDB','Operation state')
     line([(261,222),(335,222)],'HTTPS',276,210)
     line([(740,222),(810,222)],'Read/write',745,210)
     line([(570,158),(570,140),(1347,140),(1347,158)],'Backend reads/writes operation state',1030,134)
@@ -80,6 +81,6 @@ def build():
     text(36,1120,'Official icons: aws.amazon.com/architecture/icons/ (Q3 2026 package). Service artwork and colors are unmodified.',11)
     text(36,1141,'Prepared 12 December 2026. Live deployment and judge access require separate verification.',11)
     c.save()
-    d=fitz.open(OUT/'MSP-Architecture.pdf');d[0].get_pixmap(matrix=fitz.Matrix(2,2)).save(OUT/'MSP-Architecture.png');d.close()
+    d=fitz.open(OUT/'Ballast-Architecture.pdf');d[0].get_pixmap(matrix=fitz.Matrix(2,2)).save(OUT/'Ballast-Architecture.png');d.close()
 
 if __name__=='__main__':build()
