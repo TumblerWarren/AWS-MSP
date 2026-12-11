@@ -290,7 +290,9 @@ def test_adapter_compatibility_schema_and_rule_severity(engine: str, tmp_path: P
         assert ok_report.capabilities["update_iac"]
         assert not ok_report.capabilities["targeted_restore"]
     elif engine in PULUMI_ENGINES:
-        assert ok_report.overall_status == "compatible"
+        assert ok_report.overall_status == "compatible_with_warnings"
+        assert any(rule.rule_id == "PULUMI_RESTORE_OPERATIONS" and rule.status == "warn"
+                   for rule in ok_report.rules)
         assert ok_report.capabilities["drift_scan"] and ok_report.capabilities["update_iac"]
         assert not ok_report.capabilities["attribute_adoption"]
     else:
