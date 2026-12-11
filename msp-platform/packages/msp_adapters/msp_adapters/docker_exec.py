@@ -96,7 +96,7 @@ def run_container(
         res = subprocess.run(cmd, capture_output=True, timeout=timeout_s, env=proc_env)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{error_prefix} {action_label} timed out after {timeout_s}s") from exc
-    if state_access and res.returncode != 0 and b"accessdenied" in res.stderr.lower().replace(b" ", b""):
+    if check and state_access and res.returncode != 0 and b"accessdenied" in res.stderr.lower().replace(b" ", b""):
         error = res.stderr.lower()
         role_failure = b"assumerole" in error or b"assume role" in error or b"cannot assume" in error
         backend_command = action_label in ("init", "state", "workspace")

@@ -31,7 +31,10 @@ def test_quick_create_private_template():
 def test_endpoint(monkeypatch):
     monkeypatch.setattr("app.services.onboarding_prerequisites.quick_create_url", lambda *a: "https://example.com/setup")
     app = FastAPI()
-    app.include_router(router(Settings(), Mock()))
+    unauthenticated = FastAPI()
+    unauthenticated.include_router(router(Settings(_env_file=None, api_token=""), Mock()))
+    assert TestClient(unauthenticated).get(f"/api/onboarding/account-setup?account_id={MEMBER}&region=us-east-1").status_code == 403
+    app.include_router(router(Settings(_env_file=None, api_token="engineer-test"), Mock()))
     client = TestClient(app)
     response = client.get(f"/api/onboarding/account-setup?account_id={MEMBER}&region=us-east-1")
     assert response.json()["url"] == "https://example.com/setup"
@@ -76,6 +79,7 @@ def test_template_contract():
         assert bool(props.get("ManagedPolicyArns")) == (name == "MemberPlan")
         for policy in props.get("Policies", []):
             for statement in policy["PolicyDocument"]["Statement"]:
+                statement = statement["Fn::If"][1] if "Fn::If" in statement else statement
                 assert "*" not in statement["Action"]
 
 
@@ -139,7 +143,45 @@ def test_latest_role_evidence_wins():
 
 def test_member_apply_can_write_same_account_state():
     template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
-    statements = template["Resources"]["MemberApply"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    statements = _member_apply_statements(template)
     writes = [s for s in statements if "s3:PutObject" in s["Action"]]
     assert writes
     assert all(s["Condition"]["StringEquals"]["aws:ResourceAccount"] == {"Ref": "AWS::AccountId"} for s in writes)
+
+
+def _member_apply_statements(template, *, with_boundary=True):
+    raw = template["Resources"]["MemberApply"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    out = []
+    for item in raw:
+        if "Fn::If" in item:
+            condition, when_true, _ = item["Fn::If"]
+            assert condition == "HasBoundary"
+            if with_boundary:
+                out.append(when_true)
+        else:
+            out.append(item)
+    return out
+
+
+def test_member_apply_iam_writes_need_a_boundary_and_spare_msp_roles():
+    template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
+    def actions(statements):
+        return {a for s in statements if s["Effect"] == "Allow" for a in s["Action"]}
+    without = actions(_member_apply_statements(template, with_boundary=False))
+    assert not {a for a in without if a.startswith("iam:") and not a.startswith(("iam:Get", "iam:List"))}
+    bounded = _member_apply_statements(template)
+    create = next(s for s in bounded if s.get("Sid") == "CreateRolesOnlyWithBoundary")
+    assert {"iam:CreateRole", "iam:AttachRolePolicy", "iam:PutRolePolicy"} <= set(create["Action"])
+    assert create["Condition"]["StringEquals"]["iam:PermissionsBoundary"] == {"Ref": "PermissionsBoundaryArn"}
+    passing = next(s for s in bounded if s.get("Sid") == "PassRolesToWorkloadServices")
+    assert "iam:PassedToService" in passing["Condition"]["StringEquals"]
+    deny = next(s for s in bounded if s.get("Sid") == "NeverChangeMspRolesOrBoundaries")
+    assert deny["Effect"] == "Deny" and "iam:AttachRolePolicy" in deny["Action"]
+
+
+def test_state_buckets_must_be_explicit():
+    template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
+    assert template["Parameters"]["StateBucketNames"]["Default"] == ""
+    assert {"StateBucketsAreExplicit", "StateAccountNamesBuckets"} <= set(template["Rules"])
+    module = (Path(__file__).resolve().parents[2] / "bootstrap/org/main.tf").read_text()
+    assert 'default = ["*"]' not in module and '!contains(var.state_bucket_names, "*")' in module

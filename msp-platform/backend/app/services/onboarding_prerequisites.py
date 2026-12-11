@@ -211,6 +211,10 @@ def router(settings: Settings, store: Store) -> APIRouter:
 
     @routes.get("/account-setup")
     def account_setup(account_id: str, region: str, is_state_account: bool = False, redirect: bool = False):
+        # This uploads the template and presigns a link, so it needs an authenticated engineer even though the
+        # rest of the prerequisites page stays readable before authentication is configured.
+        if not settings.api_token.strip():
+            raise HTTPException(403, "Configure MSP authentication before creating account setup links.")
         url = quick_create_url(settings, account_id, region, is_state_account)
         return RedirectResponse(url, status_code=303) if redirect else {"url": url, "account_id": account_id, "expires_in": 3600}
 

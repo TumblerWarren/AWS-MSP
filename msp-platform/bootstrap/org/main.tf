@@ -34,8 +34,13 @@ variable "role_prefix" {
   default = "msp-"
 }
 variable "state_bucket_names" {
-  type    = list(string)
-  default = ["*"]
+  description = "Exact state bucket names in the state accounts. Required when state_account_ids is set."
+  type        = list(string)
+  default     = []
+  validation {
+    condition     = !contains(var.state_bucket_names, "*") && alltrue([for name in var.state_bucket_names : name != ""])
+    error_message = "List exact state bucket names. '*' would let the state roles read and write every bucket in the account."
+  }
 }
 variable "lock_table_names" {
   type    = list(string)
@@ -102,4 +107,10 @@ resource "aws_cloudformation_stack_set_instance" "state" {
     account_filter_type     = "INTERSECTION"
   }
   depends_on          = [aws_cloudformation_stack_set_instance.members]
+  lifecycle {
+    precondition {
+      condition     = length(var.state_bucket_names) > 0
+      error_message = "Set state_bucket_names to the exact state bucket names in the state accounts."
+    }
+  }
 }

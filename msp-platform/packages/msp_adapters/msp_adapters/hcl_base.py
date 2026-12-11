@@ -1395,9 +1395,12 @@ def run_tf_docker(
         aws_region=target["region"],
         check=check,
         error_prefix=error_prefix,
+        # Map AccessDenied to state guidance only for targets that use a separate state role. Otherwise the real
+        # Terraform error (for example a provider reading another bucket) must reach the engineer.
         state_access={"account": target.get("state_account_id") or target["account_id"],
                       "bucket": target["state_bucket"], "key": effective_state_key(target),
-                      "role": target.get("state_apply_role_arn" if args and args[0] == "apply" else "state_role_arn") or ""},
+                      "role": target.get("state_apply_role_arn" if args and args[0] == "apply" else "state_role_arn") or ""}
+        if target.get("state_role_arn") or target.get("state_apply_role_arn") else None,
     )
 
 

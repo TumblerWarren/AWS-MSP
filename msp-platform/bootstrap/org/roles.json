@@ -26,8 +26,8 @@
     },
     "StateBucketNames": {
       "Type": "CommaDelimitedList",
-      "Default": "*",
-      "Description": "Bucket names or patterns; always limited to this AWS account."
+      "Default": "",
+      "Description": "Exact state bucket names in this account. Required when IsStateAccount is true; '*' is not allowed."
     },
     "LockTableNames": {
       "Type": "CommaDelimitedList",
@@ -35,7 +35,8 @@
     },
     "PermissionsBoundaryArn": {
       "Type": "String",
-      "Default": ""
+      "Default": "",
+      "Description": "Boundary that member-apply must attach to roles it creates. Without it, member-apply gets no IAM write permissions and Restore can't change IAM resources in this account."
     }
   },
   "Conditions": {
@@ -265,25 +266,10 @@
                     "ecs:*",
                     "logs:*",
                     "iam:GetRole",
-                    "iam:CreateRole",
-                    "iam:DeleteRole",
-                    "iam:UpdateAssumeRolePolicy",
-                    "iam:AttachRolePolicy",
-                    "iam:DetachRolePolicy",
-                    "iam:PutRolePolicy",
-                    "iam:DeleteRolePolicy",
                     "iam:GetRolePolicy",
                     "iam:ListRolePolicies",
                     "iam:ListAttachedRolePolicies",
-                    "iam:PassRole",
-                    "iam:CreateInstanceProfile",
                     "iam:GetInstanceProfile",
-                    "iam:DeleteInstanceProfile",
-                    "iam:AddRoleToInstanceProfile",
-                    "iam:RemoveRoleFromInstanceProfile",
-                    "iam:TagInstanceProfile",
-                    "iam:TagRole",
-                    "iam:CreateServiceLinkedRole",
                     "secretsmanager:CreateSecret",
                     "secretsmanager:DeleteSecret",
                     "secretsmanager:DescribeSecret",
@@ -296,6 +282,100 @@
                     "kms:DescribeKey"
                   ],
                   "Resource": "*"
+                },
+                {
+                  "Sid": "NeverChangeMspRolesOrBoundaries",
+                  "Effect": "Deny",
+                  "Action": [
+                    "iam:DeleteRolePermissionsBoundary",
+                    "iam:PutRolePermissionsBoundary",
+                    "iam:AttachRolePolicy",
+                    "iam:DetachRolePolicy",
+                    "iam:PutRolePolicy",
+                    "iam:DeleteRolePolicy",
+                    "iam:UpdateAssumeRolePolicy",
+                    "iam:DeleteRole"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RolePrefix}*"
+                  }
+                },
+                {
+                  "Fn::If": [
+                    "HasBoundary",
+                    {
+                      "Sid": "CreateRolesOnlyWithBoundary",
+                      "Effect": "Allow",
+                      "Action": [
+                        "iam:AttachRolePolicy",
+                        "iam:CreateRole",
+                        "iam:DeleteRolePolicy",
+                        "iam:DetachRolePolicy",
+                        "iam:PutRolePolicy"
+                      ],
+                      "Resource": "*",
+                      "Condition": {
+                        "StringEquals": {
+                          "iam:PermissionsBoundary": {
+                            "Ref": "PermissionsBoundaryArn"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "Ref": "AWS::NoValue"
+                    }
+                  ]
+                },
+                {
+                  "Fn::If": [
+                    "HasBoundary",
+                    {
+                      "Sid": "ChangeBoundedRolesAndProfiles",
+                      "Effect": "Allow",
+                      "Action": [
+                        "iam:DeleteRole",
+                        "iam:UpdateAssumeRolePolicy",
+                        "iam:CreateInstanceProfile",
+                        "iam:DeleteInstanceProfile",
+                        "iam:AddRoleToInstanceProfile",
+                        "iam:RemoveRoleFromInstanceProfile",
+                        "iam:TagInstanceProfile",
+                        "iam:TagRole",
+                        "iam:CreateServiceLinkedRole"
+                      ],
+                      "Resource": "*"
+                    },
+                    {
+                      "Ref": "AWS::NoValue"
+                    }
+                  ]
+                },
+                {
+                  "Fn::If": [
+                    "HasBoundary",
+                    {
+                      "Sid": "PassRolesToWorkloadServices",
+                      "Effect": "Allow",
+                      "Action": [
+                        "iam:PassRole"
+                      ],
+                      "Resource": "*",
+                      "Condition": {
+                        "StringEquals": {
+                          "iam:PassedToService": [
+                            "ec2.amazonaws.com",
+                            "ecs-tasks.amazonaws.com",
+                            "rds.amazonaws.com",
+                            "monitoring.rds.amazonaws.com"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "Ref": "AWS::NoValue"
+                    }
+                  ]
                 },
                 {
                   "Effect": "Allow",
@@ -1012,6 +1092,54 @@
         ]
       },
       "Condition": "StateAccount"
+    }
+  },
+  "Rules": {
+    "StateBucketsAreExplicit": {
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Not": [
+              {
+                "Fn::Contains": [
+                  {
+                    "Ref": "StateBucketNames"
+                  },
+                  "*"
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "StateBucketNames must list exact bucket names, not '*'."
+        }
+      ]
+    },
+    "StateAccountNamesBuckets": {
+      "RuleCondition": {
+        "Fn::Equals": [
+          {
+            "Ref": "IsStateAccount"
+          },
+          "true"
+        ]
+      },
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Not": [
+              {
+                "Fn::Contains": [
+                  {
+                    "Ref": "StateBucketNames"
+                  },
+                  ""
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "A state account must list its state bucket names in StateBucketNames."
+        }
+      ]
     }
   }
 }

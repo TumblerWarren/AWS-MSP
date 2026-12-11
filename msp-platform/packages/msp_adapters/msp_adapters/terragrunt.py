@@ -410,11 +410,13 @@ class TerragruntAdapter:
         rule("TG_DEPENDENCY_ALLOWLIST", "dependencies", "Dependencies resolve to allow-listed state keys",
              {st.DEPENDENCY_UNRESOLVED, st.DEPENDENCY_STATE_KEY}, "dependency blocks resolve to in-repo units.")
         if an.dependencies and bound is not None and bound.engine_config.get("state_role_arn"):
+            # An engine capability limit, not a trust check: scans can't read upstream state through the bound
+            # state reader yet. Say so at onboarding so Verify doesn't fail later with the same reason.
             rules.append(CompatibilityRule(
-                rule_id="TG_CENTRAL_STATE_DEPENDENCIES", category="dependencies", severity="warning", status="warn",
-                title="Central state dependency outputs are unsupported",
-                message="Terragrunt dependency output reads cannot yet use the bound state reader. Execution will stop before reading upstream state.",
-                fix_hint="Provide these inputs explicitly or bind a root without dependency outputs.", affects_capabilities=()))
+                rule_id="TG_CENTRAL_STATE_DEPENDENCIES", category="dependencies", severity="blocker", status="fail",
+                title="Central state dependency outputs are not supported for this engine yet",
+                message="Terragrunt dependency output reads can't use the bound state reader role yet, so MSP can't scan this unit.",
+                fix_hint="Provide these inputs explicitly, or bind a root without dependency outputs.", affects_capabilities=()))
         if an.has_mock_outputs:
             rules.append(CompatibilityRule(
                 rule_id="TG_MOCK_OUTPUTS", category="restore_support", severity="warning", status="warn",

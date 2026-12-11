@@ -161,7 +161,8 @@ def test_terragrunt_preserves_state_binding_and_reports_dependencies(tmp_path):
     assert inner["state_region"] == "eu-west-1"
     assert inner["state_role_arn"] == READER
     report = adapter.compatibility(unit, tree_of(write_tree(tmp_path / "repo", standard_files())))
-    assert any(r.rule_id == "TG_CENTRAL_STATE_DEPENDENCIES" and r.status == "warn" for r in report.rules)
+    assert any(r.rule_id == "TG_CENTRAL_STATE_DEPENDENCIES" and r.status == "fail"
+               and "not supported for this engine yet" in r.title for r in report.rules)
 
 
 def test_dispatch_and_verification_keep_state_binding():
@@ -175,3 +176,17 @@ def test_dispatch_and_verification_keep_state_binding():
         assert payload["state_apply_role_arn"] == WRITER
         assert payload["state_region"] == "eu-west-1"
         assert payload["state_account_id"] == STATE_ACCOUNT
+
+
+def test_state_guidance_only_replaces_errors_for_bound_state_roles(tmp_path, monkeypatch):
+    from msp_adapters import docker_exec
+    def run(*args, **kwargs):
+        return subprocess.CompletedProcess(args, 1, b"", b"operation: AccessDenied reading s3://other-bucket")
+    monkeypatch.setattr(docker_exec.subprocess, "run", run)
+    # Without state_access (single-account targets) the real Terraform error reaches the engineer.
+    with pytest.raises(RuntimeError, match="other-bucket"):
+        docker_exec.run_container("test", "/source", tmp_path, "plan")
+    # check=False callers inspect the return code instead of getting a mapped exception.
+    result = docker_exec.run_container("test", "/source", tmp_path, "init", check=False,
+                                       state_access={"account": STATE_ACCOUNT, "bucket": "state", "key": "app.tfstate"})
+    assert result.returncode == 1
