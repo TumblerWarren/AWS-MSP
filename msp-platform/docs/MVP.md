@@ -130,7 +130,7 @@ No live AWS or GitHub calls were made for this change. Exercise installation, or
 | `packages/msp_policy`, `packages/msp_adapters` | Plan parsing, redaction, the hard-block gate; one adapter per IaC engine |
 | `scripts/` | The runner used by workflows; `scripts/demo/` for the offline demo |
 | `bootstrap/`, `bootstrap/org/`, `infra/` | Terraform for the AWS side and the StackSet |
-| `../.github/workflows/` | MSP's workflows (`central-*` and the reusable `msp-*`) |
+| `../.github/workflows/` | The reusable `msp-*` workflows that run inside each IaC repo, and MSP's own deploy, destroy and cleanup workflows |
 | `docs/design/` | Decisions and designs; `docs/research/` the scenario matrix |
 
 Tests: `cd backend; uv sync; .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider`.

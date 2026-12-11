@@ -320,7 +320,7 @@ remain unchanged. That record reports a final backend run of "1262 passed, 2 ski
 
 | Topic | One doc says | Another doc says | Status |
 |---|---|---|---|
-| MSP workflow names | `MVP.md` ("Where things are") lists `central-*` workflows in `../.github/workflows/`. | No `central-*` file exists. `validation/no-msp-write-roles.md` says `central-drift-check.yml`, `central-pr-plan.yml`, `central-restore.yml` and `verify-target.yml` were deleted. | `MVP.md` is stale. |
+| MSP workflow names | `MVP.md` ("Where things are") lists `central-*` workflows in `../.github/workflows/`. | No `central-*` file exists. `validation/no-msp-write-roles.md` says `central-drift-check.yml`, `central-pr-plan.yml`, `central-restore.yml` and `verify-target.yml` were deleted. | Fixed: `MVP.md` now lists the reusable `msp-*` workflows. |
 | Target repo deploy workflow | `README.md` step 3 names `terraform-deploy.yml` as a deploy step in this flow. | `validation/no-msp-write-roles.md` says `deploy-target-repo.yml` was deleted and each IaC repository owns `terraform-deploy.yml`. `iac-deploy-actions.md` agrees. | Docs disagree. `README.md` reads as if the file is here. |
 | Pulumi restore scope | `MVP.md` says "restore limited to tags". | `engine-adapters.md` section 3.6 designs a guarded restore of general Pulumi changes; that doc is "Proposed". `msp_adapters/pulumi.py` says restore is off unless `MSP_ENABLE_PULUMI_RESTORE=true`. | Docs disagree. Current behavior not verified. |
 | Update IaC for CloudFormation, SAM, CDK | `MVP.md` and `msp-platform/README.md` say Update IaC is not available for them. | `engine-adapters.md` section 3.5 designs Update IaC for them. | Docs disagree. |
