@@ -10,10 +10,37 @@ export interface ProviderRoleRow {
 
 export type ProviderRoles = Record<string, { account_id: string; region?: string; plan_role_arn: string; apply_role_arn: string }>;
 
-/** Standard role ARNs for an account: the hub's CI roles in the hub account, the member roles elsewhere. */
-export function derivedRoles(account: string, hub: string): { plan: string; apply: string } {
+/** Standard role ARNs for an account: the hub's CI roles in the hub account, the member roles elsewhere.
+ * The target's own account uses the target's plan and apply roles, since the runner session already holds them. */
+export function derivedRoles(account: string, hub: string, own?: { account: string; plan: string; apply: string }): { plan: string; apply: string } {
+  if (own && account === own.account && own.plan) return { plan: own.plan, apply: own.apply || own.plan };
   const [plan, apply] = account === hub ? ["msp-ci-plan-readonly", "msp-ci-apply"] : ["msp-member-plan", "msp-member-apply"];
   return { plan: `arn:aws:iam::${account}:role/${plan}`, apply: `arn:aws:iam::${account}:role/${apply}` };
+}
+
+const KEY = /^(aws|awscc)(\.[A-Za-z_][A-Za-z0-9_]*)?$/;
+const ACCOUNT = /^[0-9]{12}$/;
+const REGION = /^[a-z]{2}(-gov)?-[a-z]+-[0-9]$/;
+const ROLE = /^arn:aws:iam::([0-9]{12}):role\/[A-Za-z0-9+=,.@_/-]+$/;
+
+/** First problem in the rows, or "" when they are valid. Mirrors the backend's provider_roles validation. */
+export function providerRolesError(rows: ProviderRoleRow[]): string {
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const key = row.key.trim();
+    if (!key && !row.account_id.trim()) continue;
+    if (!KEY.test(key)) return `"${key || "(empty)"}" is not a provider configuration such as aws or aws.shared.`;
+    if (seen.has(key)) return `${key} is listed twice.`;
+    seen.add(key);
+    if (!ACCOUNT.test(row.account_id.trim())) return `${key}: the account ID must be 12 digits.`;
+    if (row.region.trim() && !REGION.test(row.region.trim())) return `${key}: ${row.region.trim()} is not an AWS region.`;
+    for (const arn of [row.plan_role_arn.trim(), row.apply_role_arn.trim()].filter(Boolean)) {
+      const match = ROLE.exec(arn);
+      if (!match) return `${key}: ${arn} is not an IAM role ARN.`;
+      if (match[1] !== row.account_id.trim()) return `${key}: ${arn} is in another account than ${row.account_id.trim()}.`;
+    }
+  }
+  return "";
 }
 
 export function rowsFromRoles(roles?: ProviderRoles): ProviderRoleRow[] {
@@ -24,10 +51,10 @@ export function rowsFromRoles(roles?: ProviderRoles): ProviderRoleRow[] {
 }
 
 /** Rows to the binding field. Empty role ARNs take the derived defaults. Fully empty rows are dropped. */
-export function rolesFromRows(rows: ProviderRoleRow[], hub: string): ProviderRoles {
+export function rolesFromRows(rows: ProviderRoleRow[], hub: string, own?: { account: string; plan: string; apply: string }): ProviderRoles {
   return Object.fromEntries(rows.filter(row => row.key.trim() || row.account_id.trim()).map(row => {
     const account = row.account_id.trim();
-    const defaults = derivedRoles(account, hub);
+    const defaults = derivedRoles(account, hub, own);
     return [row.key.trim(), {
       account_id: account,
       ...(row.region.trim() ? { region: row.region.trim() } : {}),
@@ -37,8 +64,9 @@ export function rolesFromRows(rows: ProviderRoleRow[], hub: string): ProviderRol
   }));
 }
 
-export function ProviderRolesEditor({ rows, hub, error, onChange }: {
-  rows: ProviderRoleRow[]; hub: string; error?: string; onChange: (rows: ProviderRoleRow[]) => void;
+export function ProviderRolesEditor({ rows, hub, own, error, onChange }: {
+  rows: ProviderRoleRow[]; hub: string; own?: { account: string; plan: string; apply: string }; error?: string;
+  onChange: (rows: ProviderRoleRow[]) => void;
 }) {
   const id = useId();
   const update = (index: number, patch: Partial<ProviderRoleRow>) =>
@@ -50,7 +78,7 @@ export function ProviderRolesEditor({ rows, hub, error, onChange }: {
       Role fields left empty use the standard roles: the MSP hub roles in the hub account, msp-member-plan and msp-member-apply elsewhere.
     </p>
     {rows.map((row, index) => {
-      const defaults = derivedRoles(row.account_id, hub);
+      const defaults = derivedRoles(row.account_id, hub, own);
       const valid = /^[0-9]{12}$/.test(row.account_id);
       return <div key={index} className="console-form-grid">
         <label>Provider configuration

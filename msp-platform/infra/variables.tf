@@ -140,3 +140,21 @@ variable "approval_writer_principal_arns" {
     error_message = "Each approval writer must be an IAM role ARN. A session ARN or a user ARN does not match aws:PrincipalArn for assumed roles."
   }
 }
+
+variable "member_investigator_enabled" {
+  description = "Let the backend assume <role_prefix>member-investigator in member accounts (deployed by bootstrap/org) to investigate findings there."
+  type        = bool
+  default     = false
+}
+
+variable "role_prefix" {
+  description = "Prefix of the MSP roles in member accounts (MSP_ROLE_PREFIX)."
+  type        = string
+  default     = "msp-"
+}
+
+variable "organization_id" {
+  description = "AWS Organization ID. When set, member investigator roles can be assumed only inside it."
+  type        = string
+  default     = ""
+}

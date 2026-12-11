@@ -99,16 +99,19 @@ def build_investigation_prompt(finding: Finding, tf_context: str) -> str:
 _build_investigation_prompt = build_investigation_prompt
 
 
-def investigator_role_for(finding: Finding, settings: Settings) -> str:
-    """Read-only role in the finding's own account, so CloudTrail and API lookups run where the resource lives.
+def investigator_role_for(finding: Finding, settings: Settings, bound_accounts: set[str] | frozenset[str] = frozenset()) -> str:
+    """The read-only investigator role for the finding's account.
 
-    The orchestrator already pins a bound provider plan role. When none is bound and the configured investigator
-    role lives in another account, use the standard member plan role of the resource's account.
+    The configured investigator role (with its guardrail denies) is used unless the finding's resource lives in
+    another account that the target binds through ``provider_roles``. Only then MSP uses that account's
+    ``<prefix>member-investigator``, which bootstrap/org deploys with the same denies. Plan roles are never used:
+    they can read state and secrets.
     """
     role = settings.investigator_role_arn
     parts = role.split(":") if role else []
-    if role and finding.account_id and len(parts) > 4 and parts[4] != finding.account_id:
-        return f"arn:aws:iam::{finding.account_id}:role/{os.environ.get('MSP_ROLE_PREFIX', 'msp-')}member-plan"
+    account = finding.account_id or ""
+    if role and len(parts) > 4 and account != parts[4] and account in bound_accounts:
+        return f"arn:aws:iam::{account}:role/{os.environ.get('MSP_ROLE_PREFIX', 'msp-')}member-investigator"
     return role
 
 
@@ -197,7 +200,7 @@ def _run_strands_sync(
     with ExitStack() as stack:
         if settings.aws_mcp_enabled:
             target_region = finding.region or settings.aws_region
-            mcp_env = build_readonly_mcp_env(target_region, investigator_role_for(finding, settings))
+            mcp_env = build_readonly_mcp_env(target_region, settings.investigator_role_arn)
             for name, client in _create_aws_mcp_clients(mcp_env, settings):
                 try:
                     stack.enter_context(client)

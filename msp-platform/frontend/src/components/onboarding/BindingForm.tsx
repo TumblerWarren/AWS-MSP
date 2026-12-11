@@ -2,7 +2,7 @@ import { useId, useState, type FormEvent, type ReactNode } from "react";
 import type { BindingProvenance, OnboardingBinding, OnboardingTarget } from "../../types";
 import { CopyableCode } from "../ConsoleUI";
 import { engineLabel } from "./targets";
-import { ProviderRolesEditor, rolesFromRows, rowsFromRoles, type ProviderRoles } from "./ProviderRolesEditor";
+import { ProviderRolesEditor, providerRolesError, rolesFromRows, rowsFromRoles, type ProviderRoles } from "./ProviderRolesEditor";
 
 type ControlProps = {
   id: string;
@@ -49,6 +49,7 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
   const initial = draft ?? target;
   const engine = engineLabel(target);
   const [setupAccount, setSetupAccount] = useState(initial.account_id ?? "");
+  const [providerError, setProviderError] = useState("");
   const [setupRegion, setSetupRegion] = useState(initial.region || region || "us-east-1");
   const [providerRows, setProviderRows] = useState(() => rowsFromRoles(initial.engine_config?.provider_roles as ProviderRoles | undefined));
   const extra = initial as unknown as { state_account_id?: string; state_region?: string };
@@ -120,7 +121,15 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
     }
     if (providerRows.length) {
       // The hub is MSP_HUB_ACCOUNT_ID when set, otherwise the target account.
-      const roles = rolesFromRows(providerRows, target.prefill?.hub_account_id || value("account_id"));
+      const problem = providerRolesError(providerRows);
+      if (problem) {
+        setProviderError(problem);
+        return;
+      }
+      setProviderError("");
+      const roles = rolesFromRows(providerRows, target.prefill?.hub_account_id || value("account_id"), {
+        account: value("account_id"), plan: value("plan_role_arn"), apply: value("apply_role_arn"),
+      });
       if (Object.keys(roles).length) binding.engine_config = { ...binding.engine_config, provider_roles: roles };
     }
     const submitter = (event.nativeEvent as SubmitEvent).submitter;
@@ -188,8 +197,10 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
         <Field name="variable_files" label="Variable files (optional, one per line)" error={errors.variable_files} provenance={provenance?.variable_files}>
           {props => <textarea {...props} rows={2} defaultValue={initial.variable_files?.join("\n")} />}
         </Field>
-        {["terraform", "opentofu", "terragrunt"].includes(target.engine ?? "terraform") &&
-          <ProviderRolesEditor rows={providerRows} hub={target.prefill?.hub_account_id || setupAccount} error={errors.provider_roles} onChange={setProviderRows} />}
+        {["terraform", "opentofu"].includes(target.engine ?? "terraform") &&
+          <ProviderRolesEditor rows={providerRows} hub={target.prefill?.hub_account_id || setupAccount}
+            own={{ account: setupAccount, plan: initial.plan_role_arn ?? "", apply: initial.apply_role_arn ?? "" }}
+            error={providerError || errors.provider_roles} onChange={setProviderRows} />}
         {inputs.map(input => {
           const ref = existingSecrets.find(entry => entry.name === input.name)?.ref;
           return <Field key={input.name} name={`secret.${input.name}`} label={`TF_VAR_${input.name}`}

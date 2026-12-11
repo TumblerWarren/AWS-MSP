@@ -123,10 +123,12 @@ def write_provider_overrides(root: Path, target: dict[str, Any], *, apply: bool 
         raw = path.read_text(encoding="utf-8")
         if path.name.endswith(".json"):
             doc = json.loads(raw)
-            for name, values in doc.get("provider", {}).items():
-                for cfg in values if isinstance(values, list) else [values]:
-                    if provider_key(name, cfg) in strip:
-                        cfg.pop("assume_role", None)
+            blocks = doc.get("provider", {})
+            for block in blocks if isinstance(blocks, list) else [blocks]:
+                for name, values in block.items():
+                    for cfg in values if isinstance(values, list) else [values]:
+                        if provider_key(name, cfg) in strip:
+                            cfg.pop("assume_role", None)
             path.write_text(json.dumps(doc), encoding="utf-8")
             continue
         nodes = [node for node in hcl2.parses(raw).children[0].children

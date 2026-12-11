@@ -144,3 +144,19 @@ The ARN account is the fallback for multi-account bindings only; single-account 
 and region, so their findings and binding hash do not change. The restore authorization lists the target account
 and every `provider_roles` account. The ownership-conflict check compares account, region and state lineage of
 every selected finding, not only the first.
+
+### B review decisions
+
+- **Reserved names.** `msp_role_*` variables carry bound provider roles. Variable files (including `terraform.tfvars` and
+  `*.auto.tfvars`), `provider_variables`, `secret_vars` and root `variable` blocks may not use the prefix. Repository
+  files may not use the `zzzz_msp_` prefix MSP gives its generated files, so a file can't pose as MSP's and skip the
+  provider checks, in verify, scans or the PR gate.
+- **Investigation.** Plan roles are never used to investigate, because they read state and secrets. The hub's
+  `msp-investigator-readonly` is used unless a finding's resource is in a bound `provider_roles` account. Only then
+  the backend assumes `<prefix>member-investigator` there, which bootstrap/org deploys with the same denies (secrets,
+  parameters, KMS decrypt, object reads), trusting only the hub backend role. Enable it in infra with
+  `member_investigator_enabled`.
+- **Resource account.** The ARN fallback applies only when a resource's provider config can't be resolved, and only to
+  accounts the binding knows. A resolved but unbound provider runs in the target account even when the resource points
+  at another account.
+- **member-apply** gets IAM writes only with a permissions boundary (see bootstrap/org/README.md).

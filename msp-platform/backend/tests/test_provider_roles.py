@@ -97,7 +97,8 @@ def test_finding_provider_account_then_arn():
     assert drift_entries(cs)[0].to_dict()["account_id"] == ACCOUNT
     other = {"aws.other": ROLES["aws.shared"]}
     fallback = terraform_plan_to_changeset(raw, provider_roles=other)
-    assert fallback.drift_entries[0].account_id == "333333333333"
+    # aws.shared resolves but isn't bound, so the resource stays in the target account despite its ARN.
+    assert fallback.drift_entries[0].account_id == fallback.unit.account_id != "333333333333"
     # A single-account binding keeps the target account, whatever ARNs the resources carry.
     single = terraform_plan_to_changeset(raw)
     assert single.drift_entries[0].account_id == single.unit.account_id != "333333333333"

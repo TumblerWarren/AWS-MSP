@@ -68,7 +68,7 @@ def test_assume_denied_is_safe(monkeypatch, suffix):
 def test_template_contract():
     template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
     roles = template["Resources"]
-    assert set(roles) == {"MemberPlan", "MemberApply", "StateReader", "StateWriter"}
+    assert set(roles) == {"MemberPlan", "MemberApply", "MemberInvestigator", "StateReader", "StateWriter"}
     for name, resource in roles.items():
         props = resource["Properties"]
         trust = props["AssumeRolePolicyDocument"]["Statement"][0]
@@ -76,7 +76,7 @@ def test_template_contract():
         assert "aws:PrincipalOrgID" in org["StringEquals"]
         assert "aws:PrincipalArn" in org["ArnLike"]
         assert "HubAccountId" in json.dumps(explicit)
-        assert bool(props.get("ManagedPolicyArns")) == (name == "MemberPlan")
+        assert bool(props.get("ManagedPolicyArns")) == (name in ("MemberPlan", "MemberInvestigator"))
         for policy in props.get("Policies", []):
             for statement in policy["PolicyDocument"]["Statement"]:
                 statement = statement["Fn::If"][1] if "Fn::If" in statement else statement
@@ -185,3 +185,12 @@ def test_state_buckets_must_be_explicit():
     assert {"StateBucketsAreExplicit", "StateAccountNamesBuckets"} <= set(template["Rules"])
     module = (Path(__file__).resolve().parents[2] / "bootstrap/org/main.tf").read_text()
     assert 'default = ["*"]' not in module and '!contains(var.state_bucket_names, "*")' in module
+
+def test_member_investigator_has_the_hub_investigator_guardrails():
+    template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
+    props = template["Resources"]["MemberInvestigator"]["Properties"]
+    trust = json.dumps(props["AssumeRolePolicyDocument"])
+    assert "HubBackendRoleName" in trust and "msp-ci-" not in trust
+    denies = {a for p in props["Policies"] for s in p["PolicyDocument"]["Statement"] if s["Effect"] == "Deny" for a in s["Action"]}
+    assert {"secretsmanager:GetSecretValue", "ssm:GetParameter", "kms:Decrypt", "s3:GetObject"} <= denies
+    assert not [s for p in props["Policies"] for s in p["PolicyDocument"]["Statement"] if s["Effect"] == "Allow"]

@@ -35,6 +35,8 @@ export function FindingsPage({
   const pageSize = 20;
   const repos = useMemo(() => [...new Set(findings.map(f => f.repo))].sort(), [findings]);
   const accounts = useMemo(() => findingAccounts(findings), [findings]);
+  // A filter on an account that is no longer listed (or with the select hidden) would silently hide findings.
+  const accountFilter = accounts.length > 1 && accounts.includes(filters.account) ? filters.account : "all";
   const roots = useMemo(() => {
     const byKey = new Map<string, { label: string; accounts: Set<string> }>();
     for (const f of findings.filter(item => filters.repo === "all" || item.repo === filters.repo)) {
@@ -46,7 +48,9 @@ export function FindingsPage({
     }
     return [...byKey].map(([key, { label, accounts: ids }]) => ({ key, label: `${label} · ${[...ids].sort().join(", ")}` }));
   }, [findings, filters.repo]);
-  const visible = useMemo(() => filterAndSortFindings(findings, filters), [findings, filters]);
+  const visible = useMemo(
+    () => filterAndSortFindings(findings, { ...filters, account: accountFilter }), [findings, filters, accountFilter],
+  );
   const pageCount = Math.max(1, Math.ceil(visible.length / pageSize));
   const current = Math.min(page, pageCount);
   const open = findings.filter(f => f.status !== "resolved");
@@ -185,7 +189,7 @@ export function FindingsPage({
           {accounts.length > 1 && (
             <ConsoleSelect
               aria-label="Filter by AWS account"
-              value={filters.account}
+              value={accountFilter}
               onChange={e => patchFilters({ account: e.target.value })}
             >
               <option value="all">All accounts ({accounts.length})</option>

@@ -129,6 +129,10 @@ _PHASE2_FIELDS = frozenset({
 _VAR_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _REGION = r"[a-z]{2}(?:-[a-z]+)+-[0-9]+"
 _PROVIDER_POLICY_VAR = "msp_provider_session_policy"
+# MSP passes bound provider roles as ephemeral variables with this prefix. Nothing else may set them.
+_MSP_ROLE_VAR_PREFIX = "msp_role_"
+# MSP writes generated projection files with this prefix. A repository file with it is refused.
+_MSP_GENERATED_PREFIX = "zzzz_msp_"
 
 _ALLOWED_BINDING_KEYS = frozenset(
     {
@@ -329,7 +333,7 @@ def validate_phase2_binding(target: dict[str, Any]) -> None:
     variables = target.get("provider_variables", {})
     require(isinstance(variables, dict) and all(
         isinstance(name, str) and re.fullmatch(_VAR_NAME, name)
-        and name != _PROVIDER_POLICY_VAR and isinstance(value, str)
+        and name != _PROVIDER_POLICY_VAR and not name.startswith(_MSP_ROLE_VAR_PREFIX) and isinstance(value, str)
         and (_ARN_RE.fullmatch(value) or re.fullmatch(_REGION, value))
         for name, value in variables.items()
     ), "Invalid provider_variables")
@@ -341,7 +345,8 @@ def validate_phase2_binding(target: dict[str, Any]) -> None:
         require(isinstance(entry, dict) and set(entry) == {"name", "source", "ref"}
                 and all(isinstance(value, str) for value in entry.values()), "Invalid secret_vars entry")
         name, source, ref = entry["name"], entry["source"], entry["ref"]
-        require(re.fullmatch(_VAR_NAME, name) and name not in {*names, *variables, _PROVIDER_POLICY_VAR, "TF_ENCRYPTION"},
+        require(re.fullmatch(_VAR_NAME, name) and name not in {*names, *variables, _PROVIDER_POLICY_VAR, "TF_ENCRYPTION"}
+                and not name.startswith(_MSP_ROLE_VAR_PREFIX),
                 "Invalid or duplicate secret_vars name")
         secret_resource_arn(source, ref, target)
         validate_secret_var_allowed(source, ref, target)
@@ -929,6 +934,10 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
         for path in sorted(directory.iterdir()):
             if path.name.lower() in ignored:
                 continue
+            # MSP owns this prefix for its generated provider files. A repository file with it could be
+            # mistaken for MSP's own file and skipped by the provider checks, so it is refused.
+            require(not path.name.lower().startswith(_MSP_GENERATED_PREFIX),
+                    f"{path.name} uses the {_MSP_GENERATED_PREFIX} prefix MSP reserves for generated files. Rename it.")
             contained(path)
             if path.is_dir():
                 copy_tree(path)
@@ -956,6 +965,8 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
             if module == root:
                 for block in doc.get("variable", []):
                     require(not scoped or _PROVIDER_POLICY_VAR not in block, "Reserved MSP variable")
+                    require(not any(str(name).startswith(_MSP_ROLE_VAR_PREFIX) for name in block),
+                            f"Variables named {_MSP_ROLE_VAR_PREFIX}* are reserved for MSP's bound provider roles")
                     root_variables.update(block)
             for block in doc.get("terraform", []):
                 for providers in block.get("required_providers", []):
@@ -1095,6 +1106,8 @@ def validate_tfvars(path: Path, secret_names: set[str]) -> None:
 def validate_tfvars_document(doc: Any, secret_names: set[str]) -> None:
     require(isinstance(doc, dict) and not set(doc).intersection({*secret_names, _PROVIDER_POLICY_VAR}),
             "Variable files may not override secret_vars or MSP session policy")
+    require(not any(str(name).startswith(_MSP_ROLE_VAR_PREFIX) for name in doc),
+            f"Variable files may not set {_MSP_ROLE_VAR_PREFIX}* variables; MSP passes bound provider roles through them")
 
 
 def scan_module_file(fpath: Path, modules_resolved: Path, target: dict[str, Any],

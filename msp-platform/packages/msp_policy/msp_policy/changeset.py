@@ -973,15 +973,16 @@ def resource_account_region(entry: dict[str, Any], keys: dict[str, str], roles: 
     key = keys.get(_unindexed_address(str(entry.get("address") or "")), "")
     role = roles.get(key) or roles.get(_binding_key(key)) or {}
     account = role.get("account_id")
-    if roles and not account:
+    # Only a resource whose provider config can't be resolved falls back to its ARN, and only to an account
+    # the binding knows. A resolved but unbound provider runs in the target account, even when the resource
+    # points at another account (for example a cross-account event target).
+    known = {unit.account_id, *(r.get("account_id") for r in roles.values())}
+    if roles and not account and not key:
         change = entry.get("change") or {}
         for value in (change.get("after"), change.get("before")):
-            for name in ("arn", "id") if isinstance(value, dict) else ():
-                arn = str(value.get(name) or "").split(":", 5)
-                if len(arn) == 6 and arn[0] == "arn" and len(arn[4]) == 12 and arn[4].isdigit():
-                    account = arn[4]
-                    break
-            if account:
+            arn = str(value.get("arn") or "").split(":", 5) if isinstance(value, dict) else []
+            if len(arn) == 6 and arn[0] == "arn" and arn[4] in known:
+                account = arn[4]
                 break
     return account or unit.account_id, role.get("region") or unit.region
 
