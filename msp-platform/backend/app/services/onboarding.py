@@ -847,7 +847,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 changes = {key: record[key] for key in (
                     "status", "evidence", "ai_note", "compatibility", "prefill", "engine_supported",
                 )}
-                for key in ("provenance", "proposed_secret_vars", "region", "state_locator",
+                for key in ("provenance", "proposed_secret_vars", "region", "state_region", "state_account_id", "state_locator",
                             "terraform_version", "workspace_key_prefix", "variable_files",
                             "account_id", "environment"):
                     if key in record or key in old:
