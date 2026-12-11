@@ -6,7 +6,7 @@ Scope: MSP writes GitHub branches/PRs/dispatches and its own report, approval an
 
 | Removal | Evidence / retained replacement |
 |---|---|
-| `msp-ci-apply`, its attached policy, apply OIDC trust document and output | `bootstrap/main.tf` contains no `ci_apply` resource or `create_apply_role`; `msp-ci-terraform` stays for MSP platform deployment/teardown; the deleted role was also removed from the teardown exception list. |
+| `msp-ci-apply`, its attached policy, apply OIDC trust document/output and unused enable_multi_account opt-in | `bootstrap/main.tf` contains no `ci_apply` resource or `create_apply_role`; `msp-ci-terraform` stays for MSP platform deployment/teardown; the deleted role was also removed from the teardown exception list. |
 | `MemberApply`, `StateWriter`, permissions-boundary inputs and conditions | `roles.json` defines exactly MemberPlan, StateReader and MemberInvestigator. `test_org_template_has_exactly_three_read_only_roles` validates every Allow. |
 | RoleSet/read_only_only/MSP_ROLE_SET; IsStateAccount/StateBucketNames/LockTableNames; bucket-name rules and second StackSet instance | `rg` over backend/app and bootstrap finds none. The module has one instance resource targeting `target_ids`, with auto-deployment enabled. Global StateBucketPrefix and StateKmsKeyArns replace account-specific inputs. |
 | `readonly-role.json` and its sync test | Deleted; one `roles.json` now serves the root-targeted StackSet and management-account manual exception. |
@@ -34,7 +34,7 @@ FastAPI route handlers, test fixtures and `sandbox/Dockerfile` remain. Vulture a
 
 ## Test inventory
 
-Eight tests solely asserting removed roles, modes, bucket-name rules or the standalone template were deleted from test_account_setup.py: member_apply_can_write_same_account_state; member_apply_has_no_state_bucket_statements_without_bucket_names; member_apply_iam_writes_need_a_boundary_and_spare_msp_roles; readonly_role_set_deploys_only_the_investigator; readonly_role_set_reports_only_the_investigator_and_links_it; standalone_readonly_template_stays_in_sync_with_the_stackset_template; state_buckets_must_be_explicit; state_permissions_stay_in_account. Two central/repo parametrizations now test repository execution only; denied-role cases no longer include deleted write roles. New guards also verify hub-to-member read-only sign-in and direct apply sign-in. New guards cover backend permissions and negative mutation cases, the exact three-role template, both bucket-prefix renderings, and Restore availability. The master baseline was 1258 passed, 2 skipped.
+Eight tests solely asserting removed roles, modes, bucket-name rules or the standalone template were deleted from test_account_setup.py: member_apply_can_write_same_account_state; member_apply_has_no_state_bucket_statements_without_bucket_names; member_apply_iam_writes_need_a_boundary_and_spare_msp_roles; readonly_role_set_deploys_only_the_investigator; readonly_role_set_reports_only_the_investigator_and_links_it; standalone_readonly_template_stays_in_sync_with_the_stackset_template; state_buckets_must_be_explicit; state_permissions_stay_in_account. Two central/repo parametrizations now test repository execution only; denied-role cases no longer include deleted write roles. New guards also verify hub-to-member read-only sign-in and direct apply sign-in. New guards cover backend permissions and negative mutation cases, the exact three-role template, both bucket-prefix renderings, and Restore availability. The master baseline was 1258 passed, 2 skipped. The deleted tests' private `_member_apply_statements` helper had no callers outside those removed tests and was removed with them.
 
 ## Validation
 
@@ -68,6 +68,16 @@ Both Terraform checks: `Success! The configuration is valid.` CloudFormation lin
 
 Vulture: `uvx vulture msp-platform/backend/app msp-platform/packages msp-platform/scripts --min-confidence 100` exits 0 with no findings. The same command at `--min-confidence 60` was reviewed manually for non-route functions; reflected/framework/exported interfaces were retained. No new subagents or live AWS/GitHub checks were used.
 
-Full backend final result: pending final rerun. Git diff whitespace check: no output.
+Final backend output:
+
+```text
+Resolved 80 packages in 3ms
+Checked 77 packages in 11ms
+1262 passed, 2 skipped in 280.40s (0:04:40)
+```
+
+Twelve obsolete collected cases were removed (eight dedicated tests plus four deleted-mode/write-role parameter cases), and sixteen guard/session cases were added: net +4 passing cases from the master baseline. The two baseline skips remain. The single-account binding-hash pin tests pass unchanged. The state/provider/Restore availability checks also passed: `52 passed in 20.92s`.
+
+Git diff whitespace check: no output. No work remains open other than live deployment/exercise, excluded by the no-live-calls instruction.
 
 A network-disabled Docker probe with Terraform 1.10.5 and fake credentials verified the real saved-plan backend profile: the SDK resolved the current apply credentials and reached only the fake `127.0.0.1:9` S3 endpoint (expected connection refused). The previous environment-only profile was rejected by Terraform; the credential-process regression test now executes the profile command and checks the current-session JSON and file cleanup. No credentials are stored in the profile.

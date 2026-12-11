@@ -1,13 +1,15 @@
 # MSP — AWS AI Infrastructure Drift Investigation & Reconciliation Platform
 
-This repository contains the MSP platform application, its AWS infrastructure, the OIDC/state bootstrap Terraform, and the central GitHub Actions workflows used to verify, scan, gate PRs, and restore onboarded Terraform repositories.
+This repository contains the MSP platform application, its AWS infrastructure, the OIDC/state bootstrap Terraform, and the reusable GitHub Actions workflows executed inside IaC repositories to verify, scan, gate PRs and restore AWS with each repository's own pipeline role.
 
 | Directory | Role |
 |---|---|
-| [`msp-platform/bootstrap/`](./msp-platform/bootstrap) | One-time AWS bootstrap Terraform (S3 state bucket + GitHub OIDC provider and CI roles `msp-ci-terraform`, `msp-ci-plan-readonly`, `msp-ci-apply`). |
-| [`msp-platform/infra/`](./msp-platform/infra) | Platform AWS infrastructure Terraform (`msp-investigator-readonly`, ECS Fargate cluster/service, ECR repositories, managed coding worker, `msp-platform-operations` DynamoDB table, private S3 drift-reports bucket). |
+| [`msp-platform/bootstrap/`](./msp-platform/bootstrap) | One-time AWS bootstrap Terraform (S3 state bucket + GitHub OIDC provider and CI roles `msp-ci-terraform`, `msp-ci-plan-readonly`). |
+| [`msp-platform/infra/`](./msp-platform/infra) | Platform AWS infrastructure Terraform (ECS Fargate cluster/service, ECR repositories, managed coding worker, `msp-platform-operations` DynamoDB table, private S3 drift-reports bucket). |
 | [`msp-platform/`](./msp-platform) | Shared `msp_policy` safety core, FastAPI backend, **AWS Strands** Investigation Agent (with official AWS Labs MCP servers), **OpenAI Agents SDK** Terraform Patcher on Amazon Bedrock, React UI, and central runner scripts. |
-| [`.github/workflows/`](./.github/workflows) | Platform deploy/destroy workflows (`deploy-platform-infra.yml`, `destroy-platform-infra.yml`), central target workflows (`msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, `msp-restore.yml`), target-repo deployment (`terraform-deploy.yml`), and artifact maintenance (`cleanup-operation-artifacts.yml`). |
+| [`.github/workflows/`](./.github/workflows) | Platform deploy/destroy workflows (`deploy-platform-infra.yml`, `destroy-platform-infra.yml`), repository-owned reusable workflows (`msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, `msp-restore.yml`), and artifact maintenance (`cleanup-operation-artifacts.yml`). |
+
+MSP never changes customer AWS directly: it writes GitHub branches, PRs and workflow dispatches plus its own reports, approvals and operations storage. Deploy the three read-only organization roles through [bootstrap/org](msp-platform/bootstrap/org/README.md). Customer AWS writes run only in the IaC repository using its existing apply role.
 
 ## Quick Start (Local — Zero AWS/GitHub Needed First)
 
