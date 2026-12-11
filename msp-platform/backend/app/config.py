@@ -97,6 +97,8 @@ class Settings(BaseSettings):
     investigator_role_arn: str = ""
     hub_account_id: str = ""
     role_prefix: str = "msp-"
+    # "readonly": per-account setup links create only the read-only investigator role (see bootstrap/org).
+    role_set: str = Field(default="all", pattern=r"^(?:all|readonly)$")
     organization_id: str = ""
 
     # Strands Investigation Agent (AWS Bedrock + pinned AWS Labs MCP servers)

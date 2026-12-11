@@ -33,13 +33,16 @@ def quick_create_url(settings: Settings, account_id: str, region: str, is_state_
         raise HTTPException(503, "Could not publish the private account setup template. Check backend bucket permissions.") from None
     query = urlencode({"templateURL": template_url, "stackName": "msp-account-roles", "param_HubAccountId": hub,
                        "param_OrganizationId": settings.organization_id, "param_RolePrefix": settings.role_prefix,
-                       "param_IsStateAccount": str(is_state_account).lower()})
+                       "param_RoleSet": settings.role_set,
+                       "param_IsStateAccount": str(is_state_account and settings.role_set == "all").lower()})
     return f"https://{region}.console.aws.amazon.com/cloudformation/home?region={region}#/stacks/quickcreate?{query}"
 
 
 def account_checks(settings: Settings, targets: list[dict]) -> list[dict]:
     evidence: dict[tuple[str, str], list[tuple[str, str, bool, float]]] = {}
-    for target in targets:
+    # With role_set=readonly the repositories' own pipeline roles plan and apply, so MSP's plan, apply and state
+    # roles aren't expected and aren't reported. Only the read-only investigator role is checked below.
+    for target in (targets if settings.role_set == "all" else []):
         if target.get("status") in {"archived", "superseded"}:
             continue
         bindings = [(target.get("account_id"), target.get("region"), "member-plan", False, target.get("plan_role_arn")),

@@ -195,3 +195,45 @@ def test_member_investigator_has_the_hub_investigator_guardrails():
     denies = {a for p in props["Policies"] for s in p["PolicyDocument"]["Statement"] if s["Effect"] == "Deny" for a in s["Action"]}
     assert {"secretsmanager:GetSecretValue", "ssm:GetParameter", "kms:Decrypt", "s3:GetObject"} <= denies
     assert not [s for p in props["Policies"] for s in p["PolicyDocument"]["Statement"] if s["Effect"] == "Allow"]
+
+def test_member_apply_has_no_state_bucket_statements_without_bucket_names():
+    """An empty StateBucketNames (non-state accounts) must not produce the invalid resource 'arn:aws:s3:::'."""
+    template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
+    assert template["Conditions"]["HasStateBuckets"]["Fn::Not"][0]["Fn::Equals"][1] == ""
+    for item in template["Resources"]["MemberApply"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]:
+        statement = item["Fn::If"][1] if "Fn::If" in item and item["Fn::If"][0] != "HasBoundary" else item
+        if "StateBucketNames" in json.dumps(statement):
+            assert "Fn::If" in item and item["Fn::If"][0] == "HasStateBuckets"
+
+
+def test_readonly_role_set_deploys_only_the_investigator():
+    template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
+    assert template["Parameters"]["RoleSet"]["Default"] == "all"
+    assert template["Parameters"]["RoleSet"]["AllowedValues"] == ["all", "readonly"]
+    conditions = template["Conditions"]
+    assert conditions["FullRoleSet"] == {"Fn::Equals": [{"Ref": "RoleSet"}, "all"]}
+    by_name = {name: res.get("Condition") for name, res in template["Resources"].items()}
+    assert by_name == {"MemberPlan": "FullRoleSet", "MemberApply": "FullRoleSet", "StateReader": "DeployStateRoles",
+                       "StateWriter": "DeployStateRoles", "MemberInvestigator": None}
+    # The state roles are skipped in readonly mode even in a state account, and so are their outputs.
+    assert conditions["DeployStateRoles"] == {"Fn::And": [{"Condition": "StateAccount"}, {"Condition": "FullRoleSet"}]}
+    outputs = {name: out.get("Condition") for name, out in template["Outputs"].items()}
+    assert outputs["MemberInvestigatorArn"] is None and outputs["MemberPlanArn"] == "FullRoleSet"
+    # State bucket names are only required when the state roles are deployed.
+    assert "RoleSet" in json.dumps(template["Rules"]["StateAccountNamesBuckets"]["RuleCondition"])
+    module = (Path(__file__).resolve().parents[2] / "bootstrap/org/main.tf").read_text()
+    assert 'RoleSet                = var.read_only_only ? "readonly" : "all"' in module
+
+
+def test_readonly_role_set_reports_only_the_investigator_and_links_it():
+    settings = Settings(_env_file=None, role_set="readonly", hub_account_id="111111111111")
+    targets = [{"account_id": MEMBER, "plan_role_arn": f"arn:aws:iam::{MEMBER}:role/their-own-pipeline-role",
+                "state_account_id": "333333333333", "status": "verified"}]
+    ids = [c["id"] for c in account_checks(settings, targets)]
+    assert ids == [f"investigator-role:{MEMBER}", "investigator-role:333333333333"]
+    s3, sts = Mock(), Mock()
+    s3.generate_presigned_url.return_value = "https://bucket.example/template"
+    url = quick_create_url(Settings(_env_file=None, role_set="readonly", drift_report_bucket="b", hub_account_id="111111111111"),
+                           MEMBER, "us-east-1", True, s3=s3, sts=sts)
+    query = parse_qs(url.split("quickcreate?", 1)[1])
+    assert query["param_RoleSet"] == ["readonly"] and query["param_IsStateAccount"] == ["false"]

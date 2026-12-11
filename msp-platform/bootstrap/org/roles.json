@@ -43,6 +43,15 @@
       "Default": "msp-platform-task-role",
       "AllowedPattern": "[A-Za-z0-9+=,.@_/-]{1,64}",
       "Description": "Hub role the MSP backend runs as. It assumes member-investigator to investigate findings here."
+    },
+    "RoleSet": {
+      "Type": "String",
+      "Default": "all",
+      "AllowedValues": [
+        "all",
+        "readonly"
+      ],
+      "Description": "readonly deploys only <prefix>member-investigator: the read-only role the MSP backend assumes for analysis. Use it when each IaC repository's own pipeline roles do the plans and applies. all also deploys member-plan, member-apply and, in state accounts, state-reader and state-writer."
     }
   },
   "Conditions": {
@@ -76,6 +85,41 @@
           "Ref": "IsStateAccount"
         },
         "true"
+      ]
+    },
+    "FullRoleSet": {
+      "Fn::Equals": [
+        {
+          "Ref": "RoleSet"
+        },
+        "all"
+      ]
+    },
+    "DeployStateRoles": {
+      "Fn::And": [
+        {
+          "Condition": "StateAccount"
+        },
+        {
+          "Condition": "FullRoleSet"
+        }
+      ]
+    },
+    "HasStateBuckets": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Fn::Join": [
+                "",
+                {
+                  "Ref": "StateBucketNames"
+                }
+              ]
+            },
+            ""
+          ]
+        }
       ]
     }
   },
@@ -189,7 +233,8 @@
             }
           }
         ]
-      }
+      },
+      "Condition": "FullRoleSet"
     },
     "MemberApply": {
       "Type": "AWS::IAM::Role",
@@ -412,80 +457,96 @@
                   }
                 },
                 {
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:ListBucket"
-                  ],
-                  "Resource": {
-                    "Fn::Split": [
-                      ",",
-                      {
-                        "Fn::Join": [
-                          "",
-                          [
-                            {
-                              "Fn::Sub": "arn:${AWS::Partition}:s3:::"
-                            },
-                            {
-                              "Fn::Join": [
-                                ",arn:aws:s3:::",
+                  "Fn::If": [
+                    "HasStateBuckets",
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "s3:ListBucket"
+                      ],
+                      "Resource": {
+                        "Fn::Split": [
+                          ",",
+                          {
+                            "Fn::Join": [
+                              "",
+                              [
                                 {
-                                  "Ref": "StateBucketNames"
-                                }
+                                  "Fn::Sub": "arn:${AWS::Partition}:s3:::"
+                                },
+                                {
+                                  "Fn::Join": [
+                                    ",arn:aws:s3:::",
+                                    {
+                                      "Ref": "StateBucketNames"
+                                    }
+                                  ]
+                                },
+                                ""
                               ]
-                            },
-                            ""
-                          ]
+                            ]
+                          }
                         ]
+                      },
+                      "Condition": {
+                        "StringEquals": {
+                          "aws:ResourceAccount": {
+                            "Ref": "AWS::AccountId"
+                          }
+                        }
                       }
-                    ]
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      }
+                    },
+                    {
+                      "Ref": "AWS::NoValue"
                     }
-                  }
+                  ]
                 },
                 {
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:GetObject",
-                    "s3:GetObjectVersion",
-                    "s3:PutObject"
-                  ],
-                  "Resource": {
-                    "Fn::Split": [
-                      ",",
-                      {
-                        "Fn::Join": [
-                          "",
-                          [
-                            {
-                              "Fn::Sub": "arn:${AWS::Partition}:s3:::"
-                            },
-                            {
-                              "Fn::Join": [
-                                "/*,arn:aws:s3:::",
+                  "Fn::If": [
+                    "HasStateBuckets",
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "s3:GetObject",
+                        "s3:GetObjectVersion",
+                        "s3:PutObject"
+                      ],
+                      "Resource": {
+                        "Fn::Split": [
+                          ",",
+                          {
+                            "Fn::Join": [
+                              "",
+                              [
                                 {
-                                  "Ref": "StateBucketNames"
-                                }
+                                  "Fn::Sub": "arn:${AWS::Partition}:s3:::"
+                                },
+                                {
+                                  "Fn::Join": [
+                                    "/*,arn:aws:s3:::",
+                                    {
+                                      "Ref": "StateBucketNames"
+                                    }
+                                  ]
+                                },
+                                "/*"
                               ]
-                            },
-                            "/*"
-                          ]
+                            ]
+                          }
                         ]
+                      },
+                      "Condition": {
+                        "StringEquals": {
+                          "aws:ResourceAccount": {
+                            "Ref": "AWS::AccountId"
+                          }
+                        }
                       }
-                    ]
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      }
+                    },
+                    {
+                      "Ref": "AWS::NoValue"
                     }
-                  }
+                  ]
                 },
                 {
                   "Effect": "Allow",
@@ -549,52 +610,61 @@
                   }
                 },
                 {
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:PutObject",
-                    "s3:DeleteObject"
-                  ],
-                  "Resource": {
-                    "Fn::Split": [
-                      ",",
-                      {
-                        "Fn::Join": [
-                          "",
-                          [
-                            {
-                              "Fn::Sub": "arn:${AWS::Partition}:s3:::"
-                            },
-                            {
-                              "Fn::Join": [
-                                "/*.tflock,arn:aws:s3:::",
+                  "Fn::If": [
+                    "HasStateBuckets",
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "s3:PutObject",
+                        "s3:DeleteObject"
+                      ],
+                      "Resource": {
+                        "Fn::Split": [
+                          ",",
+                          {
+                            "Fn::Join": [
+                              "",
+                              [
                                 {
-                                  "Ref": "StateBucketNames"
-                                }
+                                  "Fn::Sub": "arn:${AWS::Partition}:s3:::"
+                                },
+                                {
+                                  "Fn::Join": [
+                                    "/*.tflock,arn:aws:s3:::",
+                                    {
+                                      "Ref": "StateBucketNames"
+                                    }
+                                  ]
+                                },
+                                "/*.tflock"
                               ]
-                            },
-                            "/*.tflock"
-                          ]
+                            ]
+                          }
                         ]
+                      },
+                      "Condition": {
+                        "StringEquals": {
+                          "aws:ResourceAccount": {
+                            "Ref": "AWS::AccountId"
+                          }
+                        }
                       }
-                    ]
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      }
+                    },
+                    {
+                      "Ref": "AWS::NoValue"
                     }
-                  }
+                  ]
                 }
               ]
             }
           }
         ]
-      }
+      },
+      "Condition": "FullRoleSet"
     },
     "StateReader": {
       "Type": "AWS::IAM::Role",
-      "Condition": "StateAccount",
+      "Condition": "DeployStateRoles",
       "Properties": {
         "RoleName": {
           "Fn::Sub": "${RolePrefix}state-reader"
@@ -808,7 +878,7 @@
     },
     "StateWriter": {
       "Type": "AWS::IAM::Role",
-      "Condition": "StateAccount",
+      "Condition": "DeployStateRoles",
       "Properties": {
         "RoleName": {
           "Fn::Sub": "${RolePrefix}state-writer"
@@ -1178,7 +1248,8 @@
           "MemberPlan",
           "Arn"
         ]
-      }
+      },
+      "Condition": "FullRoleSet"
     },
     "MemberApplyArn": {
       "Value": {
@@ -1186,7 +1257,8 @@
           "MemberApply",
           "Arn"
         ]
-      }
+      },
+      "Condition": "FullRoleSet"
     },
     "StateReaderArn": {
       "Value": {
@@ -1195,7 +1267,7 @@
           "Arn"
         ]
       },
-      "Condition": "StateAccount"
+      "Condition": "DeployStateRoles"
     },
     "StateWriterArn": {
       "Value": {
@@ -1204,7 +1276,7 @@
           "Arn"
         ]
       },
-      "Condition": "StateAccount"
+      "Condition": "DeployStateRoles"
     },
     "MemberInvestigatorArn": {
       "Value": {
@@ -1237,11 +1309,23 @@
     },
     "StateAccountNamesBuckets": {
       "RuleCondition": {
-        "Fn::Equals": [
+        "Fn::And": [
           {
-            "Ref": "IsStateAccount"
+            "Fn::Equals": [
+              {
+                "Ref": "IsStateAccount"
+              },
+              "true"
+            ]
           },
-          "true"
+          {
+            "Fn::Equals": [
+              {
+                "Ref": "RoleSet"
+              },
+              "all"
+            ]
+          }
         ]
       },
       "Assertions": [

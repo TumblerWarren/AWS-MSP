@@ -33,6 +33,11 @@ variable "role_prefix" {
   type    = string
   default = "msp-"
 }
+variable "read_only_only" {
+  description = "Deploy only <role_prefix>member-investigator (the read-only role the MSP backend assumes) to every account. Use it when each IaC repository's own pipeline roles do the plans and applies. When true, state_account_ids and state_bucket_names are not needed."
+  type        = bool
+  default     = false
+}
 variable "state_bucket_names" {
   description = "Exact state bucket names in the state accounts. Required when state_account_ids is set."
   type        = list(string)
@@ -69,6 +74,7 @@ resource "aws_cloudformation_stack_set" "roles" {
     HubAccountId           = var.hub_account_id
     OrganizationId         = var.organization_id
     RolePrefix             = var.role_prefix
+    RoleSet                = var.read_only_only ? "readonly" : "all"
     IsStateAccount         = "false"
     StateBucketNames       = join(",", var.state_bucket_names)
     LockTableNames         = join(",", var.lock_table_names)
@@ -87,17 +93,17 @@ resource "aws_cloudformation_stack_set_instance" "members" {
   retain_stack   = false
   deployment_targets {
     organizational_unit_ids = var.ou_ids
-    accounts                = length(var.state_account_ids) > 0 ? var.state_account_ids : null
-    account_filter_type     = length(var.state_account_ids) > 0 ? "DIFFERENCE" : "NONE"
+    accounts                = !var.read_only_only && length(var.state_account_ids) > 0 ? var.state_account_ids : null
+    account_filter_type     = !var.read_only_only && length(var.state_account_ids) > 0 ? "DIFFERENCE" : "NONE"
   }
 }
 
 resource "aws_cloudformation_stack_set_instance" "state" {
-  count               = length(var.state_account_ids) > 0 ? 1 : 0
-  stack_set_name      = aws_cloudformation_stack_set.roles.name
-  region              = var.region
-  call_as             = var.call_as
-  retain_stack        = false
+  count          = !var.read_only_only && length(var.state_account_ids) > 0 ? 1 : 0
+  stack_set_name = aws_cloudformation_stack_set.roles.name
+  region         = var.region
+  call_as        = var.call_as
+  retain_stack   = false
   parameter_overrides = {
     IsStateAccount = "true"
   }
@@ -106,7 +112,7 @@ resource "aws_cloudformation_stack_set_instance" "state" {
     accounts                = var.state_account_ids
     account_filter_type     = "INTERSECTION"
   }
-  depends_on          = [aws_cloudformation_stack_set_instance.members]
+  depends_on = [aws_cloudformation_stack_set_instance.members]
   lifecycle {
     precondition {
       condition     = length(var.state_bucket_names) > 0
