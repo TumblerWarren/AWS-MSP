@@ -28,7 +28,52 @@ This directory is a standalone Terraform root. It creates IAM roles only; there 
 
 ## Read-only access only
 
-If each IaC repository's own pipeline roles run the plans and applies, MSP needs only one role in each account: the read-only investigator the MSP backend assumes. Set `read_only_only = true` in `terraform.tfvars` (or `RoleSet=readonly` for the CloudFormation template). The StackSet then deploys only `<prefix>member-investigator`: AWS `ReadOnlyAccess` plus CloudTrail read, with secrets, parameters, KMS decrypt and S3 object reads denied, trusting only the MSP backend role (`HubBackendRoleName`, default `msp-platform-task-role`) and, when `organization_id` is set, only principals in that organization. `state_account_ids` and `state_bucket_names` are not needed in this mode. For per-account setup links set `MSP_ROLE_SET=readonly` on the backend. Switching an existing deployment from `all` to `readonly` and applying removes the plan, apply and state roles.
+**Your account values** (read from AWS): the MSP backend runs as `arn:aws:iam::135443845882:role/msp-platform-task-role`
+in account `135443845882`, a member of organization `o-g1ewf4fzkl` whose **management account is `685900399250`**.
+Service-managed StackSets must therefore be created from `685900399250`. The task role in `135443845882` already
+has permission to assume `arn:aws:iam::*:role/msp-member-investigator`, so nothing changes on the MSP side.
+
+[readonly-role.json](readonly-role.json) is a small standalone template (one role, about 2.8 KB) that you can review and
+deploy anywhere: the same `msp-member-investigator` role that the StackSet creates in `RoleSet=readonly` mode. Its
+role is `ReadOnlyAccess` plus CloudTrail read, with secrets, parameters, KMS decrypt and S3 object reads denied, and
+it trusts only `msp-platform-task-role` in the MSP account (and only principals in your organization when
+`OrganizationId` is set).
+
+**To every account in the organization (StackSet, run in `685900399250`):**
+
+```powershell
+# once: allow StackSets to deploy across the organization
+aws cloudformation activate-organizations-access --region ap-south-1
+# the root ID is r-xxxx (aws organizations list-roots); use an OU ID to limit it
+aws cloudformation create-stack-set --region ap-south-1 --stack-set-name msp-readonly `
+  --template-body file://msp-platform/bootstrap/org/readonly-role.json --capabilities CAPABILITY_NAMED_IAM `
+  --permission-model SERVICE_MANAGED --auto-deployment Enabled=true,RetainStacksOnAccountRemoval=false `
+  --parameters ParameterKey=HubAccountId,ParameterValue=135443845882 `
+               ParameterKey=OrganizationId,ParameterValue=o-g1ewf4fzkl
+aws cloudformation create-stack-instances --region ap-south-1 --stack-set-name msp-readonly `
+  --deployment-targets OrganizationalUnitIds=<root-or-ou-id> --regions ap-south-1
+```
+
+New accounts in those OUs get the role automatically. The management account itself is not covered by a
+service-managed StackSet; deploy the template there with the single-account command below if you need it.
+
+**To one account (run signed in to that account):**
+
+```powershell
+aws cloudformation create-stack --region ap-south-1 --stack-name msp-readonly `
+  --template-body file://msp-platform/bootstrap/org/readonly-role.json --capabilities CAPABILITY_NAMED_IAM `
+  --parameters ParameterKey=HubAccountId,ParameterValue=135443845882 ParameterKey=OrganizationId,ParameterValue=o-g1ewf4fzkl
+```
+
+The hub account `135443845882` doesn't need it: MSP uses `msp-investigator-readonly` there.
+
+**Removal:** `aws cloudformation delete-stack-instances` then `delete-stack-set` for the StackSet, or `delete-stack` for a
+single account.
+
+**Terraform alternative:** `read_only_only = true` in this module deploys the same role through the full StackSet template.
+Its variables are `hub_account_id`, `organization_id`, `ou_ids` and `region`.
+
+With the module, ead_only_only = true also removes the plan, apply and state roles when you switch an existing deployment from `all` to `readonly`; state_account_ids and state_bucket_names aren't needed in this mode. For per-account setup links set `MSP_ROLE_SET=readonly` on the backend.
 
 ## Without Organizations
 

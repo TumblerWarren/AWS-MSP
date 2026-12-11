@@ -207,6 +207,22 @@ def test_member_apply_has_no_state_bucket_statements_without_bucket_names():
             assert "Fn::If" in item and item["Fn::If"][0] == "HasStateBuckets"
 
 
+def test_standalone_readonly_template_stays_in_sync_with_the_stackset_template():
+    org = Path(__file__).resolve().parents[2] / "bootstrap/org"
+    full = json.loads((org / "roles.json").read_text())
+    only = json.loads((org / "readonly-role.json").read_text())
+    assert set(only["Resources"]) == {"MemberInvestigator"}
+    assert only["Resources"]["MemberInvestigator"] == full["Resources"]["MemberInvestigator"]
+    assert only["Outputs"]["MemberInvestigatorArn"] == full["Outputs"]["MemberInvestigatorArn"]
+    for name, parameter in only["Parameters"].items():
+        assert {k: v for k, v in parameter.items() if k != "Description"} == {k: v for k, v in full["Parameters"][name].items() if k != "Description"}
+    for name, condition in only["Conditions"].items():
+        assert condition == full["Conditions"][name]
+    # The only allowed access is the read-only managed policies; every inline statement is a Deny.
+    inline = only["Resources"]["MemberInvestigator"]["Properties"]["Policies"]
+    assert all(s["Effect"] == "Deny" for p in inline for s in p["PolicyDocument"]["Statement"])
+
+
 def test_readonly_role_set_deploys_only_the_investigator():
     template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
     assert template["Parameters"]["RoleSet"]["Default"] == "all"
