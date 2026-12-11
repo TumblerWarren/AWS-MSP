@@ -73,4 +73,21 @@ def account_checks(settings: Settings, targets: list[dict]) -> list[dict]:
         checks.append({"id": f"account-role:{account}:{suffix}", "title": f"Account {account}: {settings.role_prefix}{suffix}",
                        "status": status, "message": "Read-only Verify succeeded." if status == "pass" else "Role assumption failed in Verify." if status == "fail" else "Role access is unknown; run Verify after setup. Apply roles require an apply session to confirm access.",
                        "fix_hint": STACKSET_HINT, "setup_url": setup_path(account, results[0][1], results[0][2])})
+    investigator_accounts = {}
+    for target in targets:
+        if target.get("status") in {"archived", "superseded"}:
+            continue
+        accounts = {target.get("account_id"), target.get("state_account_id")} | {p.get("account_id") for p in (target.get("provider_roles") or {}).values()}
+        for account in accounts:
+            if account and re.fullmatch(r"\d{12}", account):
+                investigator_accounts[account] = target.get("region") or settings.aws_region
+    for account, region in sorted(investigator_accounts.items()):
+        known = [t.get("investigator_access", {}).get(account, {}) for t in targets]
+        latest = max(known, key=lambda e: e.get("at", ""), default={})
+        confirmed = latest.get("status") == "pass"
+        hub_account = settings.hub_account_id or (settings.investigator_role_arn.split(":")[4] if settings.investigator_role_arn else "")
+        role_name = "msp-investigator-readonly" if account == hub_account else settings.role_prefix + "member-investigator"
+        checks.append({"id": f"investigator-role:{account}", "title": f"Account {account}: {role_name}", "status": "pass" if confirmed else "warn",
+                       "message": "Read-only investigation succeeded at " + latest.get("at", "") if confirmed else "Investigator access is unknown. Verify checks plan access, not investigator access. Deploy the guarded investigator role and run an investigation to confirm.",
+                       "fix_hint": "Deploy bootstrap/org and enable member_investigator_enabled in infra for non-hub accounts.", "setup_url": setup_path(account, region)})
     return checks

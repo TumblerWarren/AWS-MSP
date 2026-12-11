@@ -44,8 +44,9 @@ def test_endpoint(monkeypatch):
 def test_account_evidence_defensive_and_read_only():
     targets = [{"account_id": MEMBER, "plan_role_arn": f"arn:aws:iam::{MEMBER}:role/msp-member-plan", "state_account_id": "333333333333", "state_role_arn": "arn:aws:iam::333333333333:role/msp-state-reader", "provider_roles": {"aws.other": {"account_id": "444444444444", "plan_role_arn": "arn:aws:iam::444444444444:role/msp-member-plan"}}, "status": "verified"}]
     checks = account_checks(Settings(), targets)
-    assert len(checks) == 6
-    assert all(c["status"] == ("warn" if c["id"].endswith(("apply", "writer")) else "pass") for c in checks)
+    assert len(checks) == 9
+    assert all(c["status"] == "warn" for c in checks if c["id"].startswith("investigator-role:"))
+    assert all(c["status"] == ("warn" if c["id"].endswith(("apply", "writer")) else "pass") for c in checks if c["id"].startswith("account-role:"))
     targets[0]["status"] = "verification_failed"
     targets[0]["verification_error_category"] = "aws_auth"
     checks = account_checks(Settings(), targets)

@@ -28,6 +28,7 @@ from msp_adapters.ci_inference import AWS_ROLE, Hint, is_workflow
 from msp_adapters.detection import IGNORED_DISCOVERY_DIRS
 from msp_adapters.provider_lock import pinned_message
 
+from .github_client import GitHubError
 from ..config import Settings
 from ..store import Store
 
@@ -1034,6 +1035,13 @@ def router(settings: Settings, store: Store) -> APIRouter:
         saved = store.approve_target(candidate, new_fields)
         if saved is None:
             raise HTTPException(409, "The deployment target changed or verification is in progress. Refresh and try again.")
+        if settings.workflow_mode == "repo":
+            from .repo_workflows import install_callers
+            try:
+                fields = await install_callers(settings, saved)
+            except (GitHubError, httpx.HTTPError, ValueError):
+                fields = {"workflow_install_status": "pending", "workflow_install_message": "Install MSP workflows: check GitHub permissions and MSP_WORKFLOWS_REF, then retry from prerequisites."}
+            saved = store.transition_target(saved["id"], saved, fields) or saved
         return saved
 
     @result.put("/targets/{target_id}/binding")

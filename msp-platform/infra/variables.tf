@@ -144,7 +144,7 @@ variable "approval_writer_principal_arns" {
 variable "member_investigator_enabled" {
   description = "Let the backend assume <role_prefix>member-investigator in member accounts (deployed by bootstrap/org) to investigate findings there."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "role_prefix" {
@@ -157,4 +157,24 @@ variable "organization_id" {
   description = "AWS Organization ID. When set, member investigator roles can be assumed only inside it."
   type        = string
   default     = ""
+}
+
+variable "workflow_mode" {
+  type        = string
+  default     = "central"
+  description = "Run MSP workflows centrally (compatibility) or in each IaC repo."
+  validation {
+    condition     = contains(["central", "repo"], var.workflow_mode)
+    error_message = "workflow_mode must be central or repo."
+  }
+}
+
+variable "workflows_ref" {
+  type        = string
+  default     = ""
+  description = "Published 40-character MSP reusable workflow commit SHA. Required for repo mode."
+  validation {
+    condition     = var.workflows_ref == "" || can(regex("^[0-9a-f]{40}$", var.workflows_ref))
+    error_message = "workflows_ref must be a full commit SHA."
+  }
 }

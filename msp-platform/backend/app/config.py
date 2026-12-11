@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     github_token: str = ""
     github_default_branch: str = "master"
     central_runner_repo: str = ""  # Defaults to github_repo when unset
+    workflow_mode: Literal["central", "repo"] = "central"
+    workflows_ref: str = Field(default="", pattern=r"^(?:[0-9a-f]{40})?$")
     default_terraform_version: str = "1.10.5"
     terraform_repositories: dict[str, str] = Field(default_factory=dict)
     terraform_roots: list[str] = Field(default_factory=list)

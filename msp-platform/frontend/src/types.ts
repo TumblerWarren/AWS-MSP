@@ -411,7 +411,7 @@ export interface CompatibilityReport {
 
 export interface OnboardingPrerequisites {
   ready: boolean;
-  checks: { id: string; title: string; status: "pass" | "warn" | "fail"; message: string; fix_hint: string; setup_url?: string }[];
+  checks: { id: string; title: string; status: "pass" | "warn" | "fail"; message: string; fix_hint: string; setup_url?: string; install_target_id?: string }[];
 }
 
 export interface ManagedLockfile {

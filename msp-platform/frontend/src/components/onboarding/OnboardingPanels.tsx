@@ -1,4 +1,6 @@
-﻿import { Check, Circle, CircleDot, GitBranch } from "lucide-react";
+﻿import { useState } from "react";
+import { api } from "../../api";
+import { Check, Circle, CircleDot, GitBranch } from "lucide-react";
 import type { CompatibilityReport, OnboardingPrerequisites, OnboardingTarget } from "../../types";
 import { CopyButton, CopyableCode, Status } from "../ConsoleUI";
 
@@ -39,6 +41,29 @@ export function OnboardingSteps({ current }: { current: number }) {
   </ol>;
 }
 
+function WorkflowInstall({ targetId }: { targetId: string }) {
+  const [busy, setBusy] = useState(false);
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState("");
+  async function install() {
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.installWorkflows(targetId);
+      setUrl(result.workflow_install_url || "");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not open installation PR.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <div>
+    <button type="button" className="console-btn" disabled={busy} onClick={() => void install()}>{busy ? "Opening PR?" : "Install or update workflows"}</button>
+    {url && <a href={url} target="_blank" rel="noreferrer">Review workflow PR</a>}
+    {error && <p role="alert">{error}</p>}
+  </div>;
+}
+
 export function Prerequisites({ data, error }: { data: OnboardingPrerequisites | null; error: string }) {
   return <section className="console-container">
     <div className="console-container-header"><h2>Onboarding prerequisites</h2></div>
@@ -48,6 +73,7 @@ export function Prerequisites({ data, error }: { data: OnboardingPrerequisites |
           {data.checks.map(check => <li key={check.id}>
             <Status value={check.status} label={check.title} />
             <p>{check.message}</p>
+            {check.install_target_id && <WorkflowInstall targetId={check.install_target_id} />}
             {check.setup_url && <a href={check.setup_url} target="_blank" rel="noreferrer">Set up AWS account roles</a>}
             {check.fix_hint && <p className="console-secondary">{check.fix_hint}</p>}
           </li>)}
