@@ -126,7 +126,7 @@ export function RepositoryDecisions({ repo, onBack }: { repo: string; onBack: ()
       })}
       <div className="console-review sticky bottom-0 flex flex-wrap items-center gap-4" role="status">
         <span>{counts.restore_aws} restore, {counts.terraform_pr} update, {counts.defer} defer, {counts.undecided} undecided</span>
-        <button type="button" className="console-btn" disabled={!view?.findings.length || counts.undecided > 0 || busy} onClick={() => void submit()}>{busy ? "Submitting?" : "Submit repository decisions"}</button>
+        <button type="button" className="console-btn" disabled={!view?.findings.length || counts.undecided > 0 || busy} onClick={() => void submit()}>{busy ? "Submitting…" : "Submit repository decisions"}</button>
       </div>
     </>}
   </section>;
