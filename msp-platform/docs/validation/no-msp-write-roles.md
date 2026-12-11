@@ -81,3 +81,45 @@ Twelve obsolete collected cases were removed (eight dedicated tests plus four de
 Git diff whitespace check: no output. No work remains open other than live deployment/exercise, excluded by the no-live-calls instruction.
 
 A network-disabled Docker probe with Terraform 1.10.5 and fake credentials verified the real saved-plan backend profile: the SDK resolved the current apply credentials and reached only the fake `127.0.0.1:9` S3 endpoint (expected connection refused). The previous environment-only profile was rejected by Terraform; the credential-process regression test now executes the profile command and checks the current-session JSON and file cleanup. No credentials are stored in the profile.
+
+## Reference-search snapshots
+
+Captured before removal (line numbers refer to the task's pre-removal files):
+
+```text
+app/services/github_client.py:213: async def create_commit_status(
+app/services/github_client.py:239: async def create_issue_comment(self, issue_number: int, body: str)
+# Repository-wide search returned only those two definitions.
+msp_adapters/hcl_base.py:887: pin_pending: bool = False
+# Search found the parameter, its docstring and forwarding; no read of the value.
+
+msp_policy/drift.py:100: unused function '_sensitive_digests_by_address' (60% confidence)
+msp_policy/coverage.py:518: unused function '_configurations' (60% confidence)
+msp_policy/adoption.py:280: unused function '_adopted_in_config' (60% confidence)
+msp_adapters/_pulumi_inputs.py:120: unused function 'bound_secrets' (60% confidence)
+msp_adapters/_pulumi_changes.py:352: unused function 'before_digests' (60% confidence)
+scripts/central_runner.py:1537: unused function '_canonical_restore_json' (60% confidence)
+scripts/central_runner.py:131: unused import '_ws_check_unused' (90% confidence)
+# Follow-up rg searches found only definitions/imports for the removed private names.
+```
+
+Deletion inventory (`git diff master --name-only --diff-filter=D`):
+
+```text
+.github/workflows/central-drift-check.yml
+.github/workflows/central-pr-plan.yml
+.github/workflows/central-restore.yml
+.github/workflows/deploy-target-repo.yml
+.github/workflows/verify-target.yml
+msp-platform/bootstrap/org/readonly-role.json
+test_pulumi_runner.py
+```
+
+Final searches:
+
+```powershell
+rg -n 'msp-ci-apply|MemberApply|StateWriter|RoleSet|PermissionsBoundaryArn|IsStateAccount|StateBucketNames|LockTableNames' msp-platform/bootstrap
+rg -n 'workflow_mode|workflow_aliases|state_apply_role_arn|investigator_role_arn' msp-platform/backend/app msp-platform/packages/msp_adapters/msp_adapters msp-platform/frontend/src --glob '!*.test.cjs'
+```
+
+Both searches produce no matches (rg exit 1). The three-role IAM guard and backend permission guard pass in the full suite. The root Pulumi test comparison printed `same test AST: True`. `cleanup-operation-artifacts.yml` has both `schedule` and `workflow_dispatch`, and line 42 invokes `operation_cleanup.py`.
