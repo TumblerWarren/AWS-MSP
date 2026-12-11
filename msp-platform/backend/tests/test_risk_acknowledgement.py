@@ -144,7 +144,7 @@ def test_reconcile_records_no_risk_approvals_and_the_gate_reruns_without_a_revie
     async def fake_open_pr(*_args, **_kwargs):
         return {"number": 91, "html_url": "https://github.com/TumblerWarren/AWS-MSP/pull/91"}
 
-    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
+    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None, prepared_adoption=None):
         p = Path(repo_dir) / finding.root_dir / "sg.tf"
         p.write_text(
             'resource "aws_security_group" "app" {\n  name = "app-sg"\n  description = "ssh-ack"\n}\n',
@@ -317,7 +317,7 @@ def test_update_terraform_endpoint_persists_no_risk_approval_fields(tmp_path: Pa
     async def fake_open_pr(*_args, **_kwargs):
         return {"number": 92, "html_url": "https://github.com/TumblerWarren/AWS-MSP/pull/92"}
 
-    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
+    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None, prepared_adoption=None):
         p = Path(repo_dir) / finding.root_dir / "sg.tf"
         p.write_text('resource "aws_security_group" "app" {\n  name = "app-sg"\n  description = "direct"\n}\n', encoding="utf-8")
         return PatchResult(

@@ -223,7 +223,7 @@ class Operations:
             full = values["remediation"]
             values["remediation_artifact"] = self.put_artifact(json.dumps(full).encode(), op["id"])
             values["remediation"] = {k: v for k, v in full.items()
-                                     if k not in ("patch_diff", "patch_summary", "approval_record_json")}
+                                     if k not in ("patch_diff", "patch_summary", "approval_record_json", "edit_plan_json")}
         def change(doc):
             current = doc.get("operation", {})
             if current.get("owner") != op["owner"] or current.get("id") != op["id"]:

@@ -461,7 +461,7 @@ def test_update_terraform_flow_opens_patch(tmp_path: Path):
         model = "in.moonshotai.kimi-k3"
         assert client.put("/api/config/models", json={"investigation": None, "patcher": model}).status_code == 200
 
-        async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
+        async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None, prepared_adoption=None):
             tf_file = Path(repo_dir) / finding.root_dir / "compute_and_rds.tf"
             tf_file.write_text(
                 'resource "aws_instance" "app" {\n  tags = {\n    Owner = "payments-oncall"\n  }\n}\n',
@@ -509,6 +509,7 @@ def test_update_terraform_flow_opens_patch(tmp_path: Path):
             assert rem["direction"] == "update_terraform"
             assert rem["status"] == "pr_open"
             assert "payments-oncall" in rem["patch_diff"]
+            assert any(row["edits"][0]["file"].endswith("/compute_and_rds.tf") for row in rem["edit_plan"] if row["edits"])
             agent_settings = patcher.await_args.kwargs["settings"]
             approval_prompt = client.get(f"/api/traces?finding_id={ec2['id']}").json()[0]["user_prompt"]
             assert '"Owner"' in approval_prompt
@@ -939,7 +940,7 @@ def test_reconcile_endpoints_split_targeted_and_inputs(tmp_path: Path):
     dispatch = AsyncMock(return_value={"workflow_run_id": 901})
     open_pr = AsyncMock(return_value={"number": 77, "html_url": "https://github.com/TumblerWarren/AWS-MSP/pull/77"})
 
-    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
+    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None, prepared_adoption=None):
         target_tf = Path(repo_dir) / finding.root_dir / "sg.tf"
         target_tf.write_text('resource "aws_security_group" "app" {\n  name = "app-sg"\n  # patched\n}\n', encoding="utf-8")
         return PatchResult(
@@ -1477,9 +1478,11 @@ def test_s3_approval_record_conditional_write_and_gate_rerun(tmp_path: Path):
 
     async def fake_open_pr(*_args, **_kwargs):
         call_order.append("open_pr")
+        assert "Terraform edit plan" in _kwargs["body"]
+        assert "sg.tf" in _kwargs["body"]
         return {"number": 88, "html_url": "https://github.com/TumblerWarren/AWS-MSP/pull/88"}
 
-    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
+    async def fake_patch(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None, prepared_adoption=None):
         p = Path(repo_dir) / finding.root_dir / "sg.tf"
         p.write_text('resource "aws_security_group" "app" {\n  name = "app-sg"\n  description = "updated"\n}\n', encoding="utf-8")
         return PatchResult(
@@ -1663,7 +1666,7 @@ def test_unmanaged_missing_import_id_and_fail_closed_s3_bucket(tmp_path: Path):
     )
     open_pr = AsyncMock(return_value={"number": 99, "html_url": "https://example.invalid/99"})
 
-    async def patch_sg(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None):
+    async def patch_sg(*, repo_dir, finding, settings, extra_instructions="", approved_adoptions=None, prepared_adoption=None):
         (Path(repo_dir) / finding.root_dir / "sg.tf").write_text(
             'resource "aws_security_group" "app" {\n  name = "x"\n}\n', encoding="utf-8"
         )
