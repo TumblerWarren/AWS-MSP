@@ -48,6 +48,7 @@ export function Prerequisites({ data, error }: { data: OnboardingPrerequisites |
           {data.checks.map(check => <li key={check.id}>
             <Status value={check.status} label={check.title} />
             <p>{check.message}</p>
+            {check.setup_url && <a href={check.setup_url} target="_blank" rel="noreferrer">Set up AWS account roles</a>}
             {check.fix_hint && <p className="console-secondary">{check.fix_hint}</p>}
           </li>)}
         </ul>}

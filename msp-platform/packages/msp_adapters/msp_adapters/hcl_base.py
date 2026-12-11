@@ -98,8 +98,11 @@ _SAFE_TOP_BLOCKS = frozenset(
     {"terraform", "provider", "module", "resource", "data", "output", "variable", "locals", "moved", "check", "import"}
 )
 _SAFE_BACKEND_KEYS = frozenset(
-    {"bucket", "key", "region", "encrypt", "use_lockfile", "dynamodb_table", "kms_key_id", "workspace_key_prefix"}
+    {"bucket", "key", "region", "encrypt", "use_lockfile", "dynamodb_table", "kms_key_id", "workspace_key_prefix", "role_arn", "assume_role", "profile"}
 )
+_BACKEND_AUTH_KEYS = frozenset({"profile", "role_arn", "assume_role", "assume_role_with_web_identity",
+                                    "access_key", "secret_key", "token", "shared_credentials_file",
+                                    "shared_credentials_files", "shared_config_files"})
 _ARN_RE = re.compile(r"^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+$")
 _IGNORED_DISCOVERY_DIRS = frozenset(
     {
@@ -120,6 +123,7 @@ _PHASE2_FIELDS = frozenset({
     "allowed_assume_roles", "allowed_assume_role_accounts", "allowed_regions",
     "provider_variables", "remote_state_keys", "secret_vars", "encryption_kms_key_arn",
     "encryption_passphrase_secret_ref",
+    "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn",
 })
 _VAR_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _REGION = r"[a-z]{2}(?:-[a-z]+)+-[0-9]+"
@@ -227,6 +231,18 @@ def parse_target(
     target.setdefault("terraform_version", "1.10.5")
     for key, pattern in patterns.items():
         require(isinstance(target.get(key), str) and re.fullmatch(pattern, target[key], re.ASCII), f"Invalid target {key}")
+    for field, pattern in (("state_region", _REGION), ("state_account_id", r"[0-9]{12}")):
+        if target.get(field):
+            require(isinstance(target[field], str) and re.fullmatch(pattern, target[field]), f"Invalid target {field}")
+        elif field in target:
+            target.pop(field)
+    for field in ("state_role_arn", "state_apply_role_arn"):
+        if target.get(field):
+            require(isinstance(target[field], str) and _ARN_RE.fullmatch(target[field]), f"Invalid target {field}")
+            require(target[field].split(":")[4] == target.get("state_account_id", target["account_id"]),
+                    f"{field} must belong to state_account_id")
+        elif field in target:
+            target.pop(field)
     if require_revision or target.get("revision"):
         require(
             isinstance(target.get("revision"), str) and re.fullmatch(r"[a-f0-9]{40}", target["revision"], re.ASCII),
@@ -409,7 +425,7 @@ def validate_remote_state(instances: dict[str, Any], target: dict[str, Any]) -> 
         config = props.get("config")
         require(isinstance(config, dict) and set(config) <= {"bucket", "key", "region", "encrypt"}
                 and (config.get("bucket"), config.get("key")) in pairs
-                and config.get("region", target.get("region")) in [target.get("region"), *target.get("allowed_regions", [])]
+                and config.get("region", target.get("region")) in [target.get("region"), target.get("state_region"), *target.get("allowed_regions", [])]
                 and type(config.get("encrypt", True)) is bool,
                 "terraform_remote_state requires literal bucket/key in remote_state_keys and allowed_regions")
 
@@ -528,13 +544,15 @@ def inspect_tf_doc(
                     continue
                 config = backend["s3"]
                 advise(set(config) <= _SAFE_BACKEND_KEYS, "Custom backend routing requires review")
+                advise(not set(config) & _BACKEND_AUTH_KEYS,
+                       "Repository backend role/profile is a hint only; MSP uses its bound state credentials")
                 for flag in ("encrypt", "use_lockfile"):
                     advise(flag not in config or type(config[flag]) is bool, "Backend flags must be literal")
                 for name in ("kms_key_id", "dynamodb_table"):
                     advise(name not in config or isinstance(config[name], str)
                             and re.fullmatch(r"[A-Za-z0-9_:/.-]+", config[name]), f"Backend {name} must be literal")
-                for k, field in [("bucket", "state_bucket"), ("key", "state_key"), ("region", "region")]:
-                    require(k not in config or config[k] == target[field], f"Registered backend {k} mismatch")
+                for k, field in [("bucket", "state_bucket"), ("key", "state_key"), ("region", "state_region")]:
+                    require(k not in config or config[k] == target.get(field, target["region"]), f"Registered backend {k} mismatch")
                 if "workspace_key_prefix" in config:
                     require(
                         str(config["workspace_key_prefix"]).rstrip("/") == workspace_key_prefix(target).rstrip("/"),
@@ -731,6 +749,9 @@ def restore_backend_config(root: Path, target: dict[str, Any] | None = None) -> 
         for block in cfg.get("backend", [])
         if "s3" in block
     ]
+    override = root / "zz_msp_backend_override.tf.json"
+    if override.is_file():
+        return json.loads(override.read_text(encoding="utf-8"))["terraform"]["backend"]["s3"]
     require(len(matching) == 1, "Expected exactly one reviewed S3 backend for restore apply.")
     return matching[0]
 
@@ -962,6 +983,21 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
                 todo.append(contained(module / source))
             for message in dict.fromkeys(issues):
                 notices.append({"path": path.relative_to(base).as_posix(), "message": message})
+            remote_overrides = {}
+            for data in doc.get("data", []):
+                for name, props in data.get("terraform_remote_state", {}).items():
+                    config = props.get("config")
+                    if props.get("backend") == "s3" and isinstance(config, dict):
+                        clean = {k: v for k, v in config.items() if k in _SAFE_BACKEND_KEYS - _BACKEND_AUTH_KEYS}
+                        clean.setdefault("region", target.get("state_region") or target["region"])
+                        if target.get("state_role_arn"):
+                            clean.update(profile="msp-state")
+                        remote_overrides[name] = {"config": clean}
+            if remote_overrides:
+                dest = projection / module.relative_to(base) / "zz_msp_remote_state_override.tf.json"
+                existing = json.loads(dest.read_text()) if dest.exists() else {"data": {"terraform_remote_state": {}}}
+                existing["data"]["terraform_remote_state"].update(remote_overrides)
+                dest.write_text(json.dumps(existing), encoding="utf-8")
             if module == root:
                 encryption_blocks.extend(enc for cfg in doc.get("terraform", []) for enc in cfg.get("encryption", []))
             rewritten = raw
@@ -977,6 +1013,11 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
     if requires_encryption(target):
         require(len(encryption_blocks) == 1, "OpenTofu requires one encryption block with enforced state and plan encryption")
     require(len(backends) == 1, "Expected one S3 backend")
+    backend = {k: v for k, v in backends[0].items() if k in _SAFE_BACKEND_KEYS - _BACKEND_AUTH_KEYS}
+    if set(backends[0]) & _BACKEND_AUTH_KEYS or target.get("state_role_arn") or target.get("state_apply_role_arn"):
+        # Terraform overrides replace the entire backend block, removing repository auth settings.
+        (tf_root_in(projection, target) / "zz_msp_backend_override.tf.json").write_text(
+            json.dumps({"terraform": {"backend": {"s3": backend}}}), encoding="utf-8")
     lockfile = root / ".terraform.lock.hcl"
     committed_lock = lockfile.is_file() or lockfile.is_symlink()
     managed = target.get("managed_lockfile") if not committed_lock else None
@@ -1354,6 +1395,12 @@ def run_tf_docker(
         aws_region=target["region"],
         check=check,
         error_prefix=error_prefix,
+        # Map AccessDenied to state guidance only for targets that use a separate state role. Otherwise the real
+        # Terraform error (for example a provider reading another bucket) must reach the engineer.
+        state_access={"account": target.get("state_account_id") or target["account_id"],
+                      "bucket": target["state_bucket"], "key": effective_state_key(target),
+                      "role": target.get("state_apply_role_arn" if args and args[0] == "apply" else "state_role_arn") or ""}
+        if target.get("state_role_arn") or target.get("state_apply_role_arn") else None,
     )
 
 
@@ -1403,8 +1450,10 @@ def init_and_check_state(
         *(["-lockfile=readonly"] if prepared.get("provider_lock_sha256") or lock.is_file() else []),
         f"-backend-config=bucket={target['state_bucket']}",
         f"-backend-config=key={target['state_key']}",
-        f"-backend-config=region={target['region']}",
+        f"-backend-config=region={target.get('state_region') or target['region']}",
     ]
+    if target.get("state_role_arn") or target.get("state_apply_role_arn"):
+        init_args.append("-backend-config=profile=msp-state")
     ws_prefix = workspace_key_prefix(target)
     if ws_prefix != "env:":
         init_args.append(f"-backend-config=workspace_key_prefix={ws_prefix}")
@@ -2262,7 +2311,7 @@ class HclPlanAdapter:
                     if key not in sessions:
                         sessions[key] = assume_plan_session(target, policy)
                     runtime_env.update(sessions[key])
-            elif ctx.metadata.get("restore_apply") and args[0] in ("plan", "show"):
+            elif ctx.metadata.get("restore_apply") and not apply and (args[0] in ("plan", "show") or target.get("state_role_arn")):
                 if "role" not in sessions:
                     sessions["role"] = assume_plan_session(target, None)
                 runtime_env.update(sessions["role"])
@@ -2284,7 +2333,21 @@ class HclPlanAdapter:
                             target, state_resource_types=types, include_secrets=False, chained=True)
                     if chained is not None:
                         runtime_env[f"TF_VAR_{_PROVIDER_POLICY_VAR}"] = json.dumps(chained, separators=(",", ":"))
-            result = run_fn(projection, target, *args, **({"runtime_env": runtime_env} if runtime_env else {}), **kwargs)
+            state_profile = projection / ".msp-state-config"
+            state_role = target.get("state_apply_role_arn" if apply else "state_role_arn")
+            has_state_role = target.get("state_role_arn") or target.get("state_apply_role_arn")
+            if has_state_role:
+                require(state_role, "Bind both state_role_arn and state_apply_role_arn before restore apply" if apply
+                        else "Bind state_role_arn for read-only state access")
+                runtime_env.update(AWS_CONFIG_FILE="/source/.msp-state-config", AWS_SDK_LOAD_CONFIG="1")
+                state_profile.write_text(
+                    f"[profile msp-state]\nrole_arn = {state_role}\ncredential_source = Environment\n"
+                    "duration_seconds = 3600\n", encoding="utf-8")
+            try:
+                result = run_fn(projection, target, *args, **({"runtime_env": runtime_env} if runtime_env else {}), **kwargs)
+            finally:
+                if has_state_role:
+                    state_profile.unlink(missing_ok=True)
             if scoped and args[:2] == ("state", "pull") and result.returncode == 0:
                 state_types.update(extract_state_resource_types(json.loads(result.stdout)))
             return result

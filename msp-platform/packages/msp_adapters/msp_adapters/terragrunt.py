@@ -66,13 +66,14 @@ _ENCRYPTION_PINS = ("encryption_kms_key_arn", "encryption_passphrase_secret_ref"
 _COMMON_KEYS = frozenset({
     "engine", "repo", "branch", "revision", "root", "root_dir", "path", "environment", "account_id", "region",
     "plan_role_arn", "apply_role_arn", "target_id", "runner", "engine_config",
+    "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn",
 })
 _CONFIG_KEYS = frozenset({
     "underlying_engine", "underlying_version", "terragrunt_version", "state_bucket", "state_key",
     "dependency_state_keys", "allowed_assume_roles", "secret_var_refs", "stack_generated",
     # Provider identity controls shared with the HCL adapters (needed for cross-account/multi-region providers).
     "allowed_regions", "allowed_assume_role_accounts", "provider_variables",
-    *_ENCRYPTION_PINS,
+    *_ENCRYPTION_PINS, "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn",
 })
 _ECHOED_KEYS = frozenset({"region", "state_locator"})  # onboarding copies discovery prefill into engine_config
 
@@ -127,7 +128,7 @@ class TerragruntAdapter:
             if common.get(key) not in (None, ""):
                 flat[key] = common[key]
         for key in ("allowed_assume_roles", "allowed_regions", "allowed_assume_role_accounts", "provider_variables",
-                    *_ENCRYPTION_PINS):
+                    *_ENCRYPTION_PINS, "state_region", "state_account_id", "state_role_arn", "state_apply_role_arn"):
             if cfg.get(key):
                 flat[key] = cfg[key]
         if cfg.get("dependency_state_keys"):
@@ -173,6 +174,10 @@ class TerragruntAdapter:
             {"name": "state_bucket", "label": "State bucket", "required": True, "type": "string"},
             {"name": "state_key", "label": "State key", "required": True, "type": "string",
              "help": "The unit's resolved S3 state key."},
+            {"name": "state_region", "label": "State bucket region (optional)", "type": "string"},
+            {"name": "state_account_id", "label": "State account ID (optional)", "type": "string"},
+            {"name": "state_role_arn", "label": "State reader role ARN (optional)", "type": "string"},
+            {"name": "state_apply_role_arn", "label": "State writer role ARN (optional)", "type": "string"},
             {"name": "dependency_state_keys", "label": "Allowed upstream state keys", "type": "array",
              "help": "Exact upstream state objects (key, s3://bucket/key or {bucket,key}) the unit's dependency blocks may read."},
             {"name": "allowed_assume_roles", "label": "Allowed provider roles", "type": "array"},
@@ -239,6 +244,9 @@ class TerragruntAdapter:
             "allowed_assume_roles": list(flat.get("allowed_assume_roles", [])),
             "secret_var_refs": dict(sorted(refs.items())), "stack_generated": stack_generated,
         }
+        for key in ("state_region", "state_account_id", "state_role_arn", "state_apply_role_arn"):
+            if flat.get(key):
+                config[key] = flat[key]
         for key in ("allowed_regions", "allowed_assume_role_accounts"):
             if flat.get(key):
                 config[key] = list(flat[key])
@@ -401,6 +409,14 @@ class TerragruntAdapter:
              "Includes and shared configuration resolve statically.")
         rule("TG_DEPENDENCY_ALLOWLIST", "dependencies", "Dependencies resolve to allow-listed state keys",
              {st.DEPENDENCY_UNRESOLVED, st.DEPENDENCY_STATE_KEY}, "dependency blocks resolve to in-repo units.")
+        if an.dependencies and bound is not None and bound.engine_config.get("state_role_arn"):
+            # An engine capability limit, not a trust check: scans can't read upstream state through the bound
+            # state reader yet. Say so at onboarding so Verify doesn't fail later with the same reason.
+            rules.append(CompatibilityRule(
+                rule_id="TG_CENTRAL_STATE_DEPENDENCIES", category="dependencies", severity="blocker", status="fail",
+                title="Central state dependency outputs are not supported for this engine yet",
+                message="Terragrunt dependency output reads can't use the bound state reader role yet, so MSP can't scan this unit.",
+                fix_hint="Provide these inputs explicitly, or bind a root without dependency outputs.", affects_capabilities=()))
         if an.has_mock_outputs:
             rules.append(CompatibilityRule(
                 rule_id="TG_MOCK_OUTPUTS", category="restore_support", severity="warning", status="warn",
@@ -554,7 +570,7 @@ class TerragruntAdapter:
                                         network=False).stdout)
         findings, dependencies = ex.check_rendered(
             render, unit_dir, policy,
-            expected_state={"bucket": cfg["state_bucket"], "key": cfg["state_key"], "region": unit.identity.region})
+            expected_state={"bucket": cfg["state_bucket"], "key": cfg["state_key"], "region": cfg.get("state_region") or unit.identity.region})
         self._raise([finding for finding in findings if finding.code == st.SOURCE_OUTSIDE])
         notices.extend({"path": finding.path, "message": finding.message} for finding in findings)
         upstream_state, upstream_findings = self._check_upstream_state(runner, tg_src, target, dependencies, policy)
@@ -588,6 +604,8 @@ class TerragruntAdapter:
             "mode": revision.mode,
         }
         (projection / ex.META_FILE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+        if dependencies and cfg.get("state_role_arn"):
+            notices.append({"path": unit_dir, "message": "Terragrunt dependency output reads with a bound state role are not supported yet; provide explicit inputs."})
         warnings = [*prepared.get("warnings", []), *notices]
         return {**prepared, "rendered_config_sha256": digest, "warnings": warnings,
                 "terragrunt": {"inner_root": root, "has_dependencies": bool(dependencies), "has_mock_outputs": has_mock}}
@@ -673,6 +691,10 @@ class TerragruntAdapter:
         if mode == "restore":
             require(not meta["has_mock_outputs"],
                     f"{st.MOCK_OUTPUTS}: dependency mock_outputs are present; Restore AWS needs real upstream state")
+        if meta["has_dependencies"] and unit.engine_config.get("state_role_arn"):
+            raise ValueError("Terragrunt dependency output reads with a bound state role are not supported yet. "
+                             "Bind a root without dependency outputs or provide those inputs explicitly; "
+                             "MSP will not fall back to repository backend credentials.")
         if meta["has_dependencies"] and not meta.get("resolved"):
             policy = self._policy(unit, mode)
             runner: Callable[..., Any] = ctx.metadata.get("tg_runner") or ex.run_terragrunt_docker

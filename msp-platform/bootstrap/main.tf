@@ -458,3 +458,45 @@ output "ci_apply_role_arn" {
 output "account_id" {
   value = data.aws_caller_identity.current.account_id
 }
+
+# Opt in only after deploying the spoke roles; defaults preserve single-account bootstrap.
+variable "enable_multi_account" {
+  type    = bool
+  default = false
+}
+variable "organization_id" {
+  type    = string
+  default = ""
+}
+variable "role_prefix" {
+  type    = string
+  default = "msp-"
+}
+
+data "aws_iam_policy_document" "spoke_assume" {
+  for_each = var.enable_multi_account ? toset(["plan", "apply"]) : toset([])
+  statement {
+    actions = ["sts:AssumeRole"]
+    resources = each.key == "plan" ? [
+      "arn:aws:iam::*:role/${var.role_prefix}member-plan",
+      "arn:aws:iam::*:role/${var.role_prefix}state-reader",
+    ] : [
+      "arn:aws:iam::*:role/${var.role_prefix}member-apply",
+      "arn:aws:iam::*:role/${var.role_prefix}state-writer",
+    ]
+    dynamic "condition" {
+      for_each = var.organization_id != "" ? [var.organization_id] : []
+      content {
+        test     = "StringEquals"
+        variable = "aws:ResourceOrgID"
+        values   = [condition.value]
+      }
+    }
+  }
+}
+resource "aws_iam_role_policy" "spoke_assume" {
+  for_each = data.aws_iam_policy_document.spoke_assume
+  name     = "msp-assume-spoke-roles"
+  role     = each.key == "plan" ? aws_iam_role.ci_plan_readonly.id : aws_iam_role.ci_apply.id
+  policy   = each.value.json
+}

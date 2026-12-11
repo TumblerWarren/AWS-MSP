@@ -593,7 +593,7 @@ def _scan_blocks(an: UnitAnalysis, path: str, doc: dict[str, Any], ctx: _Ctx, po
             an.add(BACKEND, path, f"remote_state backend {backend!r} is not supported", "Use the S3 backend.")
         config = state.get("config") if isinstance(state.get("config"), dict) else {}
         values = {k: (_eval_template(v, ctx) if isinstance(v, str) else None) for k, v in config.items()
-                  if k in ("bucket", "key", "region")}
+                  if k in ("bucket", "key", "region", "role_arn")}
         an.remote_state = {**(an.remote_state or {}), **{k: v for k, v in values.items() if v is not None}}
         generate = state.get("generate")
         if isinstance(generate, dict):
@@ -887,6 +887,12 @@ def prefill_from_analysis(an: UnitAnalysis) -> dict[str, Any]:
         for key, field_name in (("bucket", "state_bucket"), ("key", "state_key"), ("region", "region")):
             if an.remote_state.get(key):
                 out[field_name] = an.remote_state[key]
+        if out.get("region"):
+            out["state_region"] = out["region"]
+        role = an.remote_state.get("role_arn") or ""
+        match = re.fullmatch(r"arn:aws:iam::([0-9]{12}):role/[A-Za-z0-9_+=,.@/-]+", role)
+        if match:
+            out["state_account_id"] = match[1]
     if an.terraform_binary in ("tofu", "terraform"):
         out["underlying_engine"] = "opentofu" if an.terraform_binary == "tofu" else "terraform"
     return out

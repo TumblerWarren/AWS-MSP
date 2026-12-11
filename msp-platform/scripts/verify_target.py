@@ -105,10 +105,22 @@ def verify(adapter, unit, projection, result_dir):
     (result_dir / "verification.json").write_text(json.dumps(receipt_payload))
 
 
-def _write_failure(result_dir: Path, code: str):
+def _write_failure(result_dir: Path, code: str, exc: Exception | None = None):
     result_dir.mkdir(parents=True, exist_ok=True)
     with (result_dir / "failure.json").open("w", encoding="utf-8") as stream:
-        json.dump({"verification_id": os.environ["MSP_VERIFICATION_ID"], "code": code}, stream)
+        failure = {"verification_id": os.environ["MSP_VERIFICATION_ID"], "code": code}
+        # Publish only a validated role ARN and fixed AWS code, never arbitrary runner output.
+        seen = set()
+        while exc is not None and id(exc) not in seen:
+            seen.add(id(exc))
+            text = str(exc)
+            match = re.search(r"Account (\d{12}) has no ([A-Za-z0-9+=,.@_-]+) role MSP can assume", text)
+            aws_code = re.search(r"\((AccessDenied(?:Exception)?)\)", text)
+            if match and aws_code:
+                failure.update(aws_error_code=aws_code[1], role_arn=f"arn:aws:iam::{match[1]}:role/{match[2]}")
+                break
+            exc = exc.__cause__ or exc.__context__
+        json.dump(failure, stream)
 
 
 def _failure_code(phase: str, exc: Exception) -> str:
@@ -194,7 +206,7 @@ def main():
     try:
         _run(phase, work_dir, result_dir)
     except Exception as exc:
-        _write_failure(result_dir, _failure_code(phase, exc))
+        _write_failure(result_dir, _failure_code(phase, exc), exc)
         raise
 
 

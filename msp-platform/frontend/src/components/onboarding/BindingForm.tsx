@@ -47,9 +47,22 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
 }) {
   const initial = draft ?? target;
   const engine = engineLabel(target);
+  const [setupAccount, setSetupAccount] = useState(initial.account_id ?? "");
+  const [setupRegion, setSetupRegion] = useState(initial.region || region || "us-east-1");
+  const extra = initial as unknown as { state_account_id?: string; state_region?: string; provider_roles?: Record<string, { account_id?: string; region?: string }> };
+  const otherAccounts = [
+    ...(extra.state_account_id ? [{ account: extra.state_account_id, region: extra.state_region || setupRegion, state: true }] : []),
+    ...Object.values(extra.provider_roles || {}).filter(value => value.account_id).map(value => ({ account: value.account_id!, region: value.region || setupRegion, state: false })),
+  ].filter((value, index, values) => values.findIndex(other => other.account === value.account && other.state === value.state) === index);
   const [workspace, setWorkspace] = useState(initial.workspace ?? "default");
   const prefixNeedsInput = !initial.workspace_key_prefix && target.provenance?.workspace_key_prefix?.needs_input;
   const [prefix, setPrefix] = useState(initial.workspace_key_prefix ?? (prefixNeedsInput ? "" : "env:"));
+  const [sessionAccount, setSessionAccount] = useState(initial.plan_role_arn?.split(":")[4] ?? initial.account_id ?? "");
+  const [stateAccount, setStateAccount] = useState(initial.state_account_id ?? "");
+  const derivedStateRole = (kind: string) => stateAccount && stateAccount !== sessionAccount
+    ? `arn:aws:iam::${stateAccount}:role/msp-state-${kind}` : "";
+  const [stateReader, setStateReader] = useState<string | null>(initial.state_role_arn || null);
+  const [stateWriter, setStateWriter] = useState<string | null>(initial.state_apply_role_arn || null);
   const bucket = target.prefill?.state_bucket ?? "";
   const key = target.prefill?.state_key ?? "";
   const [locator, setLocator] = useState(initial.state_locator ?? (bucket || key ? `s3://${bucket}/${key}` : ""));
@@ -74,6 +87,10 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
       region: value("region"),
       account_id: value("account_id"),
       state_locator: value("state_locator"),
+      state_region: value("state_region"),
+      state_account_id: value("state_account_id"),
+      state_role_arn: value("state_role_arn"),
+      state_apply_role_arn: value("state_apply_role_arn"),
       plan_role_arn: value("plan_role_arn"),
       apply_role_arn: value("apply_role_arn"),
       terraform_version: value("terraform_version"),
@@ -119,20 +136,37 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
           {props => <input {...props} required value={workspace} onChange={event => setWorkspace(event.target.value)} />}
         </Field>
         <Field name="account_id" label="AWS account ID" error={errors.account_id} provenance={provenance?.account_id}>
-          {props => <input {...props} required pattern="[0-9]{12}" inputMode="numeric" maxLength={12} defaultValue={initial.account_id} />}
+          {props => <input {...props} required pattern="[0-9]{12}" inputMode="numeric" maxLength={12} defaultValue={initial.account_id} onChange={event => setSetupAccount(event.target.value)} />}
         </Field>
+        {/^[0-9]{12}$/.test(setupAccount) && <div className="console-secondary">
+          <a href={`/api/onboarding/account-setup?${new URLSearchParams({ account_id: setupAccount, region: setupRegion, is_state_account: "true", redirect: "true" })}`} target="_blank" rel="noreferrer">Set up roles in account {setupAccount}</a>
+          <p>Sign into this account first. For Organizations, deploy bootstrap/org to its OU.</p>
+        </div>}
+        {otherAccounts.map(value => <a key={`${value.account}:${value.state}`} href={`/api/onboarding/account-setup?${new URLSearchParams({ account_id: value.account, region: value.region, is_state_account: String(value.state), redirect: "true" })}`} target="_blank" rel="noreferrer">Set up {value.state ? "state" : "provider"} account {value.account}</a>)}
         <Field name="region" label="AWS region" error={errors.region} provenance={provenance?.region}>
-          {props => <input {...props} required defaultValue={initial.region ?? region} />}
+          {props => <input {...props} required defaultValue={initial.region ?? region} onChange={event => setSetupRegion(event.target.value)} />}
         </Field>
         <Field name="state_locator" label="S3 state location" error={errors.state_locator} provenance={provenance?.state_locator}>
           {props => <input {...props} required pattern="s3://[^/]+/.+" placeholder="s3://bucket/key" value={locator} onChange={event => setLocator(event.target.value)} />}
+        </Field>
+        <Field name="state_region" label="State bucket region (optional)" error={errors.state_region} provenance={provenance?.state_region}>
+          {props => <input {...props} pattern="[a-z]{2}(-[a-z]+)+-[0-9]+" defaultValue={initial.state_region} placeholder="Defaults to AWS region" />}
+        </Field>
+        <Field name="state_account_id" label="State account ID (optional)" error={errors.state_account_id} provenance={provenance?.state_account_id}>
+          {props => <input {...props} pattern="[0-9]{12}" maxLength={12} value={stateAccount} onChange={event => setStateAccount(event.target.value)} placeholder="Defaults to AWS account" />}
+        </Field>
+        <Field name="state_role_arn" label="State reader role ARN (optional)" error={errors.state_role_arn}>
+          {props => <input {...props} value={stateReader ?? derivedStateRole("reader")} onChange={event => setStateReader(event.target.value)} />}
+        </Field>
+        <Field name="state_apply_role_arn" label="State writer role ARN (optional)" error={errors.state_apply_role_arn}>
+          {props => <input {...props} value={stateWriter ?? derivedStateRole("writer")} onChange={event => setStateWriter(event.target.value)} />}
         </Field>
         {hasPrefix && <Field name="workspace_key_prefix" label="Workspace key prefix" error={errors.workspace_key_prefix} provenance={provenance?.workspace_key_prefix}>
           {props => <input {...props} required={prefixNeedsInput} placeholder="env:" value={prefix} onChange={event => setPrefix(event.target.value)} />}
         </Field>}
         <Field name="plan_role_arn" label="Read-only plan role ARN" error={errors.plan_role_arn} provenance={provenance?.plan_role_arn}>
           {props => <>
-            <input {...props} required defaultValue={initial.plan_role_arn} />
+            <input {...props} required defaultValue={initial.plan_role_arn} onChange={event => setSessionAccount(event.target.value.split(":")[4] ?? "")} />
             {target.prefill?.ci_role_arn && <p className="console-secondary break-all text-xs">
               CI role <code>{target.prefill.ci_role_arn}</code> from {target.provenance?.ci_role_arn?.source}
             </p>}
