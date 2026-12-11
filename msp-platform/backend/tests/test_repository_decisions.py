@@ -285,3 +285,104 @@ def test_publication_recovery_keeps_the_repository_branch(tmp_path, monkeypatch)
     recovered = store.get_remediation(rem.id)
     assert recovered.branch_name == branch and recovered.status == "pr_open"
     assert store.list_repository_batches("acme/infra")[0].status == "waiting_pr"
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_root_publications_have_independent_approvals_and_merge_shared_files(tmp_path, monkeypatch, shared):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    store, orch, service = setup(tmp_path)
+    for i, root in enumerate(("stacks/orders", "stacks/payments")):
+        f = store.get_finding(f"f{i}")
+        f.root_dir, f.target_id = root, f"target{i}"
+        store.save_finding(f)
+    monkeypatch.setattr(orch, "_verified_target_for", lambda f: {"id": f.target_id, "root_dir": f.root_dir, "pr_group": "root"})
+    monkeypatch.setattr(orch, "reviewed_identity", Mock(return_value={}))
+    def checkout(work, branch, finding):
+        work.mkdir(parents=True)
+    monkeypatch.setattr(orch, "_prepare_repo_workspace", checkout)
+    async def patch(**kwargs):
+        f, work = kwargs["finding"], kwargs["repo_dir"]
+        name = "modules/shared/main.tf" if shared else f.root_dir + "/main.tf"
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text((path.read_text() if path.exists() else "") + f.id)
+        return SimpleNamespace(modified_files=[name], diff="changed", summary=f.id)
+    monkeypatch.setattr("app.agents.patcher.patch_terraform_workspace", patch)
+    monkeypatch.setattr(orch, "_validate_and_scan_patch_files", lambda work, root: ({p.relative_to(work).as_posix() for p in work.rglob("*.tf")}, []))
+    commit = AsyncMock(side_effect=lambda *args, **kwargs: ({"number": len(store.list_remediations("f0")) + len(store.list_remediations("f1")) + 1, "html_url": "https://example.com/pr"}, "a"*40, "b"*40, kwargs["approval_meta"]))
+    monkeypatch.setattr(orch, "_commit_push_and_open_pr", commit)
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra", request_id="group"))
+    updates = [{"finding_id": f.id, "expected_fingerprint": f.fingerprint, "extra_instructions": "", "scoped_addresses": [f.address], "approval_meta": {"expected_values": [{"address": f.address}]}} for f in service.findings("acme/infra")]
+    asyncio.run(service.publish_groups(batch, updates, "engineer"))
+    lanes = json.loads(batch.lanes_json)
+    assert len(lanes["prs"]) == (1 if shared else 2)
+    assert len(lanes["update_operations"]) == len(lanes["prs"])
+    assert len({call.args[1] for call in commit.call_args_list}) == len(lanes["prs"])
+    approvals = [call.kwargs["approval_meta"]["repository_decisions"] for call in commit.call_args_list]
+    assert sorted(a["finding_id"] for group in approvals for a in group) == ["f0", "f1"]
+    assert all(call.args[1].startswith(f"msp/drift-fix-{batch.id}-") for call in commit.call_args_list)
+    assert bool(lanes.get("merged_groups")) == shared
+    count = commit.await_count
+    asyncio.run(service.publish_groups(batch, updates, "engineer"))
+    assert commit.await_count == count
+    assert len({store.get_remediation(pr["remediation_id"]).approval_record_json for pr in lanes["prs"]}) == len(lanes["prs"])
+
+
+def test_held_restore_only_waits_for_its_group(tmp_path, monkeypatch):
+    from app.models import Remediation
+    store, _, service = setup(tmp_path)
+    prs = []
+    for i, status in enumerate(("pr_merged", "pr_open")):
+        rem = store.save_remediation(Remediation(finding_id=f"f{i}", direction="update_iac", status=status, bound_fingerprint=f"fp{i}", bound_drift_hash=f"drift{i}"))
+        prs.append({"group": str(i), "remediation_id": rem.id})
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra", request_id="held-group", status="waiting_pr",
+        lanes_json=json.dumps({"prs": prs, "pr_groups": [{"group": str(i), "updates": [{"finding_id": f"f{i}"}]} for i in range(2)],
+            "held_restores": [{"finding_id": f"f{i}"} for i in range(2)]})))
+    refresh = AsyncMock()
+    monkeypatch.setattr(service, "refresh", refresh)
+    asyncio.run(service.advance())
+    assert [f.id for f in refresh.call_args.args[1]] == ["f0"]
+    assert batch.active_repo
+
+
+def test_root_group_uses_target_path_and_ignores_workspace(tmp_path, monkeypatch):
+    store, orch, service = setup(tmp_path)
+    monkeypatch.setattr(orch, "_verified_target_for", lambda f: {"root_dir": "stacks/orders", "pr_group": "root"})
+    f = store.get_finding("f1")
+    f.workspace = "production"
+    store.save_finding(f)
+    assert list(service.update_groups([{"finding_id": "f0"}, {"finding_id": "f1"}])) == ["root:stacks/orders"]
+
+
+
+def test_each_group_recovers_its_own_publication_journal(tmp_path, monkeypatch):
+    from app.models import Remediation
+    store, orch, service = setup(tmp_path)
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra", request_id="recover-groups", request_json=json.dumps({"actor": "engineer"})))
+    journals, groups = {}, []
+    for i in range(2):
+        f = store.get_finding(f"f{i}")
+        f.root_dir = f"stacks/root{i}"
+        store.save_finding(f)
+        group = f"root:{f.root_dir}"
+        rem = Remediation(finding_id=f.id, direction="update_iac", status="running",
+                          bound_fingerprint=f.fingerprint, bound_drift_hash=f.drift_hash)
+        key, op, _ = orch.operations.claim(f, f"request{i}", rem, request_id=batch.id + ":" + group)
+        orch.operations.mutate(key, lambda document: document["operation"].update(phase="publishing", lease=0))
+        journals[group] = {"key": key, "id": rem.id, "finding_id": f.id}
+        groups.append({"group": group, "updates": [{"finding_id": f.id}]})
+    service.save(batch, "running", update_operations=journals, pr_groups=groups, plan={"updates": []})
+    async def recover(f, key, op):
+        return ({"number": int(f.id[-1])+1, "html_url": "https://example.com/" + f.id}, "a"*40, "b"*40,
+                {"branch": f"msp/drift-fix-{batch.id}-" + f.id})
+    recovery = AsyncMock(side_effect=recover)
+    monkeypatch.setattr(orch, "_recover_publication", recovery)
+    asyncio.run(service.advance())
+    batch = store.list_repository_batches("acme/infra")[0]
+    lanes = json.loads(batch.lanes_json)
+    assert recovery.await_count == 2
+    assert len(lanes["prs"]) == 2
+    assert batch.status == "waiting_pr" and batch.active_repo
+    asyncio.run(service.advance())
+    assert recovery.await_count == 2

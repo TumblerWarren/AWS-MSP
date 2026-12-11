@@ -387,7 +387,7 @@ def _workflow_job(
             if root is None or not args:
                 continue
             verb, *options = args
-            if verb not in {"init", "workspace", "plan", "apply"}:
+            if verb not in {"init", "workspace", "plan", "apply", "destroy"}:
                 continue
             key = (engine, root)
             backend = backends.setdefault(key, {})
@@ -411,7 +411,7 @@ def _workflow_job(
                 name[7:]: Hint(None, hint.source, hint.references, incomplete=hint.needs_input)
                 for name, hint in command_env.items() if re.fullmatch(r"TF_VAR_[A-Za-z_]\w*", name)
             }
-            if verb in {"plan", "apply"}:
+            if verb in {"plan", "apply", "destroy"}:
                 files = _var_files(tree, root, options, source)
                 fields["var_files"] = files
                 prior = last_plan.get(key)
@@ -423,7 +423,7 @@ def _workflow_job(
             candidate = EnvironmentHints(engine, root, fields, tf_vars)
             if verb == "plan":
                 last_plan[key] = candidate
-            if verb in {"plan", "apply"}:
+            if verb in {"plan", "apply", "destroy"}:
                 yield candidate
                 deployed.add(key)
             fallback[key] = candidate
@@ -468,13 +468,23 @@ def infer_workflows(tree: RepoTree) -> Iterator[EnvironmentHints]:
                 else:
                     env = workflow_env | _env(path, job, contexts)
                     defaults = workflow_defaults | _map(_map(job.get("defaults")).get("run"))
-                    yield from _workflow_job(tree, path, defaults, job, contexts, env)
+                    candidates = list(_workflow_job(tree, path, defaults, job, contexts, env))
+                    # One resolved root in this job/matrix invocation is a separate CI deploy unit.
+                    if len({candidate.root for candidate in candidates}) == 1:
+                        for candidate in candidates:
+                            candidate.fields["pr_group"] = Hint("root", "deployed separately in your CI")
+                    yield from candidates
 
     for path, doc in workflows.items():
         triggers = doc.get("on")
         if triggers == "workflow_call" or set(_map(triggers)) == {"workflow_call"} or triggers == ["workflow_call"]:
             continue
-        yield from walk(path, {}, {}, ())
+        dispatch = _map(_map(triggers).get("workflow_dispatch"))
+        choices = {name: _items(_map(spec).get("options")) or [_map(spec).get("default", "")]
+                   for name, spec in _map(dispatch.get("inputs")).items()}
+        combinations = itertools.islice(itertools.product(*choices.values()), 256)
+        for values in combinations:
+            yield from walk(path, dict(zip(choices, values)), {}, ())
 
 
 def infer_atlantis(tree: RepoTree) -> Iterator[EnvironmentHints]:

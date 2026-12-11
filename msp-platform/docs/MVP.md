@@ -140,3 +140,7 @@ Tests: `cd backend; uv sync; .\.venv\Scripts\python.exe -m pytest -q -p no:cache
 Default S3 encryption needs no KMS configuration. For a customer-managed key, set its ARN in StackSet `StateKmsKeyArns` (Terraform `state_kms_key_arns`; CLI `'ParameterKey=StateKmsKeyArns,ParameterValue="arn1,arn2"'`) and update the StackSet. The key policy must enable account-root IAM policies or explicitly allow `arn:aws:iam::<account>:role/<prefix>state-reader` to `kms:Decrypt`/`kms:DescribeKey`; see the [example key-policy statement](../bootstrap/org/README.md#encrypted-state).
 
 State-reader can read any `*.tfstate` object in any bucket of its own account; state can contain secrets. Set `StateBucketPrefix` (`state_bucket_prefix`) to narrow bucket names, for example `tf-state`; empty matches all buckets. The prefix must match every state bucket you use, and changes require a StackSet update.
+
+### Update IaC PR grouping
+
+Bindings default to `pr_group=repo`, sharing one repository PR. Engineers can approve `pr_group=root` for a root with its own deploy action; CI proposes this with provenance. Workspaces of one root stay together. Patches touching a shared file automatically combine their groups, with an audit/result explanation. Each PR has independent approvals and crash recovery. A held same-resource restore waits only for its group's merge. Every item still requires a decision, restores run per state workspace, and a second repository batch waits until every PR and restore finishes. The five hard blocks and two human checkpoints are unchanged.

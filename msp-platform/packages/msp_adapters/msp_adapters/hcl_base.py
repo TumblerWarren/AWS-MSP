@@ -158,6 +158,7 @@ _ALLOWED_BINDING_KEYS = frozenset(
         "engine_version",
         "workspace_key_prefix",
         "target_id",
+        "pr_group",
         "runner",
         "engine_config",
         "managed_lockfile",
@@ -215,6 +216,7 @@ def parse_target(
     version_label: str = "Terraform",
 ) -> dict[str, Any]:
     target = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    require(target.get("pr_group", "repo") in {"repo", "root"}, "Invalid target pr_group")
     engine_config = target.get("engine_config")
     if engine_config is not None:
         require(isinstance(engine_config, dict) and not set(engine_config) - _ALLOWED_ENGINE_CONFIG_KEYS,
