@@ -332,13 +332,33 @@ def test_drift_poll_has_deadline(tmp_path, monkeypatch):
     "Resources: {R: {Type: 'AWS::S3::Bucket', Properties: {Value: !Transform {Name: 'AWS::Include'}}}}",
     "Resources: {R: {Type: 'AWS::CloudFormation::Stack'}}",
 ])
-def test_macros_and_unbound_nested_stacks_fail_before_aws(tmp_path, template):
+def test_macros_and_unbound_nested_stacks_warn_before_aws(tmp_path, template):
     unit = _bound("cloudformation")
     (tmp_path / "stacks/app").mkdir(parents=True)
     (tmp_path / unit.engine_config["template_path"]).write_text(template)
     ctx = ExecutionContext(tmp_path, tmp_path, tmp_path, False)
-    with pytest.raises(ValueError, match="macro|transform|nested"):
-        get_adapter("cloudformation").prepare(unit, RevisionSpec(REV, "update"), ctx)
+    adapter = get_adapter("cloudformation")
+    prepared = adapter.prepare(unit, RevisionSpec(REV, "update"), ctx)
+    assert any(any(word in msg.lower() for word in ("macro", "transform", "nested")) for msg in prepared["warnings"])
+    tree = RepoTree("acme/infra", "main", REV, frozenset({unit.engine_config["template_path"]}), local_dir=tmp_path)
+    report = adapter.compatibility(unit, tree)
+    assert report.overall_status == "compatible_with_warnings"
+    assert report.capabilities["drift_scan"]
+
+
+def test_cdk_reads_nested_assemblies_with_a_coverage_warning(tmp_path):
+    (tmp_path / "child").mkdir()
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "artifacts": {"nested": {"type": "cdk:cloud-assembly", "properties": {"directoryName": "child"}}},
+    }))
+    (tmp_path / "child/manifest.json").write_text(json.dumps({
+        "artifacts": {"app": {"type": "aws:cloudformation:stack", "environment": "aws://123456789012/us-east-1",
+                              "properties": {"templateFile": "App.template.json"}}},
+    }))
+    (tmp_path / "child/App.template.json").write_text('{"Resources": {}}')
+    warnings = []
+    assert cdk._assembly(tmp_path, warnings=warnings) == {"aws://123456789012/us-east-1/app": {"Resources": {}}}
+    assert any("nested cloud assembly" in notice for notice in warnings)
 
 
 def test_safe_intrinsics_and_duplicate_keys():

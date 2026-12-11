@@ -61,7 +61,7 @@ def _aws_json(*args: str, env: dict[str, str], document: dict[str, Any] | None =
     raise ValueError(f"Runner AWS operation failed ({args[0]} {args[1]})")
 
 
-def assume_plan_session(target: dict[str, Any], policy: dict[str, Any]) -> dict[str, str]:
+def assume_plan_session(target: dict[str, Any], policy: dict[str, Any] | None) -> dict[str, str]:
     url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
     token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
     if not url or not token:
@@ -80,7 +80,7 @@ def assume_plan_session(target: dict[str, Any], policy: dict[str, Any]) -> dict[
             "RoleArn": target["plan_role_arn"],
             "RoleSessionName": "msp-hcl-" + os.environ.get("GITHUB_RUN_ID", "runner"),
             "WebIdentityToken": oidc,
-            "Policy": json.dumps(policy, separators=(",", ":")),
+            **({"Policy": json.dumps(policy, separators=(",", ":"))} if policy is not None else {}),
         },
     )["Credentials"]
     return {f"AWS_{name}": credentials[field] for name, field in [

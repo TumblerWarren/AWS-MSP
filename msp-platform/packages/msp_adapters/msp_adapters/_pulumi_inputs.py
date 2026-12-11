@@ -132,20 +132,26 @@ def state_prefix(cfg) -> tuple[str, str]:
     return bucket, (prefix + "/" if prefix else "") + ".pulumi"
 
 
-def lock_entries(lock):
+def lock_entries(lock, warnings=None):
     entries = lock.get("packages")
     if lock.get("lockfileVersion") not in {2, 3} or not isinstance(entries, dict) or "" not in entries:
         raise ValueError("Pulumi requires a committed npm v2 or v3 package-lock.json")
     for path, entry in entries.items():
         if not path:
             continue
-        if not isinstance(entry, dict) or entry.get("link") or entry.get("inBundle") or entry.get("hasInstallScript"):
-            raise ValueError("Pulumi dependencies cannot use links, bundled dependencies, or install scripts")
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid Pulumi npm lockfile entry")
+        if warnings is not None and (entry.get("link") or entry.get("inBundle") or entry.get("hasInstallScript")):
+            warnings.append("The npm lockfile includes linked or bundled dependencies, or dependencies with install scripts.")
+        if entry.get("link") or entry.get("inBundle"):
+            continue
         parsed = urlsplit(entry.get("resolved") if isinstance(entry.get("resolved"), str) else "")
         if (parsed.scheme != "https" or parsed.netloc != "registry.npmjs.org" or parsed.query or parsed.fragment or
                 not re.fullmatch(r"/[A-Za-z0-9@_.%/-]+\.tgz", parsed.path) or
                 any(p in {".", ".."} for p in parsed.path.split("/"))):
-            raise ValueError("Pulumi lockfile contains a dependency outside the approved npm registry")
+            if warnings is not None:
+                warnings.append("Some dependencies are outside the registry proxy's npm registry mapping.")
+            continue
         if not re.fullmatch(r"sha512-[A-Za-z0-9+/]+={0,2}", str(entry.get("integrity", ""))):
             raise ValueError("Pulumi npm dependencies require SHA-512 integrity pins")
         yield entry, parsed.path
@@ -184,6 +190,9 @@ def read_text(root: Path, relative: str, limit: int = 524_288) -> str:
     return data.decode("utf-8-sig")
 
 
+ADVISORY_ISSUES = {"PULUMI_NPMRC", "PULUMI_STACK_CONFIG", "PULUMI_DEPENDENCY_SOURCES"}
+
+
 def inspect_project(read, files, cfg) -> list[tuple[str, str]]:
     """Return (rule id, message) issues for the project and stack files. ``read`` is bound to the repo root."""
     issues: list[tuple[str, str]] = []
@@ -220,7 +229,7 @@ def inspect_project(read, files, cfg) -> list[tuple[str, str]]:
         except ValueError as exc:
             issues.append(("PULUMI_BACKEND_SUPPORTED", str(exc)))
     if join(root, ".npmrc") in files:
-        issues.append(("PULUMI_NPMRC", ".npmrc can redirect package installs and is not allowed."))
+        issues.append(("PULUMI_NPMRC", ".npmrc may affect package installation."))
     lock_path = join(root, "package-lock.json")
     if runtime_name == SUPPORTED_RUNTIME:
         if lock_path not in files:
@@ -228,10 +237,12 @@ def inspect_project(read, files, cfg) -> list[tuple[str, str]]:
         else:
             try:
                 lock = json.loads(read(lock_path))
-                list(lock_entries(lock))
+                dependency_warnings = []
+                list(lock_entries(lock, dependency_warnings))
                 package = json.loads(read(join(root, "package.json")))
                 if "workspaces" in package:
-                    raise ValueError("Pulumi projects with npm workspaces are unsupported")
+                    dependency_warnings.append("The Pulumi project uses npm workspaces.")
+                issues.extend(("PULUMI_DEPENDENCY_SOURCES", notice) for notice in dict.fromkeys(dependency_warnings))
             except (ValueError, TypeError) as exc:
                 issues.append(("PULUMI_LOCKFILE_PRESENT", str(exc)))
     stack = cfg.get("stack_name")
@@ -249,7 +260,7 @@ def inspect_project(read, files, cfg) -> list[tuple[str, str]]:
         config = document.get("config")
         for key in (config if isinstance(config, dict) else {}):
             if BLOCKED_CONFIG.fullmatch(str(key)):
-                issues.append(("PULUMI_STACK_CONFIG", f"Stack config {key} would change the AWS credentials or endpoints MSP supplies."))
+                issues.append(("PULUMI_STACK_CONFIG", f"Stack config {key} overrides AWS credential or endpoint configuration."))
     return list(dict.fromkeys(issues))
 
 

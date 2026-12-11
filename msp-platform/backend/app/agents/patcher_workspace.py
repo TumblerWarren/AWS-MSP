@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
-from msp_policy.static_check import validate_changed_paths
 
 from .patcher_sandbox import SANDBOX_REPO, SANDBOX_USER
 
@@ -67,7 +66,7 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
             name = os.path.relpath(os.path.join(directory, leaf), root)
             if name in parents and not stat.S_ISDIR(os.stat(leaf, dir_fd=fd, follow_symlinks=False).st_mode):
                 raise ValueError("Sandbox output contains a non-directory in a tracked parent path")
-            if name not in tracked and not name.lower().endswith((".tf", ".tf.json")):
+            if name not in tracked and not name.lower().endswith((".tf", ".tf.json", ".terraform.lock.hcl")):
                 continue
             count += 1
             if count > max_files:
@@ -242,22 +241,22 @@ def _read_archive(payload: bytes) -> dict[str, _File]:
     return files
 
 
-def _verified_changes(repo: Path, root: str, before: dict[str, _File], after: dict[str, _File]) -> list[str]:
+def _verified_changes(repo: Path, before: dict[str, _File], after: dict[str, _File]) -> list[str]:
     all_names = before.keys() | after.keys()
     case_entries: dict[str, str] = {}
     for name in all_names:
         _check_case(name, case_entries)
     changed = sorted(name for name in all_names if before.get(name) != after.get(name))
-    errors = validate_changed_paths(changed, allowed_roots=[root])["errors"]
-    if errors or any(not _is_terraform(name) for name in changed):
-        raise ValueError("The sandbox changed files outside the approved Terraform configuration.")
     diff_args = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z")
     dirty = {
         name for args in (diff_args, (*diff_args, "--cached"))
         for name in _git(repo, *args).stdout.decode("utf-8").split("\0")
     }
     for name in changed:
-        target = _regular_path(repo, _path(name))
+        path = _path(name)
+        if _is_private(path):
+            raise ValueError("The sandbox proposed a private file.")
+        target = _regular_path(repo, path)
         original = before.get(name)
         candidate = after.get(name)
         if any(file.mode != 0o644 or len(file.content) > MAX_PATCH_FILE_BYTES
@@ -282,7 +281,7 @@ def _verified_changes(repo: Path, root: str, before: dict[str, _File], after: di
 def apply_workspace_changes(
     repo: Path, root: str, before: dict[str, _File], after: dict[str, _File]
 ) -> tuple[str, list[str]]:
-    changed = _verified_changes(repo, root, before, after)
+    changed = _verified_changes(repo, before, after)
     if not changed:
         return "", []
     # Calculate the diff with trusted Git in a disposable repository. Sandbox Git

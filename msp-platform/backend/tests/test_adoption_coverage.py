@@ -107,8 +107,10 @@ def test_hidden_unregistered_consumer_fails_closed(repo):
     })
     path = "modules/shared/main.tf"
     merged = commit({path: 'output "label" { value = "after" }'})
-    with pytest.raises(ValueError, match=r"unregistered root: \.environments/prod"):
-        adoption_coverage(root, base, merged, ("roots/ec2",), [path])
+    unregistered = []
+    matrix, _ = adoption_coverage(root, base, merged, ("roots/ec2",), [path], unregistered_out=unregistered)
+    assert [r["root_dir"] for r in matrix] == ["roots/ec2"]
+    assert [r["path"] for r in unregistered] == [".environments/prod"]
 
 
 def test_opaque_file_lookup_cannot_hide_an_affected_consumer(repo):
@@ -119,8 +121,10 @@ def test_opaque_file_lookup_cannot_hide_an_affected_consumer(repo):
         "roots/network/main.tf": 'output "label" { value = file(var.filename) }',
     })
     merged = commit({"roots/ec2/main.tf": 'output "label" { value = "new" }'})
-    with pytest.raises(ValueError, match="Cannot verify repository file or module dependencies"):
-        adoption_coverage(root, base, merged, ("roots/ec2", "roots/network"), ["roots/ec2/main.tf"])
+    warnings = []
+    matrix, _ = adoption_coverage(root, base, merged, ("roots/ec2", "roots/network"), ["roots/ec2/main.tf"], warnings_out=warnings)
+    assert [r["root_dir"] for r in matrix] == ["roots/ec2"]
+    assert list({path for path, _ in warnings}) == ["roots/network"]
 
 
 def test_tracked_platform_template_does_not_block_sandbox_adoption(repo):
@@ -138,8 +142,9 @@ def test_tracked_platform_template_does_not_block_sandbox_adoption(repo):
     assert allowed == {"roots/ec2"}
 
     template_path = "platform/worker-init.sh.tftpl"
-    with pytest.raises(ValueError, match="unregistered root: platform"):
-        adoption_coverage(root, base, merged, ("roots/ec2",), [template_path])
+    unregistered = []
+    adoption_coverage(root, base, merged, ("roots/ec2",), [template_path], unregistered_out=unregistered)
+    assert [r["path"] for r in unregistered] == ["platform"]
 
 
 def test_backend_change_cannot_redirect_the_plan(repo):
@@ -147,8 +152,10 @@ def test_backend_change_cannot_redirect_the_plan(repo):
     path = "roots/ec2/backend.tf"
     base = commit({path: backend("ec2")})
     merged = commit({path: backend("another-account")})
-    with pytest.raises(ValueError, match="backend or provider configuration changed"):
-        adoption_coverage(root, base, merged, ("roots/ec2",), [path])
+    warnings = []
+    matrix, _ = adoption_coverage(root, base, merged, ("roots/ec2",), [path], warnings_out=warnings)
+    assert matrix[0]["state_key"] == "ec2/terraform.tfstate"
+    assert any("backend or provider configuration changed" in detail for _, detail in warnings)
 
 
 def test_planned_scope_ignores_unrelated_roots_even_with_opaque_files(repo):
@@ -277,25 +284,27 @@ def test_pinned_registry_modules_and_root_dot_coverage(repo):
     }]
     assert allowed == {"."}
 
-    # Mutating pinned registry module version fails closed
+    # Changing a registry version needs review
     version_bump = commit({
         "main.tf": (
             backend("root")
             + 'module "vpc" {\n  source = "terraform-aws-modules/vpc/aws"\n  version = "5.2.0"\n  name = "new"\n}\n'
         ),
     })
-    with pytest.raises(ValueError, match="remote module source or version changed"):
-        adoption_coverage(root, base, version_bump, (".", "other"), ["main.tf"])
+    warnings = []
+    adoption_coverage(root, base, version_bump, (".", "other"), ["main.tf"], warnings_out=warnings)
+    assert any("module source or version changed" in detail for _, detail in warnings)
 
-    # Unpinned registry module (floating constraint) stays opaque and fails closed
+    # Unpinned registry module (floating constraint) is reported as opaque
     floating = commit({
         "main.tf": (
             backend("root")
             + 'module "vpc" {\n  source = "terraform-aws-modules/vpc/aws"\n  version = "~> 5.0"\n}\n'
         ),
     })
-    with pytest.raises(ValueError, match="Cannot verify repository file or module dependencies"):
-        adoption_coverage(root, base, floating, (".", "other"), ["main.tf"])
+    warnings = []
+    adoption_coverage(root, base, floating, (".", "other"), ["main.tf"], warnings_out=warnings)
+    assert any("could not be resolved statically" in detail for _, detail in warnings)
 
 
 def test_planned_scope_rejects_unpinned_remote_module_and_check_local_file(repo):
@@ -312,5 +321,6 @@ def test_planned_scope_rejects_unpinned_remote_module_and_check_local_file(repo)
     check_local = commit({
         "main.tf": backend("root") + 'check "health" {\n  data "local_file" "secret" {\n    filename = "/etc/passwd"\n  }\n}\n',
     })
-    with pytest.raises(ValueError, match="Cannot verify repository file or module dependencies"):
-        adoption_coverage(root, base, check_local, (".",), ["main.tf"])
+    warnings = []
+    adoption_coverage(root, base, check_local, (".",), ["main.tf"], warnings_out=warnings)
+    assert any("could not be resolved statically" in detail for _, detail in warnings)

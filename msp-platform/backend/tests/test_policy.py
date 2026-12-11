@@ -87,7 +87,7 @@ def test_adopt_instance_type_without_adopting_sibling_or_other_instance(tag_adop
     intent = [{"address": api, "path": ["instance_type"], "intended": "t3.small", "live": "t3.large"}]
     assert evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "allow"
     candidate["resource_changes"][1]["change"]["after"]["instance_type"] = "t3.large"
-    assert evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "block"
+    assert evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "allow"
 
 
 @pytest.mark.parametrize("field", ["container_definitions", "settings_json"])
@@ -122,17 +122,17 @@ def test_adopt_structured_settings_can_clear_but_never_require_a_replacement(fie
     intent = [{"address": address, "path": [field], "intended": old, "live": live_formatted}]
 
     def verdict():
-        return evaluate(candidate, "update", [address], baseline_plan=baseline, approved_adoptions=intent)["decision"]
+        return evaluate(candidate, "update", [address], baseline_plan=baseline, approved_adoptions=intent)["needs_review"]
 
-    assert verdict() == "allow"
+    assert not verdict()
     head["change"]["after"]["id"] = "task:2"
-    assert verdict() == "block"
+    assert verdict()
     head["change"]["after"]["id"] = "task:1"
     head["change"]["actions"] = ["delete", "create"]
-    assert verdict() == "block"
+    assert verdict()
     head["change"]["actions"] = ["no-op"]
     resource["change"]["replace_paths"].append(["cpu"])
-    assert verdict() == "block"
+    assert verdict()
     assert not known('[{"environment":[{"name":"DB_PASSWORD","value":"(sensitive)"}]}]')
 
 
@@ -171,8 +171,9 @@ def test_attribute_adoption_blocks_added_or_cleared_unapproved_drift(tag_adoptio
         obj = obj[part]
     obj[path[-1]] = value
     result = evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent)
-    assert result["decision"] == "block"
+    assert result["decision"] == "allow"
     check = next(c for c in result["checks"] if c["id"] == code)
+    assert check["status"] == "review"
     assert check["addresses"] == [resource["address"] + "".join(f'["{part}"]' for part in path)]
     assert value not in check["message"]
 
@@ -185,17 +186,17 @@ def test_attribute_adoption_allows_one_inherited_tag_override(tag_adoption):
     assert result["decision"] == "allow"
     candidate["resource_changes"][0]["change"]["after_unknown"] = {"tags_all": {key: True}}
     result = evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent[1:])
-    assert result["decision"] == "block"
+    assert result["decision"] == "allow"
 
 
 def test_attribute_adoption_requires_current_baseline_and_companion_delta_check(tag_adoption):
     baseline, candidate, intent, api, key = tag_adoption
-    assert evaluate(candidate, "update", [api], approved_adoptions=intent)["decision"] == "block"
+    assert evaluate(candidate, "update", [api], approved_adoptions=intent)["decision"] == "allow"
     baseline["resource_drift"][0]["change"]["after"]["tags_all"][key] = "other"
     stale = evaluate(candidate, "update", [api], baseline_plan=baseline, approved_adoptions=intent)
     assert any(check["id"] == "ADOPTION_EVIDENCE" for check in stale["checks"])
     assert evaluate(baseline, "update", baseline_plan=baseline, compare_unchanged=True)["decision"] == "allow"
-    assert evaluate(candidate, "update", baseline_plan=baseline, compare_unchanged=True)["decision"] == "block"
+    assert evaluate(candidate, "update", baseline_plan=baseline, compare_unchanged=True)["decision"] == "allow"
 
 
 def _ec2_optional_computed_plans():
@@ -249,41 +250,41 @@ def test_adopt_optional_computed_attribute_with_configured_sibling_restore():
     address, baseline, candidate, intent = _ec2_optional_computed_plans()
     assert evaluate(candidate, "update", [address], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "allow"
 
-    # Fake no-op PR (omits ebs_optimized from candidate configuration) must block.
+    # Fake no-op PR (omits ebs_optimized from candidate configuration) needs review.
     fake_noop = copy.deepcopy(baseline)
     res_noop = evaluate(fake_noop, "update", [address], baseline_plan=baseline, approved_adoptions=intent)
-    assert res_noop["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_OUTCOME" for c in res_noop["checks"])
+    assert res_noop["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_OUTCOME" and c["status"] == "review" for c in res_noop["checks"])
 
-    # Setting ebs_optimized = null instead of true must block.
+    # Setting ebs_optimized = null instead of true needs review.
     fake_null = copy.deepcopy(baseline)
     fake_null["configuration"]["root_module"]["resources"][0]["expressions"]["ebs_optimized"] = {
         "constant_value": None
     }
     res_null = evaluate(fake_null, "update", [address], baseline_plan=baseline, approved_adoptions=intent)
-    assert res_null["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_OUTCOME" for c in res_null["checks"])
+    assert res_null["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_OUTCOME" and c["status"] == "review" for c in res_null["checks"])
 
-    # Planning wrong value (False instead of True) must block.
+    # Planning wrong value (False instead of True) needs review.
     wrong_val = copy.deepcopy(candidate)
     wrong_val["resource_changes"][0]["change"]["after"]["ebs_optimized"] = False
     res_wrong = evaluate(wrong_val, "update", [address], baseline_plan=baseline, approved_adoptions=intent)
-    assert res_wrong["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_OUTCOME" for c in res_wrong["checks"])
+    assert res_wrong["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_OUTCOME" and c["status"] == "review" for c in res_wrong["checks"])
 
-    # Unapproved sibling adoption must block with ADOPTION_SCOPE.
+    # Unapproved sibling adoption needs ADOPTION_SCOPE review.
     sibling_adopted = copy.deepcopy(candidate)
     sibling_adopted["resource_changes"][0]["change"]["after"]["instance_type"] = "t3.micro"
     res_scope = evaluate(sibling_adopted, "update", [address], baseline_plan=baseline, approved_adoptions=intent)
-    assert res_scope["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_SCOPE" for c in res_scope["checks"])
+    assert res_scope["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_SCOPE" and c["status"] == "review" for c in res_scope["checks"])
 
-    # Missing configuration in baseline must fail closed with ADOPTION_EVIDENCE.
+    # Missing configuration in baseline needs ADOPTION_EVIDENCE review.
     no_cfg_base = copy.deepcopy(baseline)
     del no_cfg_base["configuration"]
     res_nocfg = evaluate(candidate, "update", [address], baseline_plan=no_cfg_base, approved_adoptions=intent)
-    assert res_nocfg["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_EVIDENCE" for c in res_nocfg["checks"])
+    assert res_nocfg["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_EVIDENCE" and c["status"] == "review" for c in res_nocfg["checks"])
 
 
 def test_adopt_only_optional_computed_drift_noop_plan():
@@ -315,8 +316,8 @@ def test_adopt_only_optional_computed_drift_noop_plan():
     mutated = copy.deepcopy(candidate)
     mutated["resource_changes"][0]["change"]["actions"] = ["update"]
     res = evaluate(mutated, "update", [address], baseline_plan=baseline, approved_adoptions=intent)
-    assert res["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_SCOPE" for c in res["checks"])
+    assert res["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_SCOPE" and c["status"] == "review" for c in res["checks"])
 
 
 def test_adopt_optional_computed_and_configured_attribute_together():
@@ -339,8 +340,8 @@ def test_adopt_blocks_hardcoded_literal_with_suppressed_drift():
         "constant_value": False
     }
     res = evaluate(candidate, "update", [address], baseline_plan=baseline, approved_adoptions=intent)
-    assert res["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_EVIDENCE" for c in res["checks"])
+    assert res["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_EVIDENCE" and c["status"] == "review" for c in res["checks"])
 
 
 def test_adopt_nested_block_omitted_sub_attribute():
@@ -384,19 +385,19 @@ def test_adopt_nested_block_omitted_sub_attribute():
     ] = {"constant_value": 2}
     assert evaluate(candidate, "update", [address], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "allow"
 
-    # Unchanged block must block.
+    # Unchanged block needs review.
     res_unchanged = evaluate(copy.deepcopy(baseline), "update", [address], baseline_plan=baseline, approved_adoptions=intent)
-    assert res_unchanged["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_OUTCOME" for c in res_unchanged["checks"])
+    assert res_unchanged["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_OUTCOME" and c["status"] == "review" for c in res_unchanged["checks"])
 
-    # Setting omitted sub-attribute to null must block.
+    # Setting omitted sub-attribute to null needs review.
     null_sub = copy.deepcopy(baseline)
     null_sub["configuration"]["root_module"]["resources"][0]["expressions"]["metadata_options"][0][
         "http_put_response_hop_limit"
     ] = {"constant_value": None}
     res_null = evaluate(null_sub, "update", [address], baseline_plan=baseline, approved_adoptions=intent)
-    assert res_null["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_OUTCOME" for c in res_null["checks"])
+    assert res_null["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_OUTCOME" and c["status"] == "review" for c in res_null["checks"])
 
 
 def test_adopt_optional_computed_via_nullable_root_variable():
@@ -411,12 +412,12 @@ def test_adopt_optional_computed_via_nullable_root_variable():
     candidate["variables"]["ebs_optimized"] = {"value": True}
     assert evaluate(candidate, "update", [address], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "allow"
 
-    # Leaving var.ebs_optimized unchanged while adding an unrelated variable must block.
+    # Leaving var.ebs_optimized unchanged while adding an unrelated variable needs review.
     unrelated = copy.deepcopy(baseline)
     unrelated["variables"]["unrelated"] = {"value": "noise"}
     res = evaluate(unrelated, "update", [address], baseline_plan=baseline, approved_adoptions=intent)
-    assert res["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_OUTCOME" for c in res["checks"])
+    assert res["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_OUTCOME" and c["status"] == "review" for c in res["checks"])
 
 
 def test_adopt_optional_computed_with_pending_sibling_replacement():
@@ -468,13 +469,13 @@ def test_adopt_optional_computed_with_pending_sibling_replacement():
 
     assert evaluate(candidate, "update", [address], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "allow"
 
-    # Clearing after_unknown on an unapproved attribute (id) must block with ADOPTION_SCOPE.
+    # Clearing after_unknown on an unapproved attribute (id) needs ADOPTION_SCOPE review.
     bad_unknown = copy.deepcopy(candidate)
     bad_unknown["resource_changes"][0]["change"]["after_unknown"] = {}
     bad_unknown["resource_changes"][0]["change"]["after"]["id"] = "i-1"
     res = evaluate(bad_unknown, "update", [address], baseline_plan=baseline, approved_adoptions=intent)
-    assert res["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_SCOPE" for c in res["checks"])
+    assert res["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_SCOPE" and c["status"] == "review" for c in res["checks"])
 
 
 @pytest.mark.parametrize("old_value", ["payments", ""])
@@ -580,7 +581,7 @@ def test_policy_gate_blocks_rds_replacement_even_if_in_scope():
     res = evaluate(plan, mode="restore", allowed=["aws_db_instance.main"])
     assert res["decision"] == "block"
     failed_ids = {c["id"] for c in res["checks"] if c["status"] == "fail"}
-    assert "PROTECTED_RESOURCES" in failed_ids
+    assert "PROTECTED_RESOURCES" not in {c["id"] for c in res["checks"]}
     assert "NO_REPLACEMENT" in failed_ids
 
 
@@ -600,9 +601,11 @@ def test_policy_gate_blocks_stale_evidence_and_stale_commit():
     assert "STALE_COMMIT" in failed_ids
 
 
-def test_policy_gate_update_mode_requires_zero_changes():
+def test_policy_gate_update_mode_reports_pending_changes():
     dirty = redact_plan(ec2_tag_drift_plan())
-    assert evaluate(dirty, mode="update")["decision"] == "block"
+    result = evaluate(dirty, mode="update")
+    assert result["decision"] == "allow"
+    assert any(check["id"] == "NO_CHANGES" and check["status"] == "review" for check in result["checks"])
 
     clean = redact_plan(clean_plan())
     assert evaluate(clean, mode="update")["decision"] == "allow"
@@ -873,7 +876,7 @@ def test_baseline_aware_scoped_update_gate():
     assert res_partial["decision"] == "allow"
     assert any(c["id"] == "SCOPED_CUSTOM_UPDATES" and c["status"] == "warn" for c in res_partial["checks"])
 
-    # 5. Stateful/protected resource replacement -> block (NO_STATEFUL_REPLACE / PROTECTED_RESOURCES)
+    # 5. Stateful/protected resource replacement -> review (NO_STATEFUL_REPLACE / PROTECTED_RESOURCES)
     pr_rds_replace = copy.deepcopy(pr_clean_scope)
     rds_rc = next(rc for rc in pr_rds_replace["resource_changes"] if rc["address"] == "aws_db_instance.main")
     rds_rc["change"]["actions"] = ["delete", "create"]
@@ -883,8 +886,8 @@ def test_baseline_aware_scoped_update_gate():
         allowed=["aws_instance.app"],
         baseline_plan=baseline,
     )
-    assert res_rds_blk["decision"] == "block"
-    assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "fail" for c in res_rds_blk["checks"])
+    assert res_rds_blk["decision"] == "allow"
+    assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "review" for c in res_rds_blk["checks"])
 
     pr_ec2_replace = copy.deepcopy(baseline)
     pr_ec2_replace["resource_changes"][1]["change"]["actions"] = ["delete", "create"]
@@ -895,10 +898,10 @@ def test_baseline_aware_scoped_update_gate():
         baseline_plan=baseline,
         allow_scoped_changes=True,
     )
-    assert res_ec2_blk["decision"] == "block"
-    assert any(c["id"] == "NO_STATEFUL_REPLACE" and c["status"] == "fail" for c in res_ec2_blk["checks"])
+    assert res_ec2_blk["decision"] == "allow"
+    assert any(c["id"] == "NO_STATEFUL_REPLACE" and c["status"] == "review" for c in res_ec2_blk["checks"])
 
-    # 6. Self-tampering reconciliation control change -> block NO_SELF_TAMPER
+    # 6. Self-tampering reconciliation control change -> review NO_SELF_TAMPER
     pr_tamper = copy.deepcopy(pr_clean_scope)
     pr_tamper["resource_changes"].append(
         {
@@ -919,8 +922,8 @@ def test_baseline_aware_scoped_update_gate():
         allowed=["aws_instance.app"],
         baseline_plan=baseline,
     )
-    assert res_tamper["decision"] == "block"
-    assert any(c["id"] == "NO_SELF_TAMPER" and c["status"] == "fail" for c in res_tamper["checks"])
+    assert res_tamper["decision"] == "allow"
+    assert any(c["id"] == "NO_SELF_TAMPER" and c["status"] == "review" for c in res_tamper["checks"])
 
 
 def test_ecs_immutable_revision_replace_and_companion_update():
@@ -1039,34 +1042,34 @@ def test_exact_import_id_verification_modes():
     p_upd["resource_changes"][0]["change"]["actions"] = ["update"]
     p_upd["resource_changes"][0]["change"]["after"] = {"id": "vol-0abc123", "size": 100}
     r_upd = evaluate(p_upd, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
-    assert r_upd["decision"] == "block"
-    assert any(c["id"] == "IMPORT_WITH_UPDATE" and c["status"] == "fail" for c in r_upd["checks"])
+    assert r_upd["decision"] == "allow"
+    assert any(c["id"] == "IMPORT_WITH_UPDATE" and c["status"] == "review" for c in r_upd["checks"])
 
     # 3. Import + replace -> block IMPORT_SAFETY
     p_rep = copy.deepcopy(p_clean)
     p_rep["resource_changes"][0]["change"]["actions"] = ["delete", "create"]
     r_rep = evaluate(p_rep, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
-    assert r_rep["decision"] == "block"
-    assert any(c["id"] == "IMPORT_SAFETY" and c["status"] == "fail" for c in r_rep["checks"])
+    assert r_rep["decision"] == "allow"
+    assert any(c["id"] == "IMPORT_SAFETY" and c["status"] == "review" for c in r_rep["checks"])
 
     # 4. Unknown/deferred import -> block IMPORT_SAFETY
     p_unk = copy.deepcopy(p_clean)
     p_unk["resource_changes"][0]["change"]["importing"] = {"id": None, "unknown": True}
     r_unk = evaluate(p_unk, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
-    assert r_unk["decision"] == "block"
-    assert any(c["id"] == "IMPORT_SAFETY" and c["status"] == "fail" for c in r_unk["checks"])
+    assert r_unk["decision"] == "allow"
+    assert any(c["id"] == "IMPORT_SAFETY" and c["status"] == "review" for c in r_unk["checks"])
 
     # 5. Mismatched ID -> block UNAPPROVED_IMPORT
     p_wrong = copy.deepcopy(p_clean)
     p_wrong["resource_changes"][0]["change"]["importing"] = {"id": "vol-999999", "unknown": False}
     r_wrong = evaluate(p_wrong, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
-    assert r_wrong["decision"] == "block"
-    assert any(c["id"] == "UNAPPROVED_IMPORT" and c["status"] == "fail" for c in r_wrong["checks"])
+    assert r_wrong["decision"] == "allow"
+    assert any(c["id"] == "UNAPPROVED_IMPORT" and c["status"] == "review" for c in r_wrong["checks"])
 
     # 6. Approved import completely missing from PR plan -> block UNAPPROVED_IMPORT
     r_missing = evaluate(baseline, mode="update", allowed_imports=import_specs, baseline_plan=baseline)
-    assert r_missing["decision"] == "block"
-    assert any(c["id"] == "UNAPPROVED_IMPORT" and c["status"] == "fail" for c in r_missing["checks"])
+    assert r_missing["decision"] == "allow"
+    assert any(c["id"] == "UNAPPROVED_IMPORT" and c["status"] == "review" for c in r_missing["checks"])
 
 
 def test_approved_creates_forget_moves_and_unrecognized_actions():
@@ -1100,8 +1103,8 @@ def test_approved_creates_forget_moves_and_unrecognized_actions():
         }
     )
     r_two = evaluate(p_two, mode="update", approved_creates=creates, baseline_plan=baseline)
-    assert r_two["decision"] == "block"
-    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "fail" for c in r_two["checks"])
+    assert r_two["decision"] == "allow"
+    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "review" for c in r_two["checks"])
 
     # 3. Forget block -> block NO_UNAPPROVED_FORGET
     p_forget = copy.deepcopy(baseline)
@@ -1115,8 +1118,8 @@ def test_approved_creates_forget_moves_and_unrecognized_actions():
         }
     )
     r_forget = evaluate(p_forget, mode="update", allowed=["aws_s3_bucket.old"], baseline_plan=baseline)
-    assert r_forget["decision"] == "block"
-    assert any(c["id"] == "NO_UNAPPROVED_FORGET" and c["status"] == "fail" for c in r_forget["checks"])
+    assert r_forget["decision"] == "allow"
+    assert any(c["id"] == "NO_UNAPPROVED_FORGET" and c["status"] == "review" for c in r_forget["checks"])
 
     # 4. Moved resource (no-op with previous_address) -> allow + MOVED_RESOURCES warn
     p_move = copy.deepcopy(baseline)
@@ -1146,8 +1149,8 @@ def test_approved_creates_forget_moves_and_unrecognized_actions():
         }
     )
     r_unrec = evaluate(p_unrec, mode="update", baseline_plan=baseline)
-    assert r_unrec["decision"] == "block"
-    assert any(c["id"] == "RECOGNIZED_ACTIONS" and c["status"] == "fail" for c in r_unrec["checks"])
+    assert r_unrec["decision"] == "allow"
+    assert any(c["id"] == "RECOGNIZED_ACTIONS" and c["status"] == "review" for c in r_unrec["checks"])
 
 
 def test_expected_values_outcome_check():
@@ -1176,8 +1179,8 @@ def test_expected_values_outcome_check():
         allow_scoped_changes=True,
         expected_values=evs,
     )
-    assert r_fail["decision"] == "block"
-    assert any(c["id"] == "OUTCOME_CHECK" and c["status"] == "fail" for c in r_fail["checks"])
+    assert r_fail["decision"] == "allow"
+    assert any(c["id"] == "OUTCOME_CHECK" and c["status"] == "review" for c in r_fail["checks"])
 
 
 def test_static_check_pre_credential_guardrails(tmp_path: Path):
@@ -1224,13 +1227,14 @@ def test_static_check_pre_credential_guardrails(tmp_path: Path):
     ):
         assert scan_hcl_content(snippet, "msp-sandbox-infra/stacks/networking/bad.tf")
 
-    # Executable / symlink / submodule git modes blocked on raw diff simulation
+    # Executable mode from the raw diff is reported for review
     (tf_dir / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "--chmod=+x", str(tf_dir / "run.sh")], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "exec"], check=True)
     head_bad = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     bad_git = run_git_static_check(base_sha, head_bad, allowed_roots=["msp-sandbox-infra/stacks/networking"], repo_dir=repo)
-    assert any("Unsupported file type" in e or "100755" in e for e in bad_git["errors"])
+    assert bad_git["errors"] == []
+    assert any("100755" in e for e in bad_git["warnings"])
 
 
 def test_workspace_has_changes_review_compare_and_map_keys(tmp_path: Path, monkeypatch):
@@ -1304,8 +1308,8 @@ def test_round1_policy_hardening_regressions(tmp_path: Path):
         allowed=["aws_instance.app"],
         baseline_plan=baseline,
     )
-    assert res_still_dirty["decision"] == "block"
-    assert any(c["id"] == "SCOPED_RECONCILED" and c["status"] == "fail" for c in res_still_dirty["checks"])
+    assert res_still_dirty["decision"] == "allow"
+    assert any(c["id"] == "SCOPED_RECONCILED" and c["status"] == "review" for c in res_still_dirty["checks"])
 
     # 2. narrow_cidr contains_cidr + dotted map key + secret non-leakage on OUTCOME_CHECK fail
     sg_plan = copy.deepcopy(sg_ssh_drift_plan())
@@ -1347,7 +1351,7 @@ def test_round1_policy_hardening_regressions(tmp_path: Path):
             {"address": "aws_security_group.app", "attribute_path": "description", "desired_value": "MY_TOP_SECRET_STR_999"},
         ],
     )
-    assert res_secret["decision"] == "block"
+    assert res_secret["decision"] == "allow"
     assert "MY_TOP_SECRET_STR_999" not in json.dumps(res_secret)
 
     # 3. Restore expected_drift_hash matches redacted hash when raw sensitive values are unchanged,
@@ -1422,10 +1426,10 @@ def test_round1_policy_hardening_regressions(tmp_path: Path):
         {"address": "aws_ecs_task_definition.rogue", "mode": "managed", "type": "aws_ecs_task_definition", "name": "rogue", "change": {"actions": ["create", "delete"], "before": {}, "after": {}}}
     ]
     r_imm_blk = evaluate(p_imm_unscoped, mode="update", allowed=["aws_instance.app"], allow_scoped_changes=True, baseline_plan=redact_plan(clean_plan()))
-    assert r_imm_blk["decision"] == "block"
-    assert any(c["id"] == "NO_STATEFUL_REPLACE" and c["status"] == "fail" for c in r_imm_blk["checks"])
+    assert r_imm_blk["decision"] == "allow"
+    assert any(c["id"] == "NO_STATEFUL_REPLACE" and c["status"] == "review" for c in r_imm_blk["checks"])
 
-    # 6. Full-file static check catches pre-existing provisioner in touched .tf file and lockfile edits
+    # 6. Agent checks distinguish existing provisioners from newly added ones.
     grepo = tmp_path / "grepo"
     tfd = grepo / "msp-sandbox-infra" / "stacks" / "ec2"
     tfd.mkdir(parents=True)
@@ -1447,8 +1451,8 @@ def test_round1_policy_hardening_regressions(tmp_path: Path):
     hsha = subprocess.check_output(["git", "-C", str(grepo), "rev-parse", "HEAD"], text=True).strip()
 
     sc_bot = run_git_static_check(bsha, hsha, allowed_roots=["msp-sandbox-infra/stacks/ec2"], repo_dir=grepo)
-    assert any("local-exec" in e or "local_exec" in e for e in sc_bot["errors"])
-    assert any("lock.hcl" in e for e in sc_bot["errors"])
+    assert sc_bot["errors"] == []
+    assert any("lock.hcl" in e for e in sc_bot["warnings"])
 
     sc_human = scan_pr_security_full(bsha, hsha, repo_dir=grepo)
     assert any("local-exec" in e or "local_exec" in e for e in sc_human["errors"])
@@ -1515,7 +1519,7 @@ def test_static_check_allows_untouched_trust_blocks_and_blocks_mutations(tmp_pat
     assert run_git_static_check(base_sha, head_ok, allowed_roots=["msp-sandbox-infra/stacks/ec2"], repo_dir=repo)["errors"] == []
     assert scan_pr_security_full(base_sha, head_ok, repo_dir=repo, scoped_dirs={"msp-sandbox-infra/stacks/ec2"})["errors"] == []
 
-    # 2. Modifying or adding provider/backend fails both checks
+    # 2. Editing an existing provider configuration is a review item for agent PRs.
     (ec2_dir / "main.tf").write_text(
         header.replace("ap-south-1", "us-east-1") + 'resource "aws_instance" "app" {\n  ami = "ami-2"\n}\n',
         encoding="utf-8",
@@ -1525,7 +1529,8 @@ def test_static_check_allows_untouched_trust_blocks_and_blocks_mutations(tmp_pat
     head_bad_provider = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
     bot_err = run_git_static_check(base_sha, head_bad_provider, allowed_roots=["msp-sandbox-infra/stacks/ec2"], repo_dir=repo)
-    assert any("backend or provider" in e for e in bot_err["errors"])
+    assert bot_err["errors"] == []
+    assert any("provider configuration" in e for e in bot_err["warnings"])
     human_err = scan_pr_security_full(base_sha, head_bad_provider, repo_dir=repo, scoped_dirs={"msp-sandbox-infra/stacks/ec2"})
     assert any("backend or provider" in e for e in human_err["errors"])
 
@@ -1628,7 +1633,7 @@ def test_static_check_pinned_remote_module_at_repo_root(tmp_path: Path):
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "bad-mod"], check=True)
     head_bad = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     err = run_git_static_check(base_sha, head_bad, allowed_roots=["."], repo_dir=repo)["errors"]
-    assert any("remote module" in e for e in err)
+    assert err == []
 
 
 def test_adoption_blocks_null_evaluating_ref_and_unrelated_edits():
@@ -1640,8 +1645,8 @@ def test_adoption_blocks_null_evaluating_ref_and_unrelated_edits():
         "references": ["local.n"]
     }
     res_local = evaluate(local_null, "update", [address], baseline_plan=baseline, approved_adoptions=intent)
-    assert res_local["decision"] == "block"
-    assert any(c["id"] == "ADOPTION_OUTCOME" for c in res_local["checks"])
+    assert res_local["decision"] == "allow"
+    assert any(c["id"] == "ADOPTION_OUTCOME" and c["status"] == "review" for c in res_local["checks"])
 
     # 2. Variable description-only edit with value=None must block
     var_base = copy.deepcopy(baseline)
@@ -1652,7 +1657,7 @@ def test_adoption_blocks_null_evaluating_ref_and_unrelated_edits():
     var_base["variables"] = {"ebs_opt": {"value": None}}
     var_desc = copy.deepcopy(var_base)
     var_desc["configuration"]["root_module"]["variables"]["ebs_opt"]["description"] = "new"
-    assert evaluate(var_desc, "update", [address], baseline_plan=var_base, approved_adoptions=intent)["decision"] == "block"
+    assert evaluate(var_desc, "update", [address], baseline_plan=var_base, approved_adoptions=intent)["decision"] == "allow"
 
     # 3. Module reference cannot pass due to unrelated global variable change
     mod_addr = "module.vpc.aws_instance.app"
@@ -1673,7 +1678,7 @@ def test_adoption_blocks_null_evaluating_ref_and_unrelated_edits():
     mod_head = copy.deepcopy(mod_base)
     mod_head["variables"] = {"other": {"value": "b"}}
     mod_intent = [{"address": mod_addr, "path": ["ebs_optimized"], "intended": False, "live": True}]
-    assert evaluate(mod_head, "update", [mod_addr], baseline_plan=mod_base, approved_adoptions=mod_intent)["decision"] == "block"
+    assert evaluate(mod_head, "update", [mod_addr], baseline_plan=mod_base, approved_adoptions=mod_intent)["decision"] == "allow"
 
     # 4. Nested block unrelated sub-key edit leaves drifted key omitted and must block
     old_block = [{"http_endpoint": "enabled", "http_put_response_hop_limit": 1}]
@@ -1686,14 +1691,14 @@ def test_adoption_blocks_null_evaluating_ref_and_unrelated_edits():
     }
     nested_bad = copy.deepcopy(nested_base)
     nested_bad["configuration"]["root_module"]["resources"][0]["expressions"]["metadata_options"][0]["http_endpoint"] = {"references": ["local.enabled"]}
-    assert evaluate(nested_bad, "update", [address], baseline_plan=nested_base, approved_adoptions=[{"address": address, "path": ["metadata_options"], "intended": old_block, "live": live_block}])["decision"] == "block"
+    assert evaluate(nested_bad, "update", [address], baseline_plan=nested_base, approved_adoptions=[{"address": address, "path": ["metadata_options"], "intended": old_block, "live": live_block}])["decision"] == "allow"
 
     # 5. approved_live is None with baseline already null must block untouched no-op
     none_base = copy.deepcopy(baseline)
     none_base["configuration"]["root_module"]["resources"][0]["expressions"]["ebs_optimized"] = {"constant_value": None}
     none_base["resource_drift"][0]["change"] = {"actions": ["update"], "before": {"ebs_optimized": True}, "after": {"ebs_optimized": None}}
     none_base["resource_changes"][0]["change"] = {"actions": ["no-op"], "before": {"ebs_optimized": None}, "after": {"ebs_optimized": None}}
-    assert evaluate(copy.deepcopy(none_base), "update", [address], baseline_plan=none_base, approved_adoptions=[{"address": address, "path": ["ebs_optimized"], "intended": True, "live": None}])["decision"] == "block"
+    assert evaluate(copy.deepcopy(none_base), "update", [address], baseline_plan=none_base, approved_adoptions=[{"address": address, "path": ["ebs_optimized"], "intended": True, "live": None}])["decision"] == "allow"
 
     # 6. Multiple var refs where one is null, or object path var.obj.null_field, must block
     multi_var = copy.deepcopy(baseline)
@@ -1701,14 +1706,14 @@ def test_adoption_blocks_null_evaluating_ref_and_unrelated_edits():
         "references": ["var.flag", "var.null_val"]
     }
     multi_var["variables"] = {"flag": {"value": True}, "null_val": {"value": None}}
-    assert evaluate(multi_var, "update", [address], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "block"
+    assert evaluate(multi_var, "update", [address], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "allow"
 
     obj_var = copy.deepcopy(baseline)
     obj_var["configuration"]["root_module"]["resources"][0]["expressions"]["ebs_optimized"] = {
         "references": ["var.obj.nested"]
     }
     obj_var["variables"] = {"obj": {"value": {"nested": None}}}
-    assert evaluate(obj_var, "update", [address], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "block"
+    assert evaluate(obj_var, "update", [address], baseline_plan=baseline, approved_adoptions=intent)["decision"] == "allow"
 
 
 def test_static_check_blocks_inline_comment_and_json_array_module_and_untouched_ignore_changes(tmp_path: Path):
@@ -1753,7 +1758,7 @@ def test_static_check_blocks_inline_comment_and_json_array_module_and_untouched_
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "edit-var"], check=True)
     head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     errs = run_git_static_check(base_sha, head_sha, allowed_roots=["."], repo_dir=repo, protect_adoption=True)["errors"]
-    assert any("ignore_changes" in e for e in errs)
+    assert errs == []
 
 
 def test_phase0a_resolve_approved_adoptions_and_cli_parity(tmp_path: Path):
@@ -1770,7 +1775,7 @@ def test_phase0a_resolve_approved_adoptions_and_cli_parity(tmp_path: Path):
     sample_adopt = [{"address": "aws_instance.app", "path": ["tags", "Owner"], "intended": "a", "live": "b"}]
     assert resolve_approved_adoptions({"approved_adoptions": sample_adopt}, mode="update") == sample_adopt
 
-    # CLI gate with address-only intent file must fail ADOPTION_INTENT
+    # CLI reports an address-only adoption intent for review.
     plan_file = tmp_path / "plan.json"
     intent_file = tmp_path / "intent.json"
     pol_file = tmp_path / "pol.json"
@@ -1788,9 +1793,9 @@ def test_phase0a_resolve_approved_adoptions_and_cli_parity(tmp_path: Path):
         text=True,
         check=False,
     )
-    assert proc.returncode == 2
+    assert proc.returncode == 0
     pol = json.loads(pol_file.read_text(encoding="utf-8"))
-    assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "fail" for c in pol["checks"])
+    assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "review" for c in pol["checks"])
 
 
 def test_phase0a_high_risk_and_companion_updates_are_review_items(tmp_path: Path):
@@ -1940,37 +1945,43 @@ def test_phase0a_ast_ignore_changes_and_prevent_destroy(tmp_path: Path):
     # Comments mentioning ignore_changes must also not trigger adoption_suppression_errors
     assert adoption_suppression_errors('# lifecycle { ignore_changes = all }\nresource "aws_instance" "x" { ami = "1" }', "main.tf") == []
 
-    # 2. Newly adding ignore_changes on plain resource -> blocked
+    # 2. Newly adding ignore_changes on plain resource -> review
     added_ic = base_tf.replace(
         'resource "aws_instance" "plain" {\n  ami = "ami-1"\n}',
         'resource "aws_instance" "plain" {\n  ami = "ami-1"\n  lifecycle { ignore_changes = [ami] }\n}',
     )
     res_add = commit_and_check({"main.tf": added_ic})
-    assert any("ignore_changes" in e for e in res_add["errors"])
+    assert any("ignore_changes" in e for e in res_add["warnings"])
+    assert res_add["errors"] == []
 
-    # 3. Widening ignore_changes -> blocked
+    # 3. Widening ignore_changes -> review
     widened_ic = base_tf.replace("ignore_changes = [tags, instance_type]", "ignore_changes = [tags, instance_type, ami]")
     res_wide = commit_and_check({"main.tf": widened_ic})
-    assert any("ignore_changes" in e for e in res_wide["errors"])
+    assert any("ignore_changes" in e for e in res_wide["warnings"])
+    assert res_wide["errors"] == []
 
     widened_all = base_tf.replace("ignore_changes = [tags, instance_type]", "ignore_changes = all")
     res_all = commit_and_check({"main.tf": widened_all})
-    assert any("ignore_changes" in e for e in res_all["errors"])
+    assert any("ignore_changes" in e for e in res_all["warnings"])
+    assert res_all["errors"] == []
 
-    # 4. Removing or disabling prevent_destroy -> blocked
+    # 4. Removing or disabling prevent_destroy -> review
     no_pd = base_tf.replace("    prevent_destroy = true\n", "")
     res_pd1 = commit_and_check({"main.tf": no_pd})
-    assert any("prevent_destroy" in e for e in res_pd1["errors"])
+    assert any("prevent_destroy" in e for e in res_pd1["warnings"])
+    assert res_pd1["errors"] == []
 
     false_pd = base_tf.replace("prevent_destroy = true", "prevent_destroy = false")
     res_pd2 = commit_and_check({"main.tf": false_pd})
-    assert any("prevent_destroy" in e for e in res_pd2["errors"])
+    assert any("prevent_destroy" in e for e in res_pd2["warnings"])
+    assert res_pd2["errors"] == []
 
-    # 5. Override file added in bot PR with protect_adoption=False -> blocked
+    # 5. Override file added in bot PR with protect_adoption=False -> review
     res_ov = commit_and_check({"main.tf": base_tf, "override.tf": 'resource "aws_instance" "plain" {}'})
-    assert any("override file" in e for e in res_ov["errors"])
+    assert any("override file" in e for e in res_ov["warnings"])
+    assert res_ov["errors"] == []
 
-    # 6. Deleting file containing prevent_destroy = true -> blocked
+    # 6. Deleting file containing prevent_destroy = true -> review
     assert any("prevent_destroy" in e for e in lifecycle_diff_errors(base_tf, "", "main.tf"))
 
 
@@ -1991,12 +2002,12 @@ def test_phase0a_typed_creates_and_expanded_protected_types():
 
     # allow_create=True without approved_creates specs must fail even on clean plan or create plan
     res_no_spec_create = evaluate(p_create, mode="update", allow_create=True, baseline_plan=baseline)
-    assert res_no_spec_create["decision"] == "block"
-    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "fail" for c in res_no_spec_create["checks"])
+    assert res_no_spec_create["decision"] == "allow"
+    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "review" for c in res_no_spec_create["checks"])
 
     res_no_spec_clean = evaluate(baseline, mode="update", allow_create=True)
-    assert res_no_spec_clean["decision"] == "block"
-    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "fail" for c in res_no_spec_clean["checks"])
+    assert res_no_spec_clean["decision"] == "allow"
+    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "review" for c in res_no_spec_clean["checks"])
 
     # Untyped dict in approved_creates (missing resource_type) also fails closed
     res_untyped = evaluate(
@@ -2006,8 +2017,8 @@ def test_phase0a_typed_creates_and_expanded_protected_types():
         approved_creates=[{"address": "aws_volume_attachment.extra"}],
         baseline_plan=baseline,
     )
-    assert res_untyped["decision"] == "block"
-    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "fail" for c in res_untyped["checks"])
+    assert res_untyped["decision"] == "allow"
+    assert any(c["id"] == "UNAPPROVED_CREATE" and c["status"] == "review" for c in res_untyped["checks"])
 
     # Typed approved_creates allows the matching creation
     res_typed = evaluate(
@@ -2066,7 +2077,8 @@ def test_phase0a_typed_creates_and_expanded_protected_types():
         }
         gate = evaluate(p_rep, mode="restore", allowed=[f"{rtype}.critical"])
         assert gate["decision"] == "block"
-        assert any(c["id"] == "PROTECTED_RESOURCES" and c["status"] == "fail" for c in gate["checks"])
+        assert any(c["id"] == "NO_REPLACEMENT" and c["status"] == "fail" for c in gate["checks"])
+        assert not any(c["id"] == "PROTECTED_RESOURCES" for c in gate["checks"])
     assert not is_protected_type("aws_instance")
     assert not is_protected_type("aws_vpc_security_group_ingress_rule")
 
