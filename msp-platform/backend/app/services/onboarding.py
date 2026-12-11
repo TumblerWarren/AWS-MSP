@@ -9,7 +9,7 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
@@ -47,6 +47,7 @@ _CLEARED_VERIFICATION_FIELDS: dict[str, Any] = {
 }
 
 _CARRY_OVER_FIELDS: tuple[str, ...] = (
+    "pr_group",
     "environment",
     "workspace",
     "account_id",
@@ -158,6 +159,7 @@ class DiscoverRequest(BaseModel):
 class _BaseBinding(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    pr_group: Literal["repo", "root"] = "repo"
     environment: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
     workspace: str = Field(default="default", pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,89}$")
     account_id: str = Field(pattern=r"^[0-9]{12}$")
@@ -546,6 +548,8 @@ def _build_candidate_record(
         field_spec = getattr(get_adapter(unit.engine), "binding_fields", None)
         record["binding_fields"] = field_spec() if callable(field_spec) else []
 
+    record["pr_group"] = prefill.get("pr_group", "repo")
+    prefill.pop("pr_group", None)
     # Populate non-auth defaults from repo prefill first
     if prefill.get("region"):
         record["region"] = prefill["region"]
@@ -607,7 +611,7 @@ def _build_candidate_record(
             # Inferred values describe this revision. Only reuse engineer-entered
             # fields where the new candidate has no proposal.
             if inferred_key and field not in {"engine_config", "managed_lockfile", "plan_role_arn",
-                                               "apply_role_arn", "account_id", "environment"}:
+                                               "apply_role_arn", "account_id", "environment", "pr_group"}:
                 continue
             if inferred_key and field == "environment" and carry_over.get("status") not in _ACTIVE_TARGET_STATUSES:
                 continue
@@ -731,6 +735,7 @@ def _validate_binding_with_adapter(
         "revision": revision,
         "path": root_dir,
         "environment": binding["environment"],
+        **({"pr_group": binding.get("pr_group", "repo")} if engine in {"terraform", "opentofu"} else {}),
         "workspace": binding.get("workspace") or "default",
         "account_id": binding["account_id"],
         "region": binding["region"],
@@ -745,7 +750,7 @@ def _validate_binding_with_adapter(
         if binding.get(field):
             raw[field] = binding[field]
     if engine not in {"terraform", "opentofu"}:
-        for field in ("state_locator", "terraform_version", "workspace_key_prefix", "variable_files", "workspace"):
+        for field in ("state_locator", "terraform_version", "workspace_key_prefix", "pr_group", "variable_files", "workspace"):
             raw.pop(field, None)
         raw["engine_config"] = dict(binding.get("engine_config") or {})
     elif not binding.get("state_locator", "").startswith("s3://"):
@@ -903,7 +908,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                     "status", "evidence", "ai_note", "compatibility", "prefill", "engine_supported",
                 )}
                 for key in ("provenance", "proposed_secret_vars", "region", "state_region", "state_account_id", "state_locator",
-                            "terraform_version", "workspace_key_prefix", "variable_files",
+                            "terraform_version", "workspace_key_prefix", "pr_group", "variable_files",
                             "account_id", "environment", "plan_role_arn", "apply_role_arn", "state_role_arn", "engine_config"):
                     if key in record or key in old:
                         changes[key] = record.get(key)

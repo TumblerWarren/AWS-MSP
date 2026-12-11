@@ -369,6 +369,7 @@ export interface PlatformConfig {
 }
 
 export interface OnboardingBinding {
+  pr_group?: "repo" | "root";
   environment: string;
   workspace: string;
   account_id: string;
@@ -461,6 +462,7 @@ export interface RepositoryDecisionView {
 export interface RepositoryDecisionResult {
   id: string; repo: string; status: string;
   lanes: {
+    prs?: { group: string; url: string; number: number; remediation_id: string }[];
     pr?: { url: string; number: number };
     restore_runs?: { remediation_id: string; finding_ids: string[]; status?: string; url?: string }[];
     held_restores?: { finding_id: string }[];

@@ -68,14 +68,14 @@ export function RepositoryDecisions({ repo, onBack }: { repo: string; onBack: ()
   }
   return <section className="space-y-4">
     <button type="button" className="console-btn" onClick={onBack}>Back to finding</button>
-    <h2 className="text-xl font-semibold">Repository decisions ? {repo}</h2>
+    <h2 className="text-xl font-semibold">Repository decisions · {repo}</h2>
     <p>Choose an outcome for every open drift item. All updates share one PR. Restores on the same resource wait for merge and a fresh scan.</p>
     {error && <p role="alert">{error}</p>}
-    {!view && !error && <p>Loading repository drift?</p>}
+    {!view && !error && <p>Loading repository drift…</p>}
     {result ? <div role="status" className="console-review space-y-3">
       <h3>Batch {result.id}: {result.status}</h3>
-      {result.lanes.pr && <a href={result.lanes.pr.url} target="_blank" rel="noreferrer">Review PR #{result.lanes.pr.number}</a>}
-      {result.lanes.restore_runs?.map(run => <p key={run.remediation_id}>Restore run {run.remediation_id} ? {run.finding_ids.length} resources ? {run.status ?? "dispatched"} {run.url && <a href={run.url} target="_blank" rel="noreferrer">View run</a>}</p>)}
+      {(result.lanes.prs ?? (result.lanes.pr ? [{ ...result.lanes.pr, group: "repo" }] : [])).map(pr => <p key={pr.number}><a href={pr.url} target="_blank" rel="noreferrer">Review {pr.group} PR #{pr.number}</a></p>)}
+      {result.lanes.restore_runs?.map(run => <p key={run.remediation_id}>Restore run {run.remediation_id} · {run.finding_ids.length} resources · {run.status ?? "dispatched"} {run.url && <a href={run.url} target="_blank" rel="noreferrer">View run</a>}</p>)}
       {!!result.lanes.held_restores?.length && <p>{result.lanes.held_restores.length} restore items held until PR merge, then MSP rescans and runs them automatically if the selected drift still matches.</p>}
       {result.status === "refreshing" && <p>MSP is refreshing evidence. Unchanged choices continue automatically; new or changed drift needs a decision.</p>}
       <p>{result.lanes.message ?? result.lanes.error}</p>
@@ -87,7 +87,7 @@ export function RepositoryDecisions({ repo, onBack }: { repo: string; onBack: ()
         const target = f.target_id ?? `${f.root_dir}/${f.workspace}`;
         const first = all.findIndex(other => (other.target_id ?? `${other.root_dir}/${other.workspace}`) === target) === index;
         return <section key={f.finding_id} className="console-review space-y-3">
-          {first && <div><h3>Target {target} ? {f.root_dir} ? {f.workspace}</h3>
+          {first && <div><h3>Target {target} · {f.root_dir} · {f.workspace}</h3>
             {lanes.map(([lane, label]) => <button type="button" className="console-btn mr-2" key={lane} onClick={() => setGroup(target, null, lane)}>Set target: {label}</button>)}
           </div>}
           <h4 className="font-semibold">{f.address}</h4>
@@ -106,7 +106,7 @@ export function RepositoryDecisions({ repo, onBack }: { repo: string; onBack: ()
             return <div key={item.item_id} className="border-t border-console-border pt-3 space-y-2">
               {f.restore_unavailable_reason && <p>{f.restore_unavailable_reason}</p>}
                 <p className="font-medium">{item.title}</p><p>{item.summary}</p>
-              <p className="text-xs break-all">Intended: {item.before_preview} ? Live: {item.after_preview}</p>
+              <p className="text-xs break-all">Intended: {item.before_preview} · Live: {item.after_preview}</p>
               <select aria-label={`Decision for ${f.address}: ${item.title}`} className="bg-console-inset border border-console-border rounded p-2"
                 value={selected?.option_id ?? ""} onChange={e => {
                   const opt = item.options.find(o => o.option_id === e.target.value);

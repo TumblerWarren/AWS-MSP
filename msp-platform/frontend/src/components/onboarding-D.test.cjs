@@ -119,3 +119,24 @@ test('a rediscovered candidate preserves an explicitly absent apply role', () =>
   tree = h.render('BindingForm', props);
   assert.equal(input(tree, 'apply_role_arn').value, '');
 });
+
+
+test('PR grouping checkbox round trips explicit root and default repo', () => {
+  for (const group of ['repo', 'root']) {
+    const h = harness('onboarding/BindingForm.tsx');
+    const props = { target: { pr_group: group, prefill: {} }, editing: false, errors: {}, onSave: value => { saved = value; } };
+    let saved;
+    const tree = h.render('BindingForm', props);
+    assert.equal(input(tree, 'pr_group').defaultChecked, group === 'root');
+    const NativeFormData = global.FormData;
+    global.FormData = class { get(key) { return key === 'pr_group' && group === 'root' ? 'on' : ''; } };
+    function form(node) {
+      if (!node || typeof node !== "object") return;
+      if (node?.type === 'form') return node;
+      for (const child of [node?.props?.children].flat(Infinity)) { const found = form(child); if (found) return found; }
+    }
+    try { form(tree).props.onSubmit({ preventDefault() {}, currentTarget: {}, nativeEvent: {} }); }
+    finally { global.FormData = NativeFormData; }
+    assert.equal(saved.pr_group, group);
+  }
+});

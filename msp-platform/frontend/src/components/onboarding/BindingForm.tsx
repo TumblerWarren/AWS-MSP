@@ -93,6 +93,7 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
     const data = new FormData(event.currentTarget);
     const value = (key: string) => String(data.get(key) ?? "").trim();
     const binding: OnboardingBinding = {
+      pr_group: data.get("pr_group") === "on" ? "root" : "repo",
       environment: value("environment"),
       workspace: workspaceName,
       region: value("region"),
@@ -154,6 +155,9 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
         <legend className="sr-only">{engine} deployment target binding</legend>
         <Field name="environment" label="Environment" error={errors.environment} provenance={provenance?.environment}>
           {props => <input {...props} required defaultValue={initial.environment} />}
+        </Field>
+        <Field name="pr_group" label="Open a separate PR for this root (it has its own deploy action)" error={errors.pr_group} provenance={target.provenance?.pr_group}>
+          {props => <input {...props} type="checkbox" defaultChecked={initial.pr_group === "root"} />}
         </Field>
         <Field name="workspace" label={`${engine} workspace`} error={errors.workspace} provenance={provenance?.workspace}>
           {props => <input {...props} required value={workspace} onChange={event => setWorkspace(event.target.value)} />}
@@ -286,6 +290,7 @@ export function GenericBindingForm({ target, busy, errors, draft, canRebind, onS
     }
     setLocalError("");
     const binding: OnboardingBinding = {
+      pr_group: data.get("pr_group") === "on" ? "root" : "repo",
       environment: value("environment"), account_id: value("account_id"), region: value("region"),
       plan_role_arn: value("plan_role_arn"), apply_role_arn: value("apply_role_arn"),
       runner: "central", workspace: "default", state_locator: "", variable_files: [], engine_config: engineConfig,
@@ -298,6 +303,10 @@ export function GenericBindingForm({ target, busy, errors, draft, canRebind, onS
     <form className="console-container-body" onSubmit={submit}>
       <fieldset disabled={busy} className="console-form-grid">
         <legend className="sr-only">AWS binding and engine configuration</legend>
+        <Field name="pr_group" label="Open a separate PR for this root (it has its own deploy action)" error={errors.pr_group} provenance={target.provenance?.pr_group}>
+          {props => <input {...props} type="checkbox" defaultChecked={initial.pr_group === "root"} />}
+        </Field>
+
         {[
           ["environment", "Environment"], ["account_id", "AWS account ID"], ["region", "AWS region"],
           ["plan_role_arn", "Read-only plan role ARN"], ["apply_role_arn", "The role your repository's own pipeline uses to apply (needed only for Restore AWS)"],

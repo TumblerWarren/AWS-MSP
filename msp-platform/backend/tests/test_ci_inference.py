@@ -369,3 +369,48 @@ def test_terragrunt_unsupported_ci_inputs_are_not_silently_discarded():
         with pytest.raises(HTTPException) as raised:
             onboarding._check_proposed_inputs({"engine": "terragrunt", **candidate}, {"engine_config": {}})
         assert raised.value.status_code == 422
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_pr_group_requires_separate_ci_unit(separate):
+    workflow = """on: push
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+"""
+    if separate:
+        workflow += """    strategy:
+      matrix:
+        root: [stacks/orders, stacks/payments]
+    steps:
+      - run: terraform -chdir=${{ matrix.root }} apply
+"""
+    else:
+        workflow += """    steps:
+      - run: |
+          terraform -chdir=stacks/orders apply
+          terraform -chdir=stacks/payments apply
+"""
+    candidates = list(infer_workflows(tree({WORKFLOW: workflow})))
+    assert len(candidates) == 2
+    assert all((c.fields.get("pr_group").value if c.fields.get("pr_group") else "repo") == ("root" if separate else "repo") for c in candidates)
+
+
+
+def test_pr_group_default_without_ci_and_dispatch_stack_choices():
+    assert not list(infer_workflows(tree({"stacks/orders/main.tf": PARTIAL})))
+    workflow = """on:
+  workflow_dispatch:
+    inputs:
+      stack:
+        type: choice
+        options: [orders, payments]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: terraform -chdir=stacks/${{ inputs.stack }} destroy
+"""
+    candidates = list(infer_workflows(tree({WORKFLOW: workflow})))
+    assert {c.root for c in candidates} == {"stacks/orders", "stacks/payments"}
+    assert all(c.fields["pr_group"].value == "root" for c in candidates)

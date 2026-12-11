@@ -321,6 +321,11 @@ def test_single_account_binding_hash_matches_master(tmp_path):
     payload = Orchestrator(store, cfg)._target_payload(TF_TARGET)
     assert "provider_roles" not in str(payload)
     assert binding_identity(bound_unit_from_payload(payload))["binding_hash"] == MASTER_HASH_ORCHESTRATOR_PAYLOAD
+    for group in ("repo", "root"):
+        assert Orchestrator(store, cfg)._target_payload({**TF_TARGET, "pr_group": group}) == payload
+        assert binding_identity(bound_unit_from_payload({**payload, "pr_group": group}))["binding_hash"] == MASTER_HASH_ORCHESTRATOR_PAYLOAD
+    with pytest.raises(ValueError, match="pr_group"):
+        parse_target({**payload, "pr_group": "workspace"})
     rich = {"account_id": "123456789012", "branch": "main", "engine": "terraform",
             "plan_role_arn": "arn:aws:iam::123456789012:role/plan", "apply_role_arn": "arn:aws:iam::123456789012:role/apply",
             "region": "us-east-1", "repo": "acme/infra", "revision": "c" * 40, "root": ".", "state_bucket": "state-test",

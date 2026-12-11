@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import base64
+import hashlib
+import re
 import asyncio
 import logging
 import time
@@ -63,6 +66,8 @@ class RepositoryDecisions:
             remediation = self.store.get_remediation(run["remediation_id"])
             if remediation:
                 run.update(status=remediation.status, url=remediation.github_run_url)
+        # Prepared code stays in persisted orchestration state, not the UI result.
+        lanes.pop("pr_groups", None)
         return {"id": batch.id, "repo": batch.repo, "status": batch.status,
                 "lanes": lanes, "audit": json.loads(batch.audit_json)}
 
@@ -201,8 +206,9 @@ class RepositoryDecisions:
         updates = plan.get("updates", [])
         def resource_key(f, address):
             return (f.root_dir, f.workspace, f.target_id, f.state_lineage, f.account_id, f.region, address)
-        update_resources = {resource_key(self.store.get_finding(u["finding_id"]), address)
-                            for u in updates for address in u["scoped_addresses"]}
+        update_resources = {resource_key(self.store.get_finding(u["finding_id"]), address): group
+                            for group, selected in self.update_groups(updates).items()
+                            for u in selected for address in u["scoped_addresses"]}
         held, immediate = [], []
         for restore in plan.get("restores", []):
             f = self.store.get_finding(restore["finding_id"])
@@ -210,14 +216,17 @@ class RepositoryDecisions:
             path = restore["item"].get("attribute_path")
             restore["reviewed_changes"] = [c for c in json.loads(f.changes_json)
                 if not path or c.get("path") == path]
-            (held if resource_key(f, address) in update_resources else immediate).append(restore)
+            if resource_key(f, address) in update_resources:
+                restore["pr_group"] = update_resources[resource_key(f, address)]
+                held.append(restore)
+            else:
+                immediate.append(restore)
         self.save(batch, held_restores=held)
         # Different-resource restores do not wait for patch generation or PR merge.
         runs = await self.restore(immediate, actor, authorized_by)
         self.save(batch, restore_runs=runs)
         if updates:
-            pr = await self.publish(batch, updates, actor)
-            self.save(batch, "waiting_pr", pr=pr)
+            await self.publish_groups(batch, updates, actor)
         deferred_findings = set()
         for defer in plan.get("defers", []):
             f = self.store.get_finding(defer["finding_id"])
@@ -247,26 +256,173 @@ class RepositoryDecisions:
             runs.append({"remediation_id": rem.id, "finding_ids": list(group)})
         return runs
 
-    async def publish(self, batch, updates, actor):
+    async def prepare(self, work, updates):
         from ..agents.patcher import patch_terraform_workspace
         from ..agents.patcher_workspace import prepare_adoption
         from .orchestrator import _approved_adoptions
         first = self.store.get_finding(updates[0]["finding_id"])
-        branch = f"msp/drift-fix-{batch.id}"
         approvals, summaries, scope = [], [], set()
         model, region = self.o.settings.resolve_patcher_model(self.store.get_model_preferences().patcher)
         patcher_settings = self.o.settings.model_copy(update={"patcher_model_id": model, "patcher_bedrock_region": region})
+        for update in updates:
+            f = self.store.get_finding(update["finding_id"])
+            if f.fingerprint != update["expected_fingerprint"]:
+                raise RuntimeError("Evidence changed during repository patch generation")
+            meta = dict(update.get("approval_meta") or {})
+            dedicated = any(meta.get(k) for k in ("allowed_imports", "approved_creates", "expected_values"))
+            adoptions = None if dedicated else _approved_adoptions(f, update.get("adoption_paths"))
+            meta["approved_adoptions"] = adoptions or []
+            target = self.o._verified_target_for(f)
+            reviewed = self.o.reviewed_identity(f, target) if target else None
+            prepared = {}
+            if adoptions:
+                payload = self.o._target_payload(target) if target else {}
+                secret_names = frozenset(v["name"] for v in payload.get("secret_vars", []))
+                prepared["prepared_adoption"] = prepare_adoption(work, f.root_dir,
+                    tuple(payload.get("var_files") or []), adoptions,
+                    runtime_names=frozenset(payload.get("provider_variables") or {}) | secret_names,
+                    secret_names=secret_names)
+            instructions = update["extra_instructions"]
+            if update.get("engineer_prompt", "").strip():
+                instructions += "\nEngineer implementation request within the approved scope:\n" + update["engineer_prompt"].strip()
+            patch = await patch_terraform_workspace(repo_dir=work, finding=f,
+                settings=patcher_settings, extra_instructions=instructions,
+                approved_adoptions=adoptions, **prepared)
+            if not patch.modified_files or not patch.diff.strip():
+                raise RuntimeError("Patcher saved no changes for a selected finding")
+            scope.update(update["scoped_addresses"])
+            summaries.append(patch.summary)
+            approvals.append({"finding_id": f.id, "fingerprint": f.fingerprint,
+                "target_id": f.target_id, "root_dir": f.root_dir, "workspace": f.workspace,
+                "reviewed_identity": reviewed, "approved_addresses": update["scoped_addresses"], **meta})
+        files, _ = self.o._validate_and_scan_patch_files(work, ".")
+        meta = dict(updates[0].get("approval_meta") or {})
+        # Same-state adoptions share one target gate; other selected states are planned as consumers.
+        same = [a for a in approvals if a["target_id"] == first.target_id and a["root_dir"] == first.root_dir
+                and a["workspace"] == first.workspace]
+        for key in ("approved_adoptions", "allowed_imports", "approved_creates", "approved_replaces",
+                    "expected_values", "scoped_custom_addresses"):
+            meta[key] = [v for a in same for v in a.get(key, [])]
+        meta["repository_decisions"] = approvals
+        for approval in approvals:
+            current = self.store.get_finding(approval["finding_id"])
+            if not current or current.fingerprint != approval["fingerprint"]:
+                raise RuntimeError("Evidence changed before repository PR publication")
+        scope = {address for approval in same for address in approval["approved_addresses"]}
+        return files, summaries, scope, meta
+
+    def update_groups(self, updates):
+        groups = {}
+        for update in updates:
+            finding = self.store.get_finding(update["finding_id"])
+            target = self.o._verified_target_for(finding) or {}
+            key = "root:" + target.get("root_dir", finding.root_dir) if target.get("pr_group") == "root" else "repo"
+            groups.setdefault(key, []).append(update)
+        return groups
+
+    @staticmethod
+    def group_slug(group):
+        return re.sub(r"[^a-zA-Z0-9-]+", "-", group).strip("-")[:60] + "-" + hashlib.sha256(group.encode()).hexdigest()[:8]
+
+    async def publish_groups(self, batch, updates, actor):
+        # Keep the watcher from restarting preflight while the request is still generating patches.
+        async def heartbeat():
+            while True:
+                await asyncio.sleep(30)
+                self.save(batch, publication_lease=time.time() + 300)
+        self.save(batch, publication_lease=time.time() + 300)
+        lease = asyncio.create_task(heartbeat())
+        try:
+            await self._publish_groups(batch, updates, actor)
+        finally:
+            lease.cancel()
+            with suppress(asyncio.CancelledError):
+                await lease
+            self.save(batch, publication_lease=0)
+
+    async def _publish_groups(self, batch, updates, actor):
+        lanes = json.loads(batch.lanes_json)
+        groups = lanes.get("pr_groups")
+        if groups is None:
+            proposed = self.update_groups(updates)
+            if len(proposed) == 1:
+                key, selected = next(iter(proposed.items()))
+                groups = [{"group": key, "members": [key], "updates": selected}]
+            else:
+                # Generate all proposed patches against one checkout, before any publication.
+                # Transitive file overlap combines groups, including shared local modules.
+                groups = []
+                with tempfile.TemporaryDirectory(prefix="msp-repo-groups-") as tmp:
+                    work = Path(tmp) / "repo"
+                    self.o._prepare_repo_workspace(work, f"msp/drift-fix-{batch.id}", self.store.get_finding(updates[0]["finding_id"]))
+                    previous = {}
+                    for key, selected in proposed.items():
+                        files, summaries, scope, meta = await self.prepare(work, selected)
+                        contents = {str(name): base64.b64encode((work / name).read_bytes()).decode()
+                                    if (work / name).exists() else None for name in set(map(str, files)) | set(previous)}
+                        # The validator returns the cumulative diff; compare snapshots to find this group's writes.
+                        touched = {name for name in contents if name not in previous or contents[name] != previous[name]}
+                        previous = contents
+                        groups.append({"group": key, "members": [key], "updates": selected,
+                                       "files": sorted(touched), "summaries": summaries, "meta": meta})
+                    merged = []
+                    for group in groups:
+                        overlaps = [other for other in merged if set(other["files"]) & set(group["files"])]
+                        for other in overlaps:
+                            merged.remove(other)
+                            group["members"] += other["members"]
+                            group["updates"] += other["updates"]
+                            group["files"] = sorted(set(group["files"]) | set(other["files"]))
+                            group["summaries"] += other["summaries"]
+                            group["meta"]["repository_decisions"] += other["meta"]["repository_decisions"]
+                        group["group"] = "+".join(sorted(group["members"]))
+                        merged.append(group)
+                    groups = merged
+                    for group in groups:
+                        group["contents"] = {name: previous[name] for name in group["files"]}
+                        first = self.store.get_finding(group["updates"][0]["finding_id"])
+                        same = [a for a in group["meta"]["repository_decisions"] if
+                                (a["target_id"], a["root_dir"], a["workspace"]) == (first.target_id, first.root_dir, first.workspace)]
+                        for key in ("approved_adoptions", "allowed_imports", "approved_creates", "approved_replaces",
+                                    "expected_values", "scoped_custom_addresses"):
+                            group["meta"][key] = [v for a in same for v in a.get(key, [])]
+                overlaps = [g["members"] for g in groups if len(g["members"]) > 1]
+                if overlaps:
+                    audit = json.loads(batch.audit_json)
+                    audit.append({"event": "pr_groups_merged", "reason": "Patches touch shared file paths", "groups": overlaps})
+                    batch.audit_json = json.dumps(audit)
+                    self.save(batch, message="PR groups sharing file paths were merged automatically", merged_groups=overlaps)
+            self.save(batch, pr_groups=groups)
+        prs = list(json.loads(batch.lanes_json).get("prs", []))
+        for group in groups:
+            if any(pr.get("group") == group["group"] for pr in prs):
+                continue
+            if group["group"] == "repo" and len(groups) == 1:
+                pr = await self.publish(batch, group["updates"], actor)
+            else:
+                pr = await self.publish(batch, group["updates"], actor, group=group["group"], prepared=group)
+            prs.append({**pr, "group": group["group"]})
+            self.save(batch, prs=prs, pr=prs[0])
+        self.save(batch, "waiting_pr", prs=prs, pr=prs[0])
+
+    async def publish(self, batch, updates, actor, *, group="repo", prepared=None):
+        first = self.store.get_finding(updates[0]["finding_id"])
+        branch = f"msp/drift-fix-{batch.id}" + ("-" + self.group_slug(group) if group != "repo" else "")
         from .operations import digest
         rem = Remediation(finding_id=first.id, direction="update_iac", status="running", branch_name=branch,
             decided_by=actor, bound_fingerprint=first.fingerprint, bound_drift_hash=first.drift_hash)
         operation_key, operation, acquired = self.o.operations.claim(
-            first, digest(updates), rem, request_id=batch.id)
+            first, digest(updates), rem, request_id=batch.id if group == "repo" else batch.id + ":" + group)
         rem = Remediation.model_validate(self.o.operations.remediation(operation))
         rem.branch_name = branch
         if acquired:
             self.o.operations.save(operation_key, operation, remediation=rem.model_dump(mode="json"))
         rem = self.store.restore_remediation_projection(rem)
-        self.save(batch, update_operation={"key": operation_key, "id": rem.id, "finding_id": first.id})
+        journals = json.loads(batch.lanes_json).get("update_operations", {})
+        journals[group] = {"key": operation_key, "id": rem.id, "finding_id": first.id}
+        self.save(batch, update_operations=journals)
+        if group == "repo":
+            self.save(batch, update_operation=journals[group])
         if not acquired:
             raise HTTPException(409, "Repository publication is already owned by another worker")
         heartbeat = asyncio.create_task(self.o._operation_heartbeat(operation_key, operation))
@@ -274,51 +430,26 @@ class RepositoryDecisions:
             with tempfile.TemporaryDirectory(prefix="msp-repo-patch-") as tmp:
                 work = Path(tmp) / "repo"
                 self.o._prepare_repo_workspace(work, branch, first)
-                for update in updates:
-                    f = self.store.get_finding(update["finding_id"])
-                    if f.fingerprint != update["expected_fingerprint"]:
-                        raise RuntimeError("Evidence changed during repository patch generation")
-                    meta = dict(update.get("approval_meta") or {})
-                    dedicated = any(meta.get(k) for k in ("allowed_imports", "approved_creates", "expected_values"))
-                    adoptions = None if dedicated else _approved_adoptions(f, update.get("adoption_paths"))
-                    meta["approved_adoptions"] = adoptions or []
-                    target = self.o._verified_target_for(f)
-                    reviewed = self.o.reviewed_identity(f, target) if target else None
-                    prepared = {}
-                    if adoptions:
-                        payload = self.o._target_payload(target) if target else {}
-                        secret_names = frozenset(v["name"] for v in payload.get("secret_vars", []))
-                        prepared["prepared_adoption"] = prepare_adoption(work, f.root_dir,
-                            tuple(payload.get("var_files") or []), adoptions,
-                            runtime_names=frozenset(payload.get("provider_variables") or {}) | secret_names,
-                            secret_names=secret_names)
-                    instructions = update["extra_instructions"]
-                    if update.get("engineer_prompt", "").strip():
-                        instructions += "\nEngineer implementation request within the approved scope:\n" + update["engineer_prompt"].strip()
-                    patch = await patch_terraform_workspace(repo_dir=work, finding=f,
-                        settings=patcher_settings, extra_instructions=instructions,
-                        approved_adoptions=adoptions, **prepared)
-                    if not patch.modified_files or not patch.diff.strip():
-                        raise RuntimeError("Patcher saved no changes for a selected finding")
-                    scope.update(update["scoped_addresses"])
-                    summaries.append(patch.summary)
-                    approvals.append({"finding_id": f.id, "fingerprint": f.fingerprint,
-                        "target_id": f.target_id, "root_dir": f.root_dir, "workspace": f.workspace,
-                        "reviewed_identity": reviewed, "approved_addresses": update["scoped_addresses"], **meta})
-                files, _ = self.o._validate_and_scan_patch_files(work, ".")
-                meta = dict(updates[0].get("approval_meta") or {})
-                # Same-state adoptions share one target gate; other selected states are planned as consumers.
-                same = [a for a in approvals if a["target_id"] == first.target_id and a["root_dir"] == first.root_dir
-                        and a["workspace"] == first.workspace]
-                for key in ("approved_adoptions", "allowed_imports", "approved_creates", "approved_replaces",
-                            "expected_values", "scoped_custom_addresses"):
-                    meta[key] = [v for a in same for v in a.get(key, [])]
-                meta["repository_decisions"] = approvals
-                for approval in approvals:
-                    current = self.store.get_finding(approval["finding_id"])
-                    if not current or current.fingerprint != approval["fingerprint"]:
-                        raise RuntimeError("Evidence changed before repository PR publication")
-                scope = {address for approval in same for address in approval["approved_addresses"]}
+                if prepared and "contents" in prepared:
+                    for update in updates:
+                        if self.store.get_finding(update["finding_id"]).fingerprint != update["expected_fingerprint"]:
+                            raise RuntimeError("Evidence changed before repository PR publication")
+                    meta, summaries = prepared["meta"], prepared["summaries"]
+                    same = [a for a in meta["repository_decisions"] if
+                            (a["target_id"], a["root_dir"], a["workspace"]) == (first.target_id, first.root_dir, first.workspace)]
+                    scope = {address for a in same for address in a["approved_addresses"]}
+                    for name, content in prepared["contents"].items():
+                        path = work / name
+                        if content is None:
+                            path.unlink(missing_ok=True)
+                        else:
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            path.write_bytes(base64.b64decode(content))
+                    files, _ = self.o._validate_and_scan_patch_files(work, ".")
+                    if set(map(str, files)) != set(prepared["files"]):
+                        raise RuntimeError("PR patch changed since group preparation")
+                else:
+                    files, summaries, scope, meta = await self.prepare(work, updates)
                 pr, base, head, record = await self.o._commit_push_and_open_pr(work, branch, first,
                     decided_by=actor, rationale="Repository drift decisions", patch_summary="\n".join(summaries),
                     verified_files=files, scoped_addresses=sorted(scope), approval_meta=meta,
@@ -345,45 +476,82 @@ class RepositoryDecisions:
         for repo in repos:
             for batch in self.store.list_repository_batches(repo):
                 lanes = json.loads(batch.lanes_json)
-                if batch.status in {"running", "waiting_error"} and lanes.get("update_operation"):
-                    journal = lanes["update_operation"]
-                    f = self.store.get_finding(journal["finding_id"])
-                    _, document = self.o.operations.read(journal["key"])
-                    operation = document.get("operation") or {}
-                    if operation.get("phase") == "publishing":
-                        rem = Remediation.model_validate(self.o.operations.remediation(operation))
-                        key, claimed, acquired = self.o.operations.claim(f, operation["request"], rem, request_id=batch.id)
-                        if acquired:
-                            pr, base, head, record = await self.o._recover_publication(f, key, claimed)
-                            rem.pr_number, rem.pr_url = pr["number"], pr["html_url"]
-                            rem.base_sha, rem.head_sha = base, head
-                            rem.approval_record_json = json.dumps(record)
-                            rem.branch_name = record["branch"]
-                            rem = self.store.restore_remediation_projection(rem)
-                            self.o._finish_patch(f, rem, key, claimed)
-                            self.save(batch, "waiting_pr", pr={"url": rem.pr_url, "number": rem.pr_number, "remediation_id": rem.id})
-                    elif operation.get("phase") == "generating" and operation.get("lease", 0) < time.time():
-                        data = json.loads(batch.request_json)
-                        pr = await self.publish(batch, lanes["plan"]["updates"], data["actor"])
-                        self.save(batch, "waiting_pr", pr=pr)
-                    elif operation.get("phase") in {"failed", "stale"}:
-                        self.save(batch, "waiting_restore" if lanes.get("restore_runs") else "needs_decisions",
-                                  final_status="needs_decisions", message="Patch preparation ended; review the current drift and choose again")
-                    elif operation.get("phase") == "pr_open":
-                        rem = self.store.get_remediation(journal["id"])
+                if batch.status in {"running", "waiting_error"}:
+                    if lanes.get("publication_lease", 0) > time.time():
+                        continue
+                    journals = lanes.get("update_operations") or ({"repo": lanes["update_operation"]} if lanes.get("update_operation") else {})
+                    prs = list(lanes.get("prs", []))
+                    busy = False
+                    for group, journal in journals.items():
+                        if any(pr.get("group", "repo") == group for pr in prs):
+                            continue
+                        f = self.store.get_finding(journal["finding_id"])
+                        _, document = self.o.operations.read(journal["key"])
+                        operation = document.get("operation") or {}
+                        if operation.get("phase") == "publishing":
+                            rem = Remediation.model_validate(self.o.operations.remediation(operation))
+                            key, claimed, acquired = self.o.operations.claim(f, operation["request"], rem,
+                                request_id=batch.id if group == "repo" else batch.id + ":" + group)
+                            if acquired:
+                                pr, base, head, record = await self.o._recover_publication(f, key, claimed)
+                                rem.pr_number, rem.pr_url = pr["number"], pr["html_url"]
+                                rem.base_sha, rem.head_sha = base, head
+                                rem.approval_record_json = json.dumps(record)
+                                rem.branch_name = record["branch"]
+                                rem = self.store.restore_remediation_projection(rem)
+                                self.o._finish_patch(f, rem, key, claimed)
+                            else:
+                                busy = True
+                                continue
+                        elif operation.get("phase") == "pr_open":
+                            rem = self.store.get_remediation(journal["id"])
+                        elif operation.get("phase") in {"failed", "stale"}:
+                            self.save(batch, final_status="needs_decisions",
+                                      message="Patch preparation ended; review the current drift and choose again")
+                            continue
+                        else:
+                            busy = busy or operation.get("lease", 0) > time.time()
+                            continue
                         if rem and rem.pr_number:
-                            self.save(batch, "waiting_pr", pr={"url": rem.pr_url, "number": rem.pr_number, "remediation_id": rem.id})
+                            prs.append({"group": group, "url": rem.pr_url, "number": rem.pr_number, "remediation_id": rem.id})
+                            self.save(batch, prs=prs, pr=prs[0])
+                    lanes = json.loads(batch.lanes_json)
+                    if busy:
+                        continue
+                    elif lanes.get("final_status"):
+                        self.save(batch, "waiting_pr" if prs else "waiting_restore" if lanes.get("restore_runs") else "needs_decisions")
+                    elif lanes.get("pr_groups") or lanes.get("plan"):
+                        data = json.loads(batch.request_json)
+                        await self.publish_groups(batch, lanes["plan"]["updates"], data["actor"])
+                    elif prs:  # legacy single-operation batches
+                        self.save(batch, "waiting_pr")
                 lanes = json.loads(batch.lanes_json)
                 if batch.status == "waiting_pr":
-                    rem = self.store.get_remediation(lanes["pr"]["remediation_id"])
-                    if rem.status == "pr_merged":
-                        held = lanes.get("held_restores", [])
-                        if held:
-                            await self.refresh(batch, [self.store.get_finding(it["finding_id"]) for it in held], held=True)
+                    prs = lanes.get("prs") or ([lanes["pr"]] if lanes.get("pr") else [])
+                    merged, closed, pending = set(), False, False
+                    for pr in prs:
+                        rem = self.store.get_remediation(pr["remediation_id"])
+                        if rem and rem.status == "pr_merged":
+                            merged.add(pr.get("group", "repo"))
+                        elif rem and rem.status in {"pr_closed", "unexpected_merge"}:
+                            closed = True
                         else:
-                            self.save(batch, "waiting_restore" if lanes.get("restore_runs") else "completed")
-                    elif rem.status in {"pr_closed", "unexpected_merge"}:
-                        self.save(batch, "needs_decisions", message="PR was closed or merged at unreviewed revisions")
+                            pending = True
+                    if closed:
+                        self.save(batch, final_status="needs_decisions", message="PR was closed or merged at unreviewed revisions")
+                    ready = []
+                    for item in lanes.get("held_restores", []):
+                        group = next((g["group"] for g in lanes.get("pr_groups", [])
+                            if item.get("pr_group") in g.get("members", []) or
+                            any(u["finding_id"] == item["finding_id"] for u in g["updates"])), "repo")
+                        if group in merged:
+                            ready.append(item)
+                    if ready:
+                        self.save(batch, refreshing_restores=ready)
+                        await self.refresh(batch, [self.store.get_finding(it["finding_id"]) for it in ready], held=True)
+                    elif not pending:
+                        self.save(batch, "waiting_restore" if lanes.get("restore_runs") else
+                                  json.loads(batch.lanes_json).get("final_status", "completed"))
                 if batch.status == "waiting_restore":
                     for run in lanes.get("restore_runs", []):
                         rem = self.store.get_remediation(run["remediation_id"])
@@ -398,7 +566,8 @@ class RepositoryDecisions:
     async def resume_held(self, batch):
         lanes = json.loads(batch.lanes_json)
         remaining = []
-        for item in lanes.get("held_restores", []):
+        ready = lanes.get("refreshing_restores", lanes.get("held_restores", []))
+        for item in ready:
             f = self.store.get_finding(item["finding_id"])
             if not f or f.status == "resolved":
                 continue
@@ -408,13 +577,19 @@ class RepositoryDecisions:
             all_selected = [c for held in lanes.get("held_restores", []) if held["finding_id"] == f.id
                             for c in held["reviewed_changes"]]
             if not selected or any(c not in current for c in selected) or any(c not in all_selected for c in current):
-                self.save(batch, "needs_decisions", message="Held restore drift changed after merge")
+                self.save(batch, "waiting_pr" if lanes.get("prs") else "needs_decisions",
+                          final_status="needs_decisions", held_restores=[], refreshing_restores=[],
+                          message="Held restore drift changed after merge")
                 return
             remaining.append(item)
         data = json.loads(batch.request_json)
         runs = await self.restore(remaining, data["actor"], data["authorized_by"])
-        self.save(batch, "waiting_restore" if runs else "completed",
-                  restore_runs=lanes.get("restore_runs", []) + runs, held_restores=[])
+        held = [item for item in lanes.get("held_restores", []) if item not in ready]
+        has_prs = bool(lanes.get("prs") or lanes.get("pr"))
+        self.save(batch, "waiting_pr" if has_prs else "waiting_restore" if runs else "completed",
+                  restore_runs=lanes.get("restore_runs", []) + runs, held_restores=held, refreshing_restores=[])
+        if has_prs:
+            await self.advance()
 
 
     async def watch(self):
