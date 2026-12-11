@@ -1,0 +1,25 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "GitHubOidcDefaultBranches",
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::135443845882:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": [
+            "repo:TumblerWarren/msp-iac-compute-security:ref:refs/heads/main",
+            "repo:TumblerWarren/msp-iac-edge-platform:ref:refs/heads/main",
+            "repo:TumblerWarren/msp-iac-microservices-monorepo:ref:refs/heads/release"
+          ]
+        }
+      }
+    }
+  ]
+}

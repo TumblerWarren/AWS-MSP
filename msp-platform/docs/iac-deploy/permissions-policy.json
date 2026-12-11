@@ -1,0 +1,106 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "StateObjects",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": [
+        "arn:aws:s3:::msp-sandbox-tfstate-135443845882/msp-iac-compute-security/*",
+        "arn:aws:s3:::msp-sandbox-tfstate-135443845882/msp-iac-microservices/*",
+        "arn:aws:s3:::msp-sandbox-tfstate-135443845882/msp-edge-env/*"
+      ]
+    },
+    {
+      "Sid": "StateBucketList",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+      "Resource": "arn:aws:s3:::msp-sandbox-tfstate-135443845882"
+    },
+    {
+      "Sid": "WorkloadBuckets",
+      "Effect": "Allow",
+      "Action": "s3:*",
+      "Resource": ["arn:aws:s3:::msp-sec-app-*", "arn:aws:s3:::msp-edge-*"]
+    },
+    {
+      "Sid": "NeverTouchTheStateBucketItself",
+      "Effect": "Deny",
+      "Action": [
+        "s3:DeleteBucket",
+        "s3:PutBucketPolicy",
+        "s3:DeleteBucketPolicy",
+        "s3:PutBucketVersioning",
+        "s3:PutLifecycleConfiguration",
+        "s3:PutEncryptionConfiguration",
+        "s3:PutBucketPublicAccessBlock"
+      ],
+      "Resource": "arn:aws:s3:::msp-sandbox-tfstate-135443845882"
+    },
+    {
+      "Sid": "RegionalServices",
+      "Effect": "Allow",
+      "Action": ["ec2:*", "logs:*", "cloudwatch:*", "sqs:*", "sns:*", "dynamodb:*"],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": { "aws:RequestedRegion": "ap-south-1" }
+      }
+    },
+    {
+      "Sid": "EbsEncryption",
+      "Effect": "Allow",
+      "Action": ["kms:DescribeKey", "kms:CreateGrant", "kms:GenerateDataKeyWithoutPlaintext", "kms:Decrypt"],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": { "kms:ViaService": "ec2.ap-south-1.amazonaws.com" }
+      }
+    },
+    {
+      "Sid": "IamForNamedResources",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole", "iam:DeleteRole", "iam:GetRole", "iam:UpdateRole", "iam:UpdateAssumeRolePolicy",
+        "iam:TagRole", "iam:UntagRole", "iam:ListRolePolicies", "iam:ListAttachedRolePolicies",
+        "iam:ListInstanceProfilesForRole", "iam:AttachRolePolicy", "iam:DetachRolePolicy",
+        "iam:PutRolePolicy", "iam:GetRolePolicy", "iam:DeleteRolePolicy",
+        "iam:CreatePolicy", "iam:DeletePolicy", "iam:GetPolicy", "iam:GetPolicyVersion", "iam:ListPolicyVersions",
+        "iam:CreatePolicyVersion", "iam:DeletePolicyVersion", "iam:TagPolicy", "iam:UntagPolicy",
+        "iam:CreateInstanceProfile", "iam:DeleteInstanceProfile", "iam:GetInstanceProfile",
+        "iam:AddRoleToInstanceProfile", "iam:RemoveRoleFromInstanceProfile",
+        "iam:TagInstanceProfile", "iam:UntagInstanceProfile"
+      ],
+      "Resource": [
+        "arn:aws:iam::135443845882:role/msp-*",
+        "arn:aws:iam::135443845882:policy/msp-*",
+        "arn:aws:iam::135443845882:instance-profile/msp-*"
+      ]
+    },
+    {
+      "Sid": "PassWorkloadRoles",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::135443845882:role/msp-*",
+      "Condition": {
+        "StringEquals": { "iam:PassedToService": "ec2.amazonaws.com" }
+      }
+    },
+    {
+      "Sid": "NeverTouchMspPlatformRoles",
+      "Effect": "Deny",
+      "Action": "iam:*",
+      "Resource": [
+        "arn:aws:iam::135443845882:role/msp-ci-*",
+        "arn:aws:iam::135443845882:role/msp-platform-*",
+        "arn:aws:iam::135443845882:role/msp-investigator-*",
+        "arn:aws:iam::135443845882:role/msp-iac-deploy",
+        "arn:aws:iam::135443845882:policy/msp-iac-deploy"
+      ]
+    },
+    {
+      "Sid": "ReadForPlanning",
+      "Effect": "Allow",
+      "Action": ["iam:GetOpenIDConnectProvider", "iam:ListRoles", "iam:ListPolicies", "iam:ListInstanceProfiles"],
+      "Resource": "*"
+    }
+  ]
+}
