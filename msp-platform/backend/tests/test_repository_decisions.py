@@ -264,3 +264,24 @@ def test_one_finding_can_mix_adoption_and_custom_update_in_one_batch(tmp_path, m
     asyncio.run(service.submit("acme/infra", req, "engineer", None))
     assert len(publish.call_args.args[1]) == 3
     assert len([u for u in publish.call_args.args[1] if u["finding_id"] == "f0"]) == 2
+
+
+def test_publication_recovery_keeps_the_repository_branch(tmp_path, monkeypatch):
+    from app.models import Remediation
+    store, orch, service = setup(tmp_path)
+    f = store.get_finding("f0")
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra", request_id="recover"))
+    branch = f"msp/drift-fix-{batch.id}"
+    rem = Remediation(finding_id=f.id, direction="update_iac", status="running",
+                      bound_fingerprint=f.fingerprint, bound_drift_hash=f.drift_hash)
+    key, op, _ = orch.operations.claim(f, "request-digest", rem, request_id=batch.id)
+    def expire(document):
+        document["operation"].update(phase="publishing", lease=0)
+    orch.operations.mutate(key, expire)
+    service.save(batch, update_operation={"key": key, "id": rem.id, "finding_id": f.id})
+    monkeypatch.setattr(orch, "_recover_publication", AsyncMock(return_value=(
+        {"number": 1, "html_url": "https://example.com/pr"}, "a"*40, "b"*40, {"branch": branch})))
+    asyncio.run(service.advance())
+    recovered = store.get_remediation(rem.id)
+    assert recovered.branch_name == branch and recovered.status == "pr_open"
+    assert store.list_repository_batches("acme/infra")[0].status == "waiting_pr"

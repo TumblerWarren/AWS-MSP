@@ -344,6 +344,8 @@ class RepositoryDecisions:
                             rem.pr_number, rem.pr_url = pr["number"], pr["html_url"]
                             rem.base_sha, rem.head_sha = base, head
                             rem.approval_record_json = json.dumps(record)
+                            rem.branch_name = record["branch"]
+                            rem = self.store.restore_remediation_projection(rem)
                             self.o._finish_patch(f, rem, key, claimed)
                             self.save(batch, "waiting_pr", pr={"url": rem.pr_url, "number": rem.pr_number, "remediation_id": rem.id})
                     elif operation.get("phase") == "generating" and operation.get("lease", 0) < time.time():
