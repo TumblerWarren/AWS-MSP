@@ -24,6 +24,7 @@ from msp_adapters import (
     get_adapter,
     is_registered,
 )
+from msp_adapters.ci_inference import AWS_ROLE, Hint, is_workflow
 from msp_adapters.detection import IGNORED_DISCOVERY_DIRS
 from msp_adapters.provider_lock import pinned_message
 
@@ -101,6 +102,8 @@ def _branch_changed(candidate: dict[str, Any], current: str) -> HTTPException:
 
 def _map_adapter_error_to_field(message: str) -> str:
     low = message.lower()
+    if "secret_vars" in low or "secret ref" in low or "secret arn" in low:
+        return "secret_vars"
     for field in ("encryption_kms_key_arn", "encryption_passphrase_secret_ref"):
         if field in low:
             return field
@@ -232,7 +235,7 @@ def _should_fetch_for_discovery(rel_path: str) -> bool:
     if any(part in IGNORED_DISCOVERY_DIRS for part in posix.parts):
         return False
     if rel_path.startswith(".github/"):
-        return False
+        return is_workflow(rel_path)
     name = posix.name
     lower = name.lower()
     if lower in (
@@ -264,7 +267,7 @@ def _should_fetch_for_discovery(rel_path: str) -> bool:
         return True
     if name.startswith("Pulumi.") and name.endswith((".yaml", ".yml")):
         return True
-    if rel_path.endswith((".tf", ".tf.json", ".tofu", ".hcl", ".template")):
+    if rel_path.endswith((".tf", ".tf.json", ".tofu", ".hcl", ".tfbackend", ".template")):
         return True
     # Variable files and templates are inputs to the plan; compatibility must read them.
     if rel_path.endswith((".tfvars", ".tfvars.json", ".tftpl")):
@@ -305,7 +308,11 @@ async def _fetch_blob_texts(
             "template.json",
         ):
             return (0, path)
-        return (1, path)
+        if is_workflow(path) or path.endswith(".tfbackend") or PurePosixPath(path).name in (
+            ".tool-versions", "atlantis.yaml", "atlantis.yml",
+        ):
+            return (1, path)
+        return (2, path)
 
     selected = sorted(candidates_list, key=_priority)[:_MAX_FETCH_FILES]
     if not selected:
@@ -415,6 +422,16 @@ def _status_for_discovered(supported: bool, overall_status: str) -> str:
     return "needs_input"
 
 
+def _inferred_key(discovered: DiscoveredUnit) -> str:
+    if not discovered.inferred_environment:
+        return ""
+    fields = discovered.provenance
+    return identify(*(
+        (fields[key].value, fields[key].references, fields[key].source if fields[key].needs_input and not fields[key].references else "")
+        for key in ("workspace", "var_files") if key in fields
+    ))
+
+
 def _find_carry_over_source(
     previous: list[dict[str, Any]],
     repo_id: int,
@@ -422,6 +439,7 @@ def _find_carry_over_source(
     root_dir: str,
     engine: str,
     workspace: str | None = None,
+    inferred_key: str = "",
 ) -> dict[str, Any] | None:
     """Find the best prior target/candidate for the same repo+path+engine to carry binding fields forward."""
     priority = {
@@ -439,6 +457,7 @@ def _find_carry_over_source(
         and (item.get("root_dir") or ".") == root_dir
         and (item.get("engine") or "terraform") == engine
         and item.get("status") in priority
+        and (not inferred_key or item.get("inferred_key") == inferred_key)
     ]
     matches.sort(
         key=lambda item: (
@@ -460,6 +479,7 @@ def _build_candidate_record(
     discovered: DiscoveredUnit,
     ai_note: str,
     carry_over: dict[str, Any] | None,
+    multiple_for_workspace: bool = False,
 ) -> dict[str, Any]:
     unit = discovered.unit
     report_dict = discovered.compatibility.to_dict()
@@ -468,7 +488,8 @@ def _build_candidate_record(
     if prefill.get("state_bucket") and prefill.get("state_key") and not prefill.get("state_locator"):
         prefill["state_locator"] = f"s3://{prefill['state_bucket']}/{prefill['state_key']}"
 
-    cand_id = identify(
+    inferred_key = _inferred_key(discovered)
+    identity = (
         "candidate",
         repo_id,
         branch,
@@ -477,6 +498,7 @@ def _build_candidate_record(
         unit.path,
         unit.suggested_workspace,
     )
+    cand_id = identify(*identity, inferred_key) if inferred_key else identify(*identity)
     record: dict[str, Any] = {
         "id": cand_id,
         "repo": repo,
@@ -516,17 +538,90 @@ def _build_candidate_record(
         record["variable_files"] = list(prefill["var_files"])
     if unit.engine not in {"terraform", "opentofu"}:
         record["engine_config"] = dict(prefill)
+        if unit.engine == "terragrunt":
+            specs = {spec["name"] for spec in record.get("binding_fields", [])}
+            record["engine_config"] = {key: value for key, value in prefill.items() if key in specs}
+
+    account = None
+    if discovered.provenance:
+        fields = discovered.provenance.copy()
+        fields["terraform_version"] = fields.get("engine_version", Hint(None, ""))
+        fields["variable_files"] = fields.get("var_files", Hint([], ""))
+        fields.setdefault("workspace", Hint(unit.suggested_workspace, "CLI default"))
+        fields.setdefault("workspace_key_prefix", Hint("env:", "CLI default"))
+        role = fields.get("ci_role_arn", Hint(None, ""))
+        fields["plan_role_arn"] = Hint(None, role.source if role.needs_input else "", role.references)
+        account = AWS_ROLE.fullmatch(role.value or "")
+        fields["account_id"] = Hint(account[1] if account else None, role.source, role.references)
+        fields["environment"] = fields["workspace"] if inferred_key else Hint(None, "")
+        for spec in record.get("binding_fields", []):
+            if spec.get("required"):
+                fields.setdefault(spec["name"], Hint(record.get("engine_config", {}).get(spec["name"]), ""))
+        record["provenance"] = {key: hint.provenance() for key, hint in fields.items()}
+        if account:
+            record["account_id"] = account[1]
+        if inferred_key:
+            record["inferred_key"] = inferred_key
+            record["workspace"] = unit.suggested_workspace
+            if unit.suggested_workspace:
+                environment = unit.suggested_workspace[:64]
+                if multiple_for_workspace:
+                    environment = f"{environment[:55]}-{inferred_key[:8]}"
+                record["environment"] = environment
+        if discovered.tf_vars:
+            record["proposed_secret_vars"] = [
+                {"name": name, **hint.provenance(), "required": hint.incomplete or bool(hint.references),
+                 "fix_hint": "Map this input to an SSM parameter path or Secrets Manager ARN."}
+                for name, hint in sorted(discovered.tf_vars.items())
+            ]
 
     # Carry over operator-entered values from previous candidate/target for same repo+path+engine
     if discovered.supported and carry_over:
         for field in _CARRY_OVER_FIELDS:
             val = carry_over.get(field)
+            # Inferred values describe this revision. Only reuse engineer-entered
+            # fields where the new candidate has no proposal.
+            if inferred_key and field not in {"engine_config", "managed_lockfile", "plan_role_arn",
+                                               "apply_role_arn", "account_id", "environment"}:
+                continue
+            if inferred_key and field == "environment" and carry_over.get("status") not in _ACTIVE_TARGET_STATUSES:
+                continue
+            if inferred_key and field == "account_id" and account:
+                continue
+            if field in {"plan_role_arn", "apply_role_arn"} and account and carry_over.get("account_id") != account[1]:
+                continue
             if val not in (None, "", []):
+                if inferred_key and field == "engine_config":
+                    val = {key: value for key, value in val.items() if key not in {
+                        "workspace", "engine_version", "state_bucket", "state_key", "var_files", "workspace_key_prefix",
+                    }}
                 record[field] = val
+                if field in record.get("provenance", {}):
+                    record["provenance"][field] = Hint(val, "previous binding").provenance()
         record["carried_from"] = carry_over["id"]
         record["compatibility"] = with_pinned_message(record["compatibility"], record.get("managed_lockfile"))
 
     return record
+
+
+def _check_proposed_inputs(candidate: dict[str, Any], binding: dict[str, Any]) -> None:
+    entries = binding["engine_config"].get("secret_vars")
+    mapped = {
+        entry.get("name") for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry.get("ref")
+    } if isinstance(entries, list) else set()
+    if candidate.get("engine") == "terragrunt":
+        fields = candidate.get("provenance", {})
+        if candidate.get("workspace", "default") != "default" or fields.get("workspace", {}).get("needs_input"):
+            raise _field_error("engine_config", "The Terragrunt runner only supports the default workspace; CI uses another or unresolved workspace.")
+        if candidate.get("variable_files") or fields.get("var_files", {}).get("needs_input"):
+            raise _field_error("engine_config", "The Terragrunt runner does not yet accept explicit CI variable files.")
+        refs = binding["engine_config"].get("secret_var_refs")
+        if isinstance(refs, dict):
+            mapped.update(name for name, ref in refs.items() if ref)
+    for proposal in candidate.get("proposed_secret_vars") or []:
+        if proposal.get("required", bool(proposal["references"])) and proposal["name"] not in mapped:
+            raise _field_error("secret_vars", f"Map TF_VAR_{proposal['name']} to its AWS parameter or secret.")
 
 
 def _check_variable_files(files: list[str], root_dir: str, paths: set[str]) -> None:
@@ -616,7 +711,7 @@ def _supersede_stale_candidates(
     new_records: list[dict[str, Any]],
 ) -> None:
     new_by_key = {
-        (r["engine"], r["root_dir"], r["unit_name"]): r["id"]
+        (r["engine"], r["root_dir"], r["unit_name"], r.get("inferred_key", "")): r["id"]
         for r in new_records
     }
     now = _utcnow_iso()
@@ -629,9 +724,15 @@ def _supersede_stale_candidates(
                 existing.get("engine") or "terraform",
                 existing.get("root_dir") or ".",
                 existing.get("unit_name") or "default",
+                existing.get("inferred_key", ""),
             )
             replacement = new_by_key.get(key)
-            if existing.get("revision") == new_revision and (replacement is None or replacement == existing["id"]):
+            inferred = []
+            if not replacement and not key[-1]:
+                inferred = [value for candidate_key, value in new_by_key.items()
+                            if candidate_key[:2] == key[:2] and candidate_key[-1]]
+                replacement = inferred[0] if len(inferred) == 1 else None
+            if existing.get("revision") == new_revision and not inferred and replacement in (None, existing["id"]):
                 continue
             store.transition_target(
                 existing["id"],
@@ -690,10 +791,16 @@ def router(settings: Settings, store: Store) -> APIRouter:
 
         previous = store.list_targets()
         by_id = {item["id"]: item for item in previous}
+        workspace_counts: dict[tuple[str, str, str], int] = {}
+        for item in discovered_units:
+            key = (item.unit.engine, item.unit.path, item.unit.suggested_workspace)
+            workspace_counts[key] = workspace_counts.get(key, 0) + 1
         records: list[dict[str, Any]] = []
         for item in discovered_units:
+            key = (item.unit.engine, item.unit.path, item.unit.suggested_workspace)
             carry = (
-                _find_carry_over_source(previous, repo_id, body.branch, item.unit.path, item.unit.engine, item.unit.suggested_workspace)
+                _find_carry_over_source(previous, repo_id, body.branch, item.unit.path, item.unit.engine,
+                                        item.unit.suggested_workspace, _inferred_key(item))
                 if item.supported
                 else None
             )
@@ -707,6 +814,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                     discovered=item,
                     ai_note=note,
                     carry_over=carry,
+                    multiple_for_workspace=workspace_counts[key] > 1,
                 )
             )
 
@@ -717,6 +825,11 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 changes = {key: record[key] for key in (
                     "status", "evidence", "ai_note", "compatibility", "prefill", "engine_supported",
                 )}
+                for key in ("provenance", "proposed_secret_vars", "region", "state_locator",
+                            "terraform_version", "workspace_key_prefix", "variable_files",
+                            "account_id", "environment"):
+                    if key in record or key in old:
+                        changes[key] = record.get(key)
                 store.transition_target(record["id"], old, changes)
         _supersede_stale_candidates(store, repo_id, body.branch, revision, records)
         return [
@@ -798,6 +911,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
             raise _branch_changed(candidate, current)
 
         binding = body.model_dump()
+        _check_proposed_inputs(candidate, binding)
         if not binding.get("terraform_version"):
             binding["terraform_version"] = settings.default_terraform_version
 
@@ -857,6 +971,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
 
         engine = str(target.get("engine") or "terraform")
         binding = body.model_dump(exclude={"revision"})
+        _check_proposed_inputs(target, binding)
         if not binding.get("terraform_version"):
             binding["terraform_version"] = settings.default_terraform_version
 
@@ -983,8 +1098,17 @@ def router(settings: Settings, store: Store) -> APIRouter:
         discovered_units = discover_repo(repo_tree)
         matches = [d for d in discovered_units if d.unit.engine == engine and d.unit.path == root_dir]
         unit_name = target.get("unit_name") or "default"
-        matched = next((d for d in matches if (d.unit.suggested_workspace or "default") == unit_name), None)
-        if matched is None and len(matches) == 1 and "unit_name" not in target:
+        matched = next((d for d in matches if (d.unit.suggested_workspace or "default") == unit_name
+                        and _inferred_key(d) == target.get("inferred_key", "")), None)
+        if matched is None:
+            workspace_matches = [d for d in matches if d.unit.suggested_workspace == target.get("workspace")]
+            file_matches = [d for d in workspace_matches
+                            if d.unit.prefill.get("var_files", []) == target.get("variable_files", [])]
+            if len(file_matches) == 1:
+                matched = file_matches[0]
+            elif len(workspace_matches) == 1:
+                matched = workspace_matches[0]
+        if matched is None and len(matches) == 1 and not target.get("inferred_key"):
             matched = matches[0]
         if matched is None:
             raise HTTPException(409, f"Deployment unit is missing at revision {current[:8]}. Discover the repository again.")
@@ -1000,6 +1124,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
             discovered=matched,
             ai_note="",
             carry_over=target,
+            multiple_for_workspace=sum(d.unit.suggested_workspace == matched.unit.suggested_workspace for d in matches) > 1,
         )
         if target["status"] in _ACTIVE_TARGET_STATUSES:
             new_record["rebind_target_id"] = target_id
@@ -1011,7 +1136,8 @@ def router(settings: Settings, store: Store) -> APIRouter:
         if target["status"] in _ACTIVE_TARGET_STATUSES and saved.get("rebind_target_id") != target_id:
             saved = store.transition_target(saved["id"], saved, {
                 "rebind_target_id": target_id, "rebind_from_revision": target["revision"],
-                **{key: target[key] for key in _CARRY_OVER_FIELDS if key in target},
+                **{key: new_record[key] for key in _CARRY_OVER_FIELDS if key in new_record},
+                "provenance": new_record.get("provenance"),
             })
             if saved is None:
                 raise HTTPException(409, "The current candidate changed. Refresh and try again.")
