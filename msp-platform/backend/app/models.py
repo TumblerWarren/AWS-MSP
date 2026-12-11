@@ -8,7 +8,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field as PydanticField
-from sqlalchemy import Integer
+from sqlalchemy import Integer, UniqueConstraint
 from sqlmodel import Field, SQLModel
 
 _TF_INDEX_RE = r'(?:\[(?:\d+|"(?:[^"\\]|\\.)*")\])?'
@@ -399,6 +399,7 @@ class OnboardingRecord(SQLModel, table=True):
 
 
 class RepositoryDecisionBatch(SQLModel, table=True):
+    __table_args__ = (UniqueConstraint("repo", "request_id"),)
     id: str = Field(default_factory=lambda: uuid4().hex, primary_key=True)
     repo: str = Field(index=True)
     request_id: str

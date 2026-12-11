@@ -177,3 +177,59 @@ def test_same_resource_restore_resumes_after_merge_and_scan(tmp_path, monkeypatc
     assert len(restore.call_args.args[0]) == 1
     assert restore.call_args.args[2] == "signed-in"
     assert store.list_repository_batches("acme/infra")[0].status == "completed"
+
+
+def test_combined_publication_uses_batch_branch_and_records_every_finding(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    _, orch, service = setup(tmp_path)
+    batch = service.store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra", request_id="patch"))
+    updates = [{"finding_id": f.id, "expected_fingerprint": f.fingerprint,
+        "extra_instructions": "approved custom value", "scoped_addresses": [f.address],
+        "approval_meta": {"expected_values": [{"address": f.address, "attribute_path": "instance_type", "desired_value": "t3.small"}]}}
+        for f in service.findings("acme/infra")]
+    monkeypatch.setattr(orch, "_prepare_repo_workspace", Mock())
+    monkeypatch.setattr("app.agents.patcher.patch_terraform_workspace", AsyncMock(return_value=SimpleNamespace(
+        diff="changed", modified_files=["main.tf"], summary="Update approved values")))
+    monkeypatch.setattr(orch, "_validate_and_scan_patch_files", Mock(return_value=({"main.tf"}, [])))
+    commit = AsyncMock(return_value=({"number": 1, "html_url": "https://example.com/pr"}, "a"*40, "b"*40, {}))
+    monkeypatch.setattr(orch, "_commit_push_and_open_pr", commit)
+    asyncio.run(service.publish(batch, updates, "engineer"))
+    commit.assert_awaited_once()
+    assert commit.call_args.args[1] == f"msp/drift-fix-{batch.id}"
+    record = commit.call_args.kwargs["approval_meta"]
+    assert {r["finding_id"] for r in record["repository_decisions"]} == {"f0", "f1"}
+    assert len(record["expected_values"]) == 2
+    rem = service.store.list_remediations(updates[0]["finding_id"])[0]
+    assert rem.branch_name == f"msp/drift-fix-{batch.id}"
+
+
+def test_combined_patch_still_rejects_added_provisioner(tmp_path):
+    import subprocess
+    _, orch, _ = setup(tmp_path)
+    repo = tmp_path / "git"
+    repo.mkdir()
+    base = 'resource "aws_instance" "a" { ami = "ami-123" }\nresource "aws_instance" "b" { ami = "ami-456" }\n'
+    (repo / "main.tf").write_text(base)
+    for args in (["init", "-q"], ["config", "user.email", "test@example.com"], ["config", "user.name", "Test"],
+                 ["add", "main.tf"], ["commit", "-qm", "baseline"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    (repo / "main.tf").write_text(base + 'resource "null_resource" "exec" { provisioner "local-exec" { command = "echo forbidden" } }\n')
+    with pytest.raises(RuntimeError, match="security checks"):
+        orch._validate_and_scan_patch_files(repo, ".")
+
+
+def test_repository_api_lists_all_items_and_rejects_incomplete_submit(tmp_path):
+    from app.main import create_app
+    from fastapi.testclient import TestClient
+    store, _, _ = setup(tmp_path)
+    app = create_app(Settings(_env_file=None, database_url=str(store.engine.url), api_token="engineer-token", agent_token="agent-token"))
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer engineer-token"}
+        response = client.get("/api/repositories/acme/infra/decisions", headers=headers)
+        assert response.status_code == 200
+        assert len(response.json()["findings"]) == 2
+        response = client.post("/api/repositories/acme/infra/decisions", headers=headers,
+                               json={"request_id": "incomplete", "findings": []})
+        assert response.status_code == 422
+        assert len(response.json()["detail"]["undecided"]) == 2

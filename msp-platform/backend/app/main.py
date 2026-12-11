@@ -250,6 +250,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_orch() -> Orchestrator:
         return orch
 
+    def require_idle_repository(finding_id: str) -> None:
+        finding = store.get_finding(finding_id)
+        if finding:
+            active = next((b for b in store.list_repository_batches(finding.repo) if b.active_repo), None)
+            if active:
+                raise HTTPException(409, {"message": "Repository fix already running or waiting", "batch_id": active.id})
+
     session_cookie = "msp_session"
     session_lifetime = 12 * 60 * 60
 
@@ -590,6 +597,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
+        require_idle_repository(finding_id)
         f = await o.decide_restore(
             finding_id,
             decided_by=auth_actor or "local-engineer",
@@ -610,6 +618,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         auth_actor: str | None = Depends(require_api_token),
         o: Orchestrator = Depends(get_orch),
     ) -> dict[str, Any]:
+        for selection in body.selections:
+            require_idle_repository(selection.finding_id)
         findings, remediation = await o.restore_workspace(
             body.selections,
             body.rationale,
@@ -668,6 +678,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
+        require_idle_repository(finding_id)
         f = await o.decide_update_iac(
             finding_id,
             decided_by=auth_actor or "local-engineer",
@@ -688,6 +699,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         o: Orchestrator = Depends(get_orch),
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
+        require_idle_repository(finding_id)
         f = await o.decide_update_terraform(
             finding_id,
             decided_by=auth_actor or "local-engineer",

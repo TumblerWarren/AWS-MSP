@@ -75,7 +75,7 @@ export function RepositoryDecisions({ repo, onBack }: { repo: string; onBack: ()
     {result ? <div role="status" className="console-review space-y-3">
       <h3>Batch {result.id}: {result.status}</h3>
       {result.lanes.pr && <a href={result.lanes.pr.url} target="_blank" rel="noreferrer">Review PR #{result.lanes.pr.number}</a>}
-      {result.lanes.restore_runs?.map(run => <p key={run.remediation_id}>Restore run {run.remediation_id} ? {run.finding_ids.length} resources</p>)}
+      {result.lanes.restore_runs?.map(run => <p key={run.remediation_id}>Restore run {run.remediation_id} ? {run.finding_ids.length} resources ? {run.status ?? "dispatched"} {run.url && <a href={run.url} target="_blank" rel="noreferrer">View run</a>}</p>)}
       {!!result.lanes.held_restores?.length && <p>{result.lanes.held_restores.length} restore items held until PR merge, then MSP rescans and runs them automatically if the selected drift still matches.</p>}
       {result.status === "refreshing" && <p>MSP is refreshing evidence. Unchanged choices continue automatically; new or changed drift needs a decision.</p>}
       <p>{result.lanes.message ?? result.lanes.error}</p>

@@ -464,7 +464,7 @@ export interface RepositoryDecisionResult {
   id: string; repo: string; status: string;
   lanes: {
     pr?: { url: string; number: number };
-    restore_runs?: { remediation_id: string; finding_ids: string[] }[];
+    restore_runs?: { remediation_id: string; finding_ids: string[]; status?: string; url?: string }[];
     held_restores?: { finding_id: string }[];
     message?: string; error?: string;
   };
