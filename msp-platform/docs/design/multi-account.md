@@ -110,3 +110,37 @@ bound reader ARN for read commands, or the writer ARN for the saved-plan apply c
 it removes the file after each command. Repository profiles and backend role settings are
 replaced in the projection. This uses the SDK's standard role chaining without changing
 saved-plan bytes, and works with the older supported S3 backend versions as well.
+### B implementation note: provider roles and saved plans
+
+The runner writes two generated files into the projection root, never into the repository, so the PR gate's
+diff and static checks never see them:
+
+- `zzzz_msp_provider_roles.tf` declares one ephemeral role variable per assumed provider config and holds a
+  base `provider` block for bound configs the repository does not declare.
+- `zzzz_msp_bound_providers_override.tf` is a Terraform override file. It replaces the `assume_role` of
+  each bound provider block the repository does declare. Terraform rejects an override block without a base
+  block, which is why the variables live in the first file.
+
+The role is an ephemeral input (`TF_VAR_msp_role_<hash>`), so Terraform never writes it into the saved plan.
+The files are byte-identical in every phase. Each command passes the bound plan role, except the restore apply
+step, which passes the bound apply role. This is the saved-plan answer for providers (item A used a fixed named
+profile for the backend, which the plan embeds). It needs Terraform >= 1.10 or OpenTofu >= 1.11; older engines
+refuse `provider_roles` instead of falling back to an identity that could change between plan and apply.
+
+A provider bound to exactly the role the runner session already holds (the target's `plan_role_arn` and
+`apply_role_arn`, which is the hub's `msp-ci-plan-readonly` and `msp-ci-apply` for a hub-account target)
+gets no `assume_role` block. A role cannot assume itself and the hub roles trust only GitHub OIDC. The projection
+strips the repository's `assume_role` for that provider and the provider uses the session. A binding that names
+a hub role for a member-account session, or names the session role for only one phase, is refused with a
+message, because the saved plan carries one configuration for both phases. Scoped session policies never allow
+`sts:AssumeRole` on the session's own roles.
+
+A repository provider that sets `assume_role` and has no `provider_roles` entry is refused rather than
+guessed. A repository role that differs from the bound role is a compatibility warning.
+
+Findings: `configuration.root_module` and `module_calls` give each resource address its provider config key
+(Terraform 1.10 already resolves module-passed providers to the root key). The key maps to `provider_roles`.
+The ARN account is the fallback for multi-account bindings only; single-account bindings keep the target account
+and region, so their findings and binding hash do not change. The restore authorization lists the target account
+and every `provider_roles` account. The ownership-conflict check compares account, region and state lineage of
+every selected finding, not only the first.

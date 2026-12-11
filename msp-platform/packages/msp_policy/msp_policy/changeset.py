@@ -956,22 +956,34 @@ def terraform_resource_provider_keys(plan: dict[str, Any]) -> dict[str, str]:
     return result
 
 
+def _binding_key(key: str) -> str:
+    """Plan JSON names a module-owned provider ``x.y:aws.z``. Bindings spell it ``module.x.module.y:aws.z``."""
+    module, sep, provider = key.rpartition(":")
+    return "module." + module.replace(".", ".module.") + ":" + provider if sep and not module.startswith("module.") else key
+
+
 def resource_account_region(entry: dict[str, Any], keys: dict[str, str], roles: dict[str, Any],
                             unit: UnitIdentity) -> tuple[str, str]:
-    role = roles.get(keys.get(_unindexed_address(str(entry.get("address") or "")), "")) or {}
-    account = role.get("account_id")
-    region = role.get("region")
-    change = entry.get("change") or {}
-    for value in (change.get("after"), change.get("before")):
-        if isinstance(value, dict):
-            for name in ("arn", "id"):
-                arn = str(value.get(name) or "").split(":", 5)
-                if len(arn) == 6 and arn[0] == "arn":
-                    if len(arn[4]) == 12 and arn[4].isdigit():
-                        account = account or arn[4]
-                    region = region or arn[3]
-    return account or unit.account_id, region or unit.region
+    """Account and region of one resource.
 
+    The account comes from the provider config the resource uses (``provider_roles``), then from the account in
+    the resource's own ARN when the binding is multi-account, then from the target. A provider role sets the
+    region only when it names one.
+    """
+    key = keys.get(_unindexed_address(str(entry.get("address") or "")), "")
+    role = roles.get(key) or roles.get(_binding_key(key)) or {}
+    account = role.get("account_id")
+    if roles and not account:
+        change = entry.get("change") or {}
+        for value in (change.get("after"), change.get("before")):
+            for name in ("arn", "id") if isinstance(value, dict) else ():
+                arn = str(value.get(name) or "").split(":", 5)
+                if len(arn) == 6 and arn[0] == "arn" and len(arn[4]) == 12 and arn[4].isdigit():
+                    account = arn[4]
+                    break
+            if account:
+                break
+    return account or unit.account_id, role.get("region") or unit.region
 
 def terraform_plan_to_changeset(
     plan: dict[str, Any],
@@ -1149,6 +1161,7 @@ def terraform_plan_to_changeset(
             # The plan changes nothing, so neither Restore nor Update IaC has work to do.
             unactionable.append(address)
             continue
+        resource_account = resource_account_region(entry, provider_keys, provider_roles or {}, resolved_unit)
         drift_list.append(
             DriftEntry(
                 address=address,
@@ -1158,8 +1171,8 @@ def terraform_plan_to_changeset(
                 scope_path=entry.get("module_address"),
                 kind=dkind,
                 provider_config_key=provider_keys.get(_unindexed_address(address)),
-                account_id=resource_account_region(entry, provider_keys, provider_roles or {}, resolved_unit)[0],
-                region=resource_account_region(entry, provider_keys, provider_roles or {}, resolved_unit)[1],
+                account_id=resource_account[0],
+                region=resource_account[1],
                 provider_native_id=_extract_provider_native_id(before, after, None),
                 changes=dchanges,
                 restore_actions=restore.actions if restore else None,

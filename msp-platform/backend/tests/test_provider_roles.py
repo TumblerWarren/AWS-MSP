@@ -22,13 +22,17 @@ def test_override_uses_ephemeral_role_per_phase(tmp_path):
     (tmp_path / "main.tf").write_text('provider "aws" {\n alias = "shared"\n assume_role { role_arn = "arn:aws:iam::222222222222:role/repo-deploy" }\n}')
     target = {"terraform_version": "1.10.5", "provider_roles": ROLES}
     plan = write_provider_overrides(tmp_path, target)
-    generated = (tmp_path / "zzzz_msp_bound_providers_override.tf").read_text()
+    files = {name: (tmp_path / name).read_text() for name in ("zzzz_msp_bound_providers_override.tf", "zzzz_msp_provider_roles.tf")}
     apply = write_provider_overrides(tmp_path, target, apply=True)
     assert list(plan.values()) == [ROLES["aws.shared"]["plan_role_arn"]]
     assert list(apply.values()) == [ROLES["aws.shared"]["apply_role_arn"]]
-    assert generated == (tmp_path / "zzzz_msp_bound_providers_override.tf").read_text()
-    assert "ephemeral = true" in generated
-    assert "repo-deploy" not in generated
+    # The saved plan is the same bytes for both phases: only the TF_VAR value differs.
+    assert files == {name: (tmp_path / name).read_text() for name in files}
+    # Terraform only accepts an override block next to a base block, so variables live in a normal file.
+    assert "ephemeral = true" in files["zzzz_msp_provider_roles.tf"]
+    assert "variable" not in files["zzzz_msp_bound_providers_override.tf"]
+    assert "assume_role" in files["zzzz_msp_bound_providers_override.tf"]
+    assert all("repo-deploy" not in text and ROLES["aws.shared"]["plan_role_arn"] not in text for text in files.values())
 
 
 def test_repository_deploy_role_is_only_a_warning(tmp_path):
@@ -91,8 +95,12 @@ def test_finding_provider_account_then_arn():
     assert cs.drift_entries[0].account_id == ACCOUNT
     assert cs.drift_entries[0].region == "eu-west-1"
     assert drift_entries(cs)[0].to_dict()["account_id"] == ACCOUNT
-    fallback = terraform_plan_to_changeset(raw)
+    other = {"aws.other": ROLES["aws.shared"]}
+    fallback = terraform_plan_to_changeset(raw, provider_roles=other)
     assert fallback.drift_entries[0].account_id == "333333333333"
+    # A single-account binding keeps the target account, whatever ARNs the resources carry.
+    single = terraform_plan_to_changeset(raw)
+    assert single.drift_entries[0].account_id == single.unit.account_id != "333333333333"
 
 
 def test_binding_validates_role_account():

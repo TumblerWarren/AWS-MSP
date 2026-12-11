@@ -133,6 +133,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     severity: "all",
     status: "all",
     workspace: "all",
+    account: "all",
     ascending: true,
   });
   const [activeScan, setActiveScan] = useState<ScanProgress | null>(null);

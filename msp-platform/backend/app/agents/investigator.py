@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from contextlib import ExitStack
 from typing import Any
 
@@ -96,6 +97,19 @@ def build_investigation_prompt(finding: Finding, tf_context: str) -> str:
 
 
 _build_investigation_prompt = build_investigation_prompt
+
+
+def investigator_role_for(finding: Finding, settings: Settings) -> str:
+    """Read-only role in the finding's own account, so CloudTrail and API lookups run where the resource lives.
+
+    The orchestrator already pins a bound provider plan role. When none is bound and the configured investigator
+    role lives in another account, use the standard member plan role of the resource's account.
+    """
+    role = settings.investigator_role_arn
+    parts = role.split(":") if role else []
+    if role and finding.account_id and len(parts) > 4 and parts[4] != finding.account_id:
+        return f"arn:aws:iam::{finding.account_id}:role/{os.environ.get('MSP_ROLE_PREFIX', 'msp-')}member-plan"
+    return role
 
 
 def _create_aws_mcp_clients(env: dict[str, str], settings: Settings) -> list[tuple[str, MCPClient]]:
@@ -183,10 +197,7 @@ def _run_strands_sync(
     with ExitStack() as stack:
         if settings.aws_mcp_enabled:
             target_region = finding.region or settings.aws_region
-            role = settings.investigator_role_arn
-            if role and finding.account_id and role.split(":")[4] != finding.account_id:
-                role = f"arn:aws:iam::{finding.account_id}:role/msp-member-plan"
-            mcp_env = build_readonly_mcp_env(target_region, role)
+            mcp_env = build_readonly_mcp_env(target_region, investigator_role_for(finding, settings))
             for name, client in _create_aws_mcp_clients(mcp_env, settings):
                 try:
                     stack.enter_context(client)

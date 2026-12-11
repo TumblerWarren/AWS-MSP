@@ -9,6 +9,8 @@ import warnings
 from pathlib import Path
 from typing import Any, Iterable
 
+from .provider_roles import chained_role_arns
+
 STS_INLINE_POLICY_MAX_CHARS = 2048
 
 _SSM_ARN_RE = re.compile(r"^arn:aws:ssm:([a-z0-9-]+):([0-9]{12}):parameter/(.+)$")
@@ -526,7 +528,7 @@ def build_session_policy_bundle(
             },
         ]
 
-        assume_roles = sorted({v["plan_role_arn"] for v in target["provider_roles"].values()} if target.get("provider_roles") else {str(r).strip() for r in (target.get("allowed_assume_roles") or []) if str(r).strip()})
+        assume_roles = sorted(set(chained_role_arns(target, "plan")) if target.get("provider_roles") else {str(r).strip() for r in (target.get("allowed_assume_roles") or []) if str(r).strip()})
         if assume_roles and not chained:
             stmts.append(
                 {
@@ -709,7 +711,7 @@ def build_apply_session_policy(
             if any(not _KMS_ARN_RE.fullmatch(arn) or arn.split(":")[4] != account for arn in kms):
                 raise ValueError("Restore requires a pinned KMS key ARN in the target account.")
             statements.append(allow(["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey", "kms:DescribeKey"], sorted(kms)))
-    roles = sorted({v["apply_role_arn"] for v in target["provider_roles"].values()}) if target.get("provider_roles") else sorted(set(target.get("allowed_assume_roles") or []))
+    roles = chained_role_arns(target, "apply") if target.get("provider_roles") else sorted(set(target.get("allowed_assume_roles") or []))
     if not chained and roles:
         statements.append(allow("sts:AssumeRole", roles))
 

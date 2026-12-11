@@ -377,14 +377,16 @@ def provider_registries(target: dict[str, Any]) -> tuple[str, ...]:
     return ("registry.terraform.io",)
 
 
+def _bound_provider_key(name: str, cfg: dict[str, Any], target: dict[str, Any], is_root: bool) -> str | None:
+    """The provider_roles key MSP overrides for this root provider block, if any."""
+    key = name + ("." + str(cfg["alias"]) if cfg.get("alias") else "")
+    return key if is_root and key in (target.get("provider_roles") or {}) else None
+
+
 def _validate_aws_provider(
     name: str, cfg: dict[str, Any], target: dict[str, Any], *, is_root: bool,
     region_vars: set[str] | None,
 ) -> None:
-    if target.get("provider_roles") and is_root:
-        key = name + ("." + cfg["alias"] if cfg.get("alias") else "")
-        if key in target["provider_roles"] and "assume_role" in cfg:
-            require(False, f"Repository {key} assume_role is a hint; MSP overrides it with the bound phase role")
     require(set(cfg) <= {"region", "alias", "default_tags", "assume_role"},
             f"Custom {name} provider identity or endpoints require review")
     alias = cfg.get("alias")
@@ -402,7 +404,7 @@ def _validate_aws_provider(
             region_vars.add(variable)
     require(region is None or region in [target.get("region"), *target.get("allowed_regions", [])],
             f"{name} provider region requires allowed_regions")
-    if "assume_role" not in cfg:
+    if "assume_role" not in cfg or _bound_provider_key(name, cfg, target, is_root):
         return
     roles = cfg["assume_role"]
     if name == "awscc" and isinstance(roles, dict):
@@ -585,6 +587,9 @@ def inspect_tf_doc(
             for p_cfg in (raw_cfg if isinstance(raw_cfg, list) else [raw_cfg]):
                 advise(isinstance(p_cfg, dict), "Invalid provider block structure")
                 if prov_name in ("aws", "awscc"):
+                    bound = _bound_provider_key(prov_name, p_cfg, target, is_root)
+                    advise(not (bound and "assume_role" in p_cfg),
+                           f"Repository {bound} assume_role is a hint; MSP overrides it with the bound phase role")
                     inspect(_validate_aws_provider, prov_name, p_cfg, target, is_root=is_root, region_vars=region_vars)
                 else:
                     advise(set(p_cfg) <= {"alias"}, f"Unsupported configuration in {prov_name} provider block")

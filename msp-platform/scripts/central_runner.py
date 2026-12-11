@@ -341,7 +341,7 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
     cs_redacted = redact_changeset(cs)
     raw_plan = ctx.metadata.get("last_raw_plan")
     redacted = redact_plan(raw_plan) if isinstance(raw_plan, dict) else cs_redacted.to_dict()
-    entries = drift_entries(cs_redacted)
+    entries = drift_entries(cs_redacted) if raw_plan is None or target.get("provider_roles") else drift_entries(redacted)
 
     meta = {
         "workflow": "central-drift-check",

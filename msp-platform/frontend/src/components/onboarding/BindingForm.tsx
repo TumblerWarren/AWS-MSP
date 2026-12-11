@@ -2,6 +2,7 @@ import { useId, useState, type FormEvent, type ReactNode } from "react";
 import type { BindingProvenance, OnboardingBinding, OnboardingTarget } from "../../types";
 import { CopyableCode } from "../ConsoleUI";
 import { engineLabel } from "./targets";
+import { ProviderRolesEditor, rolesFromRows, rowsFromRoles, type ProviderRoles } from "./ProviderRolesEditor";
 
 type ControlProps = {
   id: string;
@@ -49,10 +50,11 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
   const engine = engineLabel(target);
   const [setupAccount, setSetupAccount] = useState(initial.account_id ?? "");
   const [setupRegion, setSetupRegion] = useState(initial.region || region || "us-east-1");
-  const extra = initial as unknown as { state_account_id?: string; state_region?: string; provider_roles?: Record<string, { account_id?: string; region?: string }> };
+  const [providerRows, setProviderRows] = useState(() => rowsFromRoles(initial.engine_config?.provider_roles as ProviderRoles | undefined));
+  const extra = initial as unknown as { state_account_id?: string; state_region?: string };
   const otherAccounts = [
     ...(extra.state_account_id ? [{ account: extra.state_account_id, region: extra.state_region || setupRegion, state: true }] : []),
-    ...Object.values(extra.provider_roles || {}).filter(value => value.account_id).map(value => ({ account: value.account_id!, region: value.region || setupRegion, state: false })),
+    ...providerRows.filter(row => /^[0-9]{12}$/.test(row.account_id)).map(row => ({ account: row.account_id, region: row.region || setupRegion, state: false })),
   ].filter((value, index, values) => values.findIndex(other => other.account === value.account && other.state === value.state) === index);
   const [workspace, setWorkspace] = useState(initial.workspace ?? "default");
   const prefixNeedsInput = !initial.workspace_key_prefix && target.provenance?.workspace_key_prefix?.needs_input;
@@ -116,23 +118,10 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
           .filter(([, content]) => content),
       ) };
     }
-    const providerRoles = value("provider_roles");
-    if (providerRoles) {
-      try {
-        const parsed = JSON.parse(providerRoles) as Record<string, { account_id: string; region?: string; plan_role_arn?: string; apply_role_arn?: string }>;
-        const hub = target.prefill?.hub_account_id || value("account_id");
-        for (const role of Object.values(parsed)) {
-          const hubAccount = role.account_id === hub;
-          role.plan_role_arn ||= `arn:aws:iam::${role.account_id}:role/${hubAccount ? "msp-ci-plan-readonly" : "msp-member-plan"}`;
-          role.apply_role_arn ||= `arn:aws:iam::${role.account_id}:role/${hubAccount ? "msp-ci-apply" : "msp-member-apply"}`;
-        }
-        binding.engine_config = { ...binding.engine_config, provider_roles: parsed };
-      } catch {
-        const input = event.currentTarget.elements.namedItem("provider_roles") as HTMLTextAreaElement;
-        input.setCustomValidity("Enter a JSON object keyed by provider configuration, with an account_id for each provider.");
-        input.reportValidity();
-        return;
-      }
+    if (providerRows.length) {
+      // The hub is MSP_HUB_ACCOUNT_ID when set, otherwise the target account.
+      const roles = rolesFromRows(providerRows, target.prefill?.hub_account_id || value("account_id"));
+      if (Object.keys(roles).length) binding.engine_config = { ...binding.engine_config, provider_roles: roles };
     }
     const submitter = (event.nativeEvent as SubmitEvent).submitter;
     if (submitter?.getAttribute("value") === "rebind") onRebind(binding);
@@ -199,14 +188,8 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
         <Field name="variable_files" label="Variable files (optional, one per line)" error={errors.variable_files} provenance={provenance?.variable_files}>
           {props => <textarea {...props} rows={2} defaultValue={initial.variable_files?.join("\n")} />}
         </Field>
-        {["terraform", "opentofu", "terragrunt"].includes(target.engine ?? "terraform") && <Field name="provider_roles" label="Provider accounts (optional JSON)" error={errors.provider_roles}>
-          {props => <>
-            <textarea {...props} rows={5} defaultValue={initial.engine_config?.provider_roles ? JSON.stringify(initial.engine_config.provider_roles, null, 2) : ""}
-              onChange={event => event.target.setCustomValidity("")}
-              placeholder={'{"aws.shared": {"account_id": "222222222222", "region": "us-east-1"}}'} />
-            <p className="console-secondary text-xs">Keys match Terraform provider configurations, such as aws or aws.shared. MSP derives read-only plan and restore apply roles; add plan_role_arn and apply_role_arn to override them.</p>
-          </>}
-        </Field>}
+        {["terraform", "opentofu", "terragrunt"].includes(target.engine ?? "terraform") &&
+          <ProviderRolesEditor rows={providerRows} hub={target.prefill?.hub_account_id || setupAccount} error={errors.provider_roles} onChange={setProviderRows} />}
         {inputs.map(input => {
           const ref = existingSecrets.find(entry => entry.name === input.name)?.ref;
           return <Field key={input.name} name={`secret.${input.name}`} label={`TF_VAR_${input.name}`}
