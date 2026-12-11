@@ -73,7 +73,7 @@ single account.
 **Terraform alternative:** `read_only_only = true` in this module deploys the same role through the full StackSet template.
 Its variables are `hub_account_id`, `organization_id`, `ou_ids` and `region`.
 
-With the module, ead_only_only = true also removes the plan, apply and state roles when you switch an existing deployment from `all` to `readonly`; state_account_ids and state_bucket_names aren't needed in this mode. For per-account setup links set `MSP_ROLE_SET=readonly` on the backend.
+With the module, `read_only_only = true` also removes the plan, apply and state roles when you switch an existing deployment from `all` to `readonly`; `state_account_ids` and `state_bucket_names` aren't needed in this mode. For per-account setup links set `MSP_ROLE_SET=readonly` on the backend.
 
 ## Without Organizations
 
