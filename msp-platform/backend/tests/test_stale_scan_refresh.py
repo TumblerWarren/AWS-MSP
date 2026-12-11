@@ -40,6 +40,7 @@ def _setup(tmp_path):
     target = {
         "id": "target", "repo": "acme/infra", "root_dir": ".", "workspace": "default", "account_id": "123456789012",
         "region": "us-east-1", "plan_role_arn": "arn:aws:iam::123456789012:role/plan",
+             "apply_role_arn": "arn:aws:iam::123456789012:role/repository-apply",
         "state_locator": "s3://state-test/app.tfstate", "terraform_version": "1.10.5", "engine": "terraform",
         "status": "verified", "runner": "central", "revision": REV_NEW, "branch": "main",
     }
@@ -91,7 +92,7 @@ def test_a_stale_scan_refreshes_and_continues_the_choice(tmp_path, monkeypatch):
     result = asyncio.run(orch._queue_for_fresh_scan(finding, _request(finding), "engineer@example.com"))
     assert result["executed_lanes"] == ["refresh_scan"] and "Refreshing evidence first" in result["summary"]
     [spec] = dispatched.call_args.args[0]
-    assert spec["workflow_file"] == "central-drift-check.yml"
+    assert spec["workflow_file"] == "msp-drift.yml"
     assert json.loads(spec["inputs"]["target"])["revision"] == REV_NEW
 
     # A second engineer choosing while the first one waits is the only block.

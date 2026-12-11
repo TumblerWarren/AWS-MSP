@@ -202,6 +202,12 @@ class Orchestrator:
         self._scans: dict[str, dict[str, Any]] = {}
         self._latest_scan_id: str | None = None
 
+    @staticmethod
+    def _require_restore_role(target: dict[str, Any]) -> None:
+        providers = target.get("provider_roles") or (target.get("engine_config") or {}).get("provider_roles") or {}
+        if not target.get("apply_role_arn") or any(not role.get("apply_role_arn") for role in providers.values()):
+            raise HTTPException(409, "Set the apply role your repository's pipeline uses to enable Restore AWS")
+
     def _verified_target_for(self, finding: Finding) -> dict[str, Any] | None:
         return self.store.find_verified_target(
             target_id=getattr(finding, "target_id", None),
@@ -286,22 +292,11 @@ class Orchestrator:
             gh.default_branch = branch
         return gh
 
-    def _central_gh(self, target: dict | None = None) -> GitHubClient:
-        if self.settings.workflow_mode == "repo":
-            if not target:
-                raise ValueError("A bound target is required for repository workflow dispatch.")
-            from .repo_workflows import WORKFLOWS
-            gh = GitHubClient(target["repo"], self.settings.github_token, target.get("branch") or "main")
-            gh.workflow_aliases = WORKFLOWS
-            return gh
-        central_repo = self.settings.resolved_central_runner_repo
-        branch = self.settings.registered_repositories.get(central_repo, self.settings.github_default_branch)
-        return GitHubClient(
-            repo=central_repo,
-            token=self.settings.github_token,
-            default_branch=branch,
-        )
-
+    def _repo_workflow_client(self, target: dict | None = None) -> GitHubClient:
+        if not target:
+            raise ValueError("A bound target is required for repository workflow dispatch.")
+        gh = GitHubClient(target["repo"], self.settings.github_token, target.get("branch") or "main")
+        return gh
     # ------------------------------------------------------------------
     # 1. Drift Ingestion & Scanning
     # ------------------------------------------------------------------
@@ -570,7 +565,6 @@ class Orchestrator:
             repo_norm = repo.strip().lower()
             verified = [t for t in verified if (t.get("repo") or "").strip().lower() == repo_norm]
         if verified:
-            central_repo = self.settings.resolved_central_runner_repo
             specs: list[dict[str, Any]] = []
             for t in verified:
                 if t.get("runner") == "central":
@@ -578,9 +572,9 @@ class Orchestrator:
                         "repo": t["repo"],
                         "root_dir": t["root_dir"],
                         "workspace": t.get("workspace") or "default",
-                        "runner_repo": central_repo,
-                        "workflow_file": "central-drift-check.yml",
-                        "ref": None,
+                        "runner_repo": t["repo"],
+                        "workflow_file": "msp-drift.yml",
+                        "ref": t.get("branch"),
                         "inputs": {
                             "target": json.dumps(self._target_payload(t)),
                             "engine": str(t.get("engine") or "terraform"),
@@ -637,16 +631,8 @@ class Orchestrator:
     async def _start_scan_specs(
         self, specs: list[dict[str, Any]], correlation_id: str, started_at: str,
     ) -> dict[str, Any]:
-        if self.settings.workflow_mode == "repo":
-            from .repo_workflows import WORKFLOWS
-            specs = [dict(spec) for spec in specs]
-            for spec in specs:
-                if spec.get("workflow_file") in WORKFLOWS:
-                    target = self.store.get_target(spec["target_id"])
-                    spec.update(runner_repo=target["repo"], workflow_file=WORKFLOWS[spec["workflow_file"]], ref=target["branch"])
         results = []
         scan_targets: list[dict[str, Any]] = []
-        central_repo = self.settings.resolved_central_runner_repo
         for idx, spec in enumerate(specs):
             repo = spec["repo"]
             root = spec.get("root_dir")
@@ -659,7 +645,7 @@ class Orchestrator:
                 if wf_file == "drift-check.yml" and runner_repo == repo:
                     dispatched = await self._dispatch_scan(repo, spec.get("ref"), dispatch_cid, root_dir=root)
                 else:
-                    gh = self._central_gh() if runner_repo == central_repo and wf_file.startswith("central-") else self._gh(runner_repo)
+                    gh = self._gh(runner_repo)
                     dispatched = await gh.dispatch_workflow(
                         wf_file,
                         inputs={"correlation_id": dispatch_cid, **(spec.get("inputs") or {})},
@@ -769,9 +755,8 @@ class Orchestrator:
                 by_runner.setdefault((runner_repo, wf_file), []).append(t)
 
         started_dt = datetime.fromisoformat(scan["started_at"])
-        central_repo = self.settings.resolved_central_runner_repo
         for (runner_repo, wf_file), pending_targets in by_runner.items():
-            gh = self._central_gh() if runner_repo == central_repo and wf_file.startswith("central-") else self._gh(runner_repo)
+            gh = self._gh(runner_repo)
             try:
                 runs = await gh.list_workflow_runs(wf_file, per_page=25)
             except (GitHubError, httpx.RequestError) as exc:
@@ -949,10 +934,7 @@ class Orchestrator:
             )
             if verified_target:
                 branch = verified_target.get("branch") or branch
-        central_branch = self.settings.registered_repositories.get(
-            self.settings.resolved_central_runner_repo, self.settings.github_default_branch
-        )
-        expected_run_branch = central_branch if is_central and self.settings.workflow_mode == "central" else branch
+        expected_run_branch = branch
         expected_commit = meta.get("commit_sha") if is_central else run.get("head_sha")
         reviewed = report_meta.pop("reviewed_identity", None)
         complete = (
@@ -974,10 +956,10 @@ class Orchestrator:
                 (not str(run.get("id")).isdigit() or str(meta.get("run_id")) != str(run.get("id")),
                  "the report belongs to a different run"),
                 (not expected_commit, "the report has no commit"),
-                (self.settings.workflow_mode == "repo" and
+                (True and
                  (not re.fullmatch(r"[0-9a-f]{40}", str(expected_commit))
                   or run.get("head_sha") and expected_commit != run["head_sha"]), "the report commit differs from the IaC repository run"),
-                (self.settings.workflow_mode == "repo" and str(meta.get("repo") or "").lower() != repo.lower(),
+                (True and str(meta.get("repo") or "").lower() != repo.lower(),
                  "the report names a different repository"),
                 (not complete, "the plan was incomplete or errored"),
             ) if failed), "")
@@ -1113,20 +1095,16 @@ class Orchestrator:
         verified_central = [t for t in self.store.list_verified_targets() if t.get("runner") == "central"]
         if verified_central and (repo is None or repo.strip().lower() in {t["repo"].strip().lower() for t in verified_central}):
             run_clients = {}
-            if self.settings.workflow_mode == "repo":
-                runs = []
-                clients = {(t["repo"], t["branch"]): self._central_gh(t) for t in verified_central
-                           if repo is None or t["repo"].lower() == repo.strip().lower()}
-                for gh in clients.values():
-                    for run in await gh.list_workflow_runs("central-drift-check.yml", per_page=40):
-                        if run.get("head_branch") == gh.default_branch:
-                            runs.append(run)
-                            run_clients[run["id"]] = gh
-                runs.sort(key=lambda r: r["id"], reverse=True)
-                central_gh = next(iter(clients.values()))
-            else:
-                central_gh = self._central_gh()
-                runs = await central_gh.list_workflow_runs("central-drift-check.yml", per_page=40)
+            runs = []
+            clients = {(t["repo"], t["branch"]): self._repo_workflow_client(t) for t in verified_central
+                       if repo is None or t["repo"].lower() == repo.strip().lower()}
+            for gh in clients.values():
+                for run in await gh.list_workflow_runs("msp-drift.yml", per_page=40):
+                    if run.get("head_branch") == gh.default_branch:
+                        runs.append(run)
+                        run_clients[run["id"]] = gh
+            runs.sort(key=lambda r: r["id"], reverse=True)
+            central_gh = next(iter(clients.values()))
             completed_runs = [r for r in runs if r.get("status") == "completed" and r.get("conclusion") == "success"]
             wanted = {
                 (t["repo"].strip().lower(), t["root_dir"], t.get("workspace") or "default"): t
@@ -1192,7 +1170,7 @@ class Orchestrator:
                     "message": f"Synced {len(seen_targets)} central target(s): {', '.join(summaries)}.",
                 }
             if repo is not None and repo.strip().lower() not in self.settings.registered_repositories:
-                raise HTTPException(status_code=404, detail="No completed central-drift-check.yml runs found on GitHub.")
+                raise HTTPException(status_code=404, detail="No completed msp-drift.yml runs found on GitHub.")
 
         repo = (repo or self.settings.github_repo).strip().lower()
         gh = self._gh(repo)
@@ -1285,7 +1263,6 @@ class Orchestrator:
         target = self._verified_target_for(finding) or {}
         # Investigate through the read-only member-investigator role in the finding's own account, in every
         # account including the one MSP runs in. Never a plan role, which can read state and secrets.
-        settings = settings.model_copy(update={"investigator_role_arn": investigator_role_for(finding, settings)})
         finding.status = "investigating"
         self.store.save_finding(finding)
         self.store.record_audit(
@@ -1356,7 +1333,7 @@ class Orchestrator:
             if target and mcp_servers:
                 latest = self.store.get_target(target["id"])
                 evidence = dict(latest.get("investigator_access") or {})
-                evidence[finding.account_id] = {"status": "pass", "role_arn": settings.investigator_role_arn, "at": _utcnow().isoformat()}
+                evidence[finding.account_id] = {"status": "pass", "role_arn": investigator_role_for(finding, settings), "at": _utcnow().isoformat()}
                 self.store.transition_target(target["id"], latest, {"investigator_access": evidence})
             inv.status = "completed"
             inv.engine = engine_name
@@ -1582,6 +1559,9 @@ class Orchestrator:
             )
 
         first = findings[0]
+        target = self._verified_target_for(first)
+        if target:
+            self._require_restore_role(target)
         if not first.state_lineage or first.state_serial is None or not first.commit_sha or any(
             workspace(f) != workspace(first) for f in findings
         ):
@@ -1625,13 +1605,14 @@ class Orchestrator:
         central_target = self._verified_target_for(first)
         if not central_target or central_target.get("runner") != "central":
             raise HTTPException(409, "Onboard and verify this target with the central runner before preparing a restore.")
+        self._require_restore_role(central_target)
         reviewed = self.reviewed_identity(first, central_target)
         for finding in findings[1:]:
             if self.reviewed_identity(finding, central_target) != reviewed:
                 raise HTTPException(409, REVIEW_CHANGED)
-        gh = self._central_gh(central_target)
+        gh = self._repo_workflow_client(central_target)
         correlation_id = f"restore-{uuid4().hex}"
-        workflow_name = "central-restore.yml"
+        workflow_name = "msp-restore.yml"
         workflow_inputs = {
             "finding_id": first.id,
             "correlation_id": correlation_id,
@@ -1677,7 +1658,7 @@ class Orchestrator:
                     else "No approvals bucket is configured, so the restore stops after the plan.")}
             ),
         }
-        default_run_url = f"https://github.com/{gh.repo}/actions/workflows/{gh.workflow_aliases.get(workflow_name, workflow_name)}"
+        default_run_url = f"https://github.com/{gh.repo}/actions/workflows/{workflow_name}"
         remediations = []
         for finding in findings:
             finding.status = "remediating"
@@ -1744,8 +1725,8 @@ class Orchestrator:
             raise HTTPException(status_code=404, detail="Restore finding not found.")
         restore_ci = (json.loads(rem.policy_result_json or "{}").get("restore_ci") or {})
         use_central = restore_ci.get("runner") == "central"
-        gh = self._central_gh(self._verified_target_for(first)) if use_central else self._gh(first.repo)
-        wf_file = "central-restore.yml" if use_central else "restore.yml"
+        gh = self._repo_workflow_client(self._verified_target_for(first)) if use_central else self._gh(first.repo)
+        wf_file = "msp-restore.yml" if use_central else "restore.yml"
         expected_title = f"Central Restore {rem.correlation_id}" if use_central else f"Restore {rem.correlation_id}"
         missing_run_404 = False
         run = None
@@ -2569,8 +2550,8 @@ class Orchestrator:
         target = self._verified_target_for(finding)
         if not target or target.get("runner") != "central":
             return
-        await self._central_gh(target).dispatch_workflow(
-            "central-pr-plan.yml",
+        await self._repo_workflow_client(target).dispatch_workflow(
+            "msp-pr-check.yml",
             inputs=self._pr_plan_inputs(finding, target, pr_number, head_sha, base_sha, branch),
         )
 
@@ -3001,11 +2982,11 @@ class Orchestrator:
 
             target_obj = self._verified_target_for(finding)
             use_central = bool(target_obj and target_obj.get("runner") == "central")
-            wf_disp = "central-pr-plan.yml" if use_central else "pr-plan.yml"
+            wf_disp = "msp-pr-check.yml" if use_central else "pr-plan.yml"
             try:
                 if use_central:
-                    await self._central_gh(target_obj).dispatch_workflow(
-                        "central-pr-plan.yml",
+                    await self._repo_workflow_client(target_obj).dispatch_workflow(
+                        "msp-pr-check.yml",
                         inputs=self._pr_plan_inputs(finding, target_obj, rem.pr_number, head_sha, base_sha, branch),
                     )
                 else:
@@ -3052,7 +3033,7 @@ class Orchestrator:
                 or rem.error == STALE_BASE or not blast.is_v2(record)):
             return None
         try:
-            return await blast.fetch_gate_report(self._central_gh(self._verified_target_for(self.store.get_finding(rem.finding_id))), rem.pr_number, rem.head_sha, rem.base_sha)
+            return await blast.fetch_gate_report(self._repo_workflow_client(self._verified_target_for(self.store.get_finding(rem.finding_id))), rem.pr_number, rem.head_sha, rem.base_sha)
         except (GitHubError, httpx.RequestError):
             return None
 
@@ -3160,9 +3141,9 @@ class Orchestrator:
                 "repo": target["repo"],
                 "root_dir": target["root_dir"],
                 "workspace": target.get("workspace") or "default",
-                "runner_repo": self.settings.resolved_central_runner_repo,
-                "workflow_file": "central-drift-check.yml",
-                "ref": None,
+                "runner_repo": target["repo"],
+                "workflow_file": "msp-drift.yml",
+                "ref": target.get("branch"),
                 "inputs": {
                     "target": json.dumps(self._target_payload(target)),
                     "engine": str(target.get("engine") or finding.engine or "terraform"),
@@ -3409,6 +3390,11 @@ class Orchestrator:
         pr_addrs = {it["terraform_address"] for it, _, _, _ in pr_items if it.get("terraform_address")}
         restore_addrs = {it["terraform_address"] for it, _, _, _ in restore_items if it.get("terraform_address")}
         split_addrs = pr_addrs & restore_addrs
+
+        if restore_items:
+            target = self._verified_target_for(finding)
+            if target:
+                self._require_restore_role(target)
 
         immediate_restore_items = [t for t in restore_items if t[0].get("terraform_address") not in split_addrs]
         held_restore_items = [t for t in restore_items if t[0].get("terraform_address") in split_addrs]
@@ -3884,9 +3870,9 @@ class Orchestrator:
                             "repo": target_obj["repo"],
                             "root_dir": target_obj["root_dir"],
                             "workspace": target_obj.get("workspace") or "default",
-                            "runner_repo": self.settings.resolved_central_runner_repo,
-                            "workflow_file": "central-drift-check.yml",
-                            "ref": None,
+                            "runner_repo": target_obj["repo"],
+                            "workflow_file": "msp-drift.yml",
+                            "ref": target_obj.get("branch"),
                             "inputs": {
                                 "target": json.dumps(self._target_payload(target_obj)),
                                 "engine": str(target_obj.get("engine") or finding.engine or "terraform"),
@@ -3897,7 +3883,7 @@ class Orchestrator:
                     correlation_id,
                     _utcnow().isoformat(),
                 )
-                wf_used = "central-drift-check.yml"
+                wf_used = "msp-drift.yml"
             else:
                 await self._start_scan(
                     [(finding.repo, finding.root_dir)],

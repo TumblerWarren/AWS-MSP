@@ -313,7 +313,7 @@ def test_success_receipt_matches_exact_binding(console, monkeypatch):
 ])
 def test_failure_artifacts_surface_only_known_reasons(console, monkeypatch, code, receipt_nonce, expected):
     client, store, _ = console
-    target = {"id": "test", "status": "verifying", "verification_id": "attempt", "verification_started": time.time()}
+    target = {"id": "test", "repo": REPO, "branch": "main", "status": "verifying", "verification_id": "attempt", "verification_started": time.time()}
     store.insert_targets([target])
     monkeypatch.setattr(GitHubClient, "list_workflow_runs", AsyncMock(return_value=[{
         "event": "workflow_dispatch", "display_title": "Verify MSP target attempt",
@@ -352,7 +352,7 @@ def test_live_prerequisites_read_only(console, monkeypatch):
     monkeypatch.setattr(onboarding_prerequisites, "check_authorization_store", lambda settings: (False, "No approvals bucket is configured."))
     result = client.get("/api/onboarding/prerequisites")
     assert result.json()["ready"] is True
-    assert len(result.json()["checks"]) == 10  # six onboarding checks and four restore capabilities
+    assert len(result.json()["checks"]) == 11  # six onboarding checks and four restore capabilities
     assert result.json()["restore_apply_ready"] is False
     assert "private-role-arn" not in result.text
 

@@ -347,9 +347,3 @@ def preview_changeset(doc: dict[str, Any], *, unit: UnitIdentity, state: StateSn
         engine_metadata={"pulumi_version": version, "change_summary": doc.get("changeSummary"),
                          "self_tamper_addresses": self_tamper},
     )
-
-
-def before_digests(changeset: ChangeSet) -> dict[str, str]:
-    """Digest of every planned resource's pre-apply (refreshed) properties, keyed by URN."""
-    return {c.address: properties_digest(c.before) for c in changeset.resource_changes
-            if c.before is not None and c.has_effective_operation}

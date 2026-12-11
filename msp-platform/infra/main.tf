@@ -78,97 +78,6 @@ resource "aws_iam_role" "platform_task" {
   assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
 }
 
-# ---------------------------------------------------------------------------
-# 3. Read-Only Investigator Role (assumed by Strands MCP servers via STS)
-# ---------------------------------------------------------------------------
-
-locals {
-  investigator_principals = distinct(concat(
-    length(var.trusted_principal_arns) > 0 ? var.trusted_principal_arns : [
-      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"
-    ],
-    [aws_iam_role.platform_task.arn]
-  ))
-}
-
-data "aws_iam_policy_document" "investigator_assume" {
-  statement {
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "AWS"
-      identifiers = local.investigator_principals
-    }
-  }
-}
-
-resource "aws_iam_role" "investigator_readonly" {
-  name               = "msp-investigator-readonly"
-  assume_role_policy = data.aws_iam_policy_document.investigator_assume.json
-}
-
-resource "aws_iam_role_policy_attachment" "readonly" {
-  role       = aws_iam_role.investigator_readonly.name
-  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
-}
-
-resource "aws_iam_role_policy_attachment" "cloudtrail_readonly" {
-  role       = aws_iam_role.investigator_readonly.name
-  policy_arn = "arn:aws:iam::aws:policy/AWSCloudTrail_ReadOnlyAccess"
-}
-
-data "aws_iam_policy_document" "investigator_guardrails" {
-  statement {
-    sid    = "ExplicitDenySecretsAndKeys"
-    effect = "Deny"
-    actions = [
-      "secretsmanager:GetSecretValue",
-      "ssm:GetParameter",
-      "ssm:GetParameters",
-      "ssm:GetParametersByPath",
-      "kms:Decrypt"
-    ]
-    resources = ["*"]
-  }
-
-  statement {
-    sid    = "ExplicitDenyTerraformState"
-    effect = "Deny"
-    actions = [
-      "s3:GetObject",
-      "s3:GetObjectVersion",
-      "s3:ListBucket"
-    ]
-    resources = [
-      var.state_bucket_arn,
-      "${var.state_bucket_arn}/*"
-    ]
-  }
-
-  statement {
-    sid    = "AllowBedrockInference"
-    effect = "Allow"
-    actions = [
-      "bedrock:InvokeModel",
-      "bedrock:InvokeModelWithResponseStream"
-    ]
-    resources = ["*"]
-  }
-
-  statement {
-    sid       = "DenyDirectDriftReportAccess"
-    effect    = "Deny"
-    actions   = ["s3:*"]
-    resources = [aws_s3_bucket.drift_reports.arn, "${aws_s3_bucket.drift_reports.arn}/*"]
-  }
-}
-
-resource "aws_iam_role_policy" "investigator_guardrails" {
-  name   = "msp-investigator-guardrails"
-  role   = aws_iam_role.investigator_readonly.id
-  policy = data.aws_iam_policy_document.investigator_guardrails.json
-}
-
-# Task role can invoke Bedrock and assume only the read-only investigator role
 data "aws_iam_policy_document" "platform_task_permissions" {
   statement {
     sid       = "CoordinatePatchOperations"
@@ -200,12 +109,6 @@ data "aws_iam_policy_document" "platform_task_permissions" {
     resources = ["*"]
   }
 
-  statement {
-    sid       = "AllowAssumeInvestigatorReadOnlyRole"
-    effect    = "Allow"
-    actions   = ["sts:AssumeRole"]
-    resources = [aws_iam_role.investigator_readonly.arn]
-  }
 
   # Member accounts get <prefix>member-investigator from bootstrap/org: read-only, with the same denies on
   # secrets, keys and object reads. Only that role name, only inside the organization when one is set.
@@ -354,14 +257,12 @@ resource "aws_ecs_task_definition" "platform" {
         { name = "MSP_AWS_REGION", value = var.aws_region },
         { name = "MSP_OPERATION_TABLE", value = aws_dynamodb_table.operations.name },
         { name = "MSP_BEDROCK_REGION", value = var.bedrock_region },
-        { name = "MSP_INVESTIGATOR_ROLE_ARN", value = aws_iam_role.investigator_readonly.arn },
         { name = "MSP_STRANDS_MODEL_ID", value = var.strands_model_id },
         { name = "MSP_PATCHER_MODEL_ID", value = var.patcher_model_id },
         { name = "MSP_PATCHER_BEDROCK_REGION", value = var.patcher_bedrock_region },
         { name = "MSP_AWS_MCP_ENABLED", value = "true" },
         { name = "MSP_DRIFT_REPORT_BUCKET", value = aws_s3_bucket.drift_reports.bucket },
         { name = "MSP_GITHUB_REPO", value = var.github_repo },
-        { name = "MSP_WORKFLOW_MODE", value = var.workflow_mode },
         { name = "MSP_WORKFLOWS_REF", value = var.workflows_ref },
         { name = "MSP_TERRAFORM_REPOSITORIES", value = jsonencode(var.terraform_repositories) },
         { name = "MSP_TERRAFORM_ROOTS", value = jsonencode(var.terraform_roots) }

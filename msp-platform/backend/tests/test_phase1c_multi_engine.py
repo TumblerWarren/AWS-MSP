@@ -101,11 +101,11 @@ def test_operations_scope_and_revision_preserve_legacy_terraform_keys():
 
 def test_central_workflows_have_engine_dispatch_input_and_allowlist():
     repo_root = Path(__file__).resolve().parents[3]
-    for wf_name in ("verify-target.yml", "central-drift-check.yml", "central-pr-plan.yml", "central-restore.yml"):
+    for wf_name in ("msp-verify.yml", "msp-drift.yml", "msp-pr-check.yml", "msp-restore.yml"):
         wf = yaml.safe_load((repo_root / ".github" / "workflows" / wf_name).read_text(encoding="utf-8"))
         # PyYAML parses `on:` as boolean True key in YAML 1.1
         on_section = wf.get("on") or wf.get(True)
-        inputs = on_section["workflow_dispatch"]["inputs"]
+        inputs = on_section["workflow_call"]["inputs"]
         assert "engine" in inputs, f"{wf_name} missing engine input"
         assert inputs["engine"]["required"] is False
         assert inputs["engine"]["default"] == "terraform"
@@ -251,13 +251,13 @@ async def test_orchestrator_and_verification_pass_engine_dispatch_input(tmp_path
                 headers={"Authorization": "Bearer test-token"},
             )
             assert v_resp.status_code == 200
-            assert dispatched[-1][0] == "verify-target.yml"
+            assert dispatched[-1][0] == "msp-verify.yml"
             assert dispatched[-1][1]["engine"] == "terraform"
 
             store.transition_target("tgt_eng", {"status": "verifying"}, {"status": "verified"})
             dispatched.clear()
             await orch.trigger_scan()
-            assert dispatched[0][0] == "central-drift-check.yml"
+            assert dispatched[0][0] == "msp-drift.yml"
             assert dispatched[0][1]["engine"] == "terraform"
 
             from test_central_runner import reviewed_identity
@@ -281,7 +281,7 @@ async def test_orchestrator_and_verification_pass_engine_dispatch_input(tmp_path
 
             dispatched.clear()
             await orch._dispatch_central_pr_plan(finding, 7, "d" * 40, "c" * 40, "msp/drift-fix-1")
-            assert dispatched[0][0] == "central-pr-plan.yml"
+            assert dispatched[0][0] == "msp-pr-check.yml"
             assert dispatched[0][1]["engine"] == "terraform"
 
             dispatched.clear()
@@ -292,6 +292,5 @@ async def test_orchestrator_and_verification_pass_engine_dispatch_input(tmp_path
                 "restore",
                 targeted=True,
             )
-            assert dispatched[0][0] == "central-restore.yml"
+            assert dispatched[0][0] == "msp-restore.yml"
             assert dispatched[0][1]["engine"] == "terraform"
-

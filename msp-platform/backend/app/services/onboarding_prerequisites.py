@@ -17,7 +17,7 @@ from .github_client import GitHubClient, GitHubError
 from .repo_workflows import caller_status, install_callers
 from .restore_authorization import check_authorization_store
 
-_WORKFLOWS = ("verify-target.yml", "central-drift-check.yml", "central-pr-plan.yml", "central-restore.yml")
+_WORKFLOWS = ("msp-verify.yml", "msp-drift.yml", "msp-pr-check.yml", "msp-restore.yml")
 _ROLE_VARIABLES = {"MSP_APPROVED_PLAN_ROLES", "MSP_APPROVED_ROLES"}
 _ROLE_SECRETS = {"AWS_CI_PLAN_ROLE_ARN", "AWS_CI_ROLE_ARN"}
 
@@ -122,26 +122,17 @@ async def _worker_variable(client: httpx.AsyncClient, repo: str, name: str) -> s
     return None
 
 
-async def _restore_worker_checks(client: httpx.AsyncClient, repo: str, *, repo_mode: bool = False) -> list[dict[str, str]]:
+async def _restore_worker_checks(client: httpx.AsyncClient, repo: str) -> list[dict[str, str]]:
     async def plan_role() -> dict[str, str]:
         title = "Dedicated restore plan role"
-        fix = "Set the dedicated AWS_CI_PLAN_ROLE_ARN secret. The legacy AWS_CI_ROLE_ARN secret does not qualify."
-        if repo_mode:
-            fix = "Set the dedicated AWS_CI_PLAN_ROLE_ARN Actions variable in this IaC repository."
-            try:
-                role = await _worker_variable(client, repo, "AWS_CI_PLAN_ROLE_ARN")
-                if role and re.fullmatch(r"arn:aws:iam::\d{12}:role/.+", role):
-                    return _check("restore_plan_role:" + repo, title, "pass", "A dedicated restore plan role variable is configured.")
-            except (httpx.HTTPError, ValueError):
-                return _check("restore_plan_role:" + repo, title, "warn", "Could not confirm the dedicated plan role variable.", fix)
-            return _check("restore_plan_role:" + repo, title, "warn", "Dedicated plan role variable is not configured; check environment secrets if using those instead.", fix)
-        # The plan job has no environment, so only a repository secret reaches both the plan and the apply job.
-        results = await asyncio.gather(_worker_secret_names(client, f"/repos/{repo}/actions/secrets"), return_exceptions=True)
-        if any(isinstance(r, set) and _RESTORE_PLAN_ROLE_SECRET in r for r in results):
-            return _check("restore_plan_role", title, "pass", "A dedicated restore plan role secret is configured.")
-        if any(isinstance(r, (httpx.HTTPError, ValueError)) for r in results):
-            return _check("restore_plan_role", title, "warn", "Could not confirm the dedicated plan role secret.", fix)
-        return _check("restore_plan_role", title, "fail", "No dedicated restore plan role secret is configured.", fix)
+        fix = "Set the dedicated AWS_CI_PLAN_ROLE_ARN Actions variable in this IaC repository."
+        try:
+            role = await _worker_variable(client, repo, "AWS_CI_PLAN_ROLE_ARN")
+            if role and re.fullmatch(r"arn:aws:iam::\d{12}:role/.+", role):
+                return _check("restore_plan_role:" + repo, title, "pass", "A dedicated restore plan role variable is configured.")
+        except (httpx.HTTPError, ValueError):
+            return _check("restore_plan_role:" + repo, title, "warn", "Could not confirm the dedicated plan role variable.", fix)
+        return _check("restore_plan_role:" + repo, title, "warn", "Dedicated plan role variable is not configured; check environment secrets if using those instead.", fix)
 
     async def kill_switch() -> dict[str, str]:
         title = "Restore apply kill switch"
@@ -221,12 +212,12 @@ def router(settings: Settings, store: Store) -> APIRouter:
     routes = APIRouter(prefix="/api/onboarding")
 
     @routes.get("/account-setup")
-    def account_setup(account_id: str, region: str, is_state_account: bool = False, redirect: bool = False):
+    def account_setup(account_id: str, region: str, redirect: bool = False):
         # This uploads the template and presigns a link, so it needs an authenticated engineer even though the
         # rest of the prerequisites page stays readable before authentication is configured.
         if not settings.api_token.strip():
             raise HTTPException(403, "Configure MSP authentication before creating account setup links.")
-        url = quick_create_url(settings, account_id, region, is_state_account)
+        url = quick_create_url(settings, account_id, region)
         return RedirectResponse(url, status_code=303) if redirect else {"url": url, "account_id": account_id, "expires_in": 3600}
 
     @routes.post("/workflow-install/{target_id}")
@@ -234,7 +225,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
         target = store.get_target(target_id)
         if not target:
             raise HTTPException(404, "Unknown target.")
-        if not settings.api_token.strip() or settings.workflow_mode != "repo" or not settings.github_token or settings.dry_run_github:
+        if not settings.api_token.strip() or not settings.github_token or settings.dry_run_github:
             raise HTTPException(400, "Configure repository workflow mode and GitHub access first.")
         try:
             fields = await install_callers(settings, target)
@@ -265,7 +256,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 raise HTTPException(422, "Expected target repository in owner/repo form.")
             name = target_repo.lower()
             targets = {(name, target_branch or settings.registered_repositories.get(name, "main"))}
-        if auth and settings.workflow_mode == "repo" and github:
+        if auth and github:
             target_checks = []
             worker_checks = []
             async with httpx.AsyncClient(base_url="https://api.github.com", timeout=8, headers=_github_headers(settings.github_token)) as client:
@@ -289,7 +280,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                     checks.append(_check(f"repo-permissions:{name}", f"{name}: GitHub token permissions", "warn", guidance + (" Missing: " + ", ".join(missing) if missing else " API does not confirm all token scopes; check the token settings manually.")))
                     target_checks.extend([await _strict_gate_check(client, name, branch), await _merge_review_check(client, name, branch)])
                     checks.append(await _roles_check(client, name))
-                    worker_checks.extend(await _restore_worker_checks(client, name, repo_mode=True))
+                    worker_checks.extend(await _restore_worker_checks(client, name))
         elif auth and repo and github:
             async with httpx.AsyncClient(
                 base_url="https://api.github.com", timeout=8, headers=_github_headers(settings.github_token),
@@ -321,11 +312,11 @@ def router(settings: Settings, store: Store) -> APIRouter:
             target_checks.extend(account_checks(settings, store.list_targets()))
         capabilities = [*_restore_local_checks(settings, store_check), *worker_checks] if auth else []
         return {
-            "ready": all(check["status"] != "fail" if settings.workflow_mode == "repo" else check["status"] == "pass" for check in checks),
+            "ready": all(check["status"] != "fail" for check in checks),
             "checks": [*checks, *target_checks, *capabilities],
             # Restore apply needs the authorization store, agent separation, a dedicated plan role and a kill switch
             # that is not engaged. No shared secret and no GitHub environment reviewers are involved.
-            "restore_apply_ready": auth and (len(capabilities) >= 4 if settings.workflow_mode == "repo" else len(capabilities) == 4) and all(c["status"] == "pass" for c in capabilities),
+            "restore_apply_ready": auth and (len(capabilities) >= 4) and all(c["status"] == "pass" for c in capabilities),
         }
 
     return routes

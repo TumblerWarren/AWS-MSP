@@ -21,7 +21,6 @@ It is a working MVP, not a hardened product.
 | Mixed decisions | Restore on other resources runs at once; a Restore on the same resource as an Update waits for the merge, then rescans and continues |
 | Multi-account | Several state files and AWS accounts per repo; central state accounts; one root deploying into several accounts via provider aliases |
 | Setup kit | A CloudFormation StackSet puts read-only roles into every account of an organization (or one-click links without Organizations) |
-| Workflows | Run from MSP's repo (default) or inside each IaC repo through short caller workflows (`MSP_WORKFLOW_MODE=repo`) |
 
 ## The five hard blocks
 
@@ -87,38 +86,29 @@ Prerequisites: the checklist in [Deploy checklist](#deploy-checklist) is done an
 7. **Mixed case.** Choose Restore and Update on the same resource: the restore waits for the merge and continues
    by itself.
 
+## MSP never changes AWS directly
+
+MSP writes only GitHub branches, PRs and workflow dispatches, and its own report, approval and operations storage. It never writes customer AWS resources or state and never assumes a customer apply role. Every AWS change runs in the IaC repository's GitHub Actions pipeline under that repository's own apply role.
+
 ## Deploy checklist
 
-Do these once. Values are examples from the dev account.
-
-1. `bootstrap/`: apply with `onboarded_github_repositories`. Creates the state bucket, GitHub OIDC provider and
-   the roles `msp-ci-plan-readonly` and `msp-ci-apply`.
-2. `infra/`: apply. Creates the ECS service, ECR, reports and approvals buckets and the operations table.
-3. Backend settings: `MSP_API_TOKEN`, `MSP_AGENT_TOKEN` (different), `MSP_GITHUB_TOKEN`, `MSP_GITHUB_REPO`.
-4. GitHub (MSP repo, and each IaC repo in `repo` mode): environments `msp-onboarding` and `sandbox`; variables
-   `AWS_CI_PLAN_ROLE_ARN` and `AWS_CI_APPLY_ROLE_ARN`; the token needs contents, pull requests, actions and workflows.
-5. Other AWS accounts: `bootstrap/org` (StackSet). `read_only_only = true` if the repos' own pipeline roles run
-   plans and applies.
-6. Push `master`, redeploy the backend image, then onboard a repo: *Repositories → Discover → Approve → Verify*.
-
-The full details are in the [README](../README.md), [org setup kit](../bootstrap/org/README.md) and
-[restore runbook](restore-apply.md).
+1. Apply `bootstrap/` for MSP's state bucket, GitHub OIDC, platform deployment role and read-only plan role.
+2. Apply `infra/` for the backend, report/approval storage, operations table and worker.
+3. Deploy `bootstrap/org` read-only investigator, plan and state-reader roles in all accounts, including the hub; target the organization root for all present and future member accounts.
+4. Set backend authentication, GitHub token, repository and `MSP_WORKFLOWS_REF` to a published MSP SHA. Merge the caller installation PR in each IaC repository.
+5. Configure repository GitHub environments and read-only plan roles. Enter the repository's existing apply role only when enabling Restore AWS; the workflow signs in directly with it.
+6. Discover, review, approve and verify each target, then scan. Repository decisions, Update IaC PR checks and the saved-plan restore gate retain the five hard blocks and two human checkpoints.
 
 ## Verified and not verified
 
-Verified:
-- Backend: 1,255 automated tests pass. Frontend type-check, lint and build pass. All workflow files parse.
-- Terraform `validate` and `fmt` on `bootstrap/org`; `cfn-lint` on the StackSet template.
-- A real Terraform 1.10 run confirmed that the role variable is not stored in a saved plan.
-- Live, single account: onboarding, verify, drift scan, investigation and the logs of a real deployment.
+Automated backend tests, frontend type-check/lint/build, workflow parsing, Terraform fmt/validate and CloudFormation lint are recorded in the [validation record](validation/no-msp-write-roles.md). The single-account binding-hash pins remain unchanged.
 
-Not verified (do these before relying on it):
-- Restore apply and the PR gate end to end against real AWS and GitHub, in either workflow mode.
-- Multi-account and central-state roles in real accounts; the StackSet deployment.
-- Repo workflow mode (`MSP_WORKFLOW_MODE=repo`) with real caller workflows.
-- Pulumi, CloudFormation, SAM and CDK beyond unit tests.
+No live AWS or GitHub calls were made for this change. Exercise installation, organization-wide role deployment, a repository PR check and Restore end to end before relying on the revised deployment. Multi-account state/KMS access and each engine's live pipeline remain operator validation tasks.
 
 ## Known limits
+
+- Without the repository pipeline apply role, Restore AWS is unavailable. Update IaC and Defer work normally.
+- The repository apply role needs its existing state access; MSP provisions no state writer.
 
 - Terragrunt units with `dependency` blocks and a separate state role are not supported.
 - A provider configured inside a child module can't be bound to a role; move it to the root.
@@ -144,3 +134,9 @@ Not verified (do these before relying on it):
 | `docs/design/` | Decisions and designs; `docs/research/` the scenario matrix |
 
 Tests: `cd backend; uv sync; .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider`.
+
+## Encrypted state
+
+Default S3 encryption needs no KMS configuration. For a customer-managed key, set its ARN in StackSet `StateKmsKeyArns` (Terraform `state_kms_key_arns`; CLI `'ParameterKey=StateKmsKeyArns,ParameterValue="arn1,arn2"'`) and update the StackSet. The key policy must enable account-root IAM policies or explicitly allow `arn:aws:iam::<account>:role/<prefix>state-reader` to `kms:Decrypt`/`kms:DescribeKey`; see the [example key-policy statement](../bootstrap/org/README.md#encrypted-state).
+
+State-reader can read any `*.tfstate` object in any bucket of its own account; state can contain secrets. Set `StateBucketPrefix` (`state_bucket_prefix`) to narrow bucket names, for example `tf-state`; empty matches all buckets. The prefix must match every state bucket you use, and changes require a StackSet update.

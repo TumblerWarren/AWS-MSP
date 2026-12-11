@@ -231,7 +231,6 @@ def test_ranges_without_any_lockfile_warn_outside_verification(tmp_path):
     projection = tmp_path / "projection"
     copy_config(checkout(tmp_path), projection, binding())
     assert any("no provider lockfile" in item["message"] for item in configuration_warnings(projection))
-    copy_config(checkout(tmp_path), projection, binding(), pin_pending=True)
 
 
 def test_every_runner_projection_uses_the_same_pin(tmp_path):

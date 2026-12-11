@@ -21,7 +21,7 @@ WRITER = f"arn:aws:iam::{STATE_ACCOUNT}:role/msp-state-writer"
 
 def central(**kwargs):
     return target(state_account_id=STATE_ACCOUNT, state_region="eu-west-1",
-                  state_role_arn=READER, state_apply_role_arn=WRITER, **kwargs)
+                  state_role_arn=READER, **kwargs)
 
 
 @pytest.mark.parametrize("field,value", [("state_account_id", "123"), ("state_region", "bad"),
@@ -33,7 +33,7 @@ def test_invalid_state_binding(field, value):
         get_adapter().validate_binding(raw)
     with pytest.raises(ValidationError):
         Approval(**{**BINDING, "revision": REVISION, **{k: raw[k] for k in
-            ("state_account_id", "state_region", "state_role_arn", "state_apply_role_arn")}})
+            ("state_account_id", "state_region", "state_role_arn")}})
 
 
 def test_round_trip_and_regional_backend(tmp_path):
@@ -70,13 +70,13 @@ def test_init_binding_arguments(tmp_path, bound):
 
 
 @pytest.mark.parametrize("command,expected", [("init", READER), ("plan", READER), ("state", READER),
-    ("show", READER), ("apply", WRITER)])
+    ("show", READER), ("apply", None)])
 def test_state_profile_phase(tmp_path, monkeypatch, command, expected):
     monkeypatch.delenv("MSP_SCOPED_SESSIONS", raising=False)
     def run(projection, target, *args, **kwargs):
         content = (projection / ".msp-state-config").read_text()
-        assert f"role_arn = {expected}" in content
-        assert "credential_source = Environment" in content
+        assert (f"role_arn = {expected}" in content) if expected else "role_arn" not in content
+        assert ("credential_source = Environment" in content) if expected else "credential_process = /bin/sh" in content
         assert (WRITER if expected == READER else READER) not in content
         return subprocess.CompletedProcess(args, 0, b"{}", b"")
     ctx = ExecutionContext(tmp_path, tmp_path, tmp_path, True, metadata={"tf_runner": run})
@@ -88,7 +88,7 @@ def test_scoped_policy_can_chain_state_role():
     policy, _ = build_session_policy_bundle(central())
     assert any(s.get("Action") == "sts:AssumeRole" and s["Resource"] == READER for s in policy["Statement"])
     policy = build_apply_session_policy(central(), {"aws_instance": ["update"]})
-    assert any(s.get("Action") == "sts:AssumeRole" and s["Resource"] == WRITER for s in policy["Statement"])
+    assert not any(s.get("Action") == "sts:AssumeRole" and s["Resource"] == WRITER for s in policy["Statement"])
 
 
 def test_discovery_state_hints():
@@ -110,7 +110,7 @@ def test_ci_backend_hints():
 
 def test_form_exposes_state_binding():
     form = (Path(__file__).parents[2] / "frontend/src/components/onboarding/BindingForm.tsx").read_text()
-    for field in ("state_region", "state_account_id", "state_role_arn", "state_apply_role_arn"):
+    for field in ("state_region", "state_account_id", "state_role_arn"):
         assert f'name="{field}"' in form
         assert f'{field}: value("{field}")' in form
 
@@ -156,7 +156,7 @@ def test_terragrunt_preserves_state_binding_and_reports_dependencies(tmp_path):
     from test_terragrunt_adapter import binding, standard_files, write_tree, tree_of
     adapter = get_adapter("terragrunt")
     unit = adapter.validate_binding({**binding(), "state_region": "eu-west-1", "state_account_id": STATE_ACCOUNT,
-                                     "state_role_arn": READER, "state_apply_role_arn": WRITER})
+                                     "state_role_arn": READER})
     inner = bound_unit_to_target(adapter._inner_unit(unit))
     assert inner["state_region"] == "eu-west-1"
     assert inner["state_role_arn"] == READER
@@ -169,11 +169,11 @@ def test_dispatch_and_verification_keep_state_binding():
     from msp_adapters.target_payload import serialize_target
     record = {**BINDING, "repo": "acme/infra", "branch": "main", "revision": REVISION, "root_dir": ".", "variable_files": [],
               "state_account_id": STATE_ACCOUNT, "state_region": "eu-west-1", "state_role_arn": READER,
-              "state_apply_role_arn": WRITER}
+}
     for dispatch in (True, False):
         payload = serialize_target(record, dispatch=dispatch)
         assert payload["state_role_arn"] == READER
-        assert payload["state_apply_role_arn"] == WRITER
+        assert "state_apply_role_arn" not in payload
         assert payload["state_region"] == "eu-west-1"
         assert payload["state_account_id"] == STATE_ACCOUNT
 
@@ -190,3 +190,35 @@ def test_state_guidance_only_replaces_errors_for_bound_state_roles(tmp_path, mon
     result = docker_exec.run_container("test", "/source", tmp_path, "init", check=False,
                                        state_access={"account": STATE_ACCOUNT, "bucket": "state", "key": "app.tfstate"})
     assert result.returncode == 1
+
+
+def test_apply_profile_reads_current_session_without_persisting_secrets(tmp_path, monkeypatch):
+    import configparser
+    import os
+    import shlex
+    import shutil
+    shell = shutil.which("sh")
+    git = shutil.which("git")
+    if not shell and git:
+        git_shell = Path(git).resolve().parents[1] / "bin/sh.exe"
+        if git_shell.is_file():
+            shell = str(git_shell)
+    if not shell:
+        pytest.skip("A POSIX shell is needed to exercise the Linux runner credential process")
+    monkeypatch.delenv("MSP_SCOPED_SESSIONS", raising=False)
+    credentials = {"AWS_ACCESS_KEY_ID": "fake-key", "AWS_SECRET_ACCESS_KEY": "fake-secret/+==", "AWS_SESSION_TOKEN": "fake-token/+=="}
+    def run(projection, target, *args, **kwargs):
+        raw = (projection / ".msp-state-config").read_text()
+        assert all(secret not in raw for secret in credentials.values())
+        assert "role_arn" not in raw
+        config = configparser.RawConfigParser()
+        config.read_string(raw)
+        command = shlex.split(config["profile msp-state"]["credential_process"])
+        assert command[:2] == ["/bin/sh", "-c"]
+        result = subprocess.run([shell, *command[1:]], env={**os.environ, **credentials}, capture_output=True, text=True, check=True)
+        assert json.loads(result.stdout) == {"Version": 1, "AccessKeyId": credentials["AWS_ACCESS_KEY_ID"],
+                                           "SecretAccessKey": credentials["AWS_SECRET_ACCESS_KEY"], "SessionToken": credentials["AWS_SESSION_TOKEN"]}
+        return subprocess.CompletedProcess(args, 0, b"{}", b"")
+    ctx = ExecutionContext(tmp_path, tmp_path, tmp_path, True, metadata={"tf_runner": run})
+    get_adapter()._runner_from_ctx(ctx)(tmp_path, central(), "apply")
+    assert not (tmp_path / ".msp-state-config").exists()

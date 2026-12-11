@@ -38,6 +38,7 @@ export interface ReconcileSubmitPayload {
 
 interface Props {
   surface: A2uiDecisionSurface;
+  restoreUnavailableReason?: string;
   resourceAddress: string;
   resourceType: string;
   repository: string;
@@ -75,6 +76,7 @@ function serviceArtwork(resourceType: string, address: string) {
 
 export function A2uiDecisionSurfaceView({
   surface,
+  restoreUnavailableReason,
   resourceAddress,
   resourceType,
   repository,
@@ -455,6 +457,7 @@ export function A2uiDecisionSurfaceView({
         };
         return (
           <div key={node.id} className="change-choice space-y-2">
+            {restoreUnavailableReason && <p className="text-xs text-console-secondary">{restoreUnavailableReason}</p>}
             <label className="block text-xs font-medium text-console-text">
               <span className="cell-label">Decision</span>
               <ConsoleSelect
@@ -470,7 +473,7 @@ export function A2uiDecisionSurfaceView({
                 className="block w-full rounded-md border border-console-border bg-console-inset px-3 py-2 text-sm"
               >
                 {options.map(option => (
-                  <option key={option.value} value={option.value}>
+                  <option key={option.value} value={option.value} disabled={!!restoreUnavailableReason && option.executionKind === "restore_aws"}>
                     {labels[option.value] ?? option.label}
                     {option.recommended && option.executionKind !== "no_action" ? " (recommended)" : ""}
                   </option>

@@ -515,9 +515,6 @@ def _load_configurations(
     return configs, entries
 
 
-def _configurations(repo: Path, revision: str, *, roots: Iterable[str] | None = None) -> dict[str, Configuration]:
-    configs, _ = _load_configurations(repo, revision, roots=roots)
-    return configs
 
 
 def _record_terraform(config: Configuration, block: dict[str, Any]) -> None:

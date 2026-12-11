@@ -3,9 +3,9 @@
 Application and platform infrastructure for the AWS AI Infrastructure Drift Investigation & Reconciliation Platform.
 
 ## Structure
-- `bootstrap/` — One-time AWS bootstrap Terraform creating the Terraform S3 state bucket, GitHub OIDC provider, and CI roles (`msp-ci-terraform`, `msp-ci-plan-readonly`, `msp-ci-apply`).
+- `bootstrap/` — One-time AWS bootstrap Terraform creating the Terraform S3 state bucket, GitHub OIDC provider, and CI roles (`msp-ci-terraform`, `msp-ci-plan-readonly`).
 - `packages/msp_policy/` — Stdlib-only deterministic Terraform plan parser, redactor, evidence fingerprinter, adoption coverage analyzer, and remediation policy gate.
-- `infra/` — Application infrastructure Terraform: creates `msp-investigator-readonly` IAM role (`ReadOnlyAccess` + `AWSCloudTrail_ReadOnlyAccess` + Bedrock inference + explicit **Deny** on Secrets Manager, SSM Parameter Store, KMS Decrypt, and the Terraform state S3 bucket), ECS Fargate service, ECR repositories, managed Docker worker, `msp-platform-operations` DynamoDB table, and private S3 drift-reports bucket.
+- `infra/` — Application infrastructure Terraform: creates ECS Fargate service, ECR repositories, managed Docker worker, `msp-platform-operations` DynamoDB table, and private S3 drift-reports bucket.
 - `backend/` — FastAPI + SQLModel (SQLite) backend:
   - `app/agents/investigator.py` — **AWS Strands Agents SDK** (`BedrockModel`) mounting official AWS Labs MCP servers (`awslabs.aws-api-mcp-server` in `READ_OPERATIONS_ONLY=true` mode + `awslabs.cloudtrail-mcp-server`) under the read-only STS role.
   - `app/agents/patcher.py` — **OpenAI Agents SDK SandboxAgent** with built-in coding tools on an isolated checkout for **Update Terraform** PRs.
@@ -15,7 +15,7 @@ Application and platform infrastructure for the AWS AI Infrastructure Drift Inve
 
 ## Drift reports in S3
 
-The central Drift Check workflow (`central-drift-check.yml`) writes its redacted plan, metadata, and drift summary as one JSON object under `drift-reports/<owner>/<repo>/<run-id>/<attempt>.json`. The platform stack creates a private, encrypted report bucket with a 14-day expiration policy. The ECS task role reads these reports when you click **Sync GitHub**. Older GitHub reports can still be imported while their artifacts are available.
+The central Drift Check workflow (`msp-drift.yml`) writes its redacted plan, metadata, and drift summary as one JSON object under `drift-reports/<owner>/<repo>/<run-id>/<attempt>.json`. The platform stack creates a private, encrypted report bucket with a 14-day expiration policy. The ECS task role reads these reports when you click **Sync GitHub**. Older GitHub reports can still be imported while their artifacts are available.
 
 When deploying with the bootstrap OIDC role, apply `bootstrap/` to grant the CI roles access to the report bucket. If CI uses AWS access keys, grant their IAM principal the report bucket permissions defined in the bootstrap policy. Run **Deploy Platform AWS Infrastructure** with `host_on_aws_fargate=true` for ECS, using the same AWS account and region as Drift Check. The deploy summary shows the bucket name. Local backend or Docker Compose users can set `MSP_DRIFT_REPORT_BUCKET` in `backend/.env` and use AWS credentials with report read access.
 
@@ -33,7 +33,7 @@ Each agent only accepts models listed for it in AI model settings, including dep
 
 ## Coding sandbox
 
-SandboxAgent can search the staged repository, edit files, and run shell commands and local checks. The Docker sandbox has no network access, so commands that need external providers or dependencies require a worker image with those dependencies already installed. Trusted CI (`central-pr-plan.yml`) runs the authoritative Terraform plan. The backend retrieves the sandbox changes and checks them against the approved root before creating the PR.
+SandboxAgent can search the staged repository, edit files, and run shell commands and local checks. The Docker sandbox has no network access, so commands that need external providers or dependencies require a worker image with those dependencies already installed. Trusted CI (`msp-pr-check.yml`) runs the authoritative Terraform plan. The backend retrieves the sandbox changes and checks them against the approved root before creating the PR.
 
 Live-value adoption prompts distinguish `terraform_baseline_value`, `live_value` and `approved_target_value` per approved address and literal path. For adoption the target equals the live value. A generated baseline-to-target diff shows the requested configuration change, while redacted resource-scoped plan JSON supplies evidence with explicit drift/restore direction labels. The plan context is the reviewed scan snapshot, not a new plan against the PR checkout; it grants no additional edit scope. The original approval record remains unchanged for evidence checks. An offline preflight rejects directly configured literals that disagree with these targets and gives the patcher one correction attempt before failing without updating the trusted checkout or opening a PR. Expressions, modules, provider defaults and possible primitive type conversions still require the trusted CI plan to verify the result and scope. An offline check that finds no known literal mismatch does not certify a successful remediation.
 
@@ -123,7 +123,7 @@ The task execution role reads the client TLS secret and the app container uses i
 
 Reconciliation is autonomous with exactly two human checkpoints. (1) The engineer selects Restore AWS, Update IaC or Defer in MSP. (2) For Update IaC, the engineer reviews the PR in GitHub before merging and, if unhappy, asks the agent in MSP to revise it. Everything else is deterministic: hard-safety checks block, and changes that need judgement are shown in the PR under **Needs your review** instead of needing a separate approval. Agents prepare and investigate. They cannot select a direction, write a restore authorization or merge.
 
-Use the **Repositories** page to discover any external AWS Terraform repository and branch, approve a target (`runner: central`, S3 state locator, `plan_role_arn`, `apply_role_arn`, optional `workspace` and `var_files`), and run **Verify** (`verify-target.yml`).
+Use the **Repositories** page to discover any external AWS Terraform repository and branch, approve a target (`runner: central`, S3 state locator, `plan_role_arn`, `apply_role_arn`, optional `workspace` and `var_files`), and run **Verify** (`msp-verify.yml`).
 
 ### How MSP reads your CI
 
@@ -135,11 +135,11 @@ MSP reads workflow, job, and step `env`, `TF_WORKSPACE`, workspace select/new, `
 
 Inference is read-only: MSP does not run workflows, evaluate arbitrary expressions or scripts, fetch external reusable workflows, or read GitHub secret values. Local reusable workflow `with` inputs and secret-name mappings are followed with bounded recursion. Discovery remains subject to its file and text budgets. Terragrunt hints are shown in its engine-specific binding form; its current runner still uses the default workspace and does not accept explicit var files, so CI configurations needing those features require runner support before execution.
 
-- **Run Drift Scan** dispatches `central-drift-check.yml` per verified target, projecting HCL safely and running read-only Terraform plans in a container.
+- **Run Drift Scan** dispatches `msp-drift.yml` per verified target, projecting HCL safely and running read-only Terraform plans in a container.
 - **Sync GitHub** ingests the redacted drift reports from S3 (or workflow artifacts).
-- **Review workspace restore** / **Restore AWS** dispatches `central-restore.yml` for a verified central target. Selecting **Restore AWS** while signed in is the only human step: MSP writes a write-once authorization to the approvals bucket, bound to the finding, drift hash, commit, target and state identity (only the backend role can write it, the runner can only read it), and the runner plans, gates, applies and verifies without another approval. `MSP_ENABLE_RESTORE=false` on the worker is the operator kill switch. See the [restore apply runbook](docs/restore-apply.md).
+- **Review workspace restore** / **Restore AWS** dispatches `msp-restore.yml` for a verified central target. Selecting **Restore AWS** while signed in is the only human step: MSP writes a write-once authorization to the approvals bucket, bound to the finding, drift hash, commit, target and state identity (only the backend role can write it, the runner can only read it), and the runner plans, gates, applies and verifies without another approval. `MSP_ENABLE_RESTORE=false` on the worker is the operator kill switch. See the [restore apply runbook](docs/restore-apply.md).
 - **CloudFormation, SAM, and CDK** support whole-stack restore when every drifted resource is selected. Update IaC is unavailable for these engines until they have a stack-bound approval format.
-- **Update Terraform** opens a PR in the target repository and validates exact revisions and changed roots via `central-pr-plan.yml`. The gate posts a **MSP Policy Gate** check run and one updating PR comment that start with **Needs your review** (risky changes, other environments affected, creates, deletes and replacements), then show each environment's plan. Only hard-safety violations block. The engineer reviews the PR in GitHub before merging and, if unhappy, asks the agent in MSP to revise it. See [MSP Policy Gate](docs/pr-policy-gate.md).
+- **Update Terraform** opens a PR in the target repository and validates exact revisions and changed roots via `msp-pr-check.yml`. The gate posts a **MSP Policy Gate** check run and one updating PR comment that start with **Needs your review** (risky changes, other environments affected, creates, deletes and replacements), then show each environment's plan. Only hard-safety violations block. The engineer reviews the PR in GitHub before merging and, if unhappy, asks the agent in MSP to revise it. See [MSP Policy Gate](docs/pr-policy-gate.md).
 - For mixed update/restore decisions on different fields of the same resource, only the update selections enter the Terraform adoption targets. The restore is held until that PR is merged and a fresh scan is reviewed, so it preserves the newly adopted configuration. Collection fields (such as security-group lists) require approval of the complete field value; overlapping or ambiguous sub-item decisions are rejected.
 
 ### Multi-account setup
@@ -150,16 +150,13 @@ See [the organization setup kit](bootstrap/org/README.md) for StackSets, individ
 - `MSP_ROLE_PREFIX`: standard role prefix, default `msp-`; match `role_prefix` in both bootstrap roots.
 - `MSP_ORGANIZATION_ID`: optional organization ID; empty selects explicit hub-account trust for individual account setup.
 
-The existing `MSP_DRIFT_REPORT_BUCKET` privately hosts the CloudFormation template with one-hour presigned read links. The backend requires PutObject/GetObject on `drift-reports/bootstrap/*`. Set hub bootstrap `enable_multi_account = true` to permit chained STS sessions; its default is false, preserving existing single-account permissions.
+The existing `MSP_DRIFT_REPORT_BUCKET` privately hosts the CloudFormation template with one-hour presigned read links. The backend requires PutObject/GetObject on `drift-reports/bootstrap/*`. The hub read-only role may assume member-plan across the organization.
 
 ## Workflows in IaC repositories
 
-For repository-owned execution, publish MSP's reusable workflows and set `MSP_WORKFLOWS_REF` to their full
-40-character commit SHA, then set backend `MSP_WORKFLOW_MODE=repo` (`central` remains the default).
+Publish MSP's reusable workflows and set `MSP_WORKFLOWS_REF` to their full 40-character commit SHA.
 Add IaC repository names to bootstrap `onboarded_github_repositories`, deploy the hub and organization roles,
-and keep infra `member_investigator_enabled=true`. Deploy `bootstrap/org/readonly-role.json` (the read-only
-`msp-member-investigator` role) in every target, state and provider account, **including the account MSP runs in**:
-investigation always uses that role.
+and keep infra `member_investigator_enabled=true`. Deploy the organization-root StackSet from `bootstrap/org` to every member account, including the hub. Install the same template manually in the management account if needed: StackSets skip it. Investigation always uses member-investigator.
 Create `msp-onboarding` and `sandbox` environments in each IaC repository. Configure runner variables,
 including plan/apply role ARNs, allowlists and the hub reports/approvals buckets there. Plan roles are read-only;
 only restore apply uses `sandbox`. MSP needs contents, pull requests, actions, workflows and checks write
@@ -169,5 +166,7 @@ other CI; no customized OIDC subject is needed.
 Approve a target, merge MSP's workflow installation PR on its branch (and the default branch), then Verify.
 Missing callers block Verify; modified callers only warn. After changing the pinned SHA, open an update PR with
 `POST /api/onboarding/workflow-install/<target-id>`. See
-[manual setup and cutover](docs/design/repo-owned-workflows.md#implementation-and-manual-setup) for role,
+[repository setup](docs/design/repo-owned-workflows.md) for role,
 environment, secrets, update and rollback details.
+
+MSP never changes customer AWS directly: it writes GitHub branches/PRs/dispatches and its own reports, approvals and operations records. Restore runs in the IaC repository using its existing pipeline apply role. Without that engineer-entered binding Restore is unavailable. Deploy the three read-only roles organization-wide with [bootstrap/org](bootstrap/org/README.md); no MSP apply roles or fallback investigator identity exist.

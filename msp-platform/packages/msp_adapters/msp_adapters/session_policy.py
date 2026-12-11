@@ -688,7 +688,7 @@ def build_apply_session_policy(
     if actions:
         statements.append(allow(sorted(actions), condition={"StringEquals": {**region, "aws:ResourceAccount": account}}))
 
-    if not chained and not target.get("state_apply_role_arn"):
+    if not chained:
         backend = backend or {}
         bucket = target['state_bucket']
         key = _effective_state_key(target)
@@ -715,8 +715,6 @@ def build_apply_session_policy(
     if not chained and roles:
         statements.append(allow("sts:AssumeRole", roles))
 
-    if target.get("state_apply_role_arn") and not chained:
-        statements.append(allow("sts:AssumeRole", target["state_apply_role_arn"]))
 
     if chained:
         statements.append({"Effect": "Deny", "Action": ["sts:AssumeRole", "s3:GetObject", "s3:GetObjectVersion"], "Resource": "*"})

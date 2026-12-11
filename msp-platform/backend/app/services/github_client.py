@@ -22,7 +22,6 @@ class GitHubClient:
         self.repo = repo.strip()
         self.token = token.strip()
         self.default_branch = default_branch
-        self.workflow_aliases: dict[str, str] = {}
         self.base_url = f"https://api.github.com/repos/{self.repo}"
 
     async def read_file(self, path: str, ref: str) -> str | None:
@@ -61,7 +60,6 @@ class GitHubClient:
         inputs: dict[str, str],
         ref: str | None = None,
     ) -> dict[str, Any] | None:
-        workflow_file = self.workflow_aliases.get(workflow_file, workflow_file)
         url = f"{self.base_url}/actions/workflows/{workflow_file}/dispatches"
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
@@ -88,7 +86,6 @@ class GitHubClient:
         per_page: int = 10,
         page: int = 1,
     ) -> list[dict[str, Any]]:
-        workflow_file = self.workflow_aliases.get(workflow_file, workflow_file)
         url = f"{self.base_url}/actions/workflows/{workflow_file}/runs"
         params = {"per_page": per_page} if page <= 1 else {"per_page": per_page, "page": page}
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -210,42 +207,7 @@ class GitHubClient:
                 raise GitHubError(f"list PR #{pr_number} files failed (HTTP {resp.status_code})", status_code=resp.status_code)
             return resp.json()
 
-    async def create_commit_status(
-        self,
-        sha: str,
-        *,
-        state: str,
-        context: str,
-        description: str,
-        target_url: str = "",
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "state": state,
-            "context": context,
-            "description": description[:140],
-        }
-        if target_url:
-            payload["target_url"] = target_url
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                f"{self.base_url}/statuses/{sha}",
-                headers=self._headers(),
-                json=payload,
-            )
-            if resp.status_code not in (200, 201):
-                raise GitHubError(f"create status failed (HTTP {resp.status_code})", status_code=resp.status_code)
-            return resp.json()
 
-    async def create_issue_comment(self, issue_number: int, body: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                f"{self.base_url}/issues/{issue_number}/comments",
-                headers=self._headers(),
-                json={"body": body},
-            )
-            if resp.status_code not in (200, 201):
-                raise GitHubError(f"create comment failed (HTTP {resp.status_code})", status_code=resp.status_code)
-            return resp.json()
 
     async def read_tf_files(
         self,

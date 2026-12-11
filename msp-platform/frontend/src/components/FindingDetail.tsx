@@ -386,6 +386,7 @@ export function FindingDetailView({
                 ) : finding.decision_surface ? (
                   <A2uiDecisionSurfaceView
                     surface={finding.decision_surface}
+                    restoreUnavailableReason={finding.restore_unavailable_reason}
                     resourceAddress={finding.address}
                     resourceType={finding.resource_type}
                     repository={finding.repo}
@@ -410,7 +411,7 @@ export function FindingDetailView({
                       className="rounded border border-console-border bg-console-inset p-2"
                     >
                       <option value="">Choose an outcome</option>
-                      <option value="restore">Restore AWS</option>
+                      <option value="restore" disabled={!!finding.restore_unavailable_reason}>Restore AWS</option>
                       {adoptionFields.length > 0 && <option value="adopt">Update IaC (keep live AWS values)</option>}
                     </ConsoleSelect>
                     {legacyChoice === "adopt" && (
@@ -434,7 +435,7 @@ export function FindingDetailView({
                     <button
                       type="button"
                       onClick={() => onRestore(rationale)}
-                      disabled={busyAction !== null}
+                      disabled={busyAction !== null || !!finding.restore_unavailable_reason}
                       className="inline-flex items-center gap-1.5 rounded-md border border-console-warning bg-console-warning-bg px-2.5 py-1.5 text-xs font-medium text-console-warning hover:bg-console-warning-bg disabled:opacity-50 cursor-pointer transition"
                     >
                       <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />

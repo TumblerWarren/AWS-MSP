@@ -19,7 +19,7 @@ from test_central_runner import central_runner as runner
 from test_pulumi_adapter import DB, REV, SG, FakePulumi, _commit, _git_repo, load
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-WORKFLOWS = ("central-drift-check.yml", "central-pr-plan.yml", "central-restore.yml", "verify-target.yml")
+WORKFLOWS = ("msp-drift.yml", "msp-pr-check.yml", "msp-restore.yml", "msp-verify.yml")
 
 
 def target(**config):
@@ -234,7 +234,7 @@ def test_workflows_wire_pulumi_without_changing_other_engines(name):
 
 
 def test_restore_workflow_keeps_the_flag_default_off_and_cdk_runner_scope():
-    document = _workflow("central-restore.yml")
+    document = _workflow("msp-restore.yml")
     assert document["env"]["MSP_ENABLE_PULUMI_RESTORE"] == "${{ vars.MSP_ENABLE_PULUMI_RESTORE || 'false' }}"
     assert document["jobs"]["plan-and-gate"]["runs-on"].count("MSP_CDK_RUNNER") == 1
     for job in ("apply", "verify"):
@@ -264,7 +264,7 @@ def test_drift_plan_writes_redacted_report_through_the_shared_path(tmp_path, mon
 
 
 def test_apply_reads_only_the_receipt_path_the_restore_workflow_provides():
-    workflow = (REPO_ROOT / ".github/workflows/central-restore.yml").read_text(encoding="utf-8")
+    workflow = (REPO_ROOT / ".github/workflows/msp-restore.yml").read_text(encoding="utf-8")
     assert "$RUNNER_TEMP/reviewed.tfplan" in workflow
     assert "REVIEWED_PLAN_PATH" not in workflow
     assert "REVIEWED_PLAN_PATH" not in Path(runner.__file__).read_text(encoding="utf-8")

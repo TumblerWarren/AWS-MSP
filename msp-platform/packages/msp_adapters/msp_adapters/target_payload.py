@@ -88,7 +88,7 @@ def serialize_target(
     target: Mapping[str, Any], default_terraform_version: str = DEFAULT_TERRAFORM_VERSION, *, dispatch: bool = True,
 ) -> dict[str, Any]:
     """Serialize an onboarded target record. ``dispatch`` adds the target id carried by scans, restores and PR gates."""
-    state = {k: target[k] for k in ("state_region", "state_account_id", "state_role_arn", "state_apply_role_arn") if target.get(k)}
+    state = {k: target[k] for k in ("state_region", "state_account_id", "state_role_arn") if target.get(k)}
     if engine_of(target) not in HCL_ENGINES:
         payload = _native(target)
         if dispatch:

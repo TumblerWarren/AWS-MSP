@@ -51,5 +51,4 @@ environment for apply; member and state roles retain hub role chaining. Callers 
 from the expected version warn; missing callers block Verify. Binding hashes are unchanged.
 
 Manual publishing, repository permissions/environments, AWS bootstrap deployment, merging caller
-installation PRs, and the `MSP_WORKFLOW_MODE=repo` cutover remain operator rollout steps, documented in
 [repo-owned-workflows.md](repo-owned-workflows.md#implementation-and-manual-setup).

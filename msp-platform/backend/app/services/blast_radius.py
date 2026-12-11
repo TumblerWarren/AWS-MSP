@@ -146,7 +146,7 @@ def consumer_view(record: dict[str, Any], report: dict[str, Any] | None, *, head
 
 async def fetch_gate_report(central_gh: Any, pr_number: int, head_sha: str, base_sha: str) -> dict[str, Any] | None:
     """Latest completed central PR gate aggregate for this PR revision, or None."""
-    runs = await central_gh.list_workflow_runs("central-pr-plan.yml", per_page=30)
+    runs = await central_gh.list_workflow_runs("msp-pr-check.yml", per_page=30)
     for run in runs:
         if run.get("status") != "completed" or run.get("display_title") != f"Central PR Policy Gate (#{pr_number})":
             continue

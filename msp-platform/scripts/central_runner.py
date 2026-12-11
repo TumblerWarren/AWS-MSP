@@ -129,7 +129,6 @@ from msp_policy.pr_report import change_rows, render_pr_report  # noqa: E402
 from msp_policy import restore_authorization as restore_auth  # noqa: E402
 from msp_policy.static_check import run_git_static_check  # noqa: E402
 from msp_policy.workspace import (  # noqa: E402
-    _check_workspace as _ws_check_unused,  # noqa: F401
     _compare,
     compare_plan_revisions,
     _review,
@@ -1534,8 +1533,6 @@ def _cfn_restore_plan(adapter, unit, repo_dir, temp, commit):
             adapter.discard_review(unit, artifact, ctx)
 
 
-def _canonical_restore_json(value: Any) -> bytes:
-    return restore_auth.canonical_json(value)
 
 
 def _plan_binding_outputs(changeset, verdict: dict[str, Any], reviewed_state: dict[str, Any]) -> dict[str, str]:

@@ -10,7 +10,7 @@ Reviewed `e53a7767f5a28dc12ebff0aefbc6e0e56db9fb26..e6a0dc605eee82e2e29086bbe820
 
 ### H1. The matrix can omit an environment already listed in the immutable approval
 
-**Locations** `.github/workflows/central-pr-plan.yml:36`, `msp-platform/scripts/central_runner.py:377–391, 493–530, 765–795, 829–834`, `msp-platform/packages/msp_adapters/msp_adapters/blast_radius.py:147–184`.
+**Locations** `.github/workflows/msp-pr-check.yml:36`, `msp-platform/scripts/central_runner.py:377–391, 493–530, 765–795, 829–834`, `msp-platform/packages/msp_adapters/msp_adapters/blast_radius.py:147–184`.
 
 **Defect and scenario.** The workflow trusts an optional dispatch list as its inventory. The aggregate only expects rows from that list and never reconciles them with the immutable approval. For a shared module consumed by two workspaces of one Terraform root, the HCL resolver considers the root registered as soon as it sees the first workspace. A partial or stale dispatch can submit only that workspace, and an approval listing both workspaces still lets the single row pass. Engines with no supplied binding are also skipped entirely, even when that engine could discover an unregistered consumer. The normal backend dispatch sends its current central inventory. Other dispatch callers and deployed merge rules are **unverified**.
 
@@ -26,7 +26,7 @@ Reviewed `e53a7767f5a28dc12ebff0aefbc6e0e56db9fb26..e6a0dc605eee82e2e29086bbe820
 
 ### H3. Pulumi apply runs the program with service-wide write permissions
 
-**Locations** `msp-platform/scripts/central_runner.py:1382–1398`, `msp-platform/packages/msp_adapters/msp_adapters/_pulumi_inputs.py:321–327, 338–369`, `msp-platform/packages/msp_adapters/msp_adapters/pulumi.py:572–592, 768–785`, `.github/workflows/central-restore.yml:359–376`.
+**Locations** `msp-platform/scripts/central_runner.py:1382–1398`, `msp-platform/packages/msp_adapters/msp_adapters/_pulumi_inputs.py:321–327, 338–369`, `msp-platform/packages/msp_adapters/msp_adapters/pulumi.py:572–592, 768–785`, `.github/workflows/msp-restore.yml:359–376`.
 
 **Defect and scenario.** The Pulumi apply policy comes from the binding's resource types and can grant entire AWS service namespaces on all resources. The fresh preview and saved-plan update both execute the project and its dependencies with those credentials. For example, reviewing an EC2 tag correction can leave the program with permission for unrelated EC2 operations if the target role grants them. Pulumi's plan comparison covers engine-managed operations and cannot account for direct provider API effects. The apply flag defaults off and M2 currently blocks normal apply before execution. The effective target role and network reach are **unverified**.
 
@@ -60,7 +60,7 @@ Reviewed `e53a7767f5a28dc12ebff0aefbc6e0e56db9fb26..e6a0dc605eee82e2e29086bbe820
 
 ### M2. Pulumi apply reads an environment variable the workflow stopped setting
 
-**Locations** `.github/workflows/central-restore.yml:338–350, 368–376`, `msp-platform/scripts/central_runner.py:1139–1143, 1376–1378, 1429–1432`, `msp-platform/backend/tests/test_pulumi_runner.py:110–119`.
+**Locations** `.github/workflows/msp-restore.yml:338–350, 368–376`, `msp-platform/scripts/central_runner.py:1139–1143, 1376–1378, 1429–1432`, `msp-platform/backend/tests/test_pulumi_runner.py:110–119`.
 
 **Defect and scenario.** The workflow downloads `reviewed.tfplan` at a fixed runner-temp path, and receipt authorization verifies those bytes. The Pulumi helper then looks up `REVIEWED_PLAN_PATH`, which the workflow no longer exports. A correctly approved run fails after apply credentials are configured. The round-trip unit test injects that missing variable.
 
@@ -76,7 +76,7 @@ Reviewed `e53a7767f5a28dc12ebff0aefbc6e0e56db9fb26..e6a0dc605eee82e2e29086bbe820
 
 ### M4. Aggregation accepts a failed matrix when result files claim success
 
-**Locations** `.github/workflows/central-pr-plan.yml:368–383, 430–452`, `msp-platform/scripts/central_runner.py:951–988`, `msp-platform/packages/msp_policy/msp_policy/blast_radius.py:375–399`.
+**Locations** `.github/workflows/msp-pr-check.yml:368–383, 430–452`, `msp-platform/scripts/central_runner.py:951–988`, `msp-platform/packages/msp_policy/msp_policy/blast_radius.py:375–399`.
 
 **Defect and scenario.** Missing, mismatched and stale-SHA rows normally block. The aggregate accepts `failure` and `skipped` matrix outcomes, takes the last file claiming a unit ID, and relies on JSON fields for the verdict. It checks neither the artifact's expected name against its claimed ID nor a run-attempt binding. If a job wrote an allow row before failing, a complete set of allow files can still publish success. Using a prior attempt's same-SHA artifacts or substituting files through a compromised worker is **unverified**.
 
@@ -92,7 +92,7 @@ Reviewed `e53a7767f5a28dc12ebff0aefbc6e0e56db9fb26..e6a0dc605eee82e2e29086bbe820
 
 ### M6. Bootstrap's central plan role cannot download reviewed restore plans
 
-**Locations** `.github/workflows/central-restore.yml:328–351`, `msp-platform/bootstrap/main.tf:312–320, 335–356`, `msp-platform/docs/restore-apply.md:9`.
+**Locations** `.github/workflows/msp-restore.yml:328–351`, `msp-platform/bootstrap/main.tf:312–320, 335–356`, `msp-platform/docs/restore-apply.md:9`.
 
 **Defect and scenario.** The workflow scopes the central download session to reads of reviewed plans and engineer receipts. The role provisioned by the repository can write the reviewed-plan prefix and read approvals, but lacks an identity allow to read the reviewed-plan prefix. An installation using the supplied role can produce a review and receipt but fails during plan download. Independently provisioned grants are **unverified**.
 
@@ -142,7 +142,7 @@ Reviewed `e53a7767f5a28dc12ebff0aefbc6e0e56db9fb26..e6a0dc605eee82e2e29086bbe820
 
 ### L2. Prerequisites can report a legacy setup as restore-ready
 
-**Locations** `msp-platform/backend/app/main.py:324–330`, `msp-platform/backend/app/services/onboarding_prerequisites.py:13–14, 50–74, 97–135`, `.github/workflows/central-restore.yml:208–216, 328–356`.
+**Locations** `msp-platform/backend/app/main.py:324–330`, `msp-platform/backend/app/services/onboarding_prerequisites.py:13–14, 50–74, 97–135`, `.github/workflows/msp-restore.yml:208–216, 328–356`.
 
 **Defect and scenario.** The prerequisites route intentionally works before API authentication is configured. Its restore readiness flag only describes the reviewer check, and the role checks accept the legacy central role secret. A setup with reviewers and the legacy secret can appear ready even though restore needs the dedicated role, receipt signer, opt-in, and artifact grants. The unauthenticated response contains configuration diagnostics and no credential values.
 

@@ -93,10 +93,9 @@ locals {
   # The only principals that may write approvals/* and restore-authorizations/*. The runner and the CI roles are not
   # among them: they read these objects and cannot create or replace them.
   approval_writer_arns = distinct(concat([aws_iam_role.platform_task.arn], var.approval_writer_principal_arns))
-  # Roles that run destroy-platform-infra.yml (bootstrap creates both). They may delete these records so the bucket can
+  # The platform role that runs destroy-platform-infra.yml. They may delete these records so the bucket can
   # be emptied and destroyed. Deleting a record can only make a gate or restore fail closed; it cannot authorize anything.
   approval_teardown_arns = [
-    "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/msp-ci-apply",
     "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/msp-ci-terraform",
   ]
   approval_protected_resources = [

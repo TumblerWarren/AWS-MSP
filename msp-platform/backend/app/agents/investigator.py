@@ -104,15 +104,15 @@ def investigator_role_for(finding: Finding, settings: Settings) -> str:
     """The read-only role MSP assumes to investigate a finding: ``<prefix>member-investigator`` in the finding's account.
 
     The same role is used in every account, including the account MSP runs in, so investigation never depends on
-    any other role. It comes from bootstrap/org/readonly-role.json (ReadOnlyAccess plus CloudTrail read, with
+    any other role. It comes from bootstrap/org/roles.json (ReadOnlyAccess plus CloudTrail read, with
     secrets, parameters, KMS decrypt and S3 object reads denied). Plan roles are never used: they can read state and
-    secrets. Only a finding without a real account ID (the offline demo) falls back to the configured role.
+    secrets. A finding without a real account ID (the offline demo) receives no AWS tools.
     """
     account = finding.account_id or ""
     if re.fullmatch(r"\d{12}", account):
         prefix = getattr(settings, "role_prefix", "msp-") or "msp-"
         return f"arn:aws:iam::{account}:role/{prefix}member-investigator"
-    return settings.investigator_role_arn
+    return ""
 
 
 def _create_aws_mcp_clients(env: dict[str, str], settings: Settings) -> list[tuple[str, MCPClient]]:
@@ -198,9 +198,9 @@ def _run_strands_sync(
         trace_events.append({"stage": "init", "detail": f"Initialized BedrockModel {model_id} in {bedrock_region}."})
 
     with ExitStack() as stack:
-        if settings.aws_mcp_enabled:
+        if settings.aws_mcp_enabled and investigator_role_for(finding, settings):
             target_region = finding.region or settings.aws_region
-            mcp_env = build_readonly_mcp_env(target_region, settings.investigator_role_arn)
+            mcp_env = build_readonly_mcp_env(target_region, investigator_role_for(finding, settings))
             for name, client in _create_aws_mcp_clients(mcp_env, settings):
                 try:
                     stack.enter_context(client)

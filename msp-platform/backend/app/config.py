@@ -63,7 +63,6 @@ class Settings(BaseSettings):
     github_token: str = ""
     github_default_branch: str = "master"
     central_runner_repo: str = ""  # Defaults to github_repo when unset
-    workflow_mode: Literal["central", "repo"] = "central"
     workflows_ref: str = Field(default="", pattern=r"^(?:[0-9a-f]{40})?$")
     default_terraform_version: str = "1.10.5"
     terraform_repositories: dict[str, str] = Field(default_factory=dict)
@@ -94,11 +93,8 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("MSP_AWS_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
     )
-    investigator_role_arn: str = ""
     hub_account_id: str = ""
     role_prefix: str = "msp-"
-    # "readonly": per-account setup links create only the read-only investigator role (see bootstrap/org).
-    role_set: str = Field(default="all", pattern=r"^(?:all|readonly)$")
     organization_id: str = ""
 
     # Strands Investigation Agent (AWS Bedrock + pinned AWS Labs MCP servers)

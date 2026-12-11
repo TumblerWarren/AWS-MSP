@@ -8,16 +8,14 @@ export interface ProviderRoleRow {
   apply_role_arn: string;
 }
 
-export type ProviderRoles = Record<string, { account_id: string; region?: string; plan_role_arn: string; apply_role_arn: string }>;
+export type ProviderRoles = Record<string, { account_id: string; region?: string; plan_role_arn: string; apply_role_arn?: string }>;
 
-/** Standard role ARNs for an account. The target's own account uses the target's plan and apply roles, since the
- * runner session already holds them. The hub account uses the hub's CI roles (fixed names). Other accounts use the
- * member roles with MSP_ROLE_PREFIX. */
+/** Derive only read-only plan identities. Apply identities come from engineer bindings. */
 export function derivedRoles(account: string, hub: string, own?: { account: string; plan: string; apply: string },
   prefix = "msp-"): { plan: string; apply: string } {
-  if (own && account === own.account && own.plan) return { plan: own.plan, apply: own.apply || own.plan };
-  const [plan, apply] = account === hub ? ["msp-ci-plan-readonly", "msp-ci-apply"] : [`${prefix}member-plan`, `${prefix}member-apply`];
-  return { plan: `arn:aws:iam::${account}:role/${plan}`, apply: `arn:aws:iam::${account}:role/${apply}` };
+  if (own && account === own.account && own.plan) return { plan: own.plan, apply: own.apply || "" };
+  const plan = account === hub ? "msp-ci-plan-readonly" : `${prefix}member-plan`;
+  return { plan: `arn:aws:iam::${account}:role/${plan}`, apply: "" };
 }
 
 const KEY = /^(aws|awscc)(\.[A-Za-z_][A-Za-z0-9_]*)?$/;
@@ -48,11 +46,11 @@ export function providerRolesError(rows: ProviderRoleRow[]): string {
 export function rowsFromRoles(roles?: ProviderRoles): ProviderRoleRow[] {
   return Object.entries(roles ?? {}).map(([key, role]) => ({
     key, account_id: role.account_id, region: role.region ?? "",
-    plan_role_arn: role.plan_role_arn, apply_role_arn: role.apply_role_arn,
+    plan_role_arn: role.plan_role_arn, apply_role_arn: role.apply_role_arn ?? "",
   }));
 }
 
-/** Rows to the binding field. Empty role ARNs take the derived defaults. Fully empty rows are dropped. */
+/** Rows to the binding field. Empty plan role ARNs take read-only defaults; apply roles stay empty. Fully empty rows are dropped. */
 export function rolesFromRows(rows: ProviderRoleRow[], hub: string, own?: { account: string; plan: string; apply: string },
   prefix = "msp-"): ProviderRoles {
   return Object.fromEntries(rows.filter(row => row.key.trim() || row.account_id.trim()).map(row => {
@@ -62,7 +60,7 @@ export function rolesFromRows(rows: ProviderRoleRow[], hub: string, own?: { acco
       account_id: account,
       ...(row.region.trim() ? { region: row.region.trim() } : {}),
       plan_role_arn: row.plan_role_arn.trim() || defaults.plan,
-      apply_role_arn: row.apply_role_arn.trim() || defaults.apply,
+      apply_role_arn: row.apply_role_arn.trim(),
     }];
   }));
 }
@@ -78,7 +76,7 @@ export function ProviderRolesEditor({ rows, hub, own, prefix = "msp-", error, on
     <legend>Provider accounts (optional)</legend>
     <p id={`${id}-help`} className="console-secondary text-xs">
       For roots that deploy into several accounts. Name each Terraform provider configuration (aws, aws.shared) and its account.
-      Role fields left empty use the standard roles: the MSP hub roles in the hub account, msp-member-plan and msp-member-apply elsewhere.
+      Empty plan roles use standard read-only roles. The apply role is the role your repository's own pipeline uses to apply (needed only for Restore AWS).
     </p>
     {rows.map((row, index) => {
       const defaults = derivedRoles(row.account_id, hub, own, prefix);
@@ -97,7 +95,7 @@ export function ProviderRolesEditor({ rows, hub, own, prefix = "msp-", error, on
           <input value={row.plan_role_arn} placeholder={valid ? defaults.plan : "Derived from the account"} onChange={event => update(index, { plan_role_arn: event.target.value })} />
         </label>
         <label>Apply role ARN
-          <input value={row.apply_role_arn} placeholder={valid ? defaults.apply : "Derived from the account"} onChange={event => update(index, { apply_role_arn: event.target.value })} />
+          <input value={row.apply_role_arn} placeholder="Repository pipeline apply role (optional)" onChange={event => update(index, { apply_role_arn: event.target.value })} />
         </label>
         <button type="button" className="console-button" onClick={() => onChange(rows.filter((_, i) => i !== index))}>Remove</button>
       </div>;

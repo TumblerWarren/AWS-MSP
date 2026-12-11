@@ -277,47 +277,6 @@ def _referenced_inputs_changed(
     return False
 
 
-def _adopted_in_config(
-    baseline: dict,
-    plan: dict,
-    address: str,
-    base_config: dict | None,
-    head_config: dict | None,
-    path: Path,
-    approved_live: Any,
-    approved_intended: Any = MISSING,
-) -> bool:
-    allow_null = approved_live is None
-    if not _config_has_path(head_config, path, allow_null=allow_null):
-        return False
-    base_expr = base_config.get(path[0]) if isinstance(base_config, dict) else None
-    head_expr = head_config.get(path[0])
-    if not _config_has_path(base_config, path, allow_null=allow_null):
-        if len(path) == 1 and not allow_null and isinstance(head_expr, dict) and "references" in head_expr:
-            return _expr_is_provably_non_null(plan, address, head_expr)
-        if isinstance(head_expr, list) and len(head_expr) == 1 and isinstance(head_expr[0], dict):
-            return _nested_block_adopted(baseline, plan, address, None, head_expr[0], approved_live, approved_intended)
-        return True
-    if len(path) > 1 and isinstance(base_expr, dict) and isinstance(head_expr, dict):
-        if (
-            "constant_value" in base_expr and "references" not in base_expr
-            and "constant_value" in head_expr and "references" not in head_expr
-            and isinstance(base_expr["constant_value"], dict) and isinstance(head_expr["constant_value"], dict)
-        ):
-            return at(base_expr["constant_value"], path[1:]) != at(head_expr["constant_value"], path[1:])
-    if isinstance(base_expr, list) and isinstance(head_expr, list) and len(head_expr) == 1 and isinstance(head_expr[0], dict):
-        base_item = base_expr[0] if len(base_expr) == 1 and isinstance(base_expr[0], dict) else {}
-        return _nested_block_adopted(baseline, plan, address, base_item, head_expr[0], approved_live, approved_intended)
-    if allow_null:
-        if base_expr != head_expr:
-            return True
-    elif _strip_null_constants(base_expr) != _strip_null_constants(head_expr):
-        if isinstance(head_expr, dict) and "references" in head_expr:
-            return _expr_is_provably_non_null(plan, address, head_expr)
-        return True
-    return isinstance(head_expr, dict) and _referenced_inputs_changed(
-        baseline, plan, address, head_expr, allow_null=allow_null
-    )
 
 
 def _nested_block_adopted(

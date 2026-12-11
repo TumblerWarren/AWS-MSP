@@ -5,6 +5,8 @@
 - **Roadmap:** [ROADMAP-universal-iac.md](../ROADMAP-universal-iac.md)
 - **Target engines:** Terraform, OpenTofu, Terragrunt, AWS CloudFormation (incl. SAM and CDK), Pulumi
 
+Execution and IAM update (2026-12-11): [repo-owned-workflows.md](repo-owned-workflows.md) and [multi-account.md](multi-account.md) define the current topology. MSP has read-only customer AWS access; all AWS changes run in the IaC repository using its own pipeline role. The five hard blocks and two human checkpoints below are unchanged. Earlier references to central runners identify the shared runner protocol, not a separate execution mode.
+
 ---
 
 ## Executive Summary & Safety Invariants
@@ -17,7 +19,7 @@ This design introduces:
 3. **Engine-concrete designs** for Terraform, OpenTofu, Terragrunt, CloudFormation/SAM/CDK, and Pulumi, explicitly documenting credential boundaries, code-execution containment, review-to-apply binding limits, and fail-closed triggers.
 4. **Phase 4 multi-unit blast radius**, planning every onboarded consumer unit and gating each against its own approval (or `compare_unchanged=True` for collateral consumers).
 5. **Onboarding detection, compatibility report schema, UI lifecycle, and per-engine bindings**.
-6. **An incremental migration plan** keeping all existing tests green and using **4 centralized dispatcher workflows with digest-pinned engine containers** rather than per-engine workflow duplication.
+6. **An incremental migration plan** keeping all existing tests green and using **4 repository-owned reusable workflows with digest-pinned engine containers** rather than per-engine workflow duplication.
 
 Every design choice upholds the six roadmap invariants (plus Phase 0A tightenings):
 
@@ -46,7 +48,7 @@ flowchart LR
         ADP["msp_adapters: Registry, TF, OpenTofu, TG, CFN/SAM/CDK, Pulumi"]
     end
 
-    subgraph CentralCI["Central GitHub Actions (4 Dispatcher Workflows)"]
+    subgraph CentralCI["IaC Repository GitHub Actions (4 Reusable Workflows)"]
         PREP["Stage 1: Zero-Cred Prepare/Synth (static checks, consumers, synth)"]
         EXEC["Stage 2: Least-Privilege STS Execute (drift, preview, gate, apply, verify)"]
     end
@@ -745,12 +747,12 @@ Every workflow strictly splits untrusted repository inspection/synthesis (`ctx.a
 | Lifecycle Step | Creds Active? | Adapter Methods Called | Artifacts Produced |
 |---|---|---|---|
 | **Onboarding Discover** (Backend) | No | `detect()`, `compatibility()` | `DetectedUnit[]`, `CompatibilityReport` |
-| **Onboarding Verify** (CI `verify-target.yml`) | Stage 1: No → Stage 2: `plan_role_arn` | `validate_binding()`, `session_policy()`, `prepare()` → `verify_onboarding()` | `verification.json` (`StateSnapshot`) |
-| **Drift Scan** (CI `central-drift-check.yml`) | Stage 1: No → Stage 2: `plan_role_arn` | `prepare()` → `drift()` → `redact_changeset()` | `changeset.redacted.json`, `drift.json`, `meta.json` |
-| **Update IaC PR Gate** (CI `central-pr-plan.yml`) | Stage 1: No → Stage 2: Central S3/DDB → Stage 3: per-consumer `plan_role_arn` | `consumers()`, `static_security_check()`, `prepare()` → `preview(base + head)` → `gate.evaluate()` | `policy.json`, `changeset.redacted.json`, `summary.md` |
-| **Restore Plan** (CI `central-restore.yml` job 1) | Stage 1: No → Stage 2: `plan_role_arn` | `prepare()` → `preview(mode="restore")` → `gate.evaluate(mode="restore")` | `ReviewedArtifact` in private S3 (or CFN ARN), `policy.json` |
-| **Restore Apply** (CI `central-restore.yml` job 2, behind human env gate) | `apply_role_arn` | `apply_reviewed(unit, artifact)` | `ApplyResult` |
-| **Restore Verify** (CI `central-restore.yml` job 3) | `plan_role_arn` | `verify(unit, allowed_addresses, pre_state)` | Clean verification verdict |
+| **Onboarding Verify** (CI `msp-verify.yml`) | Stage 1: No → Stage 2: `plan_role_arn` | `validate_binding()`, `session_policy()`, `prepare()` → `verify_onboarding()` | `verification.json` (`StateSnapshot`) |
+| **Drift Scan** (CI `msp-drift.yml`) | Stage 1: No → Stage 2: `plan_role_arn` | `prepare()` → `drift()` → `redact_changeset()` | `changeset.redacted.json`, `drift.json`, `meta.json` |
+| **Update IaC PR Gate** (CI `msp-pr-check.yml`) | Stage 1: No → Stage 2: Central S3/DDB → Stage 3: per-consumer `plan_role_arn` | `consumers()`, `static_security_check()`, `prepare()` → `preview(base + head)` → `gate.evaluate()` | `policy.json`, `changeset.redacted.json`, `summary.md` |
+| **Restore Plan** (CI `msp-restore.yml` job 1) | Stage 1: No → Stage 2: `plan_role_arn` | `prepare()` → `preview(mode="restore")` → `gate.evaluate(mode="restore")` | `ReviewedArtifact` in private S3 (or CFN ARN), `policy.json` |
+| **Restore Apply** (CI `msp-restore.yml` job 2, behind human env gate) | `apply_role_arn` | `apply_reviewed(unit, artifact)` | `ApplyResult` |
+| **Restore Verify** (CI `msp-restore.yml` job 3) | `plan_role_arn` | `verify(unit, allowed_addresses, pre_state)` | Clean verification verdict |
 
 ---
 
@@ -823,7 +825,7 @@ OpenTofu shares the `HclPlanAdapter` base class with Terraform (`tofu show -json
 | **Two-stage static & rendered validation** | Because `backend`, `provider`, and `inputs` are assembled via `include`, `read_terragrunt_config()`, `generate`, and `remote_state`: **(1) Pre-render AST scan (zero creds)** parses `terragrunt.hcl` + all transitive parent/included `.hcl` files + local `terraform.source` and **hard-blocks** `run_cmd(...)`, `before_hook`, `after_hook`, `error_hook`, `sops_decrypt_file`, arbitrary `extra_arguments`, and unpinned remote `terraform.source`. **(2) Zero-cred materialization** runs `terragrunt hcl render --json` and `terragrunt run -- init -backend=false` with `pass_aws_creds=False`, then runs the exact Terraform/OpenTofu AST validator (`_inspect_tf_doc` + `_validate_lockfile`) on the materialized `.terragrunt-cache/` directory and generated `.tf` files before attaching STS creds. |
 | **Drift detection** | Per-unit read-only run: `terragrunt run --non-interactive --working-dir <unit> --out-dir <out> --json-out-dir <json_out> -- plan -detailed-exitcode -input=false -lock=false -no-color`. Normalizes unit JSON plan identically to Terraform/OpenTofu, asserting `state pull` lineage/serial invariance before and after. |
 | **Restore AWS** | **Always per-unit** (never `run --all apply` under one approval, since Terragrunt units often span distinct accounts/roles/states). `preview(mode="restore")` saves binary `.tfplan` via `--out-dir` + hashes rendered inputs (`terragrunt.rendered.json`), gates `ChangeSet`, uploads `.tfplan` to central S3. `apply_reviewed()` re-materializes, verifies rendered config hash + state lineage/serial + fresh-plan `ChangeSet.signature()`, and runs `terragrunt run -- apply -input=false -lock-timeout=300s <saved.tfplan>`. When drift spans coupled units, MSP uses `terragrunt dag graph` to suggest topological restore order, each with its own approval and saved plan. |
-| **Update IaC** | Patcher edits unit `terragrunt.hcl` inputs or shared `_envcommon/*.hcl` / local TF modules. `consumers()` resolves all units impacted by changed `include`, `read_terragrunt_config`, `dependency`, or `terraform.source` paths (cross-checked via zero-cred `terragrunt dag graph` / `terragrunt list`). `central-pr-plan.yml` fans out a per-unit matrix (or `run --all --filter <units> --out-dir ... --json-out-dir ...` within same account/role) and gates every affected unit individually (Phase 4). |
+| **Update IaC** | Patcher edits unit `terragrunt.hcl` inputs or shared `_envcommon/*.hcl` / local TF modules. `consumers()` resolves all units impacted by changed `include`, `read_terragrunt_config`, `dependency`, or `terraform.source` paths (cross-checked via zero-cred `terragrunt dag graph` / `terragrunt list`). `msp-pr-check.yml` fans out a per-unit matrix (or `run --all --filter <units> --out-dir ... --json-out-dir ...` within same account/role) and gates every affected unit individually (Phase 4). |
 | **Reviewed artifact binds to apply & limits** | Binary `.tfplan` + SHA-256 of rendered `terragrunt.rendered.json` & generated `.tf` files. **Limits:** Same as Terraform/OpenTofu, PLUS upstream `dependency` outputs: if an upstream unit's state outputs change between review and apply, the pre-apply fresh-plan signature check detects the input diff and blocks apply. If a `dependency` has no real state and falls back to `mock_outputs`, restore **fails closed** (`TG_MOCK_OUTPUTS_IN_RESTORE`). |
 | **Least-privilege credentials** | Per-unit `plan_role_arn` / `apply_role_arn`. Inline STS session policy allows `s3:GetObject` on the unit's own state key **plus explicitly allow-listed upstream `dependency_state_keys[]`** recorded in the verified binding, with `Deny NotResource` for all other S3 objects. Terragrunt's `iam_role` HCL attribute is disabled/stripped (`--no-iam-assume-role`) unless it matches the approved target role ARN. |
 | **Code-execution containment** | Hard-reject `run_cmd`, lifecycle hooks (`before_hook`/`after_hook`/`error_hook`), `get_env()` outside allow-list, and `download_dir` escaping workspace. Container hardened identically to Terraform (`--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `AWS_EC2_METADATA_DISABLED=true`, timeout). |
@@ -940,7 +942,7 @@ flowchart TD
 #### 4.3 Phase 4 as built
 
 * **Resolution.** `msp_adapters.blast_radius.resolve_blast_radius` is the single entry point for the backend (advisory) and the runner (authority). A unit is `engine | account | region | path | workspace | var-file digest`. HCL: every unit sharing an affected root is a consumer; a change to a non-auto-loaded var file reaches only units that list it. Roots that are not onboarded, opaque graphs, trust-boundary edits and more than `MSP_MAX_CONSUMER_UNITS` (25) block with no bypass.
-* **Workflow.** `central-pr-plan.yml` runs `prepare` (no AWS credentials, `pr-consumers`), a `plan-and-gate` matrix (one job per `unit_id`, own plan role and session policy, `max-parallel: 6`), and `aggregate-gate` (`pr-aggregate`, posts the single `MSP Policy Gate` status). New optional inputs: `consumer_targets` (JSON list of the repository's onboarded central targets) and `consumer_approvals` (SHA-256 of the engineer's amendment).
+* **Workflow.** `msp-pr-check.yml` runs `prepare` (no AWS credentials, `pr-consumers`), a `plan-and-gate` matrix (one job per `unit_id`, own plan role and session policy, `max-parallel: 6`), and `aggregate-gate` (`pr-aggregate`, posts the single `MSP Policy Gate` status). New optional inputs: `consumer_targets` (JSON list of the repository's onboarded central targets) and `consumer_approvals` (SHA-256 of the engineer's amendment).
 * **Approval v2.** The immutable record at `approvals/<repo>/<branch>/<head>/<base>.json` keeps every v1 field for the approved target and adds `schema_version: "2.0"`, `target_unit`, `registered_consumers_snapshot` and `unit_approvals`. Each other consumer is `collateral_unchanged` (plan must equal its own baseline) until an engineer approves it. Approvals are written to `<base>.consumers/<sha256>.json` (write-once, content-addressed) and referenced by the dispatch input, so a new head/base starts again at must-be-no-op. A `collateral_approved` entry carries `approved_addresses`, optional `approved_companions`, `acknowledged_high_risk`, `approved_replaces` and the `approved_plan_digest` the engineer reviewed. CI blocks when the consumer's plan delta differs from that digest.
 * **Hard blocks.** Missing, stale or extra matrix verdicts, a failed `prepare`, a cancelled matrix and unregistered consumers all block in `aggregate-gate`. The agent endpoint `/invocations` answers 403 to any collateral approval.
 
@@ -1073,7 +1075,7 @@ stateDiagram-v2
     [*] --> needs_input: discover() compatible / warnings only
     discovered_blocked --> needs_input: fix in repo + re-discover
     needs_input --> approved: operator submits validated binding
-    approved --> verifying: trigger verify-target.yml
+    approved --> verifying: trigger msp-verify.yml
     verifying --> verified: receipt + StateSnapshot verified
     verifying --> verification_failed: STS / state / synth / plan error
     verification_failed --> approved: edit binding (Phase 3)
@@ -1089,7 +1091,7 @@ stateDiagram-v2
 | `discovered_blocked` | Red **Blocked** + engine pill + blocker count | View compatibility checklist (rule ID, file:line, copyable `fix_hint`), Re-discover, Archive | **Approve button disabled** (Invariant #6: cannot bypass blockers). |
 | `needs_input` | Amber **Needs binding** + engine pill + capability pills | Review warnings, confirm prefilled binding form (only engine-relevant fields shown), copy IAM trust/policy prerequisite snippet, Approve, Archive | Re-discovery on a newer commit carries forward prior binding values (Phase 3). |
 | `approved` | Blue **Approved** | Edit binding, Verify target, Archive | Validated by shared `adapter.validate_binding()`. |
-| `verifying` | Animated **Verifying…** | View GitHub Actions run link, auto-polls every 5s | Dispatches `verify-target.yml` with `engine` + `target`. |
+| `verifying` | Animated **Verifying…** | View GitHub Actions run link, auto-polls every 5s | Dispatches `msp-verify.yml` with `engine` + `target`. |
 | `verified` | Green **Verified** + active capability badges (`Drift`, `PR Gate`, `Restore`) | Scan now, Edit binding (transitions back to `approved` for re-verification), Archive | Participates in scheduled/manual drift scans & Phase 4 consumer coverage. |
 | `verification_failed` | Red **Verification failed** | Categorized actionable error (STS Auth / State Missing / Synth Error / Lockfile), View run, Edit binding, Retry verification | Preserves previous verified binding values when editing. |
 | `archived` | Muted **Archived** | View historical audit trail, Restore to `approved` (requires re-verify) | Excluded from scans and active targets; findings history retained. |
@@ -1133,26 +1135,17 @@ Engine-specific fields live in `engine_config` and are validated identically by 
 |---|---|---|---|
 | 1 | **Phase 1A** | Add `changeset.py`, `resource_types.py`, `risk.py`, `compatibility.py` to `msp_policy`; refactor `gate.py`/`drift.py`/`redact.py`/`adoption.py`/`workspace.py` to run on `ChangeSet` with `dict` shims. | Full `test_policy.py` + new `test_changeset.py` parity tests pass. |
 | 2 | **Phase 1B** | Create `packages/msp_adapters` with `base.py`, `registry.py`, `docker_exec.py`, `hcl_base.py`, `terraform.py`. Refactor `central_runner.py` and `verify_target.py` to dispatch via `get_adapter(engine)` (default `"terraform"`). | Full `test_central_runner.py`, `test_adoption_coverage.py`, `test_api.py` pass unchanged. |
-| 3 | **Phase 1C** | Add `engine` + `changeset_json` + `state_digest` to `models.py`/`store.py`/`orchestrator.py`/`operations.py`; add optional `engine` input (default `"terraform"`) to the 4 central workflows. | All backend tests + frontend `npm run build` pass. |
+| 3 | **Phase 1C** | Add `engine` + `changeset_json` + `state_digest` to `models.py`/`store.py`/`orchestrator.py`/`operations.py`; add optional `engine` input (default `"terraform"`) to the 4 repository-owned reusable workflows. | All backend tests + frontend `npm run build` pass. |
 | 4 | **Phase 2** | Harden `HclPlanAdapter` (allow-listed `assume_role`, lockfile-pinned ranges, git/private modules, repo-internal `file()`/`templatefile()`, SSM/SM `TF_VAR_*`, state-derived session policies, `terraform_remote_state`) + add `OpenTofuAdapter`. | Terraform + OpenTofu fixture & negative safety tests pass. |
 | 5 | **Phase 3** | Wire `detect_all()` + `compatibility()` + `validate_binding()` into `onboarding.py` & `RepositoryPage.tsx`; add edit/archive/re-discovery carry-over and per-engine binding forms. | Onboarding API tests + compatibility schema tests + frontend build pass. |
-| 6 | **Phase 4** | Upgrade `central-pr-plan.yml` to 3-job matrix (`prepare` → per-consumer `plan-and-gate` → `aggregate-gate`); implement `approval_v2.json` and multi-unit `consumers()` gating. | Multi-unit blast-radius tests + `test_adoption_coverage.py` pass. |
+| 6 | **Phase 4** | Upgrade `msp-pr-check.yml` to 3-job matrix (`prepare` → per-consumer `plan-and-gate` → `aggregate-gate`); implement `approval_v2.json` and multi-unit `consumers()` gating. | Multi-unit blast-radius tests + `test_adoption_coverage.py` pass. |
 | 7 | **Phase 5** | Implement `CloudFormationAdapter`, `SamAdapter`, `CdkAdapter` (with zero-cred `--network=none` CDK synth container and `REVERT_DRIFT` change sets). | CFN/SAM/CDK contract, fixture, and negative safety tests pass. |
 | 8 | **Phase 6** | Implement `PulumiAdapter` (zero-code `refresh`, guarded 2-step restore apply, S3+KMS and Pulumi Cloud backends, egress-proxy container). | Pulumi contract, fixture, and negative safety tests pass. |
 | 9 | **Phase 7** | Implement `TerragruntAdapter` (two-stage render + `HclPlanAdapter` composition, `dag graph` consumer resolution, `dependency_state_keys` session policy). | Terragrunt contract, fixture, and negative safety tests pass. |
 
-### 6.3 Central Workflow Design: Single Dispatcher vs Per-Engine Workflows
+### 6.3 Repository-owned reusable workflows
 
-| Criterion | Option A: One Monolithic Workflow per Operation (host installs all CLIs) | Option B: One Workflow File per Engine × Operation (16–24 files) | **Option C (Recommended): 4 Dispatcher Workflows + Digest-Pinned Engine Containers** |
-|---|---|---|---|
-| **Workflow count** | 4 (`verify-target`, `central-drift-check`, `central-pr-plan`, `central-restore`) | 16–24 YAML files | **4** (same filenames as today!) |
-| **Security boilerplate duplication** | Zero (single default-branch guard, OIDC auth, S3 approval, DynamoDB check, env approval gate) | **High** (duplicated across 16–24 files; high regression risk) | **Zero** — all trust-boundary controls live in 4 audited files |
-| **Host runner cleanliness** | Poor (must install Terraform, Tofu, TG, Node, CDK, Pulumi on host) | Moderate (installs per file, still on host) | **Best** — host installs only Python 3.12 + hash-pinned `python-hcl2`/`PyYAML`/`boto3`; every engine runs inside its own digest-pinned container via `docker_exec.py` |
-| **Backend dispatch & run polling** | Single contract | Complex per-engine workflow map in `orchestrator.py` & `onboarding_verification.py` | **Single contract** — `inputs.engine` (default `"terraform"`, cross-checked against `target.engine`) |
-| **Phase 4 heterogeneous monorepo PRs** | Easy via matrix | Very hard (cross-workflow coordination) | **Native** — `central-pr-plan.yml` matrix invokes each consumer unit's adapter container |
-| **Per-engine timeout/concurrency** | Fixed job timeout; concurrency keyed on `unit_state_id` | Customizable per file | Concurrency already keyed on `unit_state_id` (`expected_lineage`); per-adapter subprocess timeout enforced inside `docker_exec.py` |
-
-**Recommendation: Option C.** Keep the exact 4 central workflows (`verify-target.yml`, `central-drift-check.yml`, `central-pr-plan.yml`, `central-restore.yml`), add an optional `engine` input validated against `target.engine`, install only hash-pinned lightweight Python libraries on the host runner, and delegate all engine execution to digest-pinned containers managed by `msp_adapters/docker_exec.py`. Keep legacy `existing` in-repo workflows strictly for backward-compatible Terraform targets; all newly supported engines run exclusively on the central runner.
+The four reusable workflows (`msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, `msp-restore.yml`) run inside each IaC repository. MSP installs pinned callers by PR and dispatches that repository and branch. There is no central execution mode. They retain the shared `central_runner.py` / `verify_target.py` implementation and digest-pinned engine containers. Restore signs in with the repository pipeline's own apply role; MSP provisions and assumes no customer write role. See [repository workflow setup](repo-owned-workflows.md) and [multi-account access](multi-account.md).
 
 ---
 
@@ -1221,7 +1214,7 @@ All fixtures live under `msp-platform/backend/tests/fixtures/engines/<engine>/` 
    - Offline `cdk synth --no-lookups` inside `--network=none` container verifying uncached lookup failure and multi-stack template diffing.
    - CloudFormation API flow tested with `botocore.stub.Stubber` / Moto verifying `DetectStackDrift` → `REVERT_DRIFT` `CreateChangeSet` → `DescribeChangeSet` → `ExecuteChangeSet` → cleanup `DeleteChangeSet`.
 4. **Workflow Contract Test** (aligned with Roadmap Phase 8):
-   - Parses `.github/workflows/central-*.yml` and `verify-target.yml` to verify inputs/outputs match `central_runner.py`, `orchestrator.py`, and `onboarding_verification.py`, every job enforces the trusted default-branch check, and all `pip install` steps enforce `--require-hashes`.
+   - Parses `.github/workflows/central-*.yml` and `msp-verify.yml` to verify inputs/outputs match `central_runner.py`, `orchestrator.py`, and `onboarding_verification.py`, every job enforces the trusted default-branch check, and all `pip install` steps enforce `--require-hashes`.
 
 ## Accepted decisions (product owner defaults, 2026-12-09)
 

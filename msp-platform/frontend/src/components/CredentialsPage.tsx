@@ -2,7 +2,7 @@ import { useState } from "react";
 import { X } from "lucide-react";
 import { api, errorMessage } from "../api";
 import type { PlatformConfig } from "../types";
-import { Breadcrumbs, CopyableCode, FormErrorBanner, PageHeader } from "./ConsoleUI";
+import { Breadcrumbs, FormErrorBanner, PageHeader } from "./ConsoleUI";
 
 export function CredentialsPage({
   config,
@@ -20,13 +20,11 @@ export function CredentialsPage({
     aws_secret_access_key: "",
     aws_session_token: "",
     aws_region: config?.aws_region ?? "",
-    investigator_role_arn: config?.investigator_role_arn ?? "",
     github_token: "",
   });
   const [credClear, setCredClear] = useState({
     aws_keys: false,
     aws_session_token: false,
-    investigator_role_arn: false,
     github_token: false,
   });
   const [saving, setSaving] = useState(false);
@@ -43,16 +41,12 @@ export function CredentialsPage({
       const sk = credForm.aws_secret_access_key.trim();
       const st = credForm.aws_session_token.trim();
       const gt = credForm.github_token.trim();
-      const roleArn = credForm.investigator_role_arn.trim();
       const region = credForm.aws_region.trim();
 
       if (ak) payload.aws_access_key_id = ak;
       if (sk) payload.aws_secret_access_key = sk;
       if (st) payload.aws_session_token = st;
       if (gt) payload.github_token = gt;
-      if (roleArn && roleArn !== (config?.investigator_role_arn ?? "")) {
-        payload.investigator_role_arn = roleArn;
-      }
       if (region && region !== (config?.aws_region ?? "")) {
         payload.aws_region = region;
       }
@@ -62,9 +56,6 @@ export function CredentialsPage({
         clearList.push("aws_access_key_id", "aws_secret_access_key", "aws_session_token");
       } else if (credClear.aws_session_token && !st) {
         clearList.push("aws_session_token");
-      }
-      if ((credClear.investigator_role_arn || (config?.investigator_role_arn && !roleArn)) && !payload.investigator_role_arn) {
-        clearList.push("investigator_role_arn");
       }
       if (credClear.github_token && !gt) {
         clearList.push("github_token");
@@ -191,27 +182,6 @@ export function CredentialsPage({
             </div>
           </div>
 
-          <div className="space-y-2">
-            <label className="block mb-1 font-semibold" htmlFor="credential-investigator_role_arn">
-              Investigator role ARN <span className="text-console-secondary">(optional)</span>
-            </label>
-            <input
-              id="credential-investigator_role_arn"
-              autoComplete="off"
-              type="text"
-              value={credForm.investigator_role_arn}
-              onChange={e => setCredForm({ ...credForm, investigator_role_arn: e.target.value })}
-              placeholder="arn:aws:iam::<account>:role/msp-investigator-readonly"
-              className="w-full rounded border border-console-border bg-console-inset px-3 py-1.5 font-mono text-console-text"
-            />
-            {config?.investigator_role_arn && (
-              <div className="text-console-secondary flex items-center gap-1.5 flex-wrap">
-                <span>Configured role:</span>
-                <CopyableCode value={config.investigator_role_arn} label="investigator role ARN" />
-              </div>
-            )}
-          </div>
-
           <div className="flex flex-wrap gap-4 pt-1 text-xs text-console-secondary">
             {config?.aws_credentials_detected && (
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -233,17 +203,6 @@ export function CredentialsPage({
                   onChange={e => setCredClear({ ...credClear, aws_session_token: e.target.checked })}
                 />
                 <span>Clear session token</span>
-              </label>
-            )}
-            {config?.investigator_role_configured && (
-              <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="accent-console-accent"
-                  checked={credClear.investigator_role_arn}
-                  onChange={e => setCredClear({ ...credClear, investigator_role_arn: e.target.checked })}
-                />
-                <span>Clear investigator role</span>
               </label>
             )}
             {config?.github_configured && (

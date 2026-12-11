@@ -100,6 +100,7 @@ def test_ingested_restore_evidence_dispatches_bound_target(engine, tmp_path, mon
         evidence = ec2_tag_drift_plan()
         target = {"repo": "acme/infra", "root_dir": ".", "workspace": "default", "account_id": "123456789012",
                   "region": "us-east-1", "plan_role_arn": "arn:aws:iam::123456789012:role/plan",
+                  "apply_role_arn": "arn:aws:iam::123456789012:role/repo-apply",
                   "state_locator": "s3://state-test/app.tfstate", "terraform_version": "1.10.5"}
         lineage, serial = "lineage", 1
         digest = None
@@ -146,7 +147,7 @@ def test_ingested_restore_evidence_dispatches_bound_target(engine, tmp_path, mon
 
         response = client.post("/api/remediations/restore-workspace", headers=auth, json={"selections": selections})
         assert response.status_code == 200, response.text
-        assert dispatch.await_args.args == ("central-restore.yml",)
+        assert dispatch.await_args.args == ("msp-restore.yml",)
         inputs = dispatch.await_args.kwargs["inputs"]
         assert inputs["engine"] == engine
         assert json.loads(inputs["allowed_addresses"]) == sorted(f["address"] for f in findings)

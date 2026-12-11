@@ -141,10 +141,20 @@ jobs:
           MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
         run: python -I trusted/msp-platform/scripts/verify_target.py prepare
 
+      - name: Sign in with the hub read-only plan role before member access
+        if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.inputs.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          aws-region: ${{ steps.inputs.outputs.region }}
+          unset-current-credentials: true
+          role-session-name: msp-hub-read-${{ github.run_id }}
+
       - id: aws-auth
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
+          role-chaining: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.inputs.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
           aws-region: ${{ steps.inputs.outputs.region }}
           allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
           inline-session-policy: ${{ steps.inputs.outputs.policy }}

@@ -3,17 +3,6 @@ variable "aws_region" {
   default = "ap-south-1"
 }
 
-variable "state_bucket_arn" {
-  type        = string
-  description = "ARN of the Terraform state bucket to explicitly DENY the AI investigator from reading."
-}
-
-variable "trusted_principal_arns" {
-  type        = list(string)
-  default     = []
-  description = "IAM principal ARNs allowed to assume the investigator role in addition to the ECS task role."
-}
-
 variable "deploy_ecs_service" {
   type        = bool
   default     = false
@@ -157,16 +146,6 @@ variable "organization_id" {
   description = "AWS Organization ID. When set, member investigator roles can be assumed only inside it."
   type        = string
   default     = ""
-}
-
-variable "workflow_mode" {
-  type        = string
-  default     = "central"
-  description = "Run MSP workflows centrally (compatibility) or in each IaC repo."
-  validation {
-    condition     = contains(["central", "repo"], var.workflow_mode)
-    error_message = "workflow_mode must be central or repo."
-  }
 }
 
 variable "workflows_ref" {

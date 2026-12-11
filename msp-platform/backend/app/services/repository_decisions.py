@@ -33,10 +33,20 @@ class RepositoryDecisions:
         report = json.loads(inv.report_json) if inv and inv.report_json and inv.report_json != "{}" else None
         return compile_decision_surface(finding, report)
 
+    def restore_reason(self, finding):
+        target = self.o._verified_target_for(finding)
+        if target:
+            try:
+                self.o._require_restore_role(target)
+            except HTTPException as exc:
+                return exc.detail
+        return ""
+
     def view(self, repo):
         rows = [{"finding_id": f.id, "target_id": f.target_id, "root_dir": f.root_dir,
                  "workspace": f.workspace, "address": f.address, "fingerprint": f.fingerprint,
                  "decision_version": self.surface(f)["decisionVersion"],
+                 "restore_unavailable_reason": self.restore_reason(f),
                  "items": self.surface(f)["compiledItems"],
                  "structured_fields": [c["path"] for c in json.loads(f.changes_json)
                     if any(isinstance(json_collection(c.get(k)), (dict, list)) for k in ("before", "after"))]} for f in self.findings(repo)]
@@ -98,6 +108,10 @@ class RepositoryDecisions:
             for item in self.surface(f)["compiledItems"]:
                 sel = selected.get(item["item_id"])
                 opt = next((o for o in item["options"] if sel and o["option_id"] == sel.option_id), None)
+                if opt and opt["execution_kind"] == "restore_aws":
+                    target = self.o._verified_target_for(f)
+                    if target:
+                        self.o._require_restore_role(target)
                 if not opt or opt["execution_kind"] not in {"restore_aws", "terraform_pr", "defer"}:
                     undecided.append({"finding_id": f.id, "item_id": item["item_id"]})
         if undecided:

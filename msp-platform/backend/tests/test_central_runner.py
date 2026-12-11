@@ -167,7 +167,7 @@ def test_dynamic_bedrock_settings_and_onboarding_approval():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["central", "repo"])
+@pytest.mark.parametrize("mode", ["repo"])
 async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path, mode):
     store = Store(f"sqlite:///{tmp_path / 'central.db'}")
     store.init_db()
@@ -208,12 +208,12 @@ async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path,
     with patch("app.services.github_client.GitHubClient.dispatch_workflow", new=fake_dispatch):
         scan_res = await orch.trigger_scan()
         assert dispatched[0][0] == ("acme/customer-infra" if mode == "repo" else "msp-org/msp-control")
-        assert dispatched[0][1] == ("msp-drift.yml" if mode == "repo" else "central-drift-check.yml")
+        assert dispatched[0][1] == ("msp-drift.yml" if mode == "repo" else "msp-drift.yml")
         target_in = json.loads(dispatched[0][2]["target"])
         assert target_in["repo"] == "acme/customer-infra"
         assert target_in["root"] == "."
         assert target_in["workspace"] == "staging"
-        assert scan_res["scan"]["targets"][0]["workflow_file"] == ("msp-drift.yml" if mode == "repo" else "central-drift-check.yml")
+        assert scan_res["scan"]["targets"][0]["workflow_file"] == ("msp-drift.yml" if mode == "repo" else "msp-drift.yml")
 
         finding = orch.ingest_plan(
             {
@@ -268,7 +268,7 @@ async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path,
         dispatched.clear()
         await orch._dispatch_central_pr_plan(finding, 42, "d" * 40, "c" * 40, "msp/drift-fix-1")
         assert dispatched[0][0] == ("acme/customer-infra" if mode == "repo" else "msp-org/msp-control")
-        assert dispatched[0][1] == "central-pr-plan.yml"
+        assert dispatched[0][1] == "msp-pr-check.yml"
         assert dispatched[0][2]["pr_number"] == "42"
 
         dispatched.clear()
@@ -278,7 +278,7 @@ async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path,
             targeted=True,
         )
         assert dispatched[0][0] == ("acme/customer-infra" if mode == "repo" else "msp-org/msp-control")
-        assert dispatched[0][1] == "central-restore.yml"
+        assert dispatched[0][1] == "msp-restore.yml"
         assert dispatched[0][2]["targeted"] == "true"
         assert json.loads(rem.policy_result_json)["restore_ci"]["runner"] == "central"
 
@@ -458,7 +458,7 @@ async def test_multi_repo_scan_correlation_and_sync_isolation(tmp_path: Path):
         "account_id": "123456789012", "region": "us-west-2", "commit_sha": "c" * 40,
         "ref": "refs/heads/release", "run_id": 500, "state_serial": 1, "state_lineage": "lin-b",
     }
-    runs = [{"id": 500, "run_number": 50, "status": "completed", "conclusion": "success", "head_branch": "main", "html_url": "https://gh/500"}]
+    runs = [{"id": 500, "run_number": 50, "status": "completed", "conclusion": "success", "head_branch": "release", "html_url": "https://gh/500"}]
     with (
         patch("app.services.github_client.GitHubClient.list_workflow_runs", AsyncMock(return_value=runs)),
         patch("app.services.github_client.GitHubClient.list_run_artifacts", AsyncMock(return_value=[{"id": 9, "name": "drift-report-1", "expired": False}])),
@@ -531,7 +531,7 @@ def test_central_runner_timeouts_and_workflow_timeouts(monkeypatch, tmp_path: Pa
             central_runner.run_tf_docker(proj, target, "plan")
 
     repo_root = Path(__file__).resolve().parents[3]
-    for wf_name in ("central-restore.yml", "central-pr-plan.yml", "central-drift-check.yml"):
+    for wf_name in ("msp-restore.yml", "msp-pr-check.yml", "msp-drift.yml"):
         wf = yaml.safe_load((repo_root / ".github" / "workflows" / wf_name).read_text(encoding="utf-8"))
         assert wf["jobs"], f"{wf_name} has no jobs"
         for job_id, job in wf["jobs"].items():
@@ -861,4 +861,3 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
     assert "acknowledged_high_risk" not in gate_kwargs[0]
     policy_out = json.loads((work / "out" / "policy.json").read_text(encoding="utf-8"))
     assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "review" for c in policy_out["checks"])
-

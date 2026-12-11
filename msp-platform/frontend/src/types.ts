@@ -285,6 +285,7 @@ export interface FindingDetail extends FindingSummary {
   investigations: Investigation[];
   remediations: Remediation[];
   audit_events: AuditEvent[];
+  restore_unavailable_reason?: string;
   decision_surface?: A2uiDecisionSurface;
 }
 
@@ -357,8 +358,6 @@ export interface PlatformConfig {
   aws_region: string;
   aws_credentials_detected: boolean;
   aws_credential_mode?: string;
-  investigator_role_configured: boolean;
-  investigator_role_arn?: string;
   strands_model_id: string;
   patcher_model_id: string;
   model_preferences: ModelPreferences;
@@ -377,7 +376,6 @@ export interface OnboardingBinding {
   state_region?: string;
   state_account_id?: string;
   state_role_arn?: string;
-  state_apply_role_arn?: string;
   state_locator: string;
   plan_role_arn: string;
   apply_role_arn?: string;
@@ -456,7 +454,7 @@ export interface RepositoryDecisionView {
   repo: string;
   findings: {
     finding_id: string; target_id: string | null; root_dir: string; workspace: string;
-    address: string; fingerprint: string; decision_version: string; items: DecisionItem[]; structured_fields: string[];
+    restore_unavailable_reason?: string; address: string; fingerprint: string; decision_version: string; items: DecisionItem[]; structured_fields: string[];
   }[];
   batches: RepositoryDecisionResult[];
 }
