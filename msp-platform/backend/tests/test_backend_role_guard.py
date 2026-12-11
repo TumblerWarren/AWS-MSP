@@ -89,3 +89,24 @@ def test_state_bucket_prefix_renders_the_object_scope(prefix, expected):
     assert doc["Parameters"]["StateBucketPrefix"]["Default"] == ""
     statements = doc["Resources"]["StateReader"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
     assert statements[0]["Resource"]["Fn::Sub"].replace("${StateBucketPrefix}", prefix) == expected
+
+
+def test_repository_read_jobs_chain_from_hub_but_apply_signs_in_directly():
+    import yaml
+    workflows = Path(__file__).resolve().parents[3] / ".github/workflows"
+    count = 0
+    for path in workflows.glob("msp-*.yml"):
+        doc = yaml.safe_load(path.read_text())
+        for job in doc["jobs"].values():
+            steps = job.get("steps", [])
+            for i, step in enumerate(steps):
+                role = step.get("with", {}).get("role-to-assume", "")
+                if ".outputs.plan_role_arn" in role:
+                    count += 1
+                    assert "member-plan" in step["with"]["role-chaining"]
+                    hub = steps[i - 1]
+                    assert "AWS_CI_PLAN_ROLE_ARN" in hub["with"]["role-to-assume"]
+                    assert hub["if"] == step["with"]["role-chaining"]
+                if ".outputs.apply_role_arn" in role:
+                    assert not step["with"].get("role-chaining")
+    assert count == 5

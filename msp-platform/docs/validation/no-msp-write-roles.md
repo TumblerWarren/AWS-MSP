@@ -6,7 +6,7 @@ Scope: MSP writes GitHub branches/PRs/dispatches and its own report, approval an
 
 | Removal | Evidence / retained replacement |
 |---|---|
-| `msp-ci-apply`, its attached policy, apply OIDC trust document and output | `bootstrap/main.tf` contains no `ci_apply` resource or `create_apply_role`; `msp-ci-terraform` stays for MSP platform deployment/teardown. |
+| `msp-ci-apply`, its attached policy, apply OIDC trust document and output | `bootstrap/main.tf` contains no `ci_apply` resource or `create_apply_role`; `msp-ci-terraform` stays for MSP platform deployment/teardown; the deleted role was also removed from the teardown exception list. |
 | `MemberApply`, `StateWriter`, permissions-boundary inputs and conditions | `roles.json` defines exactly MemberPlan, StateReader and MemberInvestigator. `test_org_template_has_exactly_three_read_only_roles` validates every Allow. |
 | RoleSet/read_only_only/MSP_ROLE_SET; IsStateAccount/StateBucketNames/LockTableNames; bucket-name rules and second StackSet instance | `rg` over backend/app and bootstrap finds none. The module has one instance resource targeting `target_ids`, with auto-deployment enabled. Global StateBucketPrefix and StateKmsKeyArns replace account-specific inputs. |
 | `readonly-role.json` and its sync test | Deleted; one `roles.json` now serves the root-targeted StackSet and management-account manual exception. |
@@ -30,11 +30,11 @@ FastAPI route handlers, test fixtures and `sandbox/Dockerfile` remain. Vulture a
 - `scripts/destroy.ps1`: tears down MSP's own infra/bootstrap; removed its obsolete investigator state-bucket input.
 - `cleanup-operation-artifacts.yml`: has a schedule and workflow_dispatch trigger and invokes operation_cleanup.py. Platform deploy/destroy workflows remain.
 - The five hard blocks, two human checkpoints, repository-level decisions, restore authorization/saved-plan gate and the pinned single-account binding hashes remain.
-- `DenyApprovalPrefixDeletesExceptTeardown` and teardown behavior remain intact.
+- `DenyApprovalPrefixDeletesExceptTeardown` and teardown behavior remain intact; the exception now names only the retained platform deployment role.
 
 ## Test inventory
 
-Eight tests solely asserting removed roles, modes, bucket-name rules or the standalone template were deleted from test_account_setup.py: member_apply_can_write_same_account_state; member_apply_has_no_state_bucket_statements_without_bucket_names; member_apply_iam_writes_need_a_boundary_and_spare_msp_roles; readonly_role_set_deploys_only_the_investigator; readonly_role_set_reports_only_the_investigator_and_links_it; standalone_readonly_template_stays_in_sync_with_the_stackset_template; state_buckets_must_be_explicit; state_permissions_stay_in_account. Two central/repo parametrizations now test repository execution only; denied-role cases no longer include deleted write roles. New guards cover backend permissions and negative mutation cases, the exact three-role template, both bucket-prefix renderings, and Restore availability. The master baseline was 1258 passed, 2 skipped.
+Eight tests solely asserting removed roles, modes, bucket-name rules or the standalone template were deleted from test_account_setup.py: member_apply_can_write_same_account_state; member_apply_has_no_state_bucket_statements_without_bucket_names; member_apply_iam_writes_need_a_boundary_and_spare_msp_roles; readonly_role_set_deploys_only_the_investigator; readonly_role_set_reports_only_the_investigator_and_links_it; standalone_readonly_template_stays_in_sync_with_the_stackset_template; state_buckets_must_be_explicit; state_permissions_stay_in_account. Two central/repo parametrizations now test repository execution only; denied-role cases no longer include deleted write roles. New guards also verify hub-to-member read-only sign-in and direct apply sign-in. New guards cover backend permissions and negative mutation cases, the exact three-role template, both bucket-prefix renderings, and Restore availability. The master baseline was 1258 passed, 2 skipped.
 
 ## Validation
 

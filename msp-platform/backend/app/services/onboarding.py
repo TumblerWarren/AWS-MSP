@@ -634,7 +634,7 @@ def _build_candidate_record(
 
 def _derive_candidate_roles(record: dict[str, Any], *, hub_account_id: str | None = None,
                             role_prefix: str | None = None) -> None:
-    """Propose standard roles; explicit engineer bindings survive rediscovery."""
+    """Propose read-only roles; explicit engineer bindings survive rediscovery."""
     import os
     account = record.get("account_id")
     prefill = record["prefill"]
@@ -645,8 +645,8 @@ def _derive_candidate_roles(record: dict[str, Any], *, hub_account_id: str | Non
         prefill["hub_account_id"] = hub
 
     def roles(acct):
-        name = "ci-plan-readonly" if acct == hub else "member-plan"
-        return f"arn:aws:iam::{acct}:role/{prefix}{name}"
+        name = "msp-ci-plan-readonly" if acct == hub else f"{prefix}member-plan"
+        return f"arn:aws:iam::{acct}:role/{name}"
 
     def propose(name, value):
         if not record.get(name):

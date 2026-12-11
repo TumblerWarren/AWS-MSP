@@ -15,3 +15,5 @@ Deploy `bootstrap/org` read-only roles in every resource and state account. Inve
 The reusable workflows still call `central_runner.py` and `verify_target.py`: those names identify the runner implementation. Existing `runner: central` bindings identify the runner protocol and retain their hashes; they do not route execution to MSP's repository. OIDC `job_workflow_sha` and `job_workflow_ref` identify the called workflow's checkout revision.
 
 MSP's platform deploy/destroy workflows are separate from customer reconciliation. Artifact cleanup remains scheduled through `cleanup-operation-artifacts.yml`.
+
+Read-only standard member-plan sessions first sign in with the configured hub AWS_CI_PLAN_ROLE_ARN, then use STS role chaining into the member role with the existing scoped session policy. Custom repository plan identities continue to sign in directly. Apply always signs in directly with the repository apply role.

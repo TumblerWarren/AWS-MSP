@@ -2375,8 +2375,8 @@ class HclPlanAdapter:
             if has_state_role:
                 require(state_role or apply, "Bind state_role_arn for read-only state access")
                 runtime_env.update(AWS_CONFIG_FILE="/source/.msp-state-config", AWS_SDK_LOAD_CONFIG="1")
-                # Saved plans retain this profile. Without a separate writer, use the
-                # repository apply session directly through the AWS environment provider.
+                # Saved plans retain this reader profile. Apply uses the repository
+                # session directly through the AWS environment provider.
                 state_profile.write_text(
                     (f"[profile msp-state]\nrole_arn = {state_role}\ncredential_source = Environment\n"
                      "duration_seconds = 3600\n" if state_role else

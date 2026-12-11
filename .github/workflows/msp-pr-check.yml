@@ -485,10 +485,20 @@ jobs:
           echo "$MSP_APPROVAL_SHA  $RUNNER_TEMP/msp-intent.json" | sha256sum --check --status
           python -I trusted/msp-platform/scripts/central_runner.py pr-op-check
 
+      - name: Sign in with the hub read-only plan role before member access
+        if: ${{ endsWith(steps.prepare.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.prepare.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          aws-region: ${{ steps.prepare.outputs.region }}
+          unset-current-credentials: true
+          role-session-name: msp-hub-read-${{ github.run_id }}
+
       - name: Assume this unit's read-only plan role with restricted session policy
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ steps.prepare.outputs.plan_role_arn }}
+          role-chaining: ${{ endsWith(steps.prepare.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.prepare.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
           aws-region: ${{ steps.prepare.outputs.region }}
           allowed-account-ids: ${{ steps.prepare.outputs.account_id }}
           inline-session-policy: ${{ steps.prepare.outputs.policy }}

@@ -1,4 +1,4 @@
-"""MSP-owned provider identities; repository roles are hints, never credentials.
+"""Bound provider identities: read-only plans and repository-owned apply roles.
 
 The runner writes two generated files into the projection (never the repository):
 
@@ -27,7 +27,7 @@ _SUFFIXES = ("*.tf", "*.tf.json", "*.tofu", "*.tofu.json")
 
 
 def is_hub_role(arn: str, target: dict[str, Any]) -> bool:
-    """True for the hub CI roles (``msp-ci-plan-readonly``, ``msp-ci-apply``), which only the GitHub OIDC provider trusts.
+    """True for the hub read-only CI role, which trusts the GitHub OIDC provider.
 
     The hub account is MSP_HUB_ACCOUNT_ID. Without it, any account is accepted because only the role name is known.
     """

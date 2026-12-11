@@ -108,7 +108,7 @@ def test_ci_roles_read_but_never_write_the_approval_prefixes_and_the_bucket_poli
     assert backend_deny["principals"][0]["identifiers"] == ["${aws_iam_role.platform_task.arn}"]
     infra = (REPO_ROOT / "msp-platform/infra/drift-reports.tf").read_text(encoding="utf-8")
     teardown = infra.split("approval_teardown_arns = [")[1].split("]")[0]
-    assert "role/msp-ci-apply" in teardown and "role/msp-ci-terraform" in teardown and "plan" not in teardown
+    assert "role/msp-ci-apply" not in teardown and "role/msp-ci-terraform" in teardown and "plan" not in teardown
     assert "aws_iam_role.platform_task.arn" in infra.split("approval_writer_arns = ")[1].split("\n")[0]
     assert '"${aws_s3_bucket.drift_reports.arn}/approvals/*"' in infra and '"${aws_s3_bucket.drift_reports.arn}/restore-authorizations/*"' in infra
     # The backend role may create restore authorizations, write-once.
