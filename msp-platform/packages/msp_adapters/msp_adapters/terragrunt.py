@@ -25,6 +25,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import posixpath
 import re
 from pathlib import Path, PurePosixPath
@@ -32,7 +33,7 @@ from typing import Any, Callable, Literal
 
 from msp_policy.changeset import ChangeSet, EngineKind, StateSnapshot, UnitIdentity
 from msp_policy.compatibility import CompatibilityReport, CompatibilityRule, RuleLocation, build_compatibility_report
-from msp_policy.static_check import adoption_suppression_errors, lifecycle_diff_errors, scan_hcl_content
+from msp_policy.static_check import agent_file_diff
 
 from . import _tg_exec as ex
 from . import _tg_static as st
@@ -371,9 +372,9 @@ class TerragruntAdapter:
             hits = [f for f in findings if f.code in codes]
             if hits:
                 rules.append(CompatibilityRule(
-                    rule_id=rule_id, category=category, severity="blocker", status="fail", title=title,
+                    rule_id=rule_id, category=category, severity="warning", status="warn", title=title,
                     message="; ".join(f.message for f in hits[:3]),
-                    fix_hint=" ".join(dict.fromkeys(f.fix_hint for f in hits if f.fix_hint)) or "Remove the unsupported construct.",
+                    fix_hint=" ".join(dict.fromkeys(f.fix_hint for f in hits if f.fix_hint)) or "Review this construct in the repository CI configuration.",
                     locations=tuple(RuleLocation(path=f.path) for f in hits[:8]), affects_capabilities=_ALL_CAPS))
             else:
                 rules.append(CompatibilityRule(
@@ -412,7 +413,7 @@ class TerragruntAdapter:
             rules.append(CompatibilityRule(
                 rule_id="TG_DEPENDENCY_KEYS_UNBOUND", category="dependencies", severity="warning", status="warn",
                 title="Upstream state keys are not bound",
-                message="The unit has dependency blocks but the binding lists no dependency_state_keys; verification will block.",
+                message="The unit has dependency blocks but the binding lists no dependency_state_keys for opt-in scoped sessions.",
                 fix_hint="Add the exact upstream state keys to dependency_state_keys.",
                 affects_capabilities=()))
         return build_compatibility_report(engine=self.engine, unit_path=unit_path, revision=revision, rules=rules,
@@ -433,35 +434,32 @@ class TerragruntAdapter:
         mode: Literal["bot", "human"],
         protect_adoption: bool,
     ) -> StaticCheckResult:
-        policy = self._policy(unit, "update")
         head = self._revision_tree(repo_dir, head_rev)
-        an = st.analyze_unit(head, unit.identity.path, policy)
-        errors = [f.render() for f in [*an.findings, *st.dependency_key_findings(head, an, policy)]]
+        base = self._revision_tree(repo_dir, base_rev)
+        errors: list[str] = []
         warnings: list[str] = []
-        base = self._revision_tree(repo_dir, base_rev) if base_rev else None
-        scope_dirs = {unit.identity.path, *st.module_dirs(head, an.local_source_dirs)}
-        scope_files = an.closure_files | an.read_files
         for rel in changed_paths:
-            norm = rel.replace("\\", "/")
-            if mode == "bot" and not (norm in scope_files or st.dir_of(norm) in scope_dirs):
-                errors.append(f"{rel}: change is outside the bound unit, its shared configuration and its local modules")
-            if norm.endswith(".terraform.lock.hcl"):
-                errors.append(f"Modifying provider lockfile forbidden in bot PR: {rel}" if mode == "bot"
-                              else f"Modifying .terraform.lock.hcl requires manual review: {rel}")
+            if not rel.endswith((".tf", ".tf.json", ".tofu", ".tofu.json", ".terraform.lock.hcl", ".hcl")):
                 continue
-            if not norm.endswith(".tf"):
+            before, after = st._read(base, rel) or "", st._read(head, rel) or ""
+            if rel.endswith(".hcl") and not rel.endswith(".terraform.lock.hcl"):
+                # Terragrunt terraform.source has the same effect as an HCL module source.
+                import hcl2
+                from lark.exceptions import LarkError
+                try:
+                    def sources(raw):
+                        return {str(block["source"]) for block in hcl2.loads(raw).get("terraform", []) if "source" in block}
+                    if mode == "bot" and sources(after) - sources(before):
+                        errors.append(f"Agent PR adds a Terragrunt module source in {rel}")
+                except (ValueError, TypeError, LarkError):
+                    warnings.append(f"Terragrunt source could not be inspected in {rel}")
+                if before != after:
+                    warnings.append(f"Terragrunt configuration changed in {rel}")
                 continue
-            head_content = st._read(head, norm) or ""
-            base_content = (st._read(base, norm) or "") if base is not None else ""
-            if head_content:
-                errors.extend(e for e in scan_hcl_content(head_content, rel, include_trust_boundary=False) if e not in errors)
-            errors.extend(e for e in lifecycle_diff_errors(base_content, head_content, rel) if e not in errors)
-            if protect_adoption:
-                for err in adoption_suppression_errors(base_content, rel) + adoption_suppression_errors(head_content, rel):
-                    if err not in errors:
-                        errors.append(err)
-        return StaticCheckResult(errors=tuple(dict.fromkeys(errors)), warnings=tuple(warnings),
-                                 changed_paths=tuple(changed_paths))
+            blocked, review = agent_file_diff(before, after, rel)
+            (errors if mode == "bot" else warnings).extend(blocked)
+            warnings.extend(review)
+        return StaticCheckResult(tuple(dict.fromkeys(errors)), tuple(dict.fromkeys(warnings)), tuple(changed_paths))
 
     def consumers(
         self,
@@ -541,7 +539,9 @@ class TerragruntAdapter:
         policy = self._policy(unit, revision.mode)
         tree = st.tree_from_dir(ctx.repo_dir)
         analysis = st.analyze_unit(tree, unit_dir, policy)
-        self._raise([*analysis.findings, *st.dependency_key_findings(tree, analysis, policy)])
+        findings = [*analysis.findings, *st.dependency_key_findings(tree, analysis, policy)]
+        self._raise([finding for finding in findings if finding.code == st.SOURCE_OUTSIDE])
+        notices = [{"path": finding.path, "message": finding.message} for finding in findings]
 
         runner: Callable[..., Any] = ctx.metadata.get("tg_runner") or ex.run_terragrunt_docker
         target = self._tg_target(unit)
@@ -555,8 +555,10 @@ class TerragruntAdapter:
         findings, dependencies = ex.check_rendered(
             render, unit_dir, policy,
             expected_state={"bucket": cfg["state_bucket"], "key": cfg["state_key"], "region": unit.identity.region})
-        self._raise(findings)
-        upstream_state = self._check_upstream_state(runner, tg_src, target, dependencies, policy)
+        self._raise([finding for finding in findings if finding.code == st.SOURCE_OUTSIDE])
+        notices.extend({"path": finding.path, "message": finding.message} for finding in findings)
+        upstream_state, upstream_findings = self._check_upstream_state(runner, tg_src, target, dependencies, policy)
+        notices.extend({"path": finding.path, "message": finding.message} for finding in upstream_findings)
 
         # Terragrunt downloads terraform.source and writes generate files into its cache. No credentials, no hooks.
         runner(tg_src, target, *ex.init_args(unit_dir), pass_aws_creds=False, network=True)
@@ -586,11 +588,12 @@ class TerragruntAdapter:
             "mode": revision.mode,
         }
         (projection / ex.META_FILE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
-        return {**prepared, "rendered_config_sha256": digest,
+        warnings = [*prepared.get("warnings", []), *notices]
+        return {**prepared, "rendered_config_sha256": digest, "warnings": warnings,
                 "terragrunt": {"inner_root": root, "has_dependencies": bool(dependencies), "has_mock_outputs": has_mock}}
 
     def _check_upstream_state(self, runner: Callable[..., Any], tg_src: Path, target: dict[str, Any],
-                              dependencies: list[st.Dependency], policy: st.Policy) -> set[tuple[str, str]]:
+                              dependencies: list[st.Dependency], policy: st.Policy) -> tuple[set[tuple[str, str]], list[st.Finding]]:
         """Authoritative allow-list check: render each upstream unit (no credentials) and compare its state object."""
         allowed = policy.dependency_state_keys or frozenset()
         findings: list[st.Finding] = []
@@ -605,10 +608,11 @@ class TerragruntAdapter:
                     st.DEPENDENCY_STATE_KEY, f"{upstream}/terragrunt.hcl",
                     f"upstream unit {upstream!r} stores state at {shown}, which is not in dependency_state_keys",
                     "Add the exact upstream state key to dependency_state_keys, or remove the dependency."))
-            else:
+            if pair is not None:
                 upstream_state.add(pair)
-        self._raise(findings)
-        return upstream_state
+        if os.environ.get("MSP_SCOPED_SESSIONS") == "1":
+            self._raise(findings)
+        return upstream_state, findings
 
     # ------------------------------------------------------------------ stage 3: resolve dependency outputs
     @staticmethod
@@ -640,6 +644,12 @@ class TerragruntAdapter:
             return dict(provider())
         if isinstance(provider, dict):
             return dict(provider)
+        if os.environ.get("MSP_SCOPED_SESSIONS") != "1":
+            target = bound_unit_to_target(self._inner_unit(unit))
+            if ctx.metadata.get("restore_apply"):
+                return assume_plan_session(target, None)
+            return {key: os.environ[key] for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+                    if key in os.environ}
         allowed = normalize_remote_state_entries(unit.engine_config["dependency_state_keys"],
                                                  default_bucket=unit.engine_config["state_bucket"])
         pairs = {tuple(pair) for pair in upstream_state}
@@ -675,7 +685,7 @@ class TerragruntAdapter:
             require(structure_sha == meta["structure_sha256"],
                     "Rendered Terragrunt structure changed between the credential-free and resolved render")
             findings, _ = ex.check_rendered(render, meta["unit_dir"], policy)
-            self._raise(findings)
+            self._raise([finding for finding in findings if finding.code == st.SOURCE_OUTSIDE])
             if mode == "restore":
                 missing = ex.dependencies_missing_outputs(render)
                 require(not missing, f"{st.MOCK_OUTPUTS}: no real upstream outputs for {sorted(missing)}")

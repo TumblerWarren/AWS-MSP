@@ -61,8 +61,7 @@ def test_restore_inputs_fail_closed_while_disabled(monkeypatch, outputs):
     assert {"policy", "verify_policy"} <= outputs.keys() and "apply_policy" not in outputs
     with pytest.raises(ValueError, match="reviewed Pulumi plan"):
         runner.get_adapter("pulumi").session_policy(runner.target_to_bound_unit(parsed, engine="pulumi"), "apply")
-    allows = [s for s in json.loads(outputs["policy"])["Statement"] if s["Effect"] == "Allow"]
-    assert "s3:PutObject" not in json.dumps(allows)
+    assert outputs["policy"] == outputs["verify_policy"] == ""
 
 
 def test_passphrase_is_fetched_by_the_runner_only(monkeypatch):
@@ -182,7 +181,7 @@ def _pr(tmp_path, monkeypatch, edit):
     return adapter, unit, repo, base, head, changed
 
 
-def test_pr_prepare_installs_both_trees_and_scopes_the_policy(tmp_path, monkeypatch, outputs):
+def test_pr_prepare_installs_both_trees_and_uses_the_plan_role(tmp_path, monkeypatch, outputs):
     adapter, unit, repo, base, head, changed = _pr(
         tmp_path, monkeypatch, lambda p: (p / "index.ts").write_text((p / "index.ts").read_text() + "\nexport const n = 1;\n"))
     work = tmp_path / "runner"
@@ -190,19 +189,19 @@ def test_pr_prepare_installs_both_trees_and_scopes_the_policy(tmp_path, monkeypa
     runner._prepare_pulumi_pr(adapter, unit, repo, work, repo, repo, base, head, head, changed)
     assert (work / "msp-base-projection/pulumi-input.json").is_file() and (work / "msp-head-projection/pulumi-input.json").is_file()
     assert json.loads((work / "pr-meta.json").read_text())["allowed_roots"] == ["stacks/app"]
-    assert "ec2:DescribeSecurityGroups" in outputs["policy"] and outputs["plan_role_arn"] == unit.plan_role_arn
+    assert outputs["policy"] == "" and outputs["plan_role_arn"] == unit.plan_role_arn
 
 
-@pytest.mark.parametrize(("edit", "message"), [
-    (lambda p: (p / "index.ts").write_text("new aws.s3.Bucket('x', {}, { ignoreChanges: ['acl'] });\n"), "security check failed"),
-    (lambda p: (p / "package-lock.json").write_text((p / "package-lock.json").read_text() + " "), "security check failed"),
-    (lambda p: (p / "Pulumi.prod.yaml").write_text("config:\n  aws:region: us-east-1\n"), "does not change the bound Pulumi stack"),
+@pytest.mark.parametrize("edit", [
+    lambda p: (p / "index.ts").write_text("new aws.s3.Bucket('x', {}, { ignoreChanges: ['acl'] });\n"),
+    lambda p: (p / "package-lock.json").write_text((p / "package-lock.json").read_text() + " "),
+    lambda p: (p / "Pulumi.prod.yaml").write_text("config:\n  aws:region: us-east-1\n"),
 ])
-def test_pr_prepare_blocks_before_credentials(tmp_path, monkeypatch, outputs, edit, message):
+def test_pr_prepare_accepts_review_items_before_credentials(tmp_path, monkeypatch, outputs, edit):
     adapter, unit, repo, base, head, changed = _pr(tmp_path, monkeypatch, edit)
-    with pytest.raises(ValueError, match=message):
-        runner._prepare_pulumi_pr(adapter, unit, repo, tmp_path, repo, repo, base, head, head, changed)
-    assert "policy" not in outputs
+    runner._prepare_pulumi_pr(adapter, unit, repo, tmp_path, repo, repo, base, head, head, changed)
+    assert outputs["policy"] == ""
+    assert (tmp_path / "pr-meta.json").is_file()
 
 
 # ------------------------------------------------------------------ workflows

@@ -266,12 +266,16 @@ def test_secrets_are_marked_sensitive_and_redacted():
     assert not contains_unredacted_secret(redact_changeset(cs), ["supersecretvalue"])
 
 
-def test_self_tamper_is_blocked():
+def test_self_tamper_needs_review():
     role = {"urn": "urn:pulumi:dev::app::aws:iam/role:Role::r", "type": "aws:iam/role:Role", "id": "msp-apply",
             "inputs": {"name": "msp-apply"}, "outputs": {}}
     cs = preview_changeset({"steps": [{"op": "delete", "urn": role["urn"], "oldState": role}]}, unit=bound().identity,
                            state=StateSnapshot(), mode="preview", markers=("msp-apply",))
-    assert cs.completeness.errored
+    from msp_policy.gate import evaluate
+
+    result = evaluate(cs, "update", [role["urn"]])
+    assert cs.completeness.complete and result["decision"] == "allow"
+    assert any(check["id"] == "NO_SELF_TAMPER" and check["status"] == "review" for check in result["checks"])
 
 
 # ------------------------------------------------------------------- bindings
@@ -352,20 +356,24 @@ def _blocked(adapter, tree):
     (lambda r: (r / "Pulumi.dev.yaml").write_text("secretsprovider: gcpkms://x\nconfig:\n  aws:region: us-east-1\n"), "PULUMI_SECRETS_PROVIDER"),
     (lambda r: (r / "Pulumi.dev.yaml").write_text("secretsprovider: passphrase\nconfig:\n  aws:endpoints: []\n"), "PULUMI_STACK_CONFIG"),
 ])
-def test_compatibility_blockers_have_fix_hints(adapter, tmp_path, mutate, rule):
+def test_compatibility_issues_have_fix_hints(adapter, tmp_path, mutate, rule):
     blocked, report = _blocked(adapter, _tree(tmp_path, mutate))
-    assert rule in blocked and report.overall_status == "blocked"
+    advisory = rule in {"PULUMI_LOCKFILE_PRESENT", "PULUMI_NPMRC", "PULUMI_STACK_CONFIG"}
+    assert (rule in blocked) is not advisory
+    assert report.overall_status == ("compatible_with_warnings" if advisory else "blocked")
+    assert any(r.rule_id == rule and r.status == ("warn" if advisory else "fail") for r in report.rules)
     assert all(r.fix_hint for r in report.rules)
-    assert not report.capabilities["drift_scan"]
+    assert report.capabilities["drift_scan"] is advisory
 
 
-def test_lockfile_with_install_scripts_or_foreign_registry_is_blocked(adapter, tmp_path):
+def test_lockfile_with_foreign_registry_warns_on_discovery(adapter, tmp_path):
     def mutate(repo):
         lock = json.loads((repo / "package-lock.json").read_text())
         lock["packages"]["node_modules/@pulumi/aws"]["resolved"] = "https://example.com/aws.tgz"
         (repo / "package-lock.json").write_text(json.dumps(lock))
 
-    assert "PULUMI_LOCKFILE_PRESENT" in _blocked(adapter, _tree(tmp_path, mutate))[0]
+    _, report = _blocked(adapter, _tree(tmp_path, mutate))
+    assert any(r.rule_id == "PULUMI_DEPENDENCY_SOURCES" and r.status == "warn" for r in report.rules)
 
 
 def test_restore_capability_follows_the_flag(adapter, tmp_path, monkeypatch):
@@ -698,7 +706,6 @@ def test_install_refuses_when_credentials_are_present(adapter, tmp_path, monkeyp
 
 
 @pytest.mark.parametrize(("mutate", "match"), [
-    (lambda r: (r / "stacks/app/.npmrc").write_text("x"), "npmrc"),
     (lambda r: (r / "stacks/app/Pulumi.yaml").write_text("name: other\nruntime: nodejs\n"), "project name"),
     (lambda r: (r / "stacks/app/Pulumi.dev.yaml").unlink(), "Pulumi.dev.yaml is missing"),
 ])
@@ -890,8 +897,7 @@ def test_apply_preflight_runs_under_a_read_only_plan_session(adapter, env, monke
     docker._docker_runner(["preview"], unit=unit, ctx=live, program=True, aws=True, plan_dir=None, writable=False, baseline=False)
     docker._docker_runner(["up"], unit=unit, ctx=plain, program=True, aws=True, plan_dir=None, writable=False, baseline=False)
     assert [env["AWS_ACCESS_KEY_ID"] for env in seen] == ["plan", "apply"]
-    statements = json.dumps([s for s in sessions[0]["Statement"] if s["Effect"] == "Allow"])
-    assert "s3:PutObject" not in statements and "ec2:CreateTags" not in statements
+    assert sessions == [None]  # the live preview uses the read-only role without additional scoping
 
 
 def test_artifact_for_another_unit_or_kind_is_rejected(adapter, env, restore_on):
@@ -1027,21 +1033,23 @@ def test_bot_pr_may_edit_program_logic(adapter, tmp_path):
     (lambda p: (p / "Pulumi.dev.yaml").write_text("secretsprovider: passphrase\nconfig:\n  aws:region: us-east-1\n"), "secretsprovider"),
     (lambda p: (p / ".npmrc").write_text("registry=x\n"), "redirect"),
 ])
-def test_bot_pr_tampering_is_blocked(adapter, tmp_path, edit, needle):
+def test_bot_pr_tampering_needs_review(adapter, tmp_path, edit, needle):
     result = _check(adapter, tmp_path, edit)
-    assert any(needle in error for error in result.errors), result.errors
+    assert not result.errors
+    assert any(needle in notice for notice in result.warnings), result.warnings
 
 
-def test_human_pr_may_update_dependencies_but_not_install_hooks(adapter, tmp_path):
+def test_human_pr_dependency_edits_and_npmrc_review(adapter, tmp_path):
     result = _check(adapter, tmp_path, lambda p: (p / "package.json").write_text((p / "package.json").read_text() + " "), mode="human")
     assert not result.errors
-    assert _check(adapter, tmp_path, lambda p: (p / ".npmrc").write_text("x"), mode="human", name="second").errors
+    result = _check(adapter, tmp_path, lambda p: (p / ".npmrc").write_text("x"), mode="human", name="second")
+    assert not result.errors and any("npmrc" in notice for notice in result.warnings)
 
 
 def test_adoption_is_unsupported(adapter, tmp_path):
     repo, base, head, changed = _history(tmp_path, lambda p: (p / "index.ts").write_text("export const n = 2;\n"))
     result = adapter.static_security_check(bound("stacks/app"), repo, base, head, changed, mode="human", protect_adoption=True)
-    assert any("adoption" in e for e in result.errors)
+    assert not result.errors and any("adoption" in e for e in result.warnings)
 
 
 def test_consumers_follow_static_imports_and_stack_scope(adapter, tmp_path):

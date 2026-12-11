@@ -41,7 +41,7 @@ from msp_policy import (
 )
 from msp_policy.adoption import evidence_value, json_collection, known, leaves, unknown_at
 from msp_policy.stacks import CANONICAL_ROOTS, validate_root_dir
-from msp_policy.static_check import adoption_suppression_errors, scan_hcl_content, validate_changed_paths
+from msp_policy.static_check import agent_file_diff, validate_changed_paths
 from starlette.concurrency import run_in_threadpool
 
 from ..agents.investigator import (
@@ -341,6 +341,13 @@ class Orchestrator:
             cs_redacted = redact_changeset(
                 terraform_plan_to_changeset(plan, unit=cs_unit, state=cs_state, mode="drift")
             )
+        if trusted_runner:
+            notices = [
+                {"path": str(item.get("path", ""))[:300], "message": str(item.get("message", ""))[:500]}
+                for item in (meta.get("configuration_warnings") or [])[:100] if isinstance(item, dict)
+            ]
+            if notices:
+                cs_redacted.engine_metadata["configuration_warnings"] = notices
         changeset_json_str = json.dumps(cs_redacted.to_dict(), default=str)
 
         saved: list[Finding] = []
@@ -1728,64 +1735,37 @@ class Orchestrator:
         )
         tokens = [t for t in raw_out.split("\0") if t != ""]
         files: set[str] = set()
-        added_files: set[str] = set()
+        warnings: list[str] = []
         errors: list[str] = []
-        i = 0
-        while i + 1 < len(tokens):
-            meta, rel = tokens[i], tokens[i + 1]
-            i += 2
+        for meta, rel in zip(tokens[::2], tokens[1::2]):
             files.add(rel)
-            parts = meta.lstrip(":").split()
-            if len(parts) >= 2:
-                if parts[0] == "000000":
-                    added_files.add(rel)
-                mode = parts[1]
-                if mode == "120000":
-                    errors.append(f"Symlink file mode forbidden: {rel}")
-                elif mode == "160000":
-                    errors.append(f"Submodule gitlink forbidden: {rel}")
-                elif mode == "100755":
-                    errors.append(f"Executable file mode forbidden: {rel}")
+            mode = meta.lstrip(":").split()[1]
+            if mode in {"120000", "160000", "100755"}:
+                warnings.append(f"Git mode {mode} changed in {rel}")
 
         untracked_out = subprocess.check_output(
             ["git", "-C", str(work_dir), "ls-files", "--others", "--exclude-standard", "-z"], text=True
         )
-        untracked = {p for p in untracked_out.split("\0") if p}
-        files.update(untracked)
+        files.update(p for p in untracked_out.split("\0") if p)
         if not files:
             raise RuntimeError("Patcher agent modified no files.")
 
-        path_res = validate_changed_paths(files, allowed_roots=[root_dir], work_dir=work_dir)
-        errors.extend(path_res["errors"])
-        warnings = list(path_res["warnings"])
-
+        paths = validate_changed_paths(files, allowed_roots=[root_dir], work_dir=work_dir)
+        warnings.extend([*paths["errors"], *paths["warnings"]])
         for rel in sorted(files):
-            fp = work_dir / rel
-            full_content = ""
-            if (protect_adoption or rel in untracked) and fp.is_file() and not fp.is_symlink():
-                full_content = fp.read_text(encoding="utf-8", errors="replace")
-            if protect_adoption:
-                base_content = ""
-                if rel not in (untracked | added_files):
-                    result = subprocess.run(
-                        ["git", "-C", str(work_dir), "show", f"HEAD:{rel}"],
-                        capture_output=True, encoding="utf-8", check=True,
-                    )
-                    base_content = result.stdout
-                errors.extend(dict.fromkeys(
-                    adoption_suppression_errors(base_content, rel) + adoption_suppression_errors(full_content, rel)
-                ))
-            if rel in untracked:
-                content = full_content
-            else:
-                diff_txt = subprocess.check_output(
-                    ["git", "-C", str(work_dir), "diff", "-U0", "--no-renames", "HEAD", "--", rel], text=True
-                )
-                content = "\n".join(
-                    line[1:] for line in diff_txt.splitlines() if line.startswith("+") and not line.startswith("+++")
-                )
-            if content:
-                errors.extend(scan_hcl_content(content, rel))
+            if not rel.endswith((".tf", ".tofu", ".tf.json", ".tofu.json", ".terraform.lock.hcl")):
+                continue
+            candidate = work_dir / rel
+            if any(part.is_symlink() for part in (candidate, *candidate.parents) if part != work_dir):
+                continue
+            head = candidate.read_text(encoding="utf-8", errors="replace") if candidate.is_file() else ""
+            base = subprocess.run(
+                ["git", "-C", str(work_dir), "show", f"HEAD:{rel}"],
+                capture_output=True, encoding="utf-8", check=False,
+            ).stdout
+            rejected, review = agent_file_diff(base, head, rel)
+            errors.extend(rejected)
+            warnings.extend(review)
 
         if errors:
             raise RuntimeError("Patch rejected by deterministic security checks: " + "; ".join(errors))

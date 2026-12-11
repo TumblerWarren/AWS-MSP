@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
@@ -50,7 +51,7 @@ def _parse_tf_ast(content: str, rel_path: str) -> dict[str, Any] | None:
         except ImportError:
             return None
         try:
-            data = hcl2.loads(content)
+            data = hcl2.loads(_strip_hcl_block_comments(content))
         except Exception as exc:
             raise ValueError(f"Invalid HCL Terraform configuration: {rel_path}") from exc
     else:
@@ -195,12 +196,12 @@ def lifecycle_diff_errors(base_content: str, head_content: str, rel_path: str) -
     for key, head_spec in sorted(head_specs.items()):
         base_spec = base_specs.get(key, {"ignore_changes": None, "prevent_destroy": False})
         if _ignore_changes_widened(base_spec["ignore_changes"], head_spec["ignore_changes"]):
-            errors.append(f"Bot PR cannot add or widen lifecycle.ignore_changes in {rel_path} ({key})")
+            errors.append(f"PR adds or widens lifecycle.ignore_changes in {rel_path} ({key})")
     for key, base_spec in sorted(base_specs.items()):
         if base_spec["prevent_destroy"]:
             head_spec = head_specs.get(key, {"ignore_changes": None, "prevent_destroy": False})
             if not head_spec["prevent_destroy"]:
-                errors.append(f"Bot PR cannot remove or disable lifecycle.prevent_destroy in {rel_path} ({key})")
+                errors.append(f"PR removes or disables lifecycle.prevent_destroy in {rel_path} ({key})")
     return errors
 
 
@@ -669,6 +670,103 @@ def _trust_boundary_change_errors(
     return []
 
 
+def _blocks(value: Any) -> list[dict[str, Any]]:
+    return [block for block in (value if isinstance(value, list) else [value]) if isinstance(block, dict)]
+
+
+def _agent_restricted_blocks(doc: dict[str, Any]) -> Counter[tuple[str, ...]]:
+    found: Counter[tuple[str, ...]] = Counter()
+
+    def record(*identity: str) -> None:
+        found[identity] += 1
+
+    for block in _blocks(doc.get("provider")):
+        for name, body in block.items():
+            for entry in _blocks(body):
+                record("provider", name, str(entry.get("alias", "")))
+    for block in _blocks(doc.get("terraform")):
+        for required in _blocks(block.get("required_providers")):
+            for name, entry in required.items():
+                source = entry.get("source", f"hashicorp/{name}") if isinstance(entry, dict) else f"hashicorp/{name}"
+                record("required provider", name, str(source))
+
+    for block in _blocks(doc.get("module")):
+        for name, body in block.items():
+            for entry in _blocks(body):
+                if "source" in entry:
+                    record("module source", name, str(entry["source"]))
+
+    def data_sources(value: Any, *scope: str) -> None:
+        for block in _blocks(value):
+            for provider in ("external", "http"):
+                for labels in _blocks(block.get(provider)):
+                    for name in labels:
+                        record("data source", *scope, provider, name)
+
+    data_sources(doc.get("data"))
+    for block in _blocks(doc.get("check")):
+        for name, body in block.items():
+            for entry in _blocks(body):
+                data_sources(entry.get("data"), name)
+    for block in _blocks(doc.get("resource")):
+        for kind, resources in block.items():
+            for labels in _blocks(resources):
+                for name, body in labels.items():
+                    for entry in _blocks(body):
+                        for provisioner in _blocks(entry.get("provisioner")):
+                            for provisioner_type in provisioner:
+                                record("provisioner", kind, name, provisioner_type)
+                        for dynamic in _blocks(entry.get("dynamic")):
+                            if "provisioner" in dynamic:
+                                record("provisioner", kind, name, "dynamic")
+    return found
+
+
+def _module_versions(doc: dict[str, Any]) -> dict[str, Any]:
+    return {name: entry["version"] for block in _blocks(doc.get("module")) for name, body in block.items()
+            for entry in _blocks(body) if "version" in entry}
+
+
+def agent_file_diff(base_content: str, head_content: str, rel: str) -> tuple[list[str], list[str]]:
+    """Return forbidden additions and advisory changes in a changed configuration file."""
+    review = lifecycle_diff_errors(base_content, head_content, rel)
+    if rel.endswith(".terraform.lock.hcl"):
+        review.append(f"Provider lockfile changed in {rel}")
+    def parse(content: str) -> dict[str, Any] | None:
+        try:
+            result = _parse_tf_ast(content, rel)
+            if result is None:
+                review.append(f"HCL parser is unavailable for {rel}")
+            return result
+        except ValueError as exc:
+            review.append(str(exc))
+            return None
+
+    base, head = parse(base_content), parse(head_content)
+    if head is None:
+        return [], list(dict.fromkeys(review))
+    base = base or {}
+    additions = _agent_restricted_blocks(head) - _agent_restricted_blocks(base)
+    # Omit source values, which can contain credentials.
+    errors = [
+        f"Agent PR adds a {kind} in {rel} ({identity[-1] if kind == 'provisioner' else identity[0]})"
+        for kind, *identity in additions
+    ]
+    if base.get("provider") != head.get("provider") and not any(kind == "provider" for kind, *_ in additions):
+        review.append(f"Terraform provider configuration changed in {rel}")
+    if base.get("module") != head.get("module"):
+        base_versions = _module_versions(base)
+        head_versions = _module_versions(head)
+        if base_versions != head_versions:
+            review.append(f"Terraform module version changed in {rel}")
+    for section in ("backend", "cloud", "encryption"):
+        def values(doc: dict[str, Any]) -> list[Any]:
+            return [block[section] for block in _blocks(doc.get("terraform")) if section in block]
+        if values(base) != values(head):
+            review.append(f"Terraform {section} configuration changed in {rel}")
+    return list(dict.fromkeys(errors)), review
+
+
 def run_git_static_check(
     base_sha: str,
     head_sha: str,
@@ -680,60 +778,23 @@ def run_git_static_check(
     approved_sources: Iterable[str] | None = None,
     allowed_registries: tuple[str, ...] = ("registry.terraform.io",),
 ) -> dict[str, list[str]]:
-    """Run pre-credential static git diff verification scanning FULL file contents at head_sha."""
-    entries, errors = _collect_git_diff_entries(base_sha, head_sha, repo_dir=repo_dir)
+    """Inspect only changed files and compare their base and head declarations."""
+    entries, mode_notices = _collect_git_diff_entries(base_sha, head_sha, repo_dir=repo_dir)
     changed_paths = [rel for rel, _ in entries]
-    deleted_paths = {rel for rel, status in entries if status.startswith("D")}
-
-    path_res = validate_changed_paths(changed_paths, allowed_roots=allowed_roots, work_dir=repo_dir)
-    errors.extend(path_res["errors"])
-    warnings = list(path_res["warnings"])
-
+    paths = validate_changed_paths(changed_paths, allowed_roots=allowed_roots, work_dir=repo_dir)
+    review = [*mode_notices, *paths["errors"], *paths["warnings"]]
+    errors: list[str] = []
     for rel in changed_paths:
-        content = _read_git_blob_at(head_sha, rel, repo_dir=repo_dir)
-        base_content = _read_git_blob_at(base_sha, rel, repo_dir=repo_dir)
-        errors.extend(
-            err for err in lifecycle_diff_errors(base_content, content, rel) if err not in errors
+        if not rel.endswith((".tf", ".tf.json", ".tofu", ".tofu.json", ".terraform.lock.hcl")):
+            continue
+        rejected, notices = agent_file_diff(
+            _read_git_blob_at(base_sha, rel, repo_dir=repo_dir),
+            _read_git_blob_at(head_sha, rel, repo_dir=repo_dir),
+            rel,
         )
-        if protect_adoption:
-            for err in adoption_suppression_errors(base_content, rel) + adoption_suppression_errors(content, rel):
-                if err not in errors:
-                    errors.append(err)
-        if rel in deleted_paths:
-            continue
-        norm = rel.replace("\\", "/")
-        if norm.endswith(".terraform.lock.hcl"):
-            errors.append(f"Modifying provider lockfile forbidden in bot PR: {rel}")
-            continue
-        if content:
-            errors.extend(scan_hcl_content(content, rel, include_trust_boundary=False))
-        if norm.endswith((".tf", ".tf.json", ".tofu", ".tofu.json")):
-            errors.extend(
-                _trust_boundary_change_errors(
-                    base_sha,
-                    head_sha,
-                    rel,
-                    content,
-                    repo_dir=repo_dir,
-                    allow_version_ranges=allow_version_ranges,
-                    approved_sources=approved_sources,
-                    allowed_registries=allowed_registries,
-                )
-            )
-
-    if protect_adoption:
-        all_tf, _ = _list_git_tf_files_in_dirs(head_sha, allowed_roots, repo_dir=repo_dir)
-        scanned = {rel.replace("\\", "/") for rel in changed_paths}
-        for rel in all_tf:
-            if rel.replace("\\", "/") in scanned:
-                continue
-            head_tf = _read_git_blob_at(head_sha, rel, repo_dir=repo_dir)
-            base_tf = _read_git_blob_at(base_sha, rel, repo_dir=repo_dir)
-            for err in adoption_suppression_errors(base_tf, rel) + adoption_suppression_errors(head_tf, rel):
-                if err not in errors:
-                    errors.append(err)
-
-    return {"errors": errors, "warnings": warnings, "changed_paths": changed_paths}
+        errors.extend(rejected)
+        review.extend(notices)
+    return {"errors": errors, "warnings": list(dict.fromkeys(review)), "changed_paths": changed_paths}
 
 
 def scan_pr_security_full(

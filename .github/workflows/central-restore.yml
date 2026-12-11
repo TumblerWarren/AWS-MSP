@@ -66,7 +66,7 @@ env:
   MSP_FINDING_ID: ${{ inputs.finding_id }}
   MSP_DISPATCH_COMMIT: ${{ inputs.expected_commit }}
   MSP_ENGINE: ${{ inputs.engine || 'terraform' }}
-  MSP_SCOPED_SESSIONS: "1"
+  MSP_SCOPED_SESSIONS: ${{ vars.MSP_SCOPED_SESSIONS || '' }}
   MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
   MSP_APPROVED_MODULE_SOURCES: ${{ vars.MSP_APPROVED_MODULE_SOURCES || '' }}
   MSP_APPROVED_SECRET_PREFIXES: ${{ vars.MSP_APPROVED_SECRET_PREFIXES || '' }}

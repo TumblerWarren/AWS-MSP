@@ -6,6 +6,7 @@ No AWS and no containers: Terragrunt and Terraform CLI outputs are faked through
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -184,15 +185,15 @@ def test_detect_returns_leaf_units_only_and_reads_engine_versions(tmp_path):
     assert ("terragrunt", "live/prod/app") in engines and ("terraform", "live/prod/app") not in engines
 
 
-def test_compatibility_reports_each_blocker_with_fix_hint(tmp_path):
+def test_compatibility_reports_each_warning_with_fix_hint(tmp_path):
     files = standard_files(**{"live/prod/app/terragrunt.hcl": APP_HCL + 'locals {\n  x = run_cmd("id")\n}\n'})
     tree = tree_of(write_tree(tmp_path / "repo", files))
     unit = adapter().detect(tree)[0]
     report = adapter().compatibility(unit, tree)
-    assert report.overall_status == "blocked"
-    failed = {r.rule_id: r for r in report.rules if r.status == "fail"}
-    assert set(failed) == {"TG_NO_RUN_CMD"}
-    assert failed["TG_NO_RUN_CMD"].fix_hint and not any(report.capabilities.values())
+    assert report.overall_status == "compatible_with_warnings"
+    warned = {r.rule_id: r for r in report.rules if r.status == "warn"}
+    assert set(warned) == {"TG_NO_RUN_CMD"}
+    assert warned["TG_NO_RUN_CMD"].fix_hint and report.capabilities["drift_scan"]
 
 
 def test_compatibility_mock_outputs_is_a_restore_warning(tmp_path):
@@ -494,8 +495,8 @@ def test_static_security_check_scopes_bot_changes(tmp_path):
     res = adapter().static_security_check(
         unit, repo, base_rev, head_rev, ["live/prod/app/terragrunt.hcl", "modules/vpc/main.tf"],
         mode="bot", protect_adoption=False)
-    assert any("modules/vpc/main.tf" in e and "outside" in e for e in res.errors)
-    assert not any("live/prod/app/terragrunt.hcl" in e for e in res.errors)
+    assert res.errors == ()
+    assert any("live/prod/app/terragrunt.hcl" in notice for notice in res.warnings)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -709,17 +710,17 @@ def test_terragrunt_prepare_does_not_run_with_credentials(tmp_path, repo):
 
 
 @pytest.mark.parametrize("kwargs,match", [
-    ({"vpc_key": "other/terraform.tfstate"}, "TG_DEPENDENCY_STATE_KEY"),
-    ({"generate_path": "override.tf"}, "override|Terraform|Unsupported|backend"),
+    ({"vpc_key": "other/terraform.tfstate"}, "not in dependency_state_keys"),
+    ({"generate_path": "override.tf"}, "override|Terraform|backend"),
 ])
-def test_prepare_blocks_dependency_outside_allow_list_and_bad_rendered_terraform(tmp_path, repo, kwargs, match):
+def test_prepare_warns_on_dependency_outside_allow_list_and_override(tmp_path, repo, kwargs, match):
     unit = adapter().validate_binding(binding())
     ctx = make_ctx(tmp_path, repo, FakeTerragrunt(**kwargs), active=False)
-    with pytest.raises(ValueError, match=match):
-        adapter().prepare(unit, RevisionSpec(REV, "update"), ctx)
+    prepared = adapter().prepare(unit, RevisionSpec(REV, "update"), ctx)
+    assert any(re.search(match, n["message"] + n["path"]) for n in prepared["warnings"])
 
 
-def test_prepare_blocks_provider_config_with_unapproved_assume_role_in_generated_file(tmp_path, repo, monkeypatch):
+def test_prepare_warns_on_unbound_provider_role_in_generated_file(tmp_path, repo, monkeypatch):
     tg = FakeTerragrunt()
     original = tg.__call__
 
@@ -732,16 +733,16 @@ def test_prepare_blocks_provider_config_with_unapproved_assume_role_in_generated
 
     unit = adapter().validate_binding(binding())
     ctx = make_ctx(tmp_path, repo, evil, active=False)
-    with pytest.raises(ValueError, match="allowed_assume_roles|Custom|provider"):
-        adapter().prepare(unit, RevisionSpec(REV, "update"), ctx)
+    prepared = adapter().prepare(unit, RevisionSpec(REV, "update"), ctx)
+    assert any("allowed_assume_roles" in n["message"] for n in prepared["warnings"])
 
 
-def test_prepare_rejects_mock_outputs_for_restore_but_not_for_update(tmp_path, repo):
+def test_prepare_records_mock_outputs_for_restore_and_update(tmp_path, repo):
     envcommon = ENVCOMMON_APP.replace('config_path = "../vpc"', 'config_path = "../vpc"\n  mock_outputs = { vpc_id = "x" }')
     write_tree(repo, {"live/_envcommon/app.hcl": envcommon})
     unit = adapter().validate_binding(binding())
-    with pytest.raises(ValueError, match="TG_MOCK_OUTPUTS_IN_RESTORE"):
-        adapter().prepare(unit, RevisionSpec(REV, "restore"), make_ctx(tmp_path, repo, FakeTerragrunt(mock=True), active=False, name="r"))
+    restored = adapter().prepare(unit, RevisionSpec(REV, "restore"), make_ctx(tmp_path, repo, FakeTerragrunt(mock=True), active=False, name="r"))
+    assert restored["terragrunt"]["has_mock_outputs"]
     prepared = adapter().prepare(unit, RevisionSpec(REV, "update"), make_ctx(tmp_path, repo, FakeTerragrunt(mock=True), active=False, name="u"))
     assert prepared["terragrunt"]["has_mock_outputs"]
 
@@ -944,6 +945,7 @@ def test_credentialed_render_is_confined_to_an_internal_network_and_a_read_only_
 
 
 def test_render_session_policy_is_limited_to_the_upstream_state_objects(tmp_path, repo, monkeypatch):
+    monkeypatch.setenv("MSP_SCOPED_SESSIONS", "1")
     from msp_adapters import terragrunt as tg_mod
 
     unit = adapter().validate_binding(binding())
@@ -1029,8 +1031,7 @@ def test_central_runner_drift_flow_for_terragrunt(tmp_path, monkeypatch):
     with (patch.object(runner.subprocess, "check_output", return_value=f"{ACCOUNT}\n"),
           patch.object(runner, "run_tf_docker", side_effect=fake_tf)):
         runner.cmd_drift_plan(target)
-    assert [s["Resource"] for s in sessions[0]["Statement"]] == [[f"arn:aws:s3:::{BUCKET}/{VPC_KEY}"]]
-    assert [s["Action"] for s in sessions[0]["Statement"]] == ["s3:GetObject"]
+    assert sessions == []  # default read-only role, no second per-service session
     meta = json.loads((tmp_path / "out" / "meta.json").read_text())
     assert meta["engine"] == "terragrunt" and meta["root_dir"] == "live/prod/app"
     assert meta["state_lineage"] == "lin-1" and len(meta["state_digest"]) == 64

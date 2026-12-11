@@ -280,6 +280,7 @@ def preview_changeset(doc: dict[str, Any], *, unit: UnitIdentity, state: StateSn
     outputs: tuple[OutputChange, ...] = ()
     unknown_on_restore: list[str] = []
     protected = tuple(m.lower() for m in markers if m)
+    self_tamper: list[str] = []
 
     planned = [s for s in steps if s.get("op") != "refresh"]
     for urn, group in sorted(_group_by_urn(planned).items()):
@@ -327,7 +328,7 @@ def preview_changeset(doc: dict[str, Any], *, unit: UnitIdentity, state: StateSn
             after_sensitive_paths=after_secret, after_unknown_paths=unknown, replace_paths=replace_paths,
         )
         if protected and is_self_tamper_resource(change, protected_markers=protected):
-            errors.append(f"Pulumi change would modify MSP controls: {urn}")
+            self_tamper.append(urn)
         if restore and unknown and not set(actions) <= {"delete", "forget"}:
             unknown_on_restore.append(urn)
         changes.append(change)
@@ -343,7 +344,8 @@ def preview_changeset(doc: dict[str, Any], *, unit: UnitIdentity, state: StateSn
         unit, state, mode, _now(),
         Completeness(ok and not targeted, ok, not ok, targeted=targeted, error_messages=tuple(errors)),
         resource_changes=tuple(changes), drift_entries=drift, output_changes=outputs,
-        engine_metadata={"pulumi_version": version, "change_summary": doc.get("changeSummary")},
+        engine_metadata={"pulumi_version": version, "change_summary": doc.get("changeSummary"),
+                         "self_tamper_addresses": self_tamper},
     )
 
 

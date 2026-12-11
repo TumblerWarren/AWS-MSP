@@ -196,26 +196,28 @@ def test_prepare_plans_every_onboarded_environment_and_builds_the_matrix(pr, mon
     assert all(set(m) == {"unit_id", "engine", "label"} for m in matrix)
 
 
-def test_prepare_blocks_without_a_matrix_when_an_unregistered_consumer_exists(pr, monkeypatch):
+def test_prepare_includes_registered_matrix_with_an_unregistered_consumer(pr, monkeypatch):
     (pr.repo / ".environments/prod").mkdir(parents=True)
     # An unregistered root consuming the shared module, introduced before the base commit.
     base = pr.commit({".environments/prod/main.tf": module("../../modules/vpc")})
     head = pr.commit({"modules/vpc/main.tf": 'output "cidr" { value = "10.2.0.0/16" }\n'})
+    pr.base, pr.head = base, head
     monkeypatch.setenv("BASE_SHA", base)
     monkeypatch.setenv("HEAD_SHA", head)
     dev, app = pr.targets(("roots/net", "dev", DEV), ("roots/app", "dev", DEV))
     report = run_consumers(pr, monkeypatch, dev, [dev, app])
-    assert any(e.startswith("UNREGISTERED_CONSUMERS_AFFECTED") and ".environments/prod" in e for e in report["prepare_errors"])
+    assert not report["prepare_errors"]
+    assert [row["path"] for row in report["unregistered"]] == [".environments/prod"]
     out = pr.outputs()
-    assert out["blocked"] == "true" and json.loads(out["matrix"]) == {"include": []}
+    assert out["blocked"] == "false" and len(json.loads(out["matrix"])["include"]) == 2
 
 
-def test_prepare_blocks_when_consumers_exceed_the_cap(pr, monkeypatch):
+def test_prepare_keeps_consumers_above_the_advisory_cap(pr, monkeypatch):
     monkeypatch.setenv("MSP_MAX_CONSUMER_UNITS", "2")
     dev, stg, prd = pr.targets(("roots/net", "dev", DEV), ("roots/app", "staging", STG), ("roots/net", "prod", PRD))
     report = run_consumers(pr, monkeypatch, dev, [dev, stg, prd])
-    assert any(e.startswith("BLAST_RADIUS_EXCEEDS_LIMIT") for e in report["prepare_errors"])
-    assert pr.outputs()["blocked"] == "true"
+    assert len(report["consumers"]) > report["limit"] and not report["prepare_errors"]
+    assert pr.outputs()["blocked"] == "false"
 
 
 def test_consumer_targets_from_another_repository_are_rejected(pr, monkeypatch):
@@ -317,13 +319,13 @@ def test_collateral_noop_plan_passes_with_nothing_to_review(pr, monkeypatch):
     assert code is None and verdict["decision"] == "allow" and verdict["review"] == []
 
 
-def test_collateral_protected_delete_still_blocks_the_unit(pr, monkeypatch):
+def test_collateral_protected_delete_needs_review(pr, monkeypatch):
     stg = pr.targets(("roots/app", "staging", STG))[0]
     kept = plan(resource("module.db.aws_db_instance.main", ["no-op"], {"id": "db"}, {"id": "db"}, rtype="aws_db_instance"))
     gone = plan(resource("module.db.aws_db_instance.main", ["delete"], {"id": "db"}, None, rtype="aws_db_instance"))
     code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", v2(pr), gone, kept)
-    assert code == 2 and verdict["decision"] == "block"
-    assert [c["id"] for c in verdict["checks"]] == ["PROTECTED_RESOURCES"]
+    assert code is None and verdict["decision"] == "allow"
+    assert "PROTECTED_RESOURCES" in {c["id"] for c in verdict["review"]}
 
 
 def test_legacy_v1_intent_without_consumer_identity_fails_closed(pr, monkeypatch):
@@ -337,15 +339,18 @@ def test_legacy_v1_intent_without_consumer_identity_fails_closed(pr, monkeypatch
 def test_dedicated_target_approval_rejects_binding_or_state_mismatch(pr, monkeypatch, changes):
     dev = pr.targets(("roots/net", "dev", DEV))[0]
     record = v2(pr, approved_creates=[{"address": "aws_instance.new"}])
-    with pytest.raises(ValueError, match="Reviewed binding or state changed"):
-        gate_unit(pr, monkeypatch, {**dev, **changes}, "approved_target", record, CLEAN, CLEAN,
-                  key="approved", serial=1 if changes else 2)
+    if changes:
+        with pytest.raises(ValueError, match="Reviewed binding or state changed"):
+            gate_unit(pr, monkeypatch, {**dev, **changes}, "approved_target", record, CLEAN, CLEAN, key="approved")
+    else:
+        code, verdict = gate_unit(pr, monkeypatch, dev, "approved_target", record, CLEAN, CLEAN, key="approved", serial=2)
+        assert code is None and any("State changed" in item["message"] for item in verdict["review"])
 
 
-def test_collateral_rejects_a_changed_state_serial(pr, monkeypatch):
+def test_collateral_reviews_a_changed_state_serial(pr, monkeypatch):
     stg = pr.targets(("roots/app", "staging", STG))[0]
-    with pytest.raises(ValueError, match="Reviewed binding or state changed"):
-        gate_unit(pr, monkeypatch, stg, "collateral", v2(pr), CHANGED, CLEAN, serial=2)
+    code, verdict = gate_unit(pr, monkeypatch, stg, "collateral", v2(pr), CHANGED, CLEAN, serial=2)
+    assert code is None and any("State changed" in item["message"] for item in verdict["review"])
 
 
 # ---------------------------------------------------------------------------
@@ -438,12 +443,13 @@ def test_aggregate_blocks_when_a_matrix_result_is_missing(pr, monkeypatch):
     assert any(r.startswith("MISSING_CONSUMER_RESULT") for r in result["reasons"])
 
 
-def test_aggregate_blocks_when_any_unit_blocks_or_the_result_is_for_another_revision(pr, monkeypatch):
+@pytest.mark.parametrize("revision", ["head_sha", "base_sha"])
+def test_aggregate_blocks_when_any_unit_blocks_or_the_result_is_for_another_revision(pr, monkeypatch, revision):
     write_report(pr, rows())
     write_verdict(pr, rows()[0])
     write_verdict(pr, rows()[1], "block")
     assert aggregate(pr, monkeypatch)[0] == 2
-    write_verdict(pr, rows()[1], "allow", head_sha="f" * 40)
+    write_verdict(pr, rows()[1], "allow", **{revision: "f" * 40})
     code, result = aggregate(pr, monkeypatch)
     assert code == 2 and any(r.startswith("STALE_CONSUMER_RESULT") for r in result["reasons"])
 

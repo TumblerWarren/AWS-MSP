@@ -65,19 +65,7 @@ class BlastRadius:
 
     def blocking_reasons(self) -> list[str]:
         """Every reason the PR cannot be planned and gated. Empty means plan all consumers."""
-        reasons = [
-            f"UNREGISTERED_CONSUMERS_AFFECTED: {u['engine']} {u['path']} is not onboarded. {u['howto']}"
-            for u in self.unregistered
-        ]
-        reasons += [f"OPAQUE_DEPENDENCY: {o['unit_path']} {o['reason']}".strip() for o in self.opaque]
-        reasons += [f"TRUST_BOUNDARY_CHANGED: {message}" for message in self.trust_boundary_violations]
-        if len(self.consumers) > self.limit:
-            reasons.append(
-                f"BLAST_RADIUS_EXCEEDS_LIMIT: {len(self.consumers)} consumers exceed MSP_MAX_CONSUMER_UNITS={self.limit}."
-            )
-        if not self.consumers:
-            reasons.append("NO_CONSUMERS: the PR does not affect any onboarded unit.")
-        return reasons
+        return [] if self.consumers else ["NO_CONSUMERS: the PR does not affect any onboarded unit."]
 
     def to_dict(self) -> dict[str, Any]:
         return {

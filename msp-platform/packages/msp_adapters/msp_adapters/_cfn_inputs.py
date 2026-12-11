@@ -162,13 +162,13 @@ def _walk(value):
 def template_errors(template, nested):
     errors = []
     if any(not isinstance(t, str) or t not in TRANSFORMS for t in transforms(template)):
-        errors.append(("CFN_MACRO", "Only AWS Serverless and LanguageExtensions transforms are supported."))
+        errors.append(("CFN_MACRO", "This template uses a custom CloudFormation transform."))
     for key, value in _walk(template):
         if key == "Fn::Transform" and (not isinstance(value, dict) or not isinstance(value.get("Name"), str)
                                       or value["Name"] not in TRANSFORMS):
-            errors.append(("CFN_MACRO", "Inline custom macros and AWS::Include are unsupported."))
+            errors.append(("CFN_MACRO", "This template uses an inline custom macro or AWS::Include."))
         if key.startswith("Fn::ForEach::"):
-            errors.append(("CFN_DYNAMIC_TEMPLATE", "Materialize Fn::ForEach before submitting the template to MSP."))
+            errors.append(("CFN_DYNAMIC_TEMPLATE", "Fn::ForEach expands resources during CloudFormation processing."))
         if isinstance(value, str) and "{{resolve:" in value:
             errors.append(("CFN_DYNAMIC_SECRET", "CloudFormation dynamic references require manual review."))
     for address, resource in resources(template).items():
@@ -176,9 +176,9 @@ def template_errors(template, nested):
         if not isinstance(kind, str) or not re.fullmatch(RESOURCE_TYPE, kind) or kind in {
             "AWS::CloudFormation::Macro", "AWS::CloudFormation::CustomResource", "AWS::CloudFormation::StackSet",
         }:
-            errors.append(("CFN_CUSTOM_RESOURCE", "Custom resource providers, macros, and StackSets are unsupported."))
+            errors.append(("CFN_CUSTOM_RESOURCE", "Custom resource providers, macros and StackSets may have limited drift coverage."))
         if kind in ("AWS::CloudFormation::Stack", "AWS::Serverless::Application") and address not in nested:
-            errors.append(("CFN_NESTED_BINDING", "Bind each nested stack to its deployed child stack ARN."))
+            errors.append(("CFN_NESTED_BINDING", "This nested stack has no child stack binding."))
     return list(dict.fromkeys(errors))
 
 
@@ -370,8 +370,7 @@ class StackInputs:
         cfg = unit.engine_config if isinstance(unit, BoundUnit) else unit.prefill
         template = load_template(tree.read_text(cfg["template_path"]))
         errors = template_errors(template, cfg.get("nested_stacks", {}))
-        if not errors:
-            asset_inputs(template)
+        asset_inputs(template)
         return errors, {r["Type"] for r in resources(template).values() if isinstance(r.get("Type"), str)}
 
     def compatibility(self, unit, repo_tree):
@@ -382,8 +381,9 @@ class StackInputs:
         except (ValueError, RuntimeError, OSError, RecursionError) as exc:
             issues, kinds = [("CFN_INPUT", str(exc))], set()
         rules = [
-            CompatibilityRule(code, "security", "blocker", "fail", "Unsupported stack input", message,
-                              "Remove the unsupported feature or update the stack binding.",
+            CompatibilityRule(code, "security", "blocker" if code == "CFN_INPUT" else "warning",
+                              "fail" if code == "CFN_INPUT" else "warn", "Stack input", message,
+                              "Review template input and drift coverage for this feature.",
                               (RuleLocation(path),), affects_capabilities=CAPABILITY_NAMES)
             for code, message in issues
         ]
@@ -420,4 +420,4 @@ class StackInputs:
         if protect_adoption:
             errors.append("CloudFormation attribute adoption is unsupported")
         errors.extend(rule.message for rule in self.compatibility(unit, tree).rules if rule.status == "fail")
-        return StaticCheckResult(tuple(errors), (), tuple(changed_paths))
+        return StaticCheckResult((), tuple(errors), tuple(changed_paths))

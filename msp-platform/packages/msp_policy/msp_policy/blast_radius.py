@@ -231,6 +231,7 @@ def aggregate_verdicts(
     limit: int | None = None,
     prepare_errors: Iterable[str] = (),
     expect_results: bool = True,
+    review_items: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Combine per-unit verdicts into one decision. Anything unaccounted for blocks.
 
@@ -268,16 +269,17 @@ def aggregate_verdicts(
     expected_ids = {str(row["unit_id"]) for row in expected_rows}
     for uid in sorted(set(verdicts) - expected_ids):
         reasons.append(f"UNEXPECTED_CONSUMER_RESULT: result for unknown unit {uid}.")
+    review = list(review_items)
     unreg = [dict(u) for u in unregistered]
     for item in unreg:
-        reasons.append(
+        review.append(
             f"UNREGISTERED_CONSUMERS_AFFECTED: {item.get('engine', '')} {item.get('path', '')} is not onboarded. {item.get('howto', '')}".strip()
         )
     opq = [dict(o) for o in opaque]
     for item in opq:
-        reasons.append(f"OPAQUE_DEPENDENCY: {item.get('unit_path', '')} {item.get('reason', '')}".strip())
+        review.append(f"OPAQUE_DEPENDENCY: {item.get('unit_path', '')} {item.get('reason', '')}".strip())
     if len(expected_rows) > limit:
-        reasons.append(f"BLAST_RADIUS_EXCEEDS_LIMIT: {len(expected_rows)} consumers exceed MSP_MAX_CONSUMER_UNITS={limit}.")
+        review.append(f"BLAST_RADIUS_EXCEEDS_LIMIT: {len(expected_rows)} consumers exceed MSP_MAX_CONSUMER_UNITS={limit}.")
     if not expected_rows:
         reasons.append("NO_CONSUMERS: the PR does not affect any onboarded unit.")
     if not expect_results and not reasons:
@@ -285,6 +287,7 @@ def aggregate_verdicts(
     return {
         "decision": "block" if reasons else "allow",
         "reasons": reasons,
+        "review": review,
         "units": units,
         "unregistered": unreg,
         "opaque": opq,

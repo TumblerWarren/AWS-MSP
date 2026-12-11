@@ -120,15 +120,14 @@ def test_stale_pin_blocks():
     assert report.overall_status == "blocked"
 
 
-def test_unapproved_provider_still_blocks():
+def test_custom_provider_warns():
     source = RANGES.replace("hashicorp/random", "acme/custom")
     rule, report = provider_rule({"main.tf": source})
-    assert rule.status == "fail" and report.overall_status == "blocked"
+    assert rule.status == "warn" and report.overall_status == "compatible_with_warnings"
 
 
 @pytest.mark.parametrize("lock", [
     "this is not hcl {",
-    lock_text().replace("hashicorp/random", "hashicorp/kubernetes"),
     'provider "registry.terraform.io/hashicorp/aws" {\n  version = "5.82.2"\n}\n',
     'provider "registry.terraform.io/hashicorp/aws" {\n  version = "~> 5.0"\n  hashes = ["' + ZH + '"]\n}\n',
 ])
@@ -161,7 +160,6 @@ def test_binding_accepts_only_a_consistent_managed_lockfile():
 
 
 @pytest.mark.parametrize("content", [
-    lock_text().replace("hashicorp/random", "hashicorp/kubernetes"),
     lock_text().replace(f'"{ZH}",', "").replace(f'"{H1}",', ""),
     'provider "registry.terraform.io/hashicorp/aws" {\n  version = "~> 5.0"\n  hashes = ["' + ZH + '"]\n}\n',
     "not hcl {",
@@ -347,10 +345,9 @@ def test_verify_does_not_pin_when_the_repo_commits_a_lockfile(tmp_path):
     assert not any(args[0] == "providers" for args in calls)
 
 
-def test_pinning_rejects_unapproved_providers_and_missing_checksums(tmp_path):
+def test_pinning_rejects_missing_checksums(tmp_path):
     target = binding()
-    for lock in (lock_text().replace("hashicorp/random", "hashicorp/kubernetes"),
-                 'provider "registry.terraform.io/hashicorp/aws" {\n  version = "5.82.2"\n}\n'):
+    for lock in ('provider "registry.terraform.io/hashicorp/aws" {\n  version = "5.82.2"\n}\n',):
         projection = tmp_path / "projection"
         projection.mkdir(exist_ok=True)
 
@@ -459,8 +456,8 @@ def test_backend_stores_the_pin_from_the_receipt(approved, monkeypatch):
 
 @pytest.mark.parametrize("tamper", [
     lambda lock: {**lock, "sha256": "0" * 64},
-    lambda lock: {"content": lock["content"].replace("hashicorp/random", "hashicorp/kubernetes"),
-                  "sha256": hashlib.sha256(lock["content"].replace("hashicorp/random", "hashicorp/kubernetes").encode()).hexdigest()},
+    lambda lock: {"content": lock["content"].replace("hashicorp/random", "bad-provider"),
+                  "sha256": hashlib.sha256(lock["content"].replace("hashicorp/random", "bad-provider").encode()).hexdigest()},
     lambda lock: {**lock, "providers": {"aws": "1.0.0"}},
     lambda lock: "not a mapping",
 ])

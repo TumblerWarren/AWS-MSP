@@ -89,10 +89,14 @@ def _ambient_plan_session(target: dict[str, Any]) -> dict[str, str] | None:
     return {key: os.environ[key] for key in keys}
 
 
+<<<<<<< HEAD
 def assume_plan_session(target: dict[str, Any], policy: dict[str, Any]) -> dict[str, str]:
     ambient = _ambient_plan_session(target)
     if ambient is not None:
         return ambient
+=======
+def assume_plan_session(target: dict[str, Any], policy: dict[str, Any] | None) -> dict[str, str]:
+>>>>>>> t3/relax-repository-trust
     url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
     token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
     if not url or not token:
@@ -111,7 +115,7 @@ def assume_plan_session(target: dict[str, Any], policy: dict[str, Any]) -> dict[
             "RoleArn": target["plan_role_arn"],
             "RoleSessionName": "msp-hcl-" + os.environ.get("GITHUB_RUN_ID", "runner"),
             "WebIdentityToken": oidc,
-            "Policy": json.dumps(policy, separators=(",", ":")),
+            **({"Policy": json.dumps(policy, separators=(",", ":"))} if policy is not None else {}),
         },
     )["Credentials"]
     return {f"AWS_{name}": credentials[field] for name, field in [

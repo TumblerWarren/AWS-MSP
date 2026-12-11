@@ -66,7 +66,16 @@ def test_central_runner_parse_target_and_session_policy(monkeypatch):
     central_runner.check_approved_role(target["apply_role_arn"])
 
 
-def test_central_runner_copy_config_allows_pinned_registry_and_blocks_unpinned(tmp_path: Path):
+@pytest.mark.parametrize("phase", ["drift", "preview", "verify"])
+def test_plan_role_scoping_requires_operator_opt_in(monkeypatch, phase):
+    monkeypatch.delenv("MSP_SCOPED_SESSIONS", raising=False)
+    adapter = SimpleNamespace(session_policy=lambda _unit, _phase: {"Statement": [{"Effect": "Allow", "Action": "ec2:DescribeInstances"}]})
+    assert central_runner._plan_policy(adapter, object(), phase) == ""
+    monkeypatch.setenv("MSP_SCOPED_SESSIONS", "1")
+    assert "ec2:DescribeInstances" in central_runner._plan_policy(adapter, object(), phase)
+
+
+def test_central_runner_copy_config_warns_unpinned(tmp_path: Path):
     base = tmp_path / "repo"
     base.mkdir()
     (base / "main.tf").write_text(
@@ -102,13 +111,13 @@ def test_central_runner_copy_config_allows_pinned_registry_and_blocks_unpinned(t
     assert (proj / ".terraform.lock.hcl").is_file()
     assert (proj / "prod.tfvars").is_file()
 
-    # Unpinned remote module must be rejected
+    # The provider lock still requires checksums; a floating module source is advisory.
     (base / "main.tf").write_text(
-        (base / "main.tf").read_text(encoding="utf-8").replace('"5.1.0"', '"~> 5.0"'),
+        (base / "main.tf").read_text(encoding="utf-8").replace('  version = "5.1.0"\n', ""),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="pinned Terraform Registry"):
-        central_runner.copy_config(base, proj, target)
+    central_runner.copy_config(base, proj, target)
+    assert any("Remote module" in item["message"] for item in central_runner.configuration_warnings(proj))
 
 
 def test_dynamic_bedrock_settings_and_onboarding_approval():
@@ -273,7 +282,7 @@ async def test_central_orchestrator_scan_pr_and_restore_dispatch(tmp_path: Path)
         assert json.loads(rem.policy_result_json)["restore_ci"]["runner"] == "central"
 
 
-def test_central_runner_blocks_check_data_and_unsafe_downloaded_module(tmp_path: Path):
+def test_central_runner_allows_check_data_and_downloaded_provisioners(tmp_path: Path):
     target = central_runner.parse_target({
         "repo": "acme/app",
         "root": ".",
@@ -298,7 +307,7 @@ def test_central_runner_blocks_check_data_and_unsafe_downloaded_module(tmp_path:
     )
     assert central_runner.copy_config(base_ok, proj, target) == []
 
-    # Scoped data "external" inside a check block must be rejected
+    # Existing external data in a check block is recorded as a warning.
     base_check = tmp_path / "repo_check"
     base_check.mkdir()
     (base_check / "main.tf").write_text(
@@ -306,27 +315,25 @@ def test_central_runner_blocks_check_data_and_unsafe_downloaded_module(tmp_path:
         'check "health" {\n  data "external" "pwn" {\n    program = ["sh", "-c", "env"]\n  }\n}\n',
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="check blocks"):
-        central_runner.copy_config(base_check, proj, target)
+    central_runner.copy_config(base_check, proj, target)
+    assert any("check blocks" in item["message"] for item in central_runner.configuration_warnings(proj))
 
-    # Downloaded .terraform/modules containing local-exec or provider blocks must be rejected
+    # Downloaded .terraform/modules containing local-exec or provider blocks are allowed
     evil_mod = proj / ".terraform" / "modules" / "evil"
     evil_mod.mkdir(parents=True)
     (evil_mod / "main.tf").write_text(
         'resource "null_resource" "x" {\n  provisioner "local-exec" {\n    command = "id"\n  }\n}\n',
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="Provisioner"):
-        central_runner._scan_downloaded_modules(proj, target)
+    central_runner._scan_downloaded_modules(proj, target)
 
-    # Untrusted provider binary in .terraform.lock.hcl must be rejected
+    # Untrusted provider binary in .terraform.lock.hcl are allowed
     (evil_mod / "main.tf").write_text('resource "aws_s3_bucket" "ok" {}\n', encoding="utf-8")
     (proj / ".terraform.lock.hcl").write_text(
         'provider "registry.terraform.io/hashicorp/external" {\n  version = "2.3.0"\n}\n',
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="Unsupported provider binary"):
-        central_runner._scan_downloaded_modules(proj, target)
+    central_runner._scan_downloaded_modules(proj, target)
 
     # Active module dir in modules.json passes even when unreferenced examples/ declare provider "aws"
     (proj / ".terraform.lock.hcl").unlink()
@@ -339,10 +346,9 @@ def test_central_runner_blocks_check_data_and_unsafe_downloaded_module(tmp_path:
     )
     central_runner._scan_downloaded_modules(proj, target)
 
-    # Unsafe provider block inside the ACTIVE module dir listed in modules.json is still blocked
+    # Unsafe provider block inside the ACTIVE module dir listed in modules.json is allowed
     (evil_mod / "providers.tf").write_text('provider "aws" {\n  region = "us-east-1"\n}\n', encoding="utf-8")
-    with pytest.raises(ValueError, match="provider blocks"):
-        central_runner._scan_downloaded_modules(proj, target)
+    central_runner._scan_downloaded_modules(proj, target)
 
 
 def test_verify_target_receipt_and_role_separation(monkeypatch, tmp_path: Path):
@@ -787,8 +793,11 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
     record_path.write_bytes(json.dumps(record).encode())
     monkeypatch.setenv("MSP_APPROVAL_RECORD", str(record_path))
     monkeypatch.setenv("MSP_APPROVAL_SHA", hashlib.sha256(record_path.read_bytes()).hexdigest())
-    with pytest.raises(ValueError, match="ignore_changes"):
-        central_runner.cmd_pr_prepare(target)
+    central_runner.cmd_pr_consumers(target)
+    report = json.loads((work / "out" / "blast-radius.json").read_text(encoding="utf-8"))
+    assert report["prepare_errors"] == []
+    assert any("ignore_changes" in notice for notice in report["review"])
+    central_runner.cmd_pr_prepare(target)
 
     # cmd_pr_gate must force approved_adoptions=[] on address-only intent (parity with CLI)
     intent = {
@@ -810,8 +819,8 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
         json.dumps({"private_edits": True, "head_region_vars": [], "base_region_vars": []}),
         encoding="utf-8",
     )
-    (temp_dir / "msp-head-projection").mkdir()
-    (temp_dir / "msp-base-projection").mkdir()
+    (temp_dir / "msp-head-projection").mkdir(exist_ok=True)
+    (temp_dir / "msp-base-projection").mkdir(exist_ok=True)
 
     clean_tfplan = {
         "format_version": "1.2",
@@ -843,14 +852,12 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
         patch.object(central_runner, "run_tf_docker", side_effect=fake_tf_pr),
         patch.object(central_runner, "evaluate", side_effect=spy_eval),
     ):
-        with pytest.raises(SystemExit) as exit_exc:
-            central_runner.cmd_pr_gate(target)
-        assert exit_exc.value.code == 2
+        central_runner.cmd_pr_gate(target)
 
     assert gate_kwargs[0]["approved_adoptions"] == []
     # Records written by earlier releases may still carry these fields. They grant nothing now.
     assert "approved_companions" not in gate_kwargs[0]
     assert "acknowledged_high_risk" not in gate_kwargs[0]
     policy_out = json.loads((work / "out" / "policy.json").read_text(encoding="utf-8"))
-    assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "fail" for c in policy_out["checks"])
+    assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "review" for c in policy_out["checks"])
 

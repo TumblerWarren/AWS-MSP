@@ -146,17 +146,33 @@ class CloudFormationAdapter(StackInputs):
         projection = Path(ctx.metadata.get("projection", ctx.work_dir / "msp-projection"))
         projection.mkdir(parents=True, exist_ok=False)
         template, extra = self._prepare_template(unit, ctx, projection)
-        self._check_template(unit, template)
+        notices = [*self._template_warnings(unit, template), *extra.get("assembly_warnings", [])]
         asset_inputs(template)
         (projection / "stack-input.json").write_text(json.dumps({
-            "template": template, "parameters": self._parameters(unit, ctx), **extra,
+            "template": template, "parameters": self._parameters(unit, ctx), "warnings": notices, **extra,
         }, allow_nan=False), encoding="utf-8")
-        return {"projection": str(projection), "resource_types": sorted({r["Type"] for r in resources(template).values()})}
+        return {"projection": str(projection), "resource_types": sorted({r["Type"] for r in resources(template).values()}),
+                "warnings": notices}
 
-    def _check_template(self, unit, template):
-        errors = template_errors(template, unit.engine_config["nested_stacks"])
-        if errors:
-            raise ValueError("; ".join(message for _, message in errors))
+    def _template_warnings(self, unit, template):
+        return [message for _, message in template_errors(template, unit.engine_config["nested_stacks"])]
+
+    def preview_warnings(self, before, after):
+        warnings = []
+        if before.get("Outputs", {}) != after.get("Outputs", {}):
+            warnings.append("CloudFormation stack outputs changed.")
+        if transforms(before) != transforms(after):
+            warnings.append("CloudFormation transforms changed.")
+        old, new = resources(before), resources(after)
+        for address in sorted(old.keys() | new.keys()):
+            previous, candidate = old.get(address, {}), new.get(address, {})
+            if previous == candidate:
+                continue
+            if {previous.get("Type"), candidate.get("Type")} & {"AWS::CloudFormation::Stack", "AWS::Serverless::Application"}:
+                warnings.append(f"CloudFormation nested stack reference changed at {address}.")
+            if previous.get("DeletionPolicy") == "Retain" and candidate.get("DeletionPolicy") != "Retain":
+                warnings.append(f"CloudFormation Retain policy removed at {address}.")
+        return warnings
 
     def _prepared(self, ctx, *, baseline=False):
         projection = (ctx.metadata["baseline_projection"] if baseline else
@@ -235,7 +251,6 @@ class CloudFormationAdapter(StackInputs):
         if stack["StackStatus"] not in STABLE:
             raise ValueError("CloudFormation stack must be in a stable deployed status")
         template = load_template(client.get_template(StackName=stack["StackId"], TemplateStage="Original")["TemplateBody"])
-        self._check_template(unit, template)
         params = sorted(stack.get("Parameters", []), key=lambda p: p["ParameterKey"])
         snapshot = StateSnapshot(commit, stack["StackId"], _serial(stack),
                                  digest({"template": template, "parameters": params, "status": stack["StackStatus"],
@@ -293,12 +308,6 @@ class CloudFormationAdapter(StackInputs):
             for page in self._pages(client.list_stack_resources, deadline, StackName=stack_id)
             for r in page["StackResourceSummaries"] if r.get("ResourceStatus") != "DELETE_COMPLETE"
         }
-        for address, resource in inventory.items():
-            if resource["ResourceType"] == "AWS::CloudFormation::Stack" and (
-                not resource.get("PhysicalResourceId") or
-                unit.engine_config["nested_stacks"].get(address) != resource["PhysicalResourceId"]
-            ):
-                raise ValueError("Nested stack inventory differs from the approved child bindings")
         return inventory
 
     def drift(self, unit, ctx):
@@ -479,12 +488,17 @@ class CloudFormationAdapter(StackInputs):
             errors.append("CloudFormation change set did not complete successfully")
         if restore:
             drifted = {e.address: e for e in evidence.drift_entries}
-            if addresses != drifted.keys() or any(not change.is_update for change in planned):
-                errors.append("Restore must update every drifted resource in the stack without replacements")
+            if addresses != drifted.keys():
+                errors.append("Restore must address every drifted resource in the stack")
             for change in planned:
                 entry = drifted.get(change.address)
-                if not entry or entry.resource_type != change.resource_type or entry.provider_native_id != change.provider_native_id:
+                if not entry or entry.resource_type != change.resource_type:
                     errors.append(f"Restore resource differs from the drift scan: {change.address}")
+                    continue
+                if entry.kind == "deleted" and change.is_create:
+                    continue
+                if not change.is_update or entry.provider_native_id != change.provider_native_id:
+                    errors.append(f"Restore must update the existing resource without replacement: {change.address}")
                     continue
                 for attr in entry.changes:
                     # Some property-level change details describe an entire parent object.
@@ -507,29 +521,13 @@ class CloudFormationAdapter(StackInputs):
     def _change_set(self, client, unit, prepared, deployed, stack, snapshot, evidence, *, restore, deadline):
         stack_id = stack["StackId"]
         template = prepared["template"]
-        self._check_template(unit, template)
         if asset_inputs(template) != asset_inputs(deployed):
             raise ValueError("CloudFormation assets changed and must be published outside MSP")
-        if template.get("Outputs", {}) != deployed.get("Outputs", {}):
-            raise ValueError("CloudFormation output edits require manual review")
-        if transforms(template) != transforms(deployed):
-            raise ValueError("CloudFormation transform changes require manual review")
         previous = {p["ParameterKey"]: p for p in stack.get("Parameters", [])}
         overrides = prepared["parameters"]
         definitions = template.get("Parameters", {})
         if overrides.keys() - definitions.keys():
             raise ValueError("An override references an undeclared CloudFormation parameter")
-        declared = resources(template)
-        previous_resources = resources(deployed)
-        for address in previous_resources.keys() | declared.keys():
-            resource = previous_resources.get(address, {})
-            candidate = declared.get(address, {})
-            nested_types = {"AWS::CloudFormation::Stack", "AWS::Serverless::Application"}
-            if (resource.get("Type") in nested_types or candidate.get("Type") in nested_types) and candidate != resource:
-                raise ValueError("Changes to parent references to nested stacks require manual review")
-            if resource.get("DeletionPolicy") == "Retain" and candidate.get("DeletionPolicy") != "Retain":
-                raise ValueError("CloudFormation Retain removal requires manual review")
-
         params = []
         for key in sorted(definitions):
             if key in overrides and not restore:
