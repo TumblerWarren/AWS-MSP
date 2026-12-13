@@ -28,7 +28,8 @@ class RepositoryDecisions:
         self.store = orchestrator.store
 
     def findings(self, repo):
-        return sorted((f for f in self.store.list_findings() if f.repo.lower() == repo.lower() and f.status != "resolved"),
+        return sorted((f for f in self.store.list_findings() if f.repo.lower() == repo.lower()
+                       and f.status not in {"resolved", "deferred"}),
                       key=lambda f: (f.target_id or "", f.root_dir, f.workspace, f.address))
 
     def surface(self, finding):
@@ -237,6 +238,12 @@ class RepositoryDecisions:
                 deferred_findings.add(f.id)
             self.store.record_audit(f.id, "drift_deferred", "Repository decision deferred this item",
                 actor=actor, details={"batch_id": batch.id, "item_id": defer["item_id"]})
+        for finding_id in deferred_findings:
+            f = self.store.get_finding(finding_id)
+            deferred_items = {item["item_id"] for item in plan["defers"] if item["finding_id"] == finding_id}
+            if deferred_items == {item["item_id"] for item in self.surface(f)["compiledItems"]}:
+                f.status = "deferred"
+                self.store.save_finding(f)
         if not updates:
             self.save(batch, "waiting_restore" if runs else "completed")
 

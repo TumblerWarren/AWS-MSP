@@ -54,6 +54,21 @@ def test_defer_persists_and_replays_exact_request(tmp_path):
     assert again == result
     assert len(store.list_repository_batches("acme/infra")) == 1
     assert all(any(a.event_type == "drift_deferred" for a in store.list_audit(f"f{i}")) for i in range(2))
+    assert all(store.get_finding(f"f{i}").status == "deferred" for i in range(2))
+    assert service.view("acme/infra")["summary"]["undecided"] == []
+
+
+def test_deferred_findings_do_not_block_decisions_on_new_drift(tmp_path):
+    store, _, service = setup(tmp_path)
+    asyncio.run(service.submit("acme/infra", request(service), "engineer", None))
+    store.save_finding(Finding(id="new", repo="acme/infra", address="aws_instance.new",
+        resource_type="aws_instance", drift_hash="new-drift", fingerprint="new-fp",
+        changes_json=json.dumps([{"path": "instance_type", "before": "t3.micro", "after": "t3.small"}])))
+    req = request(service, request_id="new-drift")
+    assert [entry.finding_id for entry in req.findings] == ["new"]
+    result = asyncio.run(service.submit("acme/infra", req, "engineer", None))
+    assert result["status"] == "completed"
+    assert all(store.get_finding(f"f{i}").status == "deferred" for i in range(2))
 
 
 def test_second_running_batch_is_conflict(tmp_path):

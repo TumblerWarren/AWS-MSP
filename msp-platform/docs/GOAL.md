@@ -61,3 +61,11 @@ Record each check as it passes, with the commit and the run or evidence link.
   member-investigator in 334741109785 (STS AccessDenied). StackSet msp-member-roles is absent from this account
   in ap-south-1 and us-east-1; it is not a delegated StackSets administrator. Organization-admin access is
   needed to verify/deploy member roles, and member-account deploy access is needed for a real test root.
+- 2026-12-13 check 5 passed on `84871c32d9ee766c33f0b0d144840971fb11dbe8`: all five baseline scans
+  completed with zero findings. Orders 49141123308, payments 49141134882, compute prod 49141131953,
+  edge prod 49141126239, edge staging 49141129080. Updated callers merged through compute PR 3,
+  edge PR 2 and monorepo PR 2. Platform deployment 49140531288 succeeded.
+- 2026-12-13 Defer bug reproduced live: repository batch ae245c9ca31f4ecda4380855e6c787e2 recorded
+  drift_deferred for orders finding fnd_955d9f4c13 without marking it deferred; it remained open/investigated.
+  Fix marks fully deferred findings deferred and omits them from later repository decision requirements.
+  Validation: backend 1291 passed, 2 skipped, including deferral persistence and new-finding independence tests.
