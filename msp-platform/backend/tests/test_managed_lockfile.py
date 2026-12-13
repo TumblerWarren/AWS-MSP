@@ -603,6 +603,40 @@ def test_runner_aws_errors_name_only_the_aws_error_code(monkeypatch):
     assert "secret detail" not in str(info.value)
 
 
+def test_aws_json_writes_document_to_private_temp_file_and_cleans_up(monkeypatch):
+    import json as _json
+    import os
+    import subprocess as sp
+    from pathlib import Path
+    from msp_adapters import runner_credentials as rc
+
+    observed = {}
+
+    def fake_run(argv, **kwargs):
+        idx = argv.index("--cli-input-json")
+        arg = argv[idx + 1]
+        assert arg.startswith("file://")
+        doc_path = Path(arg.removeprefix("file://"))
+        observed["path"] = doc_path
+        observed["doc"] = _json.loads(doc_path.read_text(encoding="utf-8"))
+        if os.name == "posix":
+            observed["mode"] = doc_path.stat().st_mode & 0o777
+        assert "oidc-secret-jwt" not in " ".join(argv)
+        return sp.CompletedProcess(argv, 0, b'{"Credentials": {"AccessKeyId": "A"}}', b"")
+
+    monkeypatch.setattr(rc.subprocess, "run", fake_run)
+    out = rc._aws_json(
+        "sts", "assume-role-with-web-identity", "--region", "ap-south-1",
+        env={}, document={"RoleArn": "arn:aws:iam::123456789012:role/r", "WebIdentityToken": "oidc-secret-jwt"},
+    )
+    assert out == {"Credentials": {"AccessKeyId": "A"}}
+    assert observed["doc"]["WebIdentityToken"] == "oidc-secret-jwt"
+    assert not observed["path"].exists()
+    assert not observed["path"].parent.exists()
+    if os.name == "posix":
+        assert observed["mode"] == 0o600
+
+
 def test_remote_module_without_lock_can_record_the_lock_created_by_init(tmp_path):
     source = RANGES + '\nmodule "remote" { source = "example/vpc/aws" }\n'
     target = binding()

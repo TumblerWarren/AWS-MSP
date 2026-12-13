@@ -7,6 +7,8 @@ import json
 import os
 import re
 import subprocess
+import tempfile
+from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
 
@@ -45,17 +47,21 @@ def module_fetch_env() -> dict[str, str]:
 
 
 def _aws_json(*args: str, env: dict[str, str], document: dict[str, Any] | None = None) -> Any:
-    # The Linux central runner supplies protected values on stdin. Never put an
-    # OIDC token on argv or include command output in an exception.
+    # Supply protected JSON parameters in a private 0600 file rather than on argv or
+    # /dev/stdin (which AWS CLI v2 cannot reliably consume from a subprocess pipe).
+    # Never put an OIDC token on argv or include command output in an exception.
     argv = ["aws", *args, "--output", "json", "--no-cli-pager"]
-    if document is not None:
-        argv.extend(["--cli-input-json", "file:///dev/stdin"])
     code = "no response"
     try:
-        result = subprocess.run(
-            argv, env=env, input=json.dumps(document).encode() if document is not None else None,
-            capture_output=True, timeout=60, check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="msp-aws-") as tmpdir:
+            if document is not None:
+                os.chmod(tmpdir, 0o700)
+                doc_path = Path(tmpdir) / "input.json"
+                fd = os.open(doc_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(document, handle)
+                argv.extend(["--cli-input-json", "file://" + str(doc_path)])
+            result = subprocess.run(argv, env=env, capture_output=True, timeout=60, check=False)
         if result.returncode == 0:
             return json.loads(result.stdout)
         # Only the AWS error code is surfaced (for example AccessDenied); never the message or other output.
