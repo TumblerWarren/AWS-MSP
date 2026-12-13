@@ -134,6 +134,7 @@ jobs:
         with:
           repository: ${{ steps.inputs.outputs.repo }}
           ref: ${{ github.sha }}
+          fetch-depth: 0
           path: candidate
           token: ${{ secrets.MSP_ONBOARDING_READ_TOKEN || secrets.MSP_GITHUB_PAT || github.token }}
           persist-credentials: false

@@ -20,6 +20,16 @@ from test_onboarding import BINDING, REVISION, STATE, REPO, action, discover
 SHA = "c" * 40
 ROOT = Path(__file__).resolve().parents[3]
 
+
+@pytest.mark.parametrize("workflow", ["msp-drift.yml", "msp-restore.yml", "msp-pr-check.yml"])
+def test_candidate_checkouts_preserve_approved_revision_history(workflow):
+    document = yaml.safe_load((ROOT / ".github" / "workflows" / workflow).read_text())
+    candidates = [step for job in document["jobs"].values() for step in job.get("steps", [])
+                  if step.get("with", {}).get("path") == "candidate"]
+    assert candidates
+    for step in candidates:
+        assert step["with"].get("fetch-depth") == 0, "Ancestry validation requires approved revision history"
+
 @pytest.fixture
 def repo_console(tmp_path, monkeypatch):
     settings = Settings(_env_file=None, api_token="token", github_repo="example/worker", github_token="fake",

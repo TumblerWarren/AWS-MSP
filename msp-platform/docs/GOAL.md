@@ -45,3 +45,19 @@ Record each check as it passes, with the commit and the run or evidence link.
   Installed and merged compute-security PR 2, edge-platform PR 1 and microservices-monorepo PR 1.
 - 2026-12-13 check 12 passed locally with the saved-plan discovery regression fix: backend 1287 passed, 2 skipped;
   frontend TypeScript, ESLint and Vite build passed; all 7 workflow YAML files parsed successfully.
+- 2026-12-13 check 4 partial: Verify passed for compute-security prod (49139434262), edge prod (49139434177),
+  orders (49139434272) and payments (49139434907). Edge staging had empty state; its normal Terraform apply
+  succeeded in run 49139453962, then verification was retried.
+- 2026-12-13 check 4 passed on workflow commit `b46d876b10235e5927cd5b832d4d4bba8b28c3b4`: edge staging
+  Verify retry [49140084087](https://github.com/TumblerWarren/msp-iac-edge-platform/actions/runs/49140084087)
+  succeeded, completing verification of all five targets. Installation PRs:
+  [compute 2](https://github.com/TumblerWarren/msp-iac-compute-security/pull/2),
+  [edge 1](https://github.com/TumblerWarren/msp-iac-edge-platform/pull/1),
+  [monorepo 1](https://github.com/TumblerWarren/msp-iac-microservices-monorepo/pull/1).
+- 2026-12-13 check 5 blocked by a workflow bug, not a drift finding: clean scans 49139662167, 49139664824,
+  49139667427 and 49139670091 failed because shallow candidate checkouts could not prove ancestry after
+  the required workflow-install merge. Fetch full history for drift and restore candidate checkouts.
+- 2026-12-13 check 10 access blocked: the hub PowerUser session cannot assume member-plan, state-reader or
+  member-investigator in 334741109785 (STS AccessDenied). StackSet msp-member-roles is absent from this account
+  in ap-south-1 and us-east-1; it is not a delegated StackSets administrator. Organization-admin access is
+  needed to verify/deploy member roles, and member-account deploy access is needed for a real test root.
