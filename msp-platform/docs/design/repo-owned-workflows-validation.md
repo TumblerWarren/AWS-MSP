@@ -46,8 +46,8 @@ git diff --check master...HEAD
 The YAML command printed `12 ok`; the diff check printed nothing.
 
 The reusable checkout uses OIDC `job_workflow_sha`, with the MSP repository derived from
-`job_workflow_ref`. IAM uses ordinary onboarded-repository `sub` matches and the `sandbox`
-environment for apply; member and state roles retain hub role chaining. Callers that differ
+`job_workflow_ref`. IAM uses ordinary onboarded-repository `sub` matches and the default-branch
+subject for apply (no environment); member and state roles retain hub role chaining. Callers that differ
 from the expected version warn; missing callers block Verify. Binding hashes are unchanged.
 
 For current setup, including repository permissions/environments, bootstrap and caller installation, see [MVP](../MVP.md#setup-from-zero). This file records the historical offline run, not current live acceptance.

@@ -108,10 +108,11 @@ async def _worker_secret_names(client: httpx.AsyncClient, route: str) -> set[str
 
 
 async def _worker_variable(client: httpx.AsyncClient, repo: str, name: str) -> str | None:
-    """The value the worker jobs see: sandbox environment, then msp-onboarding environment, then the repository."""
-    for route in (f"/repos/{repo}/environments/sandbox/variables/{name}",
-                  f"/repos/{repo}/environments/msp-onboarding/variables/{name}",
-                  f"/repos/{repo}/actions/variables/{name}"):
+    """Restore apply uses repository variables; read-only jobs may override the plan role."""
+    routes = [f"/repos/{repo}/actions/variables/{name}"]
+    if name == "AWS_CI_PLAN_ROLE_ARN":
+        routes.insert(0, f"/repos/{repo}/environments/msp-onboarding/variables/{name}")
+    for route in routes:
         response = await client.get(route)
         if response.status_code == 404:
             continue

@@ -429,7 +429,7 @@ def test_legacy_restore_setup_is_not_restore_ready(tmp_path, monkeypatch):
 def test_there_is_no_environment_reviewer_prerequisite_and_the_sandbox_environment_is_never_inspected(tmp_path, monkeypatch):
     result = _prerequisites(tmp_path, monkeypatch, secrets={"repo": ["AWS_CI_PLAN_ROLE_ARN"]}, variables={}, agent_token="agent-token")
     assert "restore_required_reviewers" not in _by_id(result)
-    assert not any(route.endswith("/environments/sandbox") for route in result["_requested"])
+    assert not any("/environments/sandbox" in route for route in result["_requested"])
     assert result["restore_apply_ready"] is True
 
 
@@ -452,6 +452,25 @@ def test_restore_is_ready_only_when_every_capability_is_confirmed(tmp_path, monk
         assert result["restore_apply_ready"] is False, removal
     engaged = _by_id(_prerequisites(tmp_path, monkeypatch, **{**full, "variables": {"MSP_ENABLE_RESTORE": "false"}}))
     assert engaged["restore_apply_opt_in"]["status"] == "warn" and "kill switch" in engaged["restore_apply_opt_in"]["message"]
+
+
+def test_restore_kill_switch_uses_repository_scope_and_plan_role_uses_onboarding(monkeypatch):
+    requested = []
+
+    async def get(self, route):
+        requested.append(route)
+        return httpx.Response(200, json={"value": "configured"}, request=httpx.Request("GET", "https://api.github.com" + route))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+
+    async def inspect():
+        async with httpx.AsyncClient() as client:
+            await onboarding_prerequisites._worker_variable(client, "acme/app", "MSP_ENABLE_RESTORE")
+            await onboarding_prerequisites._worker_variable(client, "acme/app", "AWS_CI_PLAN_ROLE_ARN")
+
+    asyncio.run(inspect())
+    assert requested == ["/repos/acme/app/actions/variables/MSP_ENABLE_RESTORE",
+                         "/repos/acme/app/environments/msp-onboarding/variables/AWS_CI_PLAN_ROLE_ARN"]
 
 
 def _s3_error(code, status):

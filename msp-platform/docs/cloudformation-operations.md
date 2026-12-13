@@ -7,9 +7,10 @@ snapshot between review and apply. Non-Terraform targets use the central runner.
 
 ## IAM roles
 
-Create separate plan and apply roles in the target account. Trust the central
-GitHub Actions OIDC identity with the approved repository and environment subject;
-the apply job declares the `sandbox` environment only so its OIDC subject claim matches. The environment needs no required reviewers: the engineer's Restore AWS selection in MSP is the authorization. Add the roles to
+Create separate plan and apply roles in the target account. Trust the onboarded repository GitHub Actions OIDC identity. Read-only jobs use
+`msp-onboarding`; restore apply uses no environment and the default-branch subject
+already trusted by the repository deploy role. The engineer's Restore AWS selection
+in MSP is the authorization. Add the roles to
 MSP's approved plan/apply role configuration.
 
 The plan role needs, on the bound stack ARN:

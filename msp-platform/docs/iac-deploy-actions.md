@@ -22,7 +22,7 @@ Set Actions variables `AWS_ROLE_ARN` (repo apply role), `AWS_CI_PLAN_ROLE_ARN` (
 
 Bootstrap can trust IaC repos through `additional_github_repositories` or `onboarded_github_repositories`, generating both plain and ID forms restricted to main. See `bootstrap/terraform.tfvars.example` for the reported live trust inputs. Prefer repo-owned roles scoped to deployed resources. Bootstrap's platform role has inline permissions in `bootstrap/main.tf`; no AdministratorAccess attachment is defined there.
 
-The hub plan role separately trusts the MSP repo and every key in `MSP_TERRAFORM_REPOSITORIES` with both forms and any suffix for PR/environment runs. Restore's apply role must trust sandbox in both forms; main-only trust alone cannot authorize an environment subject.
+The hub plan role separately trusts the MSP repo and every key in `MSP_TERRAFORM_REPOSITORIES` with both forms and any suffix for PR/environment runs. Restore apply uses no environment and the same default-branch subject as the repository deploy workflow, reusing its existing apply-role trust.
 
 ## Run and connect
 

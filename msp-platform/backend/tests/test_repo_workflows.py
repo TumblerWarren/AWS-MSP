@@ -75,8 +75,9 @@ def test_reusable_workflows_check_out_their_own_commit():
                     identity = next(s for s in job["steps"] if s.get("id") == "msp-workflow")
                     assert "claims.job_workflow_sha" in identity["with"]["script"]
     restore = yaml.safe_load((ROOT / ".github/workflows/msp-restore.yml").read_text())
-    assert restore["jobs"]["apply"]["environment"] == "sandbox"
-    assert all(j.get("environment") != "sandbox" for k, j in restore["jobs"].items() if k != "apply")
+    assert "environment" not in restore["jobs"]["apply"]
+    assert restore["jobs"]["plan-and-gate"]["environment"] == "msp-onboarding"
+    assert all(j.get("environment") != "sandbox" for j in restore["jobs"].values())
 
 
 def approve(client):

@@ -326,9 +326,8 @@ jobs:
     if: needs.plan-and-gate.outputs.apply_enabled == 'true'
     runs-on: ${{ inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
-    # The repository's apply role OIDC trust must allow this job's sandbox environment (plain and ID subjects).
-    # The environment needs no required reviewers: the engineer's selection in MSP is the authorization.
-    environment: sandbox
+    # Use the default-branch OIDC subject already trusted by the repository's own deploy role.
+    # The engineer's selection in MSP authorizes apply; no environment changes the subject or adds a checkpoint.
     # The Pulumi preflight preview and Terragrunt render call assume_plan_session in the adapter and need the OIDC token.
     permissions:
       id-token: write

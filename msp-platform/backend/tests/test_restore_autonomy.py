@@ -529,11 +529,13 @@ def test_the_job_names_match_the_ones_the_status_refresh_reads():
     for name in ("Plan & Deterministic Policy Gate", "Apply Approved Restore Plan", "Verify Restored Resources"):
         assert name in names and f'"{name}"' in source
 
-def test_the_apply_job_keeps_the_sandbox_environment_only_for_the_oidc_subject_claim():
+def test_the_apply_job_reuses_the_repository_deploy_branch_subject():
     apply_job = _jobs()["apply"]
-    assert apply_job["environment"] == "sandbox"
+    assert "environment" not in apply_job
+    assert _jobs()["plan-and-gate"]["environment"] == "msp-onboarding"
+    assert _jobs()["verify"]["environment"] == "msp-onboarding"
     text = RESTORE_WORKFLOW.read_text(encoding="utf-8")
-    assert "needs no required reviewers" in text and "OIDC trust" in text
+    assert "default-branch OIDC subject" in text
     bootstrap = (Path(__file__).resolve().parents[2] / "bootstrap" / "main.tf").read_text(encoding="utf-8")
     assert "msp-ci-apply" not in bootstrap  # repository pipeline owns the apply trust
 

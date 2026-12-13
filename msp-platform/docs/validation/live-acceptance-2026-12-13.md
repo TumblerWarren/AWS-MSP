@@ -1,9 +1,19 @@
 # Live acceptance handoff: 13 December 2026
 
-Stopped when the supplied hub session expired, as instructed. Refresh profile `hub` in
-`C:\Users\sdsan\.msp-agent\credentials`; do not send credentials in chat.
+Resumed with the refreshed hub session; STS identity confirmed account 135443845882.
+Credentials remain private in `C:\Users\sdsan\.msp-agent`; stop if the session expires again.
 
 ## Results
+
+Resume update: `9bb32eeee6cd62b5c5f251f0bd005ffc15c7d978` pushed after 1298 backend tests
+passed (2 skipped), eight YAML parses and action pin checks. Deployment
+[49145022209](https://github.com/TumblerWarren/AWS-MSP/actions/runs/49145022209) succeeded.
+Edge PR 4 policy run 49143967122 passed and PR merged at `fb11a345f3b6ed9af778de53678d8ebdff904785`.
+Prod rescan 49145459282 and staging rescan 49145462192 completed with zero findings.
+Compute's latest HTTP 500 was a busy patcher worker, confirmed in the batch error and ECS logs;
+an earlier compute failure was stale revision evidence, addressed by 9bb32ee. Retry serially.
+Restore apply environment removal and corrected variable scope checks are under validation.
+Check 10 remains blocked: no member-account deployment session has been supplied.
 
 | Check | Result | Evidence |
 |---|---|---|
@@ -42,10 +52,8 @@ Latest installer PRs, all merged: [compute 4](https://github.com/TumblerWarren/m
 ## Resume requirements and remaining state
 
 1. Refresh the hub AWS session in the private credentials file.
-2. For Restore AWS, an IAM administrator must authorize the three IaC repos' sandbox environment subjects on
-   their existing apply role: `repo:TumblerWarren/REPO:environment:sandbox` and
-   `repo:TumblerWarren@*/REPO@*:environment:sandbox`. Restrict the sandbox environments to main, with no
-   required reviewers. Current role trust permits only main branch subjects. No role was patched by hand.
+2. Restore AWS: remove the apply job environment and reuse the repository deploy role's existing
+   default-branch OIDC trust. Keep msp-onboarding on read-only jobs. No IAM trust edit is required.
 3. For check 10, provide organization-admin visibility to verify/deploy the member StackSet and a member-account
    deployment session/role for a real root in 334741109785. Account access is insufficient to finish it now.
 4. Inspect the latest compute HTTP 500. Push/deploy the local follow-up fix, then merge refreshed caller installers.

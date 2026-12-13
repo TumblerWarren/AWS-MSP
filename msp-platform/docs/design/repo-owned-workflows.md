@@ -6,7 +6,7 @@ MSP publishes four reusable workflows: `msp-verify.yml`, `msp-drift.yml`, `msp-p
 
 Fargate hosting requires the `MSP_API_TOKEN`, distinct `MSP_AGENT_TOKEN`, and `MSP_GITHUB_PAT` repository secrets. The deploy workflow passes them through Secrets Manager to ECS.
 
-Configure `msp-onboarding` and `sandbox` GitHub environments and read-only plan identity variables. For Restore AWS, enter the repository pipeline's existing apply role and set Actions variables `AWS_ROLE_ARN` (its apply role) and `AWS_CI_PLAN_ROLE_ARN` (hub plan role). The restore apply job assumes that role directly, with its usual backend access. With no apply binding, Restore AWS is unavailable; Update IaC and Defer are unaffected.
+Configure the `msp-onboarding` GitHub environment for read-only jobs and the plan identity variables. Restore apply uses the default-branch OIDC subject without an environment, reusing the repository deploy role trust. For Restore AWS, enter the repository pipeline's existing apply role and set Actions variables `AWS_ROLE_ARN` (its apply role) and `AWS_CI_PLAN_ROLE_ARN` (hub plan role). The restore apply job assumes that role directly, with its usual backend access. With no apply binding, Restore AWS is unavailable; Update IaC and Defer are unaffected.
 
 The engineer's repository-level decision and subsequent PR merge remain the two human checkpoints. The five hard blocks and saved-plan gate are unchanged: restore authorizations bind run, revision, target, reviewed state and drift; only the saved gated plan is applied. Agents never receive credentials or mutation tools.
 

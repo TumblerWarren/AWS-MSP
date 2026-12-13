@@ -33,6 +33,14 @@ of `master`, with no manual fix-ups between steps. Until then, the work is not f
 
 Record each check as it passes, with the commit and the run or evidence link.
 
+- 2026-12-13 resumed: pushed `9bb32eeee6cd62b5c5f251f0bd005ffc15c7d978` after backend
+  1298 passed, 2 skipped and eight workflow YAML/pin checks. Deployment
+  [49145022209](https://github.com/TumblerWarren/AWS-MSP/actions/runs/49145022209) succeeded.
+- 2026-12-13 check 7 edge passed: policy run 49143967122 succeeded; reviewed and merged
+  [edge PR 4](https://github.com/TumblerWarren/msp-iac-edge-platform/pull/4) at merge `fb11a345f3b6ed9af778de53678d8ebdff904785`.
+  Post-merge scans prod [49145459282](https://github.com/TumblerWarren/msp-iac-edge-platform/actions/runs/49145459282)
+  and staging 49145462192 completed with zero findings. Compute and monorepo adoption remain pending.
+
 - 2026-12-13 check 1 passed: deploy run 49137446211 on `296c17f` succeeded; ECS runs that commit; database now on EFS.
 - 2026-12-13 check 2 partly: StackSet roles exist in 135443845882; `msp-ci-plan-readonly` trusts AWS-MSP and the three
   repos in both subject forms. 334741109785 not yet checked.
@@ -80,9 +88,9 @@ Record each check as it passes, with the commit and the run or evidence link.
 - 2026-12-13 check 6 blocked by existing apply-role trust: authorized restore retries compute 49142276571,
   edge 49142281660 and payments 49142288135 passed plan/gate but failed assuming msp-ci-terraform in the
   sandbox apply environment. Read-only IAM inspection confirms the role trusts these IaC repositories only
-  with ref:refs/heads/main subjects, not environment:sandbox. An IAM administrator must authorize both
-  repo:OWNER/REPO:environment:sandbox and repo:OWNER@*/REPO@*:environment:sandbox for the three repos,
-  with sandbox deployments restricted to main and no required reviewers. No IAM role was changed by hand.
+  with ref:refs/heads/main subjects, not environment:sandbox. The lead subsequently chose to remove the
+  restore apply environment so it reuses the repository deploy identity. No IAM trust edit is required.
+  Read-only jobs retain msp-onboarding. No IAM role was changed by hand.
 - 2026-12-13 check 12 passed after integrating remote bootstrap/docs/cost changes and the caller-job status fix:
   backend 1296 passed, 2 skipped; all 8 workflow YAML files parsed. Frontend was unchanged since its passing checks.
 - 2026-12-13 live loop stopped as instructed when the supplied hub session returned ExpiredTokenException.
