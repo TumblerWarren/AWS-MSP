@@ -891,12 +891,14 @@ def _job(name, conclusion, status="completed", steps=()):
     ([_job("Plan & Deterministic Policy Gate", "success"), _job("Apply Approved Restore Plan", "failure")],
      {"status": "completed", "conclusion": "failure"}, "failed"),
 ])
-def test_restore_status_has_no_awaiting_approval_state(tmp_path, monkeypatch, jobs, run, expected):
+@pytest.mark.parametrize("job_prefix", ["", "msp / "])
+def test_restore_status_has_no_awaiting_approval_state(tmp_path, monkeypatch, jobs, run, expected, job_prefix):
     cfg = settings(tmp_path)
     monkeypatch.setattr("app.services.github_client.GitHubClient.dispatch_workflow", AsyncMock(return_value={"workflow_run_id": 42}))
     monkeypatch.setattr("app.services.github_client.GitHubClient.get_workflow_run",
                         AsyncMock(return_value={"id": 42, "html_url": "https://example/run/42", "head_sha": REVIEWED, **run}))
-    monkeypatch.setattr("app.services.github_client.GitHubClient.list_run_jobs", AsyncMock(return_value=jobs))
+    monkeypatch.setattr("app.services.github_client.GitHubClient.list_run_jobs",
+                        AsyncMock(return_value=[{**job, "name": job_prefix + job["name"]} for job in jobs]))
     with TestClient(create_app(cfg), base_url="https://testserver") as client:
         store, findings, _ = seed(cfg)
         login(client, cfg)

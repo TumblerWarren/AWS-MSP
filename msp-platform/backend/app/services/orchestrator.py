@@ -1772,7 +1772,8 @@ class Orchestrator:
                         findings.append(finding)
                 self.store.save_restore_batch(findings, records)
                 return next(record for record in records if record.id == remediation_id)
-            jobs = {job["name"]: job for job in await gh.list_run_jobs(run["id"])}
+            # Reusable workflow callers prefix job names, e.g. "msp / Apply Approved Restore Plan".
+            jobs = {job["name"].rsplit(" / ", 1)[-1]: job for job in await gh.list_run_jobs(run["id"])}
         except (GitHubError, httpx.RequestError) as exc:
             raise HTTPException(status_code=502, detail="Could not read the workspace restore status from GitHub.") from exc
 

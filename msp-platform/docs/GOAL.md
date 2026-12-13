@@ -69,3 +69,11 @@ Record each check as it passes, with the commit and the run or evidence link.
   drift_deferred for orders finding fnd_955d9f4c13 without marking it deferred; it remained open/investigated.
   Fix marks fully deferred findings deferred and omits them from later repository decision requirements.
   Validation: backend 1291 passed, 2 skipped, including deferral persistence and new-finding independence tests.
+- 2026-12-13 check 9 passed on `84871c3`: orders finding fnd_955d9f4c13, investigation inv_238a22a60a,
+  trace trc_31126eef10 completed through strands-bedrock-mcp with AWS API and CloudTrail MCP servers.
+  CloudTrail AssumeRole event 33d344a8-f667-4e85-bcf6-9ce44b6ee161 at 17:36:31 UTC confirms the platform
+  task assumed arn:aws:iam::135443845882:role/msp-member-investigator successfully.
+- 2026-12-13 Restore acceptance found caller-prefixed GitHub job names (`msp / ...`) were not recognized
+  when reading restore status. Normalize the caller prefix before classifying plan/apply/verify outcomes.
+  Ten targeted status tests pass, covering both bare and prefixed names. Initial bearer-only restore runs
+  were intentionally plan-only; retries use an authenticated engineer session to issue apply authorization.
