@@ -33,6 +33,36 @@ of `master`, with no manual fix-ups between steps. Until then, the work is not f
 
 Record each check as it passes, with the commit and the run or evidence link.
 
+- 2026-12-13 check 6 passed on `68e30378134d4953d6d49f85bed33ac569083a59`:
+  - Monorepo `stacks/orders` billing queue `fnd_01fdac4edc` restored (`VisibilityTimeout` 240 -> 90) in
+    [49149188712](https://github.com/TumblerWarren/msp-iac-microservices-monorepo/actions/runs/49149188712);
+    clean rescan `scan-2a555ecd` ([49149665904](https://github.com/TumblerWarren/msp-iac-microservices-monorepo/actions/runs/49149665904),
+    only deferred `fnd_955d9f4c13` present).
+  - Monorepo `stacks/payments` log group `fnd_b3de041dc0` restored (retention 90 -> 30) in
+    [49149192091](https://github.com/TumblerWarren/msp-iac-microservices-monorepo/actions/runs/49149192091);
+    clean rescan `scan-f45c51da` ([49149672061](https://github.com/TumblerWarren/msp-iac-microservices-monorepo/actions/runs/49149672061),
+    zero findings).
+  - Compute `envs/prod` log group `fnd_573626c1c8` restored (retention 90 -> 14) with Plan, Apply, and Verify all
+    passing in [49154100325](https://github.com/TumblerWarren/msp-iac-compute-security/actions/runs/49154100325);
+    clean rescan `scan-ac58509b` ([49154582580](https://github.com/TumblerWarren/msp-iac-compute-security/actions/runs/49154582580),
+    zero findings).
+- 2026-12-13 check 7 passed on `68e30378134d4953d6d49f85bed33ac569083a59`:
+  - Edge PR [4](https://github.com/TumblerWarren/msp-iac-edge-platform/pull/4) merged (`fb11a345`), clean rescans
+    [49145459282](https://github.com/TumblerWarren/msp-iac-edge-platform/actions/runs/49145459282) and 49145462192.
+  - Monorepo `pr_group=root` opened separate PRs from batch `b1ce05bc55f64a3dbe795cee8a7abf8e`:
+    `stacks/orders` queue `fnd_b4c27c4b84` -> [PR 8](https://github.com/TumblerWarren/msp-iac-microservices-monorepo/pull/8)
+    (gate [49156588305](https://github.com/TumblerWarren/msp-iac-microservices-monorepo/actions/runs/49156588305),
+    merged `d176e37a`, clean rescan `scan-3774d0fb` / 49157367428) and `stacks/payments` log group `fnd_6df1633e5e` ->
+    [PR 9](https://github.com/TumblerWarren/msp-iac-microservices-monorepo/pull/9)
+    (gate [49156600894](https://github.com/TumblerWarren/msp-iac-microservices-monorepo/actions/runs/49156600894),
+    merged `6f91ec5e`, clean rescan `scan-c525eab1` / 49157374099).
+  - Compute `envs/prod` log group `fnd_5f3f3f363a` ->
+    [PR 9](https://github.com/TumblerWarren/msp-iac-compute-security/pull/9)
+    (gate [49156942185](https://github.com/TumblerWarren/msp-iac-compute-security/actions/runs/49156942185),
+    merged `ee6ff05c`, clean rescan `scan-30b2bbde` / 49157370977).
+- 2026-12-13 check 8 passed: orders log finding `fnd_955d9f4c13` (deferred in batch `ae245c9ca31f4ecda4380855e6c787e2`)
+  remained `deferred` across repeated scans (`49149665904`, `49154759101`, `49157367428`), Restore AWS
+  (`49149188712`, `49149192091`), and Update IaC PRs (`#8`, `#9`), and did not block any other work.
 - 2026-12-13 resumed: pushed `9bb32eeee6cd62b5c5f251f0bd005ffc15c7d978` after backend
   1298 passed, 2 skipped and eight workflow YAML/pin checks. Deployment
   [49145022209](https://github.com/TumblerWarren/AWS-MSP/actions/runs/49145022209) succeeded.
