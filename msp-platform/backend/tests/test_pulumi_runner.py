@@ -340,3 +340,22 @@ def test_sandbox_setup_builds_and_cleans_up_proxies(tmp_path, monkeypatch):
     setup_mod.cmd_cleanup(SimpleNamespace())
     assert any(c[:3] == ["docker", "rm", "-f"] for c in calls)
     assert any(c[:3] == ["docker", "network", "rm"] for c in calls)
+
+
+def test_ci_plan_role_allows_only_iac_secrets_ssm_parameters():
+    hcl2 = pytest.importorskip("hcl2")
+    with (REPO_ROOT / "msp-platform/infra/ci_plan_role.tf").open(encoding="utf-8") as stream:
+        doc = hcl2.load(stream)
+    stmts = next(
+        d["aws_iam_policy_document"]["ci_plan_s3_and_lock"]["statement"]
+        for d in doc["data"]
+        if "aws_iam_policy_document" in d and "ci_plan_s3_and_lock" in d["aws_iam_policy_document"]
+    )
+    by_sid = {s.get("sid"): s for s in stmts}
+    assert by_sid["DenySsmParameterOutsideIacSecrets"]["effect"] == "Deny"
+    assert by_sid["DenySsmParameterOutsideIacSecrets"]["actions"] == ["ssm:GetParameter"]
+    assert by_sid["AllowReadIacSecretPassphrases"]["effect"] == "Allow"
+    assert by_sid["AllowReadIacSecretPassphrases"]["actions"] == ["ssm:GetParameter"]
+    assert any("/msp/iac-secrets/*" in r for r in by_sid["AllowReadIacSecretPassphrases"]["resources"])
+    assert by_sid["AllowDecryptIacSecretPassphrasesViaSsm"]["effect"] == "Allow"
+    assert by_sid["AllowDecryptIacSecretPassphrasesViaSsm"]["actions"] == ["kms:Decrypt"]

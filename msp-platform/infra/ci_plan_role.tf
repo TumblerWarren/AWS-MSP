@@ -155,6 +155,29 @@ data "aws_iam_policy_document" "ci_plan_s3_and_lock" {
       "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/msp/iac-secrets/*",
     ]
   }
+
+  statement {
+    sid     = "AllowReadIacSecretPassphrases"
+    effect  = "Allow"
+    actions = ["ssm:GetParameter"]
+    resources = [
+      "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/msp/iac-secrets/*",
+    ]
+  }
+
+  statement {
+    sid     = "AllowDecryptIacSecretPassphrasesViaSsm"
+    effect  = "Allow"
+    actions = ["kms:Decrypt"]
+    resources = [
+      "arn:aws:kms:${var.aws_region}:${data.aws_caller_identity.current.account_id}:key/*",
+    ]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["ssm.${var.aws_region}.amazonaws.com"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "ci_plan_s3_and_lock" {
