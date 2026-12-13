@@ -32,3 +32,10 @@ of `master`, with no manual fix-ups between steps. Until then, the work is not f
 ## Progress log
 
 Record each check as it passes, with the commit and the run or evidence link.
+
+- 2026-12-13 check 1 passed: deploy run 49137446211 on `296c17f` succeeded; ECS runs that commit; database now on EFS.
+- 2026-12-13 check 2 partly: StackSet roles exist in 135443845882; `msp-ci-plan-readonly` trusts AWS-MSP and the three
+  repos in both subject forms. 334741109785 not yet checked.
+- 2026-12-13 check 3 passed: plan and apply succeeded for orders, payments, compute-security prod and edge prod
+  (monorepo runs 49136657714, 49136660526; compute 49136663378; edge 49136666001).
+- Supply chain: Terraform, providers and actions pinned to pre-incident releases (`bf6ae93`, `supply-chain-pins.md`).
