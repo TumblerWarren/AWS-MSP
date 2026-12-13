@@ -58,6 +58,36 @@
                   ]
                 }
               }
+            },
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": {
+                  "Fn::If": [
+                    "IsMember",
+                    [
+                      { "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root" },
+                      { "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+                    ],
+                    { "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root" }
+                  ]
+                }
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "ArnEquals": {
+                  "aws:PrincipalArn": {
+                    "Fn::If": [
+                      "IsMember",
+                      [
+                        { "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${RoleName}" },
+                        { "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RoleName}" }
+                      ],
+                      { "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${RoleName}" }
+                    ]
+                  }
+                }
+              }
             }
           ]
         },
