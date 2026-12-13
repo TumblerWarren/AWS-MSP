@@ -2662,10 +2662,26 @@ class HclPlanAdapter:
                 "State changed during restore verification")
         raw_plan = json.loads(runner(projection, target, "show", "-json", "verification.tfplan").stdout)
         ctx.metadata["last_raw_plan"] = raw_plan
-        return terraform_plan_to_changeset(
+        cs = terraform_plan_to_changeset(
             raw_plan,
             unit=unit.identity, provider_roles=target.get("provider_roles"),
             state=StateSnapshot(commit_sha=pre_state.commit_sha, lineage=lineage, serial=serial),
             mode="verify",
             targeted=bool(target_flags),
         )
+        # -target makes complete=false normal, but is not proof that each
+        # selected instance was checked. Deferred instances can be absent from
+        # resource_changes entirely. Require positive, known no-op evidence.
+        deferred = {entry.get("resource_change", {}).get("address")
+                    for entry in raw_plan.get("deferred_changes") or []}
+        for address in expected_addresses if target_flags else ():
+            rows = [row for row in cs.resource_changes if row.address == address]
+            require(address not in deferred and len(rows) == 1,
+                    f"Verification did not check selected resource: {address}")
+            row = rows[0]
+            require(row.actions == ("no-op",) and not row.has_effective_operation
+                    and not row.instance_disambiguator
+                    and isinstance(row.before, dict) and row.before == row.after
+                    and not row.after_unknown_paths,
+                    f"Verification still sees drift or changes on: {address}")
+        return cs

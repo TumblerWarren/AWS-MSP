@@ -863,7 +863,11 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
     assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "review" for c in policy_out["checks"])
 
 
-def test_restore_verify_passes_targeted_flags_to_terraform_plan(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("scenario", [
+    "clean", "unselected_update", "update", "drift", "missing", "deferred",
+    "deferred_noop", "unknown", "duplicate", "errored",
+])
+def test_restore_verify_passes_targeted_flags_to_terraform_plan(monkeypatch, tmp_path: Path, scenario):
     runner = central_runner
     target = runner.parse_target({
         "target_id": "target", "repo": "acme/infra", "root": ".", "account_id": "123456789012",
@@ -879,9 +883,34 @@ def test_restore_verify_passes_targeted_flags_to_terraform_plan(monkeypatch, tmp
         "complete": False,
         "errored": False,
         "resource_drift": [],
-        "resource_changes": [{"address": address, "type": "aws_cloudwatch_log_group", "mode": "managed", "change": {"actions": ["no-op"]}}],
+        "resource_changes": [{"address": address, "type": "aws_cloudwatch_log_group", "mode": "managed", "change": {"actions": ["no-op"], "before": {"id": "/app", "retention_in_days": 14}, "after": {"id": "/app", "retention_in_days": 14}}}],
         "output_changes": {},
     }
+    row = clean_plan["resource_changes"][0]
+    if scenario == "update":
+        row["change"]["actions"] = ["update"]
+        row["change"]["after"]["retention_in_days"] = 90
+    elif scenario == "drift":
+        clean_plan["resource_drift"] = [{**row, "change": {"actions": ["update"], "before": {"id": "/app", "retention_in_days": 14}, "after": {"id": "/app", "retention_in_days": 90}}}]
+    elif scenario == "missing":
+        clean_plan["resource_changes"] = []
+    elif scenario in {"deferred", "deferred_noop"}:
+        clean_plan["deferred_changes"] = [{"reason": "resource_config_unknown", "resource_change": row}]
+        if scenario == "deferred":
+            clean_plan["resource_changes"] = []
+    elif scenario == "unselected_update":
+        clean_plan["resource_changes"].append({
+            "address": "aws_cloudwatch_log_group.other", "type": "aws_cloudwatch_log_group",
+            "mode": "managed", "change": {"actions": ["update"],
+                "before": {"id": "/other", "retention_in_days": 90},
+                "after": {"id": "/other", "retention_in_days": 14}},
+        })
+    elif scenario == "unknown":
+        row["change"]["after_unknown"] = {"retention_in_days": True}
+    elif scenario == "duplicate":
+        clean_plan["resource_changes"].append(row)
+    elif scenario == "errored":
+        clean_plan["errored"] = True
 
     def fake_tf(proj, tgt, *args, **kwargs):
         if args[:2] == ("state", "pull"):
@@ -905,6 +934,10 @@ def test_restore_verify_passes_targeted_flags_to_terraform_plan(monkeypatch, tmp
     monkeypatch.setattr(runner, "_restore_projection", lambda *a: (tmp_path, []))
     monkeypatch.setattr(runner, "run_tf_docker", fake_tf)
 
-    runner.cmd_restore_verify(target)
+    if scenario in {"clean", "unselected_update"}:
+        runner.cmd_restore_verify(target)
+    else:
+        with pytest.raises(ValueError, match="Verification"):
+            runner.cmd_restore_verify(target)
     assert len(plan_cmds) == 1
     assert f"-target={address}" in plan_cmds[0]
