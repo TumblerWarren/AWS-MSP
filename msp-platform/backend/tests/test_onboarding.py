@@ -431,7 +431,10 @@ def test_registered_non_hcl_binding_and_verification(console, monkeypatch):
             assert "terraform_version" not in raw
             if raw.get("engine_config", {}).get("stack_name") != "production":
                 raise ValueError("Invalid stack_name: secret-token-do-not-show")
-            return SimpleNamespace(engine_config=raw["engine_config"])
+            return SimpleNamespace(
+                engine_config=raw["engine_config"],
+                identity=SimpleNamespace(workspace=raw["engine_config"]["stack_name"]),
+            )
 
     monkeypatch.setitem(registry._ADAPTER_FACTORIES, "cloudformation", Adapter)
     candidate = next(item for item in discover(client) if item["engine"] == "cloudformation")
@@ -443,6 +446,7 @@ def test_registered_non_hcl_binding_and_verification(console, monkeypatch):
     assert "secret-token" not in bad.text
     good = action(client, candidate, "approve", json={**binding, "revision": REVISION, "engine_config": {"stack_name": "production"}})
     assert good.status_code == 200, good.text
+    assert good.json()["workspace"] == "production"
     dispatch = AsyncMock()
     monkeypatch.setattr(GitHubClient, "dispatch_workflow", dispatch)
     result = action(client, good.json(), "verify")

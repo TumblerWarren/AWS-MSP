@@ -179,6 +179,49 @@ resource "aws_iam_role_policy" "ci_plan_spoke_assume" {
   policy = data.aws_iam_policy_document.ci_plan_spoke_assume.json
 }
 
+data "aws_iam_policy_document" "ci_plan_cloudformation" {
+  statement {
+    sid       = "CloudFormationDriftDetection"
+    effect    = "Allow"
+    actions   = ["cloudformation:DetectStackDrift"]
+    resources = ["arn:aws:cloudformation:*:${data.aws_caller_identity.current.account_id}:stack/*/*"]
+  }
+
+  statement {
+    sid    = "CloudFormationPreviewChangeSets"
+    effect = "Allow"
+    actions = [
+      "cloudformation:CreateChangeSet",
+      "cloudformation:DeleteChangeSet",
+    ]
+    resources = ["arn:aws:cloudformation:*:${data.aws_caller_identity.current.account_id}:stack/*/*"]
+    condition {
+      test     = "StringLike"
+      variable = "cloudformation:ChangeSetName"
+      values = [
+        "msp-*",
+        "arn:aws:cloudformation:*:${data.aws_caller_identity.current.account_id}:changeSet/msp-*/*",
+      ]
+    }
+  }
+
+  statement {
+    sid     = "CloudFormationTransformChangeSets"
+    effect  = "Allow"
+    actions = ["cloudformation:CreateChangeSet"]
+    resources = [
+      "arn:aws:cloudformation:*:aws:transform/LanguageExtensions",
+      "arn:aws:cloudformation:*:aws:transform/Serverless-2016-10-31",
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "ci_plan_cloudformation" {
+  name   = "msp-ci-plan-cloudformation"
+  role   = aws_iam_role.ci_plan_readonly.id
+  policy = data.aws_iam_policy_document.ci_plan_cloudformation.json
+}
+
 output "ci_plan_role_arn" {
   value = aws_iam_role.ci_plan_readonly.arn
 }

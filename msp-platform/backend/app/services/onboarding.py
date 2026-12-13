@@ -1014,6 +1014,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
             if engine == "terraform"
             else identify("target", repo_id, candidate["branch"], engine, candidate["root_dir"], candidate["unit_name"], body.environment)
         )
+        bound_workspace = getattr(getattr(bound, "identity", None), "workspace", None)
         now = _utcnow_iso()
         new_fields: dict[str, Any] = {
             **candidate,
@@ -1023,6 +1024,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
             "engine": engine,
             "engine_supported": True,
             "engine_config": dict(bound.engine_config),
+            **({"workspace": bound_workspace} if engine not in {"terraform", "opentofu"} and bound_workspace else {}),
             "status": "approved",
             "approved_at": now,
             "updated_at": now,
@@ -1082,12 +1084,14 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 raise HTTPException(409, "Repository identity or pinned revision changed.")
             _check_variable_files(binding["variable_files"], target["root_dir"], paths)
 
+        bound_workspace = getattr(getattr(bound, "identity", None), "workspace", None)
         now = _utcnow_iso()
         changes = {
             **binding,
             **_CLEARED_VERIFICATION_FIELDS,
             "engine": engine,
             "engine_config": dict(bound.engine_config),
+            **({"workspace": bound_workspace} if engine not in {"terraform", "opentofu"} and bound_workspace else {}),
             "status": "approved",
             "updated_at": now,
         }

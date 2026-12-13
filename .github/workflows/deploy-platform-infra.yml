@@ -143,6 +143,7 @@ jobs:
               -target=aws_iam_role_policy_attachment.ci_plan_readonly \
               -target=aws_iam_role_policy.ci_plan_s3_and_lock \
               -target=aws_iam_role_policy.ci_plan_spoke_assume \
+              -target=aws_iam_role_policy.ci_plan_cloudformation \
               -var="deploy_ecs_service=true" \
               -var="aws_region=${{ env.AWS_REGION }}"
           else
