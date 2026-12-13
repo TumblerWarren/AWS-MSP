@@ -18,12 +18,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git \
       curl \
-      unzip \
       ca-certificates \
-    && curl -fsSL https://releases.hashicorp.com/terraform/1.10.5/terraform_1.10.5_linux_amd64.zip -o /tmp/tf.zip \
-    && unzip /tmp/tf.zip -d /usr/local/bin \
-    && rm -f /tmp/tf.zip \
     && rm -rf /var/lib/apt/lists/*
+
+# Terraform from an image pinned by digest (pushed January 2025, before HashiCorp's December 2026 CI compromise).
+COPY --from=hashicorp/terraform:1.10.5@sha256:679ac5e095bf550bc726742cd12efa6050f0913080df479fdabfeb202953af28 /bin/terraform /usr/local/bin/terraform
 
 # Install uv & uvx (used by Strands MCPClient to launch official AWS Labs MCP servers)
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/

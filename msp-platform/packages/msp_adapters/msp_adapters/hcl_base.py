@@ -1387,11 +1387,32 @@ def dependency_digest(evidence: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
 
 
+# Terraform images pinned by digest. Each was last pushed before HashiCorp's CI compromise (HCSEC-2026-64, found
+# 5 December 2026) and before 25 November 2026, so a moved tag cannot change what MSP runs. Add a version only after
+# checking its push date and digest against a second source.
+TERRAFORM_IMAGE_DIGESTS = {
+    "1.9.8": "sha256:18f9986038bbaf02cf49db9c09261c778161c51dcc7fb7e355ae8938459428cd",
+    "1.10.5": "sha256:679ac5e095bf550bc726742cd12efa6050f0913080df479fdabfeb202953af28",
+    "1.11.4": "sha256:5820b87995595425074f881500a037b0ccd41158d0d9b44d78f5f120612f2d3d",
+    "1.12.2": "sha256:f5ac787eee9d292b6a3b97d40f04019ce08189d356233fc73d5ec7ef8529cce2",
+    "1.13.5": "sha256:6bbb82d575aa7bd4f0a2c6e3a0838ab9590426c08a71d7a2783643f01004d356",
+    "1.14.9": "sha256:1d10ec4073f4ddbdf34a28540a3b9250852ab500cb1c53f68c8bd17d82f474d8",
+    "1.15.9": "sha256:fd5debae63188975d6febc6aa5bd1a982a588f55e4a4ddb7de28be923f250456",
+    "1.16.7": "sha256:c9c77f5b9820832cbc7b88d16df406ac6e75fee5a9077e5437db0c54e5ff33e3",
+    "1.17.2": "sha256:6e9c1e647c31a960dc9b59e13272f9111d90010c10b717f77ffb324767660475",
+}
+
+
 def engine_image(target: dict[str, Any], *, image_prefix: str = "hashicorp/terraform",
                  version_field: str = "terraform_version") -> str:
     version = target[version_field]
     if target.get("engine") != "opentofu":
-        return f"{image_prefix}:{version}"
+        if image_prefix != "hashicorp/terraform":
+            return f"{image_prefix}:{version}"
+        digest = TERRAFORM_IMAGE_DIGESTS.get(version)
+        require(digest is not None,
+                f"Terraform {version} is not a pinned version. Use one of: {', '.join(TERRAFORM_IMAGE_DIGESTS)}")
+        return f"{image_prefix}:{version}@{digest}"
     image = os.environ.get("MSP_OPENTOFU_IMAGE", "")
     require(re.fullmatch(r"ghcr\.io/opentofu/opentofu:" + re.escape(version) + r"-minimal@sha256:[0-9a-f]{64}", image),
             "Configure MSP_OPENTOFU_IMAGE as ghcr.io/opentofu/opentofu:<engine_version>-minimal@sha256:<digest>")

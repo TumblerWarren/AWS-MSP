@@ -1,4 +1,4 @@
-FROM hashicorp/terraform:1.10.5 AS terraform
+FROM hashicorp/terraform:1.10.5@sha256:679ac5e095bf550bc726742cd12efa6050f0913080df479fdabfeb202953af28 AS terraform
 
 FROM debian:bookworm-slim
 LABEL com.msp.terraform-sandbox=1

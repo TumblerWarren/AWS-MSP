@@ -39,7 +39,7 @@ def test_aggregate_rechecks_live_pr_immediately_before_posting(tmp_path, base_re
         pytest.skip("Node is required to execute the workflow's github-script step")
     workflow = Path(__file__).resolve().parents[3] / ".github/workflows/msp-pr-check.yml"
     steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["aggregate-gate"]["steps"]
-    script = next(step["with"]["script"] for step in steps if step.get("uses") == "actions/github-script@v7" and "createCommitStatus" in step["with"]["script"])
+    script = next(step["with"]["script"] for step in steps if str(step.get("uses", "")).startswith("actions/github-script@") and "createCommitStatus" in step["with"]["script"])
     base, head = "b" * 40, "a" * 40
     (tmp_path / "out").mkdir()
     report = tmp_path / "out" / "aggregate.json"

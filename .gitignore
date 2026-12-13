@@ -19,6 +19,10 @@ msp-platform/frontend/dist/
 **/*.tfstate.*
 **/*.tfplan
 **/.terraform.lock.hcl
+# Committed: these pin provider checksums for the platform roots.
+!msp-platform/infra/.terraform.lock.hcl
+!msp-platform/bootstrap/.terraform.lock.hcl
+!msp-platform/bootstrap/org/.terraform.lock.hcl
 **/*.auto.tfvars
 
 # OS / Editor

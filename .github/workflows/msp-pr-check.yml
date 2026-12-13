@@ -104,7 +104,7 @@ jobs:
 
       - name: Resolve and verify exact open PR on target repository
         id: resolve
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
           INPUT_HEAD_SHA: ${{ inputs.head_sha }}
@@ -142,7 +142,7 @@ jobs:
             core.setOutput('branch', pr.head.ref);
 
       - name: Configure central AWS credentials to read the approval record
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           aws-access-key-id: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
           aws-secret-access-key: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
@@ -171,7 +171,7 @@ jobs:
           echo "sha=$(sha256sum approval/approval.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Upload the approval record
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: msp-approval-record
           path: approval/approval.json
@@ -227,7 +227,7 @@ jobs:
 
       - name: Resolve MSP reusable workflow commit
         id: msp-workflow
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const token = await core.getIDToken('msp-workflow-checkout');
@@ -240,7 +240,7 @@ jobs:
             core.setOutput('repo', ref.split('/.github/workflows/')[0]);
             core.setOutput('sha', sha);
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ steps.msp-workflow.outputs.repo }}
           ref: ${{ steps.msp-workflow.outputs.sha }}
@@ -248,7 +248,7 @@ jobs:
           path: trusted
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -264,7 +264,7 @@ jobs:
         run: |
           python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ needs.approval.outputs.owner }}/${{ needs.approval.outputs.repo }}
           ref: ${{ needs.approval.outputs.base_sha }}
@@ -286,7 +286,7 @@ jobs:
             fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
 
       - name: Download the approval record
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: msp-approval-record
           path: approval
@@ -311,7 +311,7 @@ jobs:
 
       - name: Upload consumer resolution report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: msp-blast-radius
           path: out/blast-radius.json
@@ -369,7 +369,7 @@ jobs:
 
       - name: Resolve MSP reusable workflow commit
         id: msp-workflow
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const token = await core.getIDToken('msp-workflow-checkout');
@@ -382,7 +382,7 @@ jobs:
             core.setOutput('repo', ref.split('/.github/workflows/')[0]);
             core.setOutput('sha', sha);
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ steps.msp-workflow.outputs.repo }}
           ref: ${{ steps.msp-workflow.outputs.sha }}
@@ -390,7 +390,7 @@ jobs:
           path: trusted
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -406,7 +406,7 @@ jobs:
         run: |
           python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/msp-platform/scripts/cloudformation-ci-requirements.txt
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ needs.prepare.outputs.owner }}/${{ needs.prepare.outputs.repo }}
           ref: ${{ needs.prepare.outputs.base_sha }}
@@ -428,7 +428,7 @@ jobs:
             fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
 
       - name: Download the approval record
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: msp-approval-record
           path: approval
@@ -454,7 +454,7 @@ jobs:
         run: python -I trusted/msp-platform/scripts/central_runner.py pr-prepare
 
       - name: Configure central AWS credentials for S3 approval & operation check
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           aws-access-key-id: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
           aws-secret-access-key: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
@@ -487,7 +487,7 @@ jobs:
 
       - name: Sign in with the hub read-only plan role before member access
         if: ${{ endsWith(steps.prepare.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.prepare.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
           aws-region: ${{ steps.prepare.outputs.region }}
@@ -495,7 +495,7 @@ jobs:
           role-session-name: msp-hub-read-${{ github.run_id }}
 
       - name: Assume this unit's read-only plan role with restricted session policy
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ steps.prepare.outputs.plan_role_arn }}
           role-chaining: ${{ endsWith(steps.prepare.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.prepare.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
@@ -524,7 +524,7 @@ jobs:
 
       - name: Upload this unit's verdict
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           # One artifact per unit and run attempt. The aggregate job rejects any other name.
           name: msp-unit-${{ matrix.unit_id }}-${{ github.run_attempt }}
@@ -575,7 +575,7 @@ jobs:
 
       - name: Resolve MSP reusable workflow commit
         id: msp-workflow
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const token = await core.getIDToken('msp-workflow-checkout');
@@ -588,7 +588,7 @@ jobs:
             core.setOutput('repo', ref.split('/.github/workflows/')[0]);
             core.setOutput('sha', sha);
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ steps.msp-workflow.outputs.repo }}
           ref: ${{ steps.msp-workflow.outputs.sha }}
@@ -596,7 +596,7 @@ jobs:
           path: trusted
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -614,21 +614,21 @@ jobs:
 
       - name: Download consumer resolution report
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: msp-blast-radius
           path: blast
 
       - name: Download the approval record
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: msp-approval-record
           path: approval
 
       - name: Download every unit verdict
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           # Only this attempt's artifacts. An earlier attempt's results can never satisfy this run.
           pattern: msp-unit-*-${{ github.run_attempt }}
@@ -650,7 +650,7 @@ jobs:
       - name: Publish the MSP Policy Gate commit status and the PR comment
         id: publish
         if: always()
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
           PR_HEAD_SHA: ${{ inputs.head_sha }}
@@ -773,7 +773,7 @@ jobs:
 
       - name: Publish the MSP Policy Gate check run
         if: always() && steps.publish.outcome != 'skipped'
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           PR_HEAD_SHA: ${{ inputs.head_sha }}
           MSP_TARGET: ${{ inputs.target }}
@@ -810,7 +810,7 @@ jobs:
 
       - name: Upload aggregate result
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: central-pr-plan-${{ inputs.pr_number }}
           path: |
