@@ -201,6 +201,7 @@ jobs:
       MSP_MAX_CONSUMER_UNITS: ${{ vars.MSP_MAX_CONSUMER_UNITS || '25' }}
       MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
       MSP_APPROVED_MODULE_SOURCES: ${{ vars.MSP_APPROVED_MODULE_SOURCES || '' }}
+      MSP_APPROVED_SECRET_PREFIXES: ${{ vars.MSP_APPROVED_SECRET_PREFIXES || '' }}
       MSP_OPENTOFU_IMAGE: ${{ vars.MSP_OPENTOFU_IMAGE || '' }}
       MSP_TERRAGRUNT_IMAGE: ${{ vars.MSP_TERRAGRUNT_IMAGE || '' }}
       MSP_TERRAGRUNT_ALLOWED_ENV: ${{ vars.MSP_TERRAGRUNT_ALLOWED_ENV || '' }}
@@ -476,6 +477,14 @@ jobs:
           MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
         run: python -I trusted/msp-platform/scripts/central_runner.py pr-prepare
 
+      - id: tg-egress
+        if: ${{ (inputs.engine || 'terraform') == 'terragrunt' && vars.MSP_SANDBOX_OFFLINE_ONLY != 'true' }}
+        name: Start Terragrunt internal egress proxy
+        env:
+          CONFIGURED_TG_EGRESS_NETWORK: ${{ vars.MSP_TERRAGRUNT_EGRESS_NETWORK || '' }}
+          CONFIGURED_TG_EGRESS_PROXY: ${{ vars.MSP_TERRAGRUNT_EGRESS_PROXY || '' }}
+        run: python -I trusted/msp-platform/scripts/terragrunt_egress_proxy.py start
+
       - name: Configure central AWS credentials for S3 approval & operation check
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
@@ -572,6 +581,10 @@ jobs:
       - name: Fail if this unit's policy gate blocked
         if: steps.gate.outcome != 'success'
         run: exit 1
+
+      - if: ${{ always() && steps.tg-egress.outputs.started == 'true' }}
+        name: Stop Terragrunt internal egress proxy
+        run: python -I trusted/msp-platform/scripts/terragrunt_egress_proxy.py stop
 
   aggregate-gate:
     name: Aggregate MSP Policy Gate

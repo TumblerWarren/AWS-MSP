@@ -55,6 +55,14 @@ def run_container(
     ]
     if network_none:
         cmd.append("--network=none")
+    elif "-minimal" in image and Path("/etc/ssl/certs/ca-certificates.crt").is_file():
+        # Minimal OpenTofu images are FROM scratch and omit /etc/ssl/certs.
+        cmd.extend([
+            "-v",
+            "/etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro",
+            "-e",
+            "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+        ])
     if entrypoint:
         # Additive hook for Phase 7: the Terragrunt image is pinned by digest and invoked with an explicit entrypoint.
         cmd.extend(["--entrypoint", entrypoint])

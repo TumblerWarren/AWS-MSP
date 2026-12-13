@@ -193,7 +193,7 @@ class InputResolver:
         self.callers = defaultdict(list)
         self.inputs = {}
         for name, content in sorted(files.items()):
-            if not name.endswith((".tf", ".tfvars", ".tfvars.json")):
+            if not name.endswith((".tf", ".tofu", ".tfvars", ".tfvars.json")):
                 continue
             try:
                 source = content.decode("utf-8-sig")
@@ -208,7 +208,7 @@ class InputResolver:
             if name in inputs:
                 self.inputs[name] = _attributes(body)
                 continue
-            if not name.endswith(".tf"):
+            if not name.endswith((".tf", ".tofu")):
                 continue
             directory = str(PurePosixPath(name).parent)
             for labels, node, inner in _blocks(body):

@@ -106,7 +106,12 @@ def run_terragrunt_docker(
         command.extend([terragrunt_image(), *args])
         result = sandbox.run(command, timeout=tf_timeout_seconds(),
                              env={**sandbox.docker_env(), **{key: runtime_env[key] for key in _AWS_SESSION_KEYS}})
-        if result.returncode:
+        stderr_text = (result.stderr or b"").decode("utf-8", errors="replace")
+        has_render_err = any(
+            marker in stderr_text
+            for marker in ("has no outputs", "returning those in dependency output", " ERROR  ", "\nERROR ")
+        )
+        if result.returncode or has_render_err:
             result.stderr = b"Terragrunt credentialed render diagnostics omitted."
             if check:
                 raise RuntimeError("Terragrunt credentialed dependency render failed")
@@ -138,7 +143,8 @@ def render_args(unit_dir: str, *, from_state: bool = False) -> list[str]:
 
 def init_args(unit_dir: str) -> list[str]:
     work = SOURCE_MOUNT if unit_dir == "." else f"{SOURCE_MOUNT}/{unit_dir}"
-    return ["run", "--working-dir", work, "--download-dir", f"{SOURCE_MOUNT}/{CACHE_DIR}", "--",
+    return ["run", "--no-dependency-outputs", "--experiment", "optional-dependency-outputs",
+            "--working-dir", work, "--download-dir", f"{SOURCE_MOUNT}/{CACHE_DIR}", "--",
             "init", "-backend=false", "-input=false", "-no-color"]
 
 
@@ -180,8 +186,8 @@ def _named(value: Any) -> list[tuple[str, dict[str, Any]]]:
     return pairs
 
 
-def repo_relative(path: Any) -> str | None:
-    """Convert a path printed by the container (/source/...) to a repo-relative path; relative paths pass through."""
+def repo_relative(path: Any, *, base_dir: str = ".") -> str | None:
+    """Convert a path printed by the container (/source/...) or relative to ``base_dir`` into a repo-relative path."""
     if not isinstance(path, str) or not path:
         return None
     if path == SOURCE_MOUNT:
@@ -190,6 +196,8 @@ def repo_relative(path: Any) -> str | None:
         path = path[len(SOURCE_MOUNT) + 1:]
     elif path.startswith("/"):
         return None
+    else:
+        path = st.join(base_dir, path)
     norm = st.join(path)
     return None if norm == ".." or norm.startswith("../") else norm
 
@@ -214,7 +222,7 @@ def check_rendered(
     if isinstance(source, str) and source:
         kind, _module, _version = st.classify_source(source)
         if kind == "local":
-            if repo_relative(source.split("//", 1)[0]) is None:
+            if repo_relative(source.split("//", 1)[0], base_dir=unit_dir) is None:
                 an.add(st.SOURCE_OUTSIDE, where, f"Rendered terraform.source escapes the repository: {source!r}", "Use an in-repo module.")
         else:
             st._check_remote_source(an, where, source, policy)
@@ -245,7 +253,7 @@ def check_rendered(
 
     dependencies: list[st.Dependency] = []
     for name, body in _named(render.get("dependency")):
-        rel = repo_relative(body.get("config_path"))
+        rel = repo_relative(body.get("config_path"), base_dir=unit_dir)
         if rel is None:
             an.add(st.DEPENDENCY_UNRESOLVED, where, f"Rendered dependency {name!r} points outside the repository", "Use an in-repo config_path.")
             continue
@@ -276,8 +284,18 @@ def structure_of(render: dict[str, Any]) -> dict[str, Any]:
 
 
 def dependencies_missing_outputs(render: dict[str, Any]) -> list[str]:
-    return [name for name, body in _named(render.get("dependency"))
-            if not body.get("skip") and not body.get("skip_outputs") and not body.get("outputs")]
+    missing: list[str] = []
+    for name, body in _named(render.get("dependency")):
+        if body.get("skip") or body.get("skip_outputs"):
+            continue
+        if body.get("outputs"):
+            continue
+        # Real `terragrunt render --format json` serializes `outputs: null` on every dependency block even after
+        # `--dependency-fetch-output-from-state` resolves `inputs`; `run_terragrunt_docker` fails closed on stderr errors.
+        if "outputs" in body and body.get("outputs") is None and "mock_outputs_merge_strategy_with_state" in body:
+            continue
+        missing.append(name)
+    return missing
 
 
 def inputs_of(render: dict[str, Any]) -> dict[str, Any]:

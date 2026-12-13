@@ -151,10 +151,10 @@ def literal_adoption_errors(
     declarations: dict[tuple[str, str], list[dict]] = {}
     for name, content in files.items():
         path = PurePosixPath(name)
-        if path.parent != PurePosixPath(root) or not name.endswith((".tf", ".tf.json")):
+        if path.parent != PurePosixPath(root) or not name.endswith((".tf", ".tf.json", ".tofu", ".tofu.json")):
             continue
         try:
-            document = json.loads(content) if name.endswith(".tf.json") else hcl2.loads(content.decode("utf-8-sig").replace("\r\n", "\n"))
+            document = json.loads(content) if name.endswith((".tf.json", ".tofu.json")) else hcl2.loads(content.decode("utf-8-sig").replace("\r\n", "\n"))
             resources = document.get("resource", [])
             if isinstance(resources, dict):
                 resources = [resources]

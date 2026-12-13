@@ -170,3 +170,9 @@ variable "agent_token" {
   sensitive   = true
   default     = ""
 }
+
+variable "approved_secret_prefixes" {
+  description = "Comma-separated approved ssm:/ or secretsmanager: prefixes for OpenTofu passphrase refs (MSP_APPROVED_SECRET_PREFIXES)."
+  type        = string
+  default     = ""
+}

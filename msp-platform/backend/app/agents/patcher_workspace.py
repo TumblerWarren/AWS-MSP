@@ -75,7 +75,7 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
             name = os.path.relpath(os.path.join(directory, leaf), root)
             if name in parents and not stat.S_ISDIR(os.stat(leaf, dir_fd=fd, follow_symlinks=False).st_mode):
                 raise ValueError("Sandbox output contains a non-directory in a tracked parent path")
-            if name not in tracked and not name.lower().endswith((".tf", ".tf.json", ".terraform.lock.hcl")):
+            if name not in tracked and not name.lower().endswith((".tf", ".tf.json", ".tofu", ".tofu.json", ".hcl", ".terraform.lock.hcl")):
                 continue
             count += 1
             if count > max_files:
@@ -242,7 +242,7 @@ def prepare_adoption(
 
 
 def _is_terraform(name: str) -> bool:
-    return name.endswith((".tf", ".tf.json"))
+    return name.endswith((".tf", ".tf.json", ".tofu", ".tofu.json")) or _path(name).name == "terragrunt.hcl"
 
 
 async def _exec(

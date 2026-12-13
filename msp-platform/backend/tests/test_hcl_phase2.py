@@ -494,3 +494,35 @@ def test_default_secret_fetch_does_not_build_a_service_session_policy(tmp_path, 
                            metadata={"tf_runner": lambda *a, **kw: subprocess.CompletedProcess(a, 0, b"", b"")})
     get_adapter()._runner_from_ctx(ctx)(tmp_path, target(), "plan")
     assert policies == [None]
+
+
+def test_opentofu_adapter_detects_pure_tofu_root_and_version(tmp_path):
+    (tmp_path / ".opentofu-version").write_text("1.11.14\n", encoding="utf-8")
+    infra = tmp_path / "infra"
+    infra.mkdir()
+    (infra / "main.tofu").write_text('terraform {\n  backend "s3" {\n    bucket = "b"\n    key = "k"\n    region = "ap-south-1"\n  }\n}\n', encoding="utf-8")
+    files = frozenset({".opentofu-version", "infra/main.tofu"})
+    tree = RepoTree("acme/infra", "main", "a" * 40, files, local_dir=tmp_path)
+    detected = get_adapter("opentofu").detect(tree)
+    assert [u.path for u in detected] == ["infra"]
+    assert detected[0].prefill.get("engine_version") == "1.11.14"
+
+
+def test_minimal_image_mounts_ca_bundle_when_present(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(docker_exec.Path, "is_file", lambda self: self.as_posix() == "/etc/ssl/certs/ca-certificates.crt")
+    monkeypatch.setattr(
+        docker_exec.subprocess,
+        "run",
+        lambda cmd, **_: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, b"", b""),
+    )
+    docker_exec.run_container(
+        "ghcr.io/opentofu/opentofu:1.11.14-minimal@sha256:" + "a" * 64,
+        "/source",
+        tmp_path,
+        "plan",
+        pass_aws_creds=False,
+    )
+    assert "/etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro" in seen[0]
+    assert "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt" in seen[0]
+

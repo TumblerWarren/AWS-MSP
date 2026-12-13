@@ -1038,3 +1038,70 @@ def test_central_runner_drift_flow_for_terragrunt(tmp_path, monkeypatch):
     assert meta["state_lineage"] == "lin-1" and len(meta["state_digest"]) == 64
     changeset = json.loads((tmp_path / "out" / "changeset.redacted.json").read_text())
     assert changeset["unit"]["engine"] == "terragrunt"
+
+
+def test_real_terragrunt_render_relative_paths_and_schema():
+    assert ex.repo_relative("../../modules/app", base_dir="live/app") == "modules/app"
+    assert ex.repo_relative("../network", base_dir="live/app") == "live/network"
+    assert ex.repo_relative("../../../outside", base_dir="live/app") is None
+
+    policy = st.Policy(mode="restore", underlying_engine="terraform")
+    doc = {
+        "terraform": {"source": "../../modules/app"},
+        "remote_state": {"backend": "s3", "generate": {"path": "backend.tf", "if_exists": "overwrite_terragrunt"},
+                         "config": {"bucket": BUCKET, "key": APP_KEY, "region": "ap-south-1"}},
+        "dependency": {
+            "network": {
+                "config_path": "../network",
+                "enabled": None,
+                "inputs": None,
+                "mock_outputs": None,
+                "mock_outputs_allowed_terraform_commands": None,
+                "mock_outputs_merge_strategy_with_state": None,
+                "mock_outputs_merge_with_state": None,
+                "name": "network",
+                "outputs": None,
+                "skip": None,
+            }
+        },
+        "inputs": {"queue_name": "ok"},
+    }
+    findings, deps = ex.check_rendered(doc, "live/app", policy)
+    assert findings == []
+    assert [d.unit_dir for d in deps] == ["live/network"]
+    assert ex.dependencies_missing_outputs(doc) == []
+    assert "--no-dependency-outputs" in ex.init_args("live/app")
+
+
+def test_credentialed_terragrunt_render_fails_on_missing_output_stderr(tmp_path, monkeypatch):
+    monkeypatch.setenv("MSP_TERRAGRUNT_EGRESS_NETWORK", "tg-net")
+    monkeypatch.setenv("MSP_TERRAGRUNT_EGRESS_PROXY", "http://proxy:3128")
+    monkeypatch.setenv("MSP_TERRAGRUNT_IMAGE", "alpine/terragrunt:1.15.9@sha256:" + "a" * 64)
+    monkeypatch.setattr(ex.sandbox, "network_is_internal", lambda _: True)
+    seen = subprocess.CompletedProcess(
+        ["docker"], 0, b"{}", b"WARN Config ../network has no outputs; secret_token_leak\n"
+    )
+    monkeypatch.setattr(ex.sandbox, "run", lambda *_, **__: seen)
+    runtime_env = {
+        "AWS_ACCESS_KEY_ID": "AKIA",
+        "AWS_SECRET_ACCESS_KEY": "secret",
+        "AWS_SESSION_TOKEN": "token",
+    }
+    with pytest.raises(RuntimeError, match="Terragrunt credentialed dependency render failed") as exc:
+        ex.run_terragrunt_docker(
+            tmp_path, {"region": "ap-south-1", "tf_binary": "terraform"},
+            *ex.render_args("live/app", from_state=True), runtime_env=runtime_env,
+        )
+    assert "secret_token_leak" not in str(exc.value)
+    assert seen.stderr == b"Terragrunt credentialed render diagnostics omitted."
+
+
+def test_patch_extensions_and_workspace_accept_hcl_and_tofu():
+    from app.agents.patcher_workspace import _is_terraform
+    from msp_policy.static_check import ALLOWED_PATCH_EXTENSIONS
+
+    assert ".hcl" in ALLOWED_PATCH_EXTENSIONS
+    assert ".tofu" in ALLOWED_PATCH_EXTENSIONS
+    assert _is_terraform("live/app/terragrunt.hcl")
+    assert _is_terraform("infra/main.tofu")
+

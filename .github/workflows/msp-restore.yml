@@ -268,6 +268,14 @@ jobs:
           MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
 
+      - id: tg-egress
+        if: ${{ (inputs.engine || 'terraform') == 'terragrunt' && vars.MSP_SANDBOX_OFFLINE_ONLY != 'true' }}
+        name: Start Terragrunt internal egress proxy
+        env:
+          CONFIGURED_TG_EGRESS_NETWORK: ${{ vars.MSP_TERRAGRUNT_EGRESS_NETWORK || '' }}
+          CONFIGURED_TG_EGRESS_PROXY: ${{ vars.MSP_TERRAGRUNT_EGRESS_PROXY || '' }}
+        run: python -I trusted/msp-platform/scripts/terragrunt_egress_proxy.py start
+
       - name: Sign in with the hub read-only plan role before member access
         if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
@@ -336,6 +344,10 @@ jobs:
           aws s3api put-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
             --key "$KEY" --body "$PLAN_PATH" --no-cli-pager >/dev/null
           echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+      - if: ${{ always() && steps.tg-egress.outputs.started == 'true' }}
+        name: Stop Terragrunt internal egress proxy
+        run: python -I trusted/msp-platform/scripts/terragrunt_egress_proxy.py stop
 
   apply:
     name: Apply Approved Restore Plan
@@ -450,6 +462,14 @@ jobs:
           MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
 
+      - id: tg-egress-apply
+        if: ${{ (inputs.engine || 'terraform') == 'terragrunt' && vars.MSP_SANDBOX_OFFLINE_ONLY != 'true' }}
+        name: Start Terragrunt internal egress proxy
+        env:
+          CONFIGURED_TG_EGRESS_NETWORK: ${{ vars.MSP_TERRAGRUNT_EGRESS_NETWORK || '' }}
+          CONFIGURED_TG_EGRESS_PROXY: ${{ vars.MSP_TERRAGRUNT_EGRESS_PROXY || '' }}
+        run: python -I trusted/msp-platform/scripts/terragrunt_egress_proxy.py start
+
       - name: Configure central AWS credentials to download reviewed plan
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
@@ -524,6 +544,10 @@ jobs:
       - name: Clean up sandbox proxies
         if: always() && env.MSP_ENGINE == 'pulumi'
         run: python -I trusted/msp-platform/scripts/sandbox_setup.py cleanup
+
+      - if: ${{ always() && steps.tg-egress-apply.outputs.started == 'true' }}
+        name: Stop Terragrunt internal egress proxy
+        run: python -I trusted/msp-platform/scripts/terragrunt_egress_proxy.py stop
 
   verify:
     name: Verify Restored Resources
@@ -617,6 +641,14 @@ jobs:
           MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
 
+      - id: tg-egress-verify
+        if: ${{ (inputs.engine || 'terraform') == 'terragrunt' && vars.MSP_SANDBOX_OFFLINE_ONLY != 'true' }}
+        name: Start Terragrunt internal egress proxy
+        env:
+          CONFIGURED_TG_EGRESS_NETWORK: ${{ vars.MSP_TERRAGRUNT_EGRESS_NETWORK || '' }}
+          CONFIGURED_TG_EGRESS_PROXY: ${{ vars.MSP_TERRAGRUNT_EGRESS_PROXY || '' }}
+        run: python -I trusted/msp-platform/scripts/terragrunt_egress_proxy.py start
+
       - name: Sign in with the hub read-only plan role before member access
         if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
@@ -647,3 +679,7 @@ jobs:
       - name: Clean up sandbox proxies
         if: always() && env.MSP_ENGINE == 'pulumi'
         run: python -I trusted/msp-platform/scripts/sandbox_setup.py cleanup
+
+      - if: ${{ always() && steps.tg-egress-verify.outputs.started == 'true' }}
+        name: Stop Terragrunt internal egress proxy
+        run: python -I trusted/msp-platform/scripts/terragrunt_egress_proxy.py stop

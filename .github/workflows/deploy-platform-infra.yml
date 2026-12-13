@@ -33,6 +33,7 @@ env:
   TF_VAR_patcher_docker_tls_secret_arn: ${{ vars.MSP_PATCHER_DOCKER_TLS_SECRET_ARN || '' }}
   TF_VAR_patcher_sandbox_image: ${{ vars.MSP_PATCHER_SANDBOX_IMAGE || 'msp-terraform-sandbox:1.10.5' }}
   TF_VAR_worker_subnet_cidr: ${{ vars.MSP_WORKER_SUBNET_CIDR || '' }}
+  TF_VAR_approved_secret_prefixes: ${{ vars.MSP_APPROVED_SECRET_PREFIXES || '' }}
 
 jobs:
   deploy:

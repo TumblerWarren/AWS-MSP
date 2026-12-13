@@ -184,7 +184,7 @@ def _read_local_tf_context(infra_root: Path, root_dir: str = "infra") -> str:
         return ""
     chunks: list[str] = []
     prefix = "" if rel_dir == "." else f"{rel_dir}/"
-    for path in sorted(tf_dir.glob("*.tf")):
+    for path in sorted(p for p in tf_dir.iterdir() if p.is_file() and (p.suffix in (".tf", ".tofu") or p.name == "terragrunt.hcl")):
         try:
             content = path.read_text(encoding="utf-8")
             chunks.append(f"### File: {prefix}{path.name}\n```hcl\n{content}\n```")
@@ -1856,7 +1856,7 @@ class Orchestrator:
         paths = validate_edit_paths(files, root_dir, allowed_files=allowed_files, work_dir=work_dir)
         warnings.extend([*paths["errors"], *paths["warnings"]])
         for rel in sorted(files):
-            if not rel.endswith((".tf", ".tofu", ".tf.json", ".tofu.json", ".terraform.lock.hcl")):
+            if not rel.endswith((".tf", ".tofu", ".tf.json", ".tofu.json", ".hcl", ".terraform.lock.hcl")):
                 continue
             candidate = work_dir / rel
             if any(part.is_symlink() for part in (candidate, *candidate.parents) if part != work_dir):
@@ -1886,7 +1886,7 @@ class Orchestrator:
         ).split("\0"))
         found: set[str] = set()
         for rel in sorted(files):
-            if not rel.endswith(".tf"):
+            if not rel.endswith((".tf", ".tofu")):
                 continue
             if rel in untracked:
                 lines = (work_dir / rel).read_text(encoding="utf-8").splitlines()
@@ -2137,7 +2137,7 @@ class Orchestrator:
                 adoptions = meta.get("approved_adoptions")
                 patch_kwargs = {}
                 edit_plan = None
-                if adoptions:
+                if adoptions and not (target_obj and target_obj.engine == "terragrunt"):
                     target_payload = self._target_payload(target_obj) if target_obj else {}
                     secret_names = frozenset(entry["name"] for entry in (target_payload.get("secret_vars") or []))
                     runtime_names = frozenset(target_payload.get("provider_variables") or {}) | secret_names

@@ -559,7 +559,10 @@ def _unit_paths(adapter, unit, diff: list[str]) -> list[str]:
 def _static_pr_checks(radius: BlastRadius, repo_dir: Path, base_sha: str, merged_tree: str,
                       diff: list[str]) -> tuple[list[str], list[str]]:
     """Check HCL additions across the whole diff and collect adapter notices."""
-    roots = sorted({c.unit.identity.path for c in radius.consumers} | set(radius.hcl_dirs))
+    root_set = {c.unit.identity.path for c in radius.consumers} | set(radius.hcl_dirs)
+    if any(c.unit.identity.engine == _TG_ENGINE for c in radius.consumers):
+        root_set |= {p.rsplit("/", 1)[0] if "/" in p else "." for p in radius.scoped_paths}
+    roots = sorted(root_set)
     static = run_git_static_check(base_sha, merged_tree, allowed_roots=roots, repo_dir=repo_dir)
     errors = list(static["errors"])
     review = list(static["warnings"])

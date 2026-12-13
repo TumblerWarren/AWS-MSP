@@ -291,7 +291,8 @@ resource "aws_ecs_task_definition" "platform" {
         { name = "MSP_WORKFLOWS_REF", value = var.workflows_ref },
         { name = "MSP_CENTRAL_RUNNER_REPO", value = var.central_runner_repo },
         { name = "MSP_TERRAFORM_REPOSITORIES", value = jsonencode(var.terraform_repositories) },
-        { name = "MSP_TERRAFORM_ROOTS", value = jsonencode(var.terraform_roots) }
+        { name = "MSP_TERRAFORM_ROOTS", value = jsonencode(var.terraform_roots) },
+        { name = "MSP_APPROVED_SECRET_PREFIXES", value = var.approved_secret_prefixes }
         ], local.worker_host == "" ? [] : [
         { name = "MSP_PATCHER_SANDBOX_BACKEND", value = "docker" },
         { name = "MSP_PATCHER_SANDBOX_IMAGE", value = local.worker_image },

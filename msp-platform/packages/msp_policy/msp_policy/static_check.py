@@ -10,7 +10,7 @@ from typing import Any, Iterable
 
 from .coverage import is_approved_remote_module, is_pinned_registry_module
 
-ALLOWED_PATCH_EXTENSIONS: frozenset[str] = frozenset({".tf", ".tofu", ".tfvars", ".json", ".tftpl"})
+ALLOWED_PATCH_EXTENSIONS: frozenset[str] = frozenset({".tf", ".tofu", ".tfvars", ".json", ".tftpl", ".hcl"})
 
 _DISALLOWED_HCL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("backend_block", re.compile(r'^\s*backend\s+"', re.IGNORECASE)),

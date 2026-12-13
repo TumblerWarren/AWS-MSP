@@ -1680,11 +1680,12 @@ class HclPlanAdapter:
 
     def _filtered_tree_files(self, repo_tree: RepoTree) -> dict[str, list[str]]:
         by_dir: dict[str, list[str]] = {}
+        suffixes = (".tf", ".tf.json", ".tofu", ".tofu.json") if self.engine == "opentofu" else (".tf", ".tf.json")
         for rel in sorted(repo_tree.files):
             posix = PurePosixPath(rel)
             if any(part in _IGNORED_DISCOVERY_DIRS for part in posix.parts):
                 continue
-            if rel.endswith((".tf", ".tf.json")):
+            if rel.endswith(suffixes):
                 parent = str(posix.parent)
                 by_dir.setdefault(parent, []).append(rel)
         return by_dir
@@ -1742,14 +1743,20 @@ class HclPlanAdapter:
                                     if target_dir != ".." and not target_dir.startswith("../"):
                                         referenced_local_modules.add(target_dir)
 
-                tf_ver_file = ".terraform-version" if d == "." else f"{d}/.terraform-version"
-                if tf_ver_file in repo_tree.files:
-                    try:
-                        ver = repo_tree.read_text(tf_ver_file).strip()
-                        if re.fullmatch(r"\d+\.\d+\.\d+", ver):
-                            prefills[d]["engine_version"] = ver
-                    except Exception:
-                        pass
+                ver_names = (".opentofu-version", ".terraform-version") if self.engine == "opentofu" else (".terraform-version",)
+                ver_candidates = [
+                    fname if d == "." else f"{d}/{fname}"
+                    for fname in ver_names
+                ] + [fname for fname in ver_names if d != "."]
+                for tf_ver_file in ver_candidates:
+                    if tf_ver_file in repo_tree.files:
+                        try:
+                            ver = repo_tree.read_text(tf_ver_file).strip()
+                            if re.fullmatch(r"\d+\.\d+\.\d+", ver):
+                                prefills[d]["engine_version"] = ver
+                                break
+                        except Exception:
+                            pass
                 var_files = [
                     PurePosixPath(f).name
                     for f in sorted(repo_tree.files)
