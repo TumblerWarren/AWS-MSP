@@ -167,8 +167,8 @@ resource "aws_instance" "worker" {
     registry         = split("/", aws_ecr_repository.sandbox.repository_url)[0]
     server_secret    = aws_secretsmanager_secret.worker["server"].arn
     tls_version      = var.worker_tls_version
-    secrets_endpoint = aws_vpc_endpoint.worker["secretsmanager"].dns_entry[0].dns_name
-    ecr_api_endpoint = aws_vpc_endpoint.worker["ecr.api"].dns_entry[0].dns_name
+    secrets_endpoint = try(aws_vpc_endpoint.worker["secretsmanager"].dns_entry[0].dns_name, "")
+    ecr_api_endpoint = try(aws_vpc_endpoint.worker["ecr.api"].dns_entry[0].dns_name, "")
     registry_ip      = data.aws_network_interface.registry_endpoint[0].private_ip
   })
 
