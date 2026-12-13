@@ -504,6 +504,8 @@ def test_discovery_fetches_variable_files_and_templates_for_compatibility():
     assert fetch("envs/prod/prod.tfvars")
     assert fetch("envs/prod/prod.tfvars.json")
     assert fetch("envs/prod/templates/user_data.tftpl")
+    assert fetch("package-lock.json")
+    assert fetch("apps/cdk/package-lock.json")
     assert not fetch(".github/workflows/x.tfvars")
 
 

@@ -502,3 +502,24 @@ def test_apply_policy_limits_execution_to_bound_stack():
     assert execution["Resource"] == STACK
     names = execution["Condition"]["StringLike"]["cloudformation:ChangeSetName"]
     assert names == ["msp-restore-*", STACK.split(":stack/")[0] + ":changeSet/msp-restore-*/*"]
+
+
+def test_cdk_lockfile_allows_nested_bundled_dependencies():
+    lock = {
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "app"},
+            "node_modules/aws-cdk-lib": {
+                "version": "2.278.0",
+                "resolved": "https://registry.npmjs.org/aws-cdk-lib/-/aws-cdk-lib-2.278.0.tgz",
+                "integrity": "sha512-" + "A" * 86 + "==",
+            },
+            "node_modules/aws-cdk-lib/node_modules/jsonschema": {"version": "1.5.0", "inBundle": True},
+        },
+    }
+    entries = list(cdk._lock_entries(lock))
+    assert len(entries) == 1 and entries[0][1] == "/aws-cdk-lib/-/aws-cdk-lib-2.278.0.tgz"
+
+    bad = {"lockfileVersion": 3, "packages": {"": {}, "node_modules/orphan": {"inBundle": True}}}
+    with pytest.raises(ValueError, match="bundle dependencies"):
+        list(cdk._lock_entries(bad))

@@ -257,7 +257,6 @@ def _should_fetch_for_discovery(rel_path: str) -> bool:
     name = posix.name
     lower = name.lower()
     if lower in (
-        "package-lock.json",
         "yarn.lock",
         "pnpm-lock.yaml",
         "tsconfig.json",
@@ -276,6 +275,7 @@ def _should_fetch_for_discovery(rel_path: str) -> bool:
         "cdk.json",
         "cdk.context.json",
         "package.json",
+        "package-lock.json",
         "samconfig.toml",
         "Pulumi.yaml",
         "Pulumi.yml",
@@ -316,6 +316,8 @@ async def _fetch_blob_texts(
         if path.endswith((".tf", ".tf.json", ".tofu", ".hcl", ".toml")) or PurePosixPath(path).name in (
             "cdk.json",
             "cdk.context.json",
+            "package.json",
+            "package-lock.json",
             "Pulumi.yaml",
             "Pulumi.yml",
             ".terraform-version",

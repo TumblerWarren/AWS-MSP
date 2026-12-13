@@ -2006,6 +2006,8 @@ class Orchestrator:
         target = self._verified_target_for(finding) or {}
         if finding.engine in {"cloudformation", "sam", "cdk"} or target.get("engine") in {"cloudformation", "sam", "cdk"}:
             raise HTTPException(409, "Update IaC is unavailable for CloudFormation, SAM and CDK until stack-bound approvals are supported.")
+        if finding.engine == "pulumi" or target.get("engine") == "pulumi":
+            raise HTTPException(409, "Update IaC is unavailable for Pulumi until the AI patcher supports Pulumi programs.")
         if self.settings.github_configured and not expected_fingerprint:
             raise HTTPException(status_code=422, detail="Review the finding's current evidence fingerprint before opening a PR.")
         self._assert_fresh_fingerprint(finding, expected_fingerprint)

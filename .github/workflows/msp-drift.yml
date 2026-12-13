@@ -141,12 +141,20 @@ jobs:
           lfs: false
           submodules: false
 
+      - name: Prepare sandbox image, plugins, and proxies if needed
+        id: sandbox
+        if: ${{ env.MSP_ENGINE == 'cdk' || env.MSP_ENGINE == 'pulumi' }}
+        env:
+          MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE || '' }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK || '' }}
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py setup ${{ env.MSP_ENGINE == 'pulumi' && '--no-registry' || '' }}
+
       - id: prepare
         name: Project safe HCL workspace
         env:
           MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE }}
-          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK }}
-          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK || steps.sandbox.outputs.cdk_registry_network }}
+          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY || steps.sandbox.outputs.cdk_registry_proxy }}
           MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY }}
           MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
           MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
@@ -174,7 +182,14 @@ jobs:
       - name: Run read-only Terraform drift plan in hardened container
         env:
           MSP_COMMIT_SHA: ${{ steps.prepare.outputs.commit_sha }}
+          MSP_PULUMI_PLUGIN_DIR: ${{ vars.MSP_PULUMI_PLUGIN_DIR || steps.sandbox.outputs.pulumi_plugin_dir }}
+          MSP_PULUMI_EGRESS_NETWORK: ${{ vars.MSP_PULUMI_EGRESS_NETWORK || steps.sandbox.outputs.pulumi_egress_network }}
+          MSP_PULUMI_EGRESS_PROXY: ${{ vars.MSP_PULUMI_EGRESS_PROXY || steps.sandbox.outputs.pulumi_egress_proxy }}
         run: python -I trusted/msp-platform/scripts/central_runner.py drift-plan
+
+      - name: Clean up sandbox proxies
+        if: always() && (env.MSP_ENGINE == 'cdk' || env.MSP_ENGINE == 'pulumi')
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py cleanup
 
       - name: Upload redacted drift report artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

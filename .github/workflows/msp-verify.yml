@@ -132,11 +132,20 @@ jobs:
           lfs: false
           submodules: false
 
+      - name: Prepare sandbox image, plugins, and proxies if needed
+        id: sandbox
+        if: ${{ env.MSP_ENGINE == 'cdk' || env.MSP_ENGINE == 'pulumi' }}
+        env:
+          MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE || '' }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK || '' }}
+          MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY || '' }}
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py setup ${{ env.MSP_ENGINE == 'pulumi' && '--no-registry' || '' }}
+
       - name: Check exact source and prepare the bound deployment unit
         env:
           MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE }}
-          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK }}
-          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK || steps.sandbox.outputs.cdk_registry_network }}
+          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY || steps.sandbox.outputs.cdk_registry_proxy }}
           MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY }}
           MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
           MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
@@ -163,7 +172,15 @@ jobs:
           role-session-name: msp-verify-${{ github.run_id }}
 
       - name: Verify AWS identity and the bound deployment unit
+        env:
+          MSP_PULUMI_PLUGIN_DIR: ${{ vars.MSP_PULUMI_PLUGIN_DIR || steps.sandbox.outputs.pulumi_plugin_dir }}
+          MSP_PULUMI_EGRESS_NETWORK: ${{ vars.MSP_PULUMI_EGRESS_NETWORK || steps.sandbox.outputs.pulumi_egress_network }}
+          MSP_PULUMI_EGRESS_PROXY: ${{ vars.MSP_PULUMI_EGRESS_PROXY || steps.sandbox.outputs.pulumi_egress_proxy }}
         run: python -I trusted/msp-platform/scripts/verify_target.py verify
+
+      - name: Clean up sandbox proxies
+        if: always() && (env.MSP_ENGINE == 'cdk' || env.MSP_ENGINE == 'pulumi')
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py cleanup
 
       - name: Record failed verification step
         if: failure()

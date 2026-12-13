@@ -141,11 +141,19 @@ data "aws_iam_policy_document" "ci_plan_s3_and_lock" {
     effect = "Deny"
     actions = [
       "secretsmanager:GetSecretValue",
-      "ssm:GetParameter",
       "ssm:GetParameters",
       "ssm:GetParametersByPath",
     ]
     resources = ["*"]
+  }
+
+  statement {
+    sid     = "DenySsmParameterOutsideIacSecrets"
+    effect  = "Deny"
+    actions = ["ssm:GetParameter"]
+    not_resources = [
+      "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/msp/iac-secrets/*",
+    ]
   }
 }
 

@@ -247,14 +247,24 @@ jobs:
           lfs: false
           submodules: false
 
+      - name: Prepare sandbox image, plugins, and proxies if needed
+        id: sandbox
+        if: ${{ env.MSP_ENGINE == 'cdk' || env.MSP_ENGINE == 'pulumi' }}
+        env:
+          MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE || '' }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK || '' }}
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py setup
+
       - name: Prepare the reviewed revision without AWS credentials
         env:
           MSP_RESTORE_STAGE: restore
           MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
           MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
           MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE }}
-          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK }}
-          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK || steps.sandbox.outputs.cdk_registry_network }}
+          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY || steps.sandbox.outputs.cdk_registry_proxy }}
+          MSP_PULUMI_REGISTRY_NETWORK: ${{ vars.MSP_PULUMI_REGISTRY_NETWORK || steps.sandbox.outputs.pulumi_registry_network }}
+          MSP_PULUMI_REGISTRY_PROXY: ${{ vars.MSP_PULUMI_REGISTRY_PROXY || steps.sandbox.outputs.pulumi_registry_proxy }}
           MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
 
@@ -281,7 +291,14 @@ jobs:
         name: Preview and gate the restore
         env:
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
+          MSP_PULUMI_PLUGIN_DIR: ${{ vars.MSP_PULUMI_PLUGIN_DIR || steps.sandbox.outputs.pulumi_plugin_dir }}
+          MSP_PULUMI_EGRESS_NETWORK: ${{ vars.MSP_PULUMI_EGRESS_NETWORK || steps.sandbox.outputs.pulumi_egress_network }}
+          MSP_PULUMI_EGRESS_PROXY: ${{ vars.MSP_PULUMI_EGRESS_PROXY || steps.sandbox.outputs.pulumi_egress_proxy }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-plan
+
+      - name: Clean up sandbox proxies
+        if: always() && (env.MSP_ENGINE == 'cdk' || env.MSP_ENGINE == 'pulumi')
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py cleanup
 
       - name: Upload redacted restore plan & policy verdict
         if: always()
@@ -418,10 +435,17 @@ jobs:
           lfs: false
           submodules: false
 
+      - name: Prepare sandbox image, plugins, and proxies if needed
+        id: sandbox
+        if: ${{ env.MSP_ENGINE == 'pulumi' }}
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py setup
+
       - name: Prepare pinned dependencies without AWS credentials
         env:
           EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
           MSP_RESTORE_STAGE: restore-apply
+          MSP_PULUMI_REGISTRY_NETWORK: ${{ vars.MSP_PULUMI_REGISTRY_NETWORK || steps.sandbox.outputs.pulumi_registry_network }}
+          MSP_PULUMI_REGISTRY_PROXY: ${{ vars.MSP_PULUMI_REGISTRY_PROXY || steps.sandbox.outputs.pulumi_registry_proxy }}
           MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
           MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
@@ -468,6 +492,8 @@ jobs:
         name: Verify the engineer's restore authorization and scope the apply role
         env:
           MSP_DRIFT_REPORT_BUCKET: ${{ vars.MSP_DRIFT_REPORT_BUCKET }}
+          MSP_PULUMI_EGRESS_NETWORK: ${{ vars.MSP_PULUMI_EGRESS_NETWORK || steps.sandbox.outputs.pulumi_egress_network }}
+          MSP_PULUMI_EGRESS_PROXY: ${{ vars.MSP_PULUMI_EGRESS_PROXY || steps.sandbox.outputs.pulumi_egress_proxy }}
           AWS_ACCESS_KEY_ID: ${{ steps.authorization-read.outputs.aws-access-key-id }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.authorization-read.outputs.aws-secret-access-key }}
           AWS_SESSION_TOKEN: ${{ steps.authorization-read.outputs.aws-session-token }}
@@ -490,7 +516,14 @@ jobs:
           REVIEWED_RENDERED_SHA: ${{ needs.plan-and-gate.outputs.rendered_sha }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
           MSP_PLAN_ROLE_ARN: ${{ steps.inputs.outputs.plan_role_arn }}
+          MSP_PULUMI_PLUGIN_DIR: ${{ vars.MSP_PULUMI_PLUGIN_DIR || steps.sandbox.outputs.pulumi_plugin_dir }}
+          MSP_PULUMI_EGRESS_NETWORK: ${{ vars.MSP_PULUMI_EGRESS_NETWORK || steps.sandbox.outputs.pulumi_egress_network }}
+          MSP_PULUMI_EGRESS_PROXY: ${{ vars.MSP_PULUMI_EGRESS_PROXY || steps.sandbox.outputs.pulumi_egress_proxy }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-apply
+
+      - name: Clean up sandbox proxies
+        if: always() && env.MSP_ENGINE == 'pulumi'
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py cleanup
 
   verify:
     name: Verify Restored Resources
@@ -571,6 +604,11 @@ jobs:
           lfs: false
           submodules: false
 
+      - name: Prepare sandbox image, plugins, and proxies if needed
+        id: sandbox
+        if: ${{ env.MSP_ENGINE == 'pulumi' }}
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py setup --no-registry
+
       - name: Prepare pinned dependencies without AWS credentials
         env:
           EXPECTED_COMMIT: ${{ needs.plan-and-gate.outputs.validated_commit }}
@@ -601,4 +639,11 @@ jobs:
       - name: Verify restored resources with fresh drift detection
         env:
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
+          MSP_PULUMI_PLUGIN_DIR: ${{ vars.MSP_PULUMI_PLUGIN_DIR || steps.sandbox.outputs.pulumi_plugin_dir }}
+          MSP_PULUMI_EGRESS_NETWORK: ${{ vars.MSP_PULUMI_EGRESS_NETWORK || steps.sandbox.outputs.pulumi_egress_network }}
+          MSP_PULUMI_EGRESS_PROXY: ${{ vars.MSP_PULUMI_EGRESS_PROXY || steps.sandbox.outputs.pulumi_egress_proxy }}
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-verify
+
+      - name: Clean up sandbox proxies
+        if: always() && env.MSP_ENGINE == 'pulumi'
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py cleanup

@@ -40,8 +40,12 @@ def _lock_entries(lock):
     for path, entry in entries.items():
         if not path:
             continue
-        if not isinstance(entry, dict) or entry.get("link") or entry.get("inBundle") or entry.get("hasInstallScript"):
+        if not isinstance(entry, dict) or entry.get("link") or entry.get("hasInstallScript"):
             raise ValueError("CDK dependencies cannot use links, bundle dependencies, or require install scripts")
+        if entry.get("inBundle"):
+            if "/node_modules/" not in path or path.rsplit("/node_modules/", 1)[0] not in entries:
+                raise ValueError("CDK dependencies cannot use links, bundle dependencies, or require install scripts")
+            continue
         raw = entry.get("resolved")
         parsed = urlsplit(raw if isinstance(raw, str) else "")
         if (parsed.scheme != "https" or parsed.netloc != "registry.npmjs.org" or parsed.query or parsed.fragment or

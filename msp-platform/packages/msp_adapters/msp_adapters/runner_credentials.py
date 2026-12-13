@@ -105,7 +105,8 @@ def _ambient_plan_session(target: dict[str, Any]) -> dict[str, str] | None:
 
 
 def assume_plan_session(target: dict[str, Any], policy: dict[str, Any] | None) -> dict[str, str]:
-    ambient = _ambient_plan_session(target)
+    use_ambient = policy is None or os.environ.get("MSP_SCOPED_SESSIONS") != "1"
+    ambient = _ambient_plan_session(target) if use_ambient else None
     if ambient is not None:
         return ambient
     hub_role = os.environ.get("MSP_HUB_PLAN_ROLE_ARN", "")

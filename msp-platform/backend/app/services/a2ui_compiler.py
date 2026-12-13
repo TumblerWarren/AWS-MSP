@@ -676,7 +676,7 @@ def compile_decision_surface(finding: Finding, report: dict[str, Any] | None = N
             default_import_id=str(import_id) if import_id else None,
         )
 
-        if finding.engine in {"cloudformation", "sam", "cdk"}:
+        if finding.engine in {"cloudformation", "sam", "cdk", "pulumi"}:
             options = [option for option in options if option["execution_kind"] != "terraform_pr"]
 
         # Store defaults per option so switching choices never leaks values between options.

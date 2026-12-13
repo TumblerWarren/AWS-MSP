@@ -268,3 +268,75 @@ def test_apply_reads_only_the_receipt_path_the_restore_workflow_provides():
     assert "$RUNNER_TEMP/reviewed.tfplan" in workflow
     assert "REVIEWED_PLAN_PATH" not in workflow
     assert "REVIEWED_PLAN_PATH" not in Path(runner.__file__).read_text(encoding="utf-8")
+
+
+def test_assume_plan_session_bypasses_ambient_when_scoped_sessions_enabled(monkeypatch):
+    monkeypatch.setenv("MSP_SCOPED_SESSIONS", "1")
+    monkeypatch.setattr(runner_credentials, "_ambient_plan_session", lambda target: {"AWS_SESSION_TOKEN": "ambient"})
+    monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_URL", raising=False)
+    monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", raising=False)
+    binding = {"region": "ap-south-1", "account_id": "123456789012", "plan_role_arn": "arn:aws:iam::123456789012:role/p"}
+    with pytest.raises(ValueError, match="OIDC"):
+        runner_credentials.assume_plan_session(binding, {"Version": "2012-10-17", "Statement": []})
+
+
+def test_pulumi_update_iac_is_cleanly_refused(tmp_path):
+    import asyncio
+    from fastapi import HTTPException
+    from app.config import Settings
+    from app.models import Finding
+    from app.services.orchestrator import Orchestrator
+    from app.store import Store
+
+    store = Store(f"sqlite:///{tmp_path / 'p.db'}")
+    store.init_db()
+    finding = store.save_finding(Finding(
+        address="urn:pulumi:dev::app::aws:sqs/queue:Queue::q", resource_type="aws:sqs/queue:Queue",
+        resource_name="q", drift_kind="modified", engine="pulumi", repo="acme/infra", root_dir=".", workspace="dev",
+        account_id="123456789012", region="ap-south-1", fingerprint="f" * 64, drift_hash="d" * 64,
+    ))
+    orch = Orchestrator(store, Settings(_env_file=None, database_url=f"sqlite:///{tmp_path / 'p.db'}"))
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(orch.decide_update_iac(finding.id, decided_by="eng", rationale="r", expected_fingerprint=finding.fingerprint))
+    assert exc.value.status_code == 409 and "Pulumi" in exc.value.detail
+
+
+def test_sandbox_setup_builds_and_cleans_up_proxies(tmp_path, monkeypatch):
+    import importlib
+    import sys
+
+    scripts_dir = str(REPO_ROOT / "msp-platform/scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    setup_mod = importlib.import_module("sandbox_setup")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "candidate/stacks/app").mkdir(parents=True)
+    (tmp_path / "candidate/stacks/app/package-lock.json").write_text(
+        json.dumps({"lockfileVersion": 3, "packages": {"node_modules/@pulumi/aws": {"version": "7.55.0"}}}),
+        encoding="utf-8",
+    )
+    out_file = tmp_path / "out.txt"
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+    monkeypatch.setenv("MSP_ENGINE", "pulumi")
+    monkeypatch.setenv("MSP_PULUMI_IMAGE", "pulumi@sha256:" + "a" * 64)
+    monkeypatch.setenv("MSP_TARGET", json.dumps(target()))
+    for k in ("MSP_PULUMI_PLUGIN_DIR", "MSP_PULUMI_REGISTRY_NETWORK", "MSP_PULUMI_EGRESS_NETWORK"):
+        monkeypatch.delenv(k, raising=False)
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="READY\n", stderr="")
+
+    monkeypatch.setattr(setup_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(setup_mod.subprocess, "check_output", lambda cmd, **k: "172.20.0.2\n")
+    setup_mod.cmd_setup(SimpleNamespace(needs_registry=True, needs_egress=True, needs_plugins=True))
+    written = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert written["pulumi_registry_proxy"] == "http://172.20.0.2:8080"
+    assert written["pulumi_egress_proxy"] == "http://172.20.0.2:8443"
+    assert Path(written["pulumi_plugin_dir"]).name == "pulumi-plugins"
+    setup_mod.cmd_cleanup(SimpleNamespace())
+    assert any(c[:3] == ["docker", "rm", "-f"] for c in calls)
+    assert any(c[:3] == ["docker", "network", "rm"] for c in calls)

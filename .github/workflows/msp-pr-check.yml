@@ -292,6 +292,14 @@ jobs:
           name: msp-approval-record
           path: approval
 
+      - name: Prepare sandbox image and registry proxy if needed
+        id: sandbox
+        if: ${{ env.MSP_ENGINE == 'cdk' || env.MSP_ENGINE == 'pulumi' || contains(inputs.consumer_targets, '"cdk"') || contains(inputs.consumer_targets, '"pulumi"') }}
+        env:
+          MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE || '' }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK || '' }}
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py setup --no-egress --no-plugins
+
       - id: consumers
         name: Resolve every affected onboarded unit (no AWS credentials)
         env:
@@ -305,10 +313,14 @@ jobs:
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
           MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE }}
-          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK }}
-          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK || steps.sandbox.outputs.cdk_registry_network }}
+          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY || steps.sandbox.outputs.cdk_registry_proxy }}
           MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY }}
         run: python -I trusted/msp-platform/scripts/central_runner.py pr-consumers
+
+      - name: Clean up sandbox proxies
+        if: always() && (env.MSP_ENGINE == 'cdk' || env.MSP_ENGINE == 'pulumi' || contains(inputs.consumer_targets, '"cdk"') || contains(inputs.consumer_targets, '"pulumi"'))
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py cleanup
 
       - name: Upload consumer resolution report
         if: always()
@@ -434,6 +446,14 @@ jobs:
           name: msp-approval-record
           path: approval
 
+      - name: Prepare sandbox image, plugins, and proxies if needed
+        id: sandbox
+        if: ${{ env.MSP_ENGINE == 'cdk' || env.MSP_ENGINE == 'pulumi' }}
+        env:
+          MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE || '' }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK || '' }}
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py setup
+
       - id: prepare
         name: Select this unit and prepare it without credentials
         env:
@@ -447,8 +467,10 @@ jobs:
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
           MSP_CDK_NODE20_IMAGE: ${{ vars.MSP_CDK_NODE20_IMAGE }}
-          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK }}
-          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY }}
+          MSP_CDK_REGISTRY_NETWORK: ${{ vars.MSP_CDK_REGISTRY_NETWORK || steps.sandbox.outputs.cdk_registry_network }}
+          MSP_CDK_REGISTRY_PROXY: ${{ vars.MSP_CDK_REGISTRY_PROXY || steps.sandbox.outputs.cdk_registry_proxy }}
+          MSP_PULUMI_REGISTRY_NETWORK: ${{ vars.MSP_PULUMI_REGISTRY_NETWORK || steps.sandbox.outputs.pulumi_registry_network }}
+          MSP_PULUMI_REGISTRY_PROXY: ${{ vars.MSP_PULUMI_REGISTRY_PROXY || steps.sandbox.outputs.pulumi_registry_proxy }}
           MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY }}
           MSP_MODULE_REGISTRY_TOKENS: ${{ secrets.MSP_MODULE_REGISTRY_TOKENS }}
           MSP_MODULE_GIT_TOKENS: ${{ secrets.MSP_MODULE_GIT_TOKENS }}
@@ -513,7 +535,14 @@ jobs:
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
           PR_BRANCH: ${{ needs.prepare.outputs.branch }}
+          MSP_PULUMI_PLUGIN_DIR: ${{ vars.MSP_PULUMI_PLUGIN_DIR || steps.sandbox.outputs.pulumi_plugin_dir }}
+          MSP_PULUMI_EGRESS_NETWORK: ${{ vars.MSP_PULUMI_EGRESS_NETWORK || steps.sandbox.outputs.pulumi_egress_network }}
+          MSP_PULUMI_EGRESS_PROXY: ${{ vars.MSP_PULUMI_EGRESS_PROXY || steps.sandbox.outputs.pulumi_egress_proxy }}
         run: python -I trusted/msp-platform/scripts/central_runner.py pr-gate
+
+      - name: Clean up sandbox proxies
+        if: always() && (env.MSP_ENGINE == 'cdk' || env.MSP_ENGINE == 'pulumi')
+        run: python -I trusted/msp-platform/scripts/sandbox_setup.py cleanup
 
       - name: Record this unit's job outcome
         if: always()
