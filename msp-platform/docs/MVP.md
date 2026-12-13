@@ -144,3 +144,32 @@ State-reader can read any `*.tfstate` object in any bucket of its own account; s
 ### Update IaC PR grouping
 
 Bindings default to `pr_group=repo`, sharing one repository PR. Engineers can approve `pr_group=root` for a root with its own deploy action; CI proposes this with provenance. Workspaces of one root stay together. Patches touching a shared file automatically combine their groups, with an audit/result explanation. Each PR has independent approvals and crash recovery. A held same-resource restore waits only for its group's merge. Every item still requires a decision, restores run per state workspace, and a second repository batch waits until every PR and restore finishes. The five hard blocks and two human checkpoints are unchanged.
+
+## Cost
+
+Planning estimate for ap-south-1, 730 hours/month, USD before tax and credits:
+about $103/month before and $60/month after (about $43 saved). Assumptions:
+Fargate $38 on-demand becomes $11.40 Spot (assumed 70% discount; prices and
+availability vary), worker $32 becomes $16, three single-AZ interface endpoints
+$24, one public IPv4 $3.65 ($0.005/hour), five secrets $2, and 30 GB gp3 about
+$2.88. EFS stays and currently costs cents. Logs, requests, image storage,
+transfer, CPU surplus credits and AI usage are additional.
+
+Run `.github/workflows/platform-power.yml` with state `off` to scale ECS to zero
+and stop the worker; `on` resumes both and prints the new public app URL on port
+8080. Paused baseline is about $29/month: endpoints, secrets and disk remain
+billed. EFS and stored data remain intact. A hosting deployment
+(`deploy-platform-infra.yml`, `host_on_aws_fargate=true`) also starts a stopped
+worker and restores desired count 1. Power and deploy share a concurrency lock.
+
+The 2 GiB worker retains one coding session at a time; its container limit is
+1536 MiB including tmpfs, leaving about 512 MiB for the OS and Docker. SQLite/EFS
+retains single-writer deployment settings. Spot interruptions can cause downtime.
+FARGATE is registered for an explicit on-demand switch; its zero weight does
+not automatically provide fallback when Spot capacity is unavailable.
+
+The interface endpoints remain private. Removing them could save about $24/month
+plus processing, but ECR and Secrets Manager would need public HTTPS via a public
+worker address and internet route (retaining Docker ingress restrictions), or a
+NAT gateway. Public IPv4 costs about $3.65/month; NAT hourly and processing charges
+can exceed endpoint savings. That isolation change needs a separate decision.

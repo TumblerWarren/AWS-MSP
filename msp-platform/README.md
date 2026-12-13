@@ -107,7 +107,7 @@ Set `MSP_PATCHER_SANDBOX_BACKEND=docker` in the backend environment. Set `MSP_PA
 
 For **ECS Fargate**, leave the two external-worker variables empty to provision a managed worker automatically. The deploy workflow publishes the sandbox image to ECR, creates the TLS bundles in Secrets Manager, and starts a dedicated private EC2 worker. Terraform attaches the worker endpoint and client secret to the ECS task. The workflow then starts a one-off Fargate task that connects over TLS, runs `terraform version` in an isolated sandbox, and cleans it up.
 
-The managed worker is one always-on `t3.medium` with an encrypted disk and private service endpoints. The app runs one coding session at a time. If the default worker subnet overlaps an existing subnet, set `MSP_WORKER_SUBNET_CIDR` to a free range inside the platform VPC. Apply the updated bootstrap IAM policy before deploying with the repository's OIDC role.
+The managed worker is one always-on `t3.small` with an encrypted disk and private service endpoints. The app runs one coding session at a time. If the default worker subnet overlaps an existing subnet, set `MSP_WORKER_SUBNET_CIDR` to a free range inside the platform VPC. Apply the updated bootstrap IAM policy before deploying with the repository's OIDC role.
 
 The deploy workflow issues new TLS bundles when the current bundles are at least 60 days old. Run the workflow before the certificates expire at 90 days. TLS rotation, sandbox image changes, and AMI updates can replace the single worker, so schedule those redeployments when no patch is running.
 
