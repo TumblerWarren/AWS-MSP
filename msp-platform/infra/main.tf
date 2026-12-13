@@ -259,6 +259,9 @@ resource "aws_ecs_task_definition" "platform" {
       name      = "msp-platform"
       image     = "${aws_ecr_repository.platform.repository_url}${startswith(var.container_image_tag, "sha256:") ? "@" : ":"}${var.container_image_tag}"
       essential = true
+      mountPoints = var.deploy_ecs_service ? [
+        { sourceVolume = "platform-data", containerPath = "/data", readOnly = false }
+      ] : []
       portMappings = [
         {
           containerPort = 8080
@@ -268,6 +271,7 @@ resource "aws_ecs_task_definition" "platform" {
       ]
       environment = concat([
         { name = "MSP_AWS_REGION", value = var.aws_region },
+        { name = "MSP_DATABASE_URL", value = var.deploy_ecs_service ? "sqlite:////data/msp.db" : "sqlite:///./msp.db" },
         { name = "MSP_HUB_ACCOUNT_ID", value = data.aws_caller_identity.current.account_id },
         { name = "MSP_ROLE_PREFIX", value = var.role_prefix },
         { name = "MSP_ORGANIZATION_ID", value = var.organization_id },
@@ -306,6 +310,20 @@ resource "aws_ecs_task_definition" "platform" {
       }
     }
   ])
+
+  dynamic "volume" {
+    for_each = var.deploy_ecs_service ? [1] : []
+    content {
+      name = "platform-data"
+      efs_volume_configuration {
+        file_system_id     = aws_efs_file_system.platform_data[0].id
+        transit_encryption = "ENABLED"
+        authorization_config {
+          access_point_id = aws_efs_access_point.platform_data[0].id
+        }
+      }
+    }
+  }
 
   lifecycle {
     precondition {
@@ -357,14 +375,17 @@ resource "aws_ecs_service" "platform" {
   task_definition = aws_ecs_task_definition.platform.arn
   desired_count   = 1
   launch_type     = "FARGATE"
+  # One SQLite writer at a time on the shared volume: stop the old task before starting the new one.
+  deployment_minimum_healthy_percent = 0
+  deployment_maximum_percent         = 100
 
   network_configuration {
-    subnets          = setsubtract(toset(data.aws_subnets.default[0].ids), toset(aws_subnet.worker[*].id))
+    subnets          = local.service_subnets
     security_groups  = [aws_security_group.platform_service[0].id]
     assign_public_ip = true
   }
 
-  depends_on = [aws_iam_role_policy.ecs_execution_secrets, aws_instance.worker]
+  depends_on = [aws_iam_role_policy.ecs_execution_secrets, aws_instance.worker, aws_efs_mount_target.platform_data]
 
   lifecycle {
     precondition {
