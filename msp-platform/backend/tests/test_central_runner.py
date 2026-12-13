@@ -381,6 +381,18 @@ def test_verify_target_receipt_and_role_separation(monkeypatch, tmp_path: Path):
     with pytest.raises(ValueError, match="MSP_APPROVED_PLAN_ROLES"):
         central_runner.check_approved_role("arn:aws:iam::123456789012:role/msp-apply", kind="plan")
 
+    # Member plan roles chained from the approved hub plan role are permitted without a separate allowlist
+    monkeypatch.delenv("MSP_APPROVED_PLAN_ROLES", raising=False)
+    monkeypatch.delenv("MSP_APPROVED_APPLY_ROLES", raising=False)
+    monkeypatch.delenv("MSP_APPROVED_ROLES", raising=False)
+    monkeypatch.setenv("MSP_HUB_PLAN_ROLE_ARN", "arn:aws:iam::111111111111:role/msp-ci-plan-readonly")
+    monkeypatch.setenv("MSP_APPROVED_ROLE", "arn:aws:iam::111111111111:role/msp-ci-plan-readonly")
+    central_runner.check_approved_role("arn:aws:iam::222222222222:role/msp-member-plan", kind="plan")
+    with pytest.raises(ValueError, match="approved plan role"):
+        central_runner.check_approved_role("arn:aws:iam::222222222222:role/evil", kind="plan")
+    with pytest.raises(ValueError, match="approved apply role"):
+        central_runner.check_approved_role("arn:aws:iam::222222222222:role/msp-member-plan", kind="apply")
+
     compact_policy = json.dumps(central_runner.plan_session_policy(parsed), separators=(",", ":"))
     assert len(compact_policy) <= 2048
 

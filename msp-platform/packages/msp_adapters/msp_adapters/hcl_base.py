@@ -474,6 +474,16 @@ def check_approved_role(role_arn: str, *, kind: str = "plan") -> None:
     else:
         single = os.environ.get("MSP_APPROVED_ROLE", "").strip()
     if single:
+        hub_plan = os.environ.get("MSP_HUB_PLAN_ROLE_ARN", "").strip()
+        prefix = os.environ.get("MSP_ROLE_PREFIX", "").strip()
+        role_pattern = rf"{re.escape(prefix)}member-plan" if prefix else r"[A-Za-z0-9+=,.@_-]*member-plan"
+        if (
+            kind == "plan"
+            and hub_plan
+            and single == hub_plan
+            and re.fullmatch(rf"arn:aws[a-z-]*:iam::[0-9]{{12}}:role/{role_pattern}", role_arn)
+        ):
+            return
         require(role_arn == single, f"Target must use the approved {kind} role.")
         return
     raise ValueError("Configure MSP_APPROVED_ROLES or the approved IAM role secret before running central runner.")
