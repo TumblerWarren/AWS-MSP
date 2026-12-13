@@ -1,3 +1,5 @@
+[Pause status and resume guide](STATUS-AND-RESUME.md) ? current handoff and remaining work.
+
 # Goal: a complete, working product (Ballast, working name MSP)
 
 The product is done when every check below passes on the real AWS org and the three real IaC repos, from a clean push
