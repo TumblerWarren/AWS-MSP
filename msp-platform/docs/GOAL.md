@@ -85,3 +85,15 @@ Record each check as it passes, with the commit and the run or evidence link.
   with sandbox deployments restricted to main and no required reviewers. No IAM role was changed by hand.
 - 2026-12-13 check 12 passed after integrating remote bootstrap/docs/cost changes and the caller-job status fix:
   backend 1296 passed, 2 skipped; all 8 workflow YAML files parsed. Frontend was unchanged since its passing checks.
+- 2026-12-13 live loop stopped as instructed when the supplied hub session returned ExpiredTokenException.
+  Refresh profile hub in C:\Users\sdsan\.msp-agent\credentials before resuming AWS verification or injection.
+  Check 7 partial: edge adoption PR [4](https://github.com/TumblerWarren/msp-iac-edge-platform/pull/4),
+  head 39276ce5f38b68e297860ef38c83a30abff1f3a4; policy run 49143967122 was running at handoff. Not merged.
+  Compute adoption returned HTTP 500 again after its fresh scan; its latest cause needs inspection with a fresh session.
+  Checks 7 and 8 remain incomplete. Injected retention=90 remains in compute, edge prod, orders and payments;
+  orders billing SQS VisibilityTimeout=240 also remains. No AWS resource was deleted.
+- 2026-12-13 local follow-up fixes: detect branch movement before publishing a repository decision and refresh
+  unchanged drift automatically; recover interrupted restore-only batches without assuming patch updates exist.
+  Backend 1298 passed, 2 skipped; all 8 workflow YAML files parsed. These follow-ups are committed locally but
+  not deployed: the last pushed/deployed master is 37d25b158e2c25310ceeaf8fbbc2977265fe8b57,
+  deployment [49142785392](https://github.com/TumblerWarren/AWS-MSP/actions/runs/49142785392) succeeded.

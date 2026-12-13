@@ -89,6 +89,33 @@ def test_stale_fingerprint_refreshes_instead_of_conflict(tmp_path, monkeypatch):
     refresh.assert_awaited_once()
 
 
+def test_branch_merge_refreshes_before_patching(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    _, orch, service = setup(tmp_path)
+    orch.settings.github_repo, orch.settings.github_token = "acme/infra", "test"
+    target = {"repo": "acme/infra", "branch": "main"}
+    monkeypatch.setattr(orch, "_verified_target_for", lambda finding: target)
+    head = AsyncMock(return_value="new-head")
+    monkeypatch.setattr(orch, "_repo_workflow_client", lambda target: SimpleNamespace(get_branch_head=head))
+    refresh, dispatch = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(service, "refresh", refresh)
+    monkeypatch.setattr(service, "dispatch", dispatch)
+    asyncio.run(service.submit("acme/infra", request(service), "engineer", None))
+    refresh.assert_awaited_once()
+    dispatch.assert_not_awaited()
+    head.assert_awaited_once_with("main")
+
+
+def test_restore_only_batch_recovers_without_patch_updates(tmp_path):
+    store, _, service = setup(tmp_path)
+    store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra",
+        request_id="interrupted", status="running", lanes_json=json.dumps({"plan": {"restores": [{}]}})))
+    asyncio.run(service.advance())
+    batch = store.list_repository_batches("acme/infra")[0]
+    assert batch.status == "needs_decisions"
+    assert batch.active_repo is None
+
+
 def test_refresh_with_new_drift_requires_new_decision(tmp_path, monkeypatch):
     store, _, service = setup(tmp_path)
     batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra",

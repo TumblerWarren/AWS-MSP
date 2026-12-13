@@ -139,6 +139,17 @@ class RepositoryDecisions:
             self.surface(f)["decisionVersion"] != by_id[f.id].decision_version or
             self.o._review_error(f, self.o._verified_target_for(f)))]
         try:
+            if self.o.settings.github_configured:
+                heads = {}
+                for finding in findings:
+                    target = self.o._verified_target_for(finding)
+                    if finding.id not in by_id or not target:
+                        continue
+                    key = (target["repo"], target.get("branch") or "main")
+                    if key not in heads:
+                        heads[key] = await self.o._repo_workflow_client(target).get_branch_head(key[1])
+                    if heads[key] and heads[key] != finding.commit_sha and finding not in stale:
+                        stale.append(finding)
             if stale:
                 await self.refresh(batch, stale)
             else:
@@ -527,9 +538,11 @@ class RepositoryDecisions:
                         continue
                     elif lanes.get("final_status"):
                         self.save(batch, "waiting_pr" if prs else "waiting_restore" if lanes.get("restore_runs") else "needs_decisions")
-                    elif lanes.get("pr_groups") or lanes.get("plan"):
+                    elif lanes.get("pr_groups") or lanes.get("plan", {}).get("updates"):
                         data = json.loads(batch.request_json)
                         await self.publish_groups(batch, lanes["plan"]["updates"], data["actor"])
+                    elif lanes.get("plan"):
+                        self.save(batch, "waiting_restore" if lanes.get("restore_runs") else "needs_decisions")
                     elif prs:  # legacy single-operation batches
                         self.save(batch, "waiting_pr")
                 lanes = json.loads(batch.lanes_json)
