@@ -42,7 +42,9 @@ def test_render_and_validate():
         data = yaml.safe_load(text)
         assert data[True]["workflow_dispatch"]["inputs"]
         assert data["jobs"]["msp"]["uses"] == f"example/worker/{path}@{SHA}"
-        assert "secrets" not in data["jobs"]["msp"]
+        assert data["jobs"]["msp"]["secrets"] == "inherit"
+        reusable = yaml.safe_load((ROOT / path).read_text())[True]["workflow_call"]
+        assert set(data["jobs"]["msp"]["with"]) == set(reusable["inputs"])
         assert repo_workflows.validate_caller(text.replace("\n", "\r\n"), text)
         assert not repo_workflows.validate_caller(None, text)
         assert not repo_workflows.validate_caller(text + "# edited\n", text)
@@ -219,3 +221,42 @@ def test_caller_input_contract_matches_published_workflows():
     for path, caller in repo_workflows.render_callers("example/worker", SHA).items():
         called = yaml.safe_load((ROOT / path).read_text())
         assert yaml.safe_load(caller)[True]["workflow_dispatch"]["inputs"] == called[True]["workflow_call"]["inputs"]
+
+
+@pytest.mark.asyncio
+async def test_caller_status_preserves_existing_install_pr_url():
+    gh = SimpleNamespace(read_file=AsyncMock(return_value=None), default_branch="main")
+    url = "https://github.com/example/infra/pull/32"
+    status = await repo_workflows.caller_status(
+        Settings(_env_file=None, workflows_ref=SHA),
+        {"repo": REPO, "workflow_install_url": url}, gh)
+    assert status["workflow_install_url"] == url
+    assert url in status["message"]
+
+
+@pytest.mark.asyncio
+async def test_install_retries_with_a_new_branch_after_closed_pr(monkeypatch):
+    monkeypatch.setattr(GitHubClient, "read_file", AsyncMock(return_value=None))
+    find = AsyncMock(side_effect=[{"state": "closed", "html_url": "old"}, None])
+    monkeypatch.setattr(GitHubClient, "find_branch_pull_request", find)
+    monkeypatch.setattr(GitHubClient, "get_branch_head", AsyncMock(return_value="a" * 40))
+    commit = AsyncMock()
+    monkeypatch.setattr(GitHubClient, "commit_workflow_files", commit)
+    monkeypatch.setattr(GitHubClient, "open_pull_request", AsyncMock(return_value={"html_url": "new"}))
+    result = await repo_workflows.install_callers(Settings(_env_file=None, workflows_ref=SHA), {"repo": REPO})
+    assert result["workflow_install_url"] == "new"
+    assert commit.await_args.args[0].endswith("-" + "a" * 12)
+
+
+@pytest.mark.asyncio
+async def test_workflow_commit_recovers_branch_left_before_pr_failure(monkeypatch):
+    calls = []
+    def respond(request):
+        calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
+        return httpx.Response(200, json={"tree": {"sha": "tree"}, "sha": "commit"})
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
+    gh = GitHubClient(REPO, "fake", "main")
+    monkeypatch.setattr(gh, "get_branch_head", AsyncMock(return_value="a" * 40))
+    await gh.commit_workflow_files("msp/install-workflows-test", {".github/workflows/msp-verify.yml": "test"})
+    assert calls[-1] == ("PATCH", f"/repos/{REPO}/git/refs/heads/msp/install-workflows-test", {"sha": "commit", "force": True})

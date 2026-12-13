@@ -195,7 +195,7 @@ resource "aws_secretsmanager_secret" "github_token" {
 resource "aws_secretsmanager_secret_version" "github_token" {
   count         = var.deploy_ecs_service ? 1 : 0
   secret_id     = aws_secretsmanager_secret.github_token[0].id
-  secret_string = var.github_token != "" ? var.github_token : "unset"
+  secret_string = var.github_token
 }
 
 resource "aws_secretsmanager_secret" "api_token" {
@@ -210,6 +210,18 @@ resource "aws_secretsmanager_secret_version" "api_token" {
   secret_string = var.api_token != "" ? var.api_token : "unset"
 }
 
+resource "aws_secretsmanager_secret" "agent_token" {
+  count                   = var.deploy_ecs_service ? 1 : 0
+  name_prefix             = "msp-platform/agent-token-"
+  recovery_window_in_days = 0
+}
+
+resource "aws_secretsmanager_secret_version" "agent_token" {
+  count         = var.deploy_ecs_service ? 1 : 0
+  secret_id     = aws_secretsmanager_secret.agent_token[0].id
+  secret_string = var.agent_token
+}
+
 data "aws_iam_policy_document" "ecs_execution_secrets" {
   count = var.deploy_ecs_service ? 1 : 0
   statement {
@@ -221,6 +233,7 @@ data "aws_iam_policy_document" "ecs_execution_secrets" {
     resources = concat([
       aws_secretsmanager_secret.github_token[0].arn,
       aws_secretsmanager_secret.api_token[0].arn,
+      aws_secretsmanager_secret.agent_token[0].arn,
     ], local.worker_client == "" ? [] : [local.worker_client])
   }
 }
@@ -255,6 +268,9 @@ resource "aws_ecs_task_definition" "platform" {
       ]
       environment = concat([
         { name = "MSP_AWS_REGION", value = var.aws_region },
+        { name = "MSP_HUB_ACCOUNT_ID", value = data.aws_caller_identity.current.account_id },
+        { name = "MSP_ROLE_PREFIX", value = var.role_prefix },
+        { name = "MSP_ORGANIZATION_ID", value = var.organization_id },
         { name = "MSP_OPERATION_TABLE", value = aws_dynamodb_table.operations.name },
         { name = "MSP_BEDROCK_REGION", value = var.bedrock_region },
         { name = "MSP_STRANDS_MODEL_ID", value = var.strands_model_id },
@@ -275,7 +291,8 @@ resource "aws_ecs_task_definition" "platform" {
       ])
       secrets = var.deploy_ecs_service ? concat([
         { name = "MSP_GITHUB_TOKEN", valueFrom = aws_secretsmanager_secret.github_token[0].arn },
-        { name = "MSP_API_TOKEN", valueFrom = aws_secretsmanager_secret.api_token[0].arn }
+        { name = "MSP_API_TOKEN", valueFrom = aws_secretsmanager_secret.api_token[0].arn },
+        { name = "MSP_AGENT_TOKEN", valueFrom = aws_secretsmanager_secret.agent_token[0].arn }
         ], local.worker_client == "" ? [] : [
         { name = "MSP_PATCHER_DOCKER_TLS_JSON", valueFrom = local.managed_worker ? "${local.worker_client}:::${var.worker_tls_version}" : local.worker_client }
       ]) : []
@@ -351,8 +368,8 @@ resource "aws_ecs_service" "platform" {
 
   lifecycle {
     precondition {
-      condition     = length(var.allowed_ui_cidrs) > 0 && !contains(var.allowed_ui_cidrs, "0.0.0.0/0") && length(trimspace(var.api_token)) > 0
-      error_message = "Deploying public Fargate service requires explicit restricted allowed_ui_cidrs (no 0.0.0.0/0) and non-empty api_token."
+      condition     = length(var.allowed_ui_cidrs) > 0 && !contains(var.allowed_ui_cidrs, "0.0.0.0/0") && length(trimspace(var.api_token)) > 0 && length(trimspace(var.github_token)) > 0 && length(trimspace(var.agent_token)) > 0 && trimspace(var.agent_token) != trimspace(var.api_token)
+      error_message = "Deploying public Fargate service requires explicit restricted allowed_ui_cidrs (no 0.0.0.0/0) and non-empty api_token, github_token and a distinct agent_token."
     }
   }
 }

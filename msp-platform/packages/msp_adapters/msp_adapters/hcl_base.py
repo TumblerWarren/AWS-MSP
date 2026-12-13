@@ -779,10 +779,12 @@ def restore_backend_config(root: Path, target: dict[str, Any] | None = None) -> 
         if "s3" in block
     ]
     override = root / "zz_msp_backend_override.tf.json"
+    partial = root / "backend.hcl"
+    config = read_config(partial.read_text(encoding="utf-8"), json_config=False) if partial.is_file() else {}
     if override.is_file():
-        return json.loads(override.read_text(encoding="utf-8"))["terraform"]["backend"]["s3"]
+        return {**json.loads(override.read_text(encoding="utf-8"))["terraform"]["backend"]["s3"], **config}
     require(len(matching) == 1, "Expected exactly one reviewed S3 backend for restore apply.")
-    return matching[0]
+    return {**matching[0], **config}
 
 
 def check_saved_plan_encryption(path: Path, target: dict[str, Any]) -> None:
@@ -1048,6 +1050,15 @@ def copy_config(base: Path, projection: Path, target: dict[str, Any], *, allow_i
         require(len(encryption_blocks) == 1, "OpenTofu requires one encryption block with enforced state and plan encryption")
     require(len(backends) == 1, "Expected one S3 backend")
     backend = {k: v for k, v in backends[0].items() if k in _SAFE_BACKEND_KEYS - _BACKEND_AUTH_KEYS}
+    backend_file = root / "backend.hcl"
+    if backend_file.is_file():
+        # Preserve lock/encryption options from partial backend configuration, but never
+        # let repository credentials or endpoints replace MSP's bound state identity.
+        contained(backend_file)
+        config = read_config(backend_file.read_text(encoding="utf-8"), json_config=False)
+        clean = {k: v for k, v in config.items() if k in _SAFE_BACKEND_KEYS - _BACKEND_AUTH_KEYS}
+        (tf_root_in(projection, target) / "backend.hcl").write_text(
+            "\n".join(f"{k} = {json.dumps(v)}" for k, v in clean.items()) + "\n", encoding="utf-8")
     if set(backends[0]) & _BACKEND_AUTH_KEYS or target.get("state_role_arn"):
         # Terraform overrides replace the entire backend block, removing repository auth settings.
         (tf_root_in(projection, target) / "zz_msp_backend_override.tf.json").write_text(
@@ -1484,6 +1495,7 @@ def init_and_check_state(
         "-no-color",
         "-get=false",
         *(["-lockfile=readonly"] if prepared.get("provider_lock_sha256") or lock.is_file() else []),
+        *(["-backend-config=backend.hcl"] if (tf_root / "backend.hcl").is_file() else []),
         f"-backend-config=bucket={target['state_bucket']}",
         f"-backend-config=key={target['state_key']}",
         f"-backend-config=region={target.get('state_region') or target['region']}",

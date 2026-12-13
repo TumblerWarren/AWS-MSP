@@ -1214,7 +1214,7 @@ All fixtures live under `msp-platform/backend/tests/fixtures/engines/<engine>/` 
    - Offline `cdk synth --no-lookups` inside `--network=none` container verifying uncached lookup failure and multi-stack template diffing.
    - CloudFormation API flow tested with `botocore.stub.Stubber` / Moto verifying `DetectStackDrift` → `REVERT_DRIFT` `CreateChangeSet` → `DescribeChangeSet` → `ExecuteChangeSet` → cleanup `DeleteChangeSet`.
 4. **Workflow Contract Test** (aligned with Roadmap Phase 8):
-   - Parses `.github/workflows/central-*.yml` and `msp-verify.yml` to verify inputs/outputs match `central_runner.py`, `orchestrator.py`, and `onboarding_verification.py`, every job enforces the trusted default-branch check, and all `pip install` steps enforce `--require-hashes`.
+   - Parses `.github/workflows/msp-*.yml` to verify inputs/outputs match `central_runner.py`, `orchestrator.py`, and `onboarding_verification.py`, every job enforces the trusted default-branch check, and all `pip install` steps enforce `--require-hashes`.
 
 ## Accepted decisions (product owner defaults, 2026-12-09)
 

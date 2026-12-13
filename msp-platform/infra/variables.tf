@@ -163,3 +163,10 @@ variable "central_runner_repo" {
   default     = ""
   description = "owner/repo of the MSP repository that holds the reusable msp-*.yml workflows (MSP_CENTRAL_RUNNER_REPO)."
 }
+
+variable "agent_token" {
+  description = "Separate preparation-only agent credential (MSP_AGENT_TOKEN)."
+  type        = string
+  sensitive   = true
+  default     = ""
+}

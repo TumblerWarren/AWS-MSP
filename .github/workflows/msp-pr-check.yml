@@ -45,8 +45,6 @@ on:
     secrets:
       AWS_ACCESS_KEY_ID:
         required: false
-      AWS_CI_PLAN_ROLE_ARN:
-        required: false
       AWS_CI_ROLE_ARN:
         required: false
       AWS_SECRET_ACCESS_KEY:
@@ -70,6 +68,9 @@ permissions:
   checks: write
   pull-requests: write
   statuses: write
+
+env:
+  MSP_HUB_PLAN_ROLE_ARN: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
 
 jobs:
   approval:
@@ -144,10 +145,10 @@ jobs:
       - name: Configure central AWS credentials to read the approval record
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
-          aws-secret-access-key: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
-          aws-session-token: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SESSION_TOKEN || '' }}
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          aws-access-key-id: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN != '' && vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
           aws-region: ${{ env.AWS_REGION }}
 
       # This job runs only trusted workflow code. It never checks out the candidate repository, so the credentials
@@ -299,7 +300,7 @@ jobs:
           BASE_SHA: ${{ needs.approval.outputs.base_sha }}
           HEAD_SHA: ${{ needs.approval.outputs.head_sha }}
           PR_BRANCH: ${{ needs.approval.outputs.branch }}
-          MSP_APPROVED_ROLE: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          MSP_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
@@ -441,7 +442,7 @@ jobs:
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
           PR_BRANCH: ${{ needs.prepare.outputs.branch }}
-          MSP_APPROVED_ROLE: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          MSP_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
@@ -456,10 +457,10 @@ jobs:
       - name: Configure central AWS credentials for S3 approval & operation check
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
-          aws-secret-access-key: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
-          aws-session-token: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SESSION_TOKEN || '' }}
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          aws-access-key-id: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN != '' && vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Fetch immutable S3 approval record & verify DynamoDB operation
@@ -471,7 +472,7 @@ jobs:
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           MSP_OPERATION_REGION: ${{ env.AWS_REGION }}
           MSP_APPROVAL_SHA: ${{ needs.approval.outputs.record_sha }}
-          MSP_APPROVED_ROLE: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          MSP_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
         run: |
@@ -486,10 +487,10 @@ jobs:
           python -I trusted/msp-platform/scripts/central_runner.py pr-op-check
 
       - name: Sign in with the hub read-only plan role before member access
-        if: ${{ endsWith(steps.prepare.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.prepare.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+        if: ${{ endsWith(steps.prepare.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.prepare.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ steps.prepare.outputs.region }}
           unset-current-credentials: true
           role-session-name: msp-hub-read-${{ github.run_id }}
@@ -498,7 +499,8 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ steps.prepare.outputs.plan_role_arn }}
-          role-chaining: ${{ endsWith(steps.prepare.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.prepare.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-skip-session-tagging: true
+          role-chaining: ${{ endsWith(steps.prepare.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.prepare.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ steps.prepare.outputs.region }}
           allowed-account-ids: ${{ steps.prepare.outputs.account_id }}
           inline-session-policy: ${{ steps.prepare.outputs.policy }}

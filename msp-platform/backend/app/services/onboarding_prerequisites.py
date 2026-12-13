@@ -18,8 +18,8 @@ from .repo_workflows import caller_status, install_callers
 from .restore_authorization import check_authorization_store
 
 _WORKFLOWS = ("msp-verify.yml", "msp-drift.yml", "msp-pr-check.yml", "msp-restore.yml")
-_ROLE_VARIABLES = {"MSP_APPROVED_PLAN_ROLES", "MSP_APPROVED_ROLES"}
-_ROLE_SECRETS = {"AWS_CI_PLAN_ROLE_ARN", "AWS_CI_ROLE_ARN"}
+_ROLE_VARIABLES = {"MSP_APPROVED_PLAN_ROLES", "MSP_APPROVED_ROLES", "AWS_CI_PLAN_ROLE_ARN"}
+_ROLE_SECRETS = {"AWS_CI_ROLE_ARN"}
 
 
 def _check(key: str, title: str, status: str, message: str, fix: str = "") -> dict[str, str]:
@@ -82,7 +82,6 @@ async def _roles_check(client: httpx.AsyncClient, repo: str) -> dict[str, str]:
     return _check("plan_role_allowlist", title, "fail", f"No approved plan roles are configured in {repo}.", fix)
 
 
-_RESTORE_PLAN_ROLE_SECRET = "AWS_CI_PLAN_ROLE_ARN"
 _RESTORE_OPT_IN = "MSP_ENABLE_RESTORE"
 #: Values of MSP_ENABLE_RESTORE that engage the operator kill switch. Unset means restore apply is enabled.
 _KILL_SWITCH_ON = {"false", "0", "no", "off", "disabled"}
@@ -132,7 +131,7 @@ async def _restore_worker_checks(client: httpx.AsyncClient, repo: str) -> list[d
                 return _check("restore_plan_role:" + repo, title, "pass", "A dedicated restore plan role variable is configured.")
         except (httpx.HTTPError, ValueError):
             return _check("restore_plan_role:" + repo, title, "warn", "Could not confirm the dedicated plan role variable.", fix)
-        return _check("restore_plan_role:" + repo, title, "warn", "Dedicated plan role variable is not configured; check environment secrets if using those instead.", fix)
+        return _check("restore_plan_role:" + repo, title, "warn", "Dedicated plan role variable is not configured.", fix)
 
     async def kill_switch() -> dict[str, str]:
         title = "Restore apply kill switch"
@@ -270,6 +269,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                         checks.append(_check(f"repo-workflows:{name}:{branch}", f"{name}: MSP workflows", "warn", "Workflow access is unknown. Configure MSP_WORKFLOWS_REF and repository permissions."))
                     if target.get("id") and status.get("status") != "installed":
                         checks[-1]["install_target_id"] = target["id"]
+                        checks[-1]["workflow_install_url"] = status.get("workflow_install_url", "")
                     guidance = "MSP needs contents, pull requests, actions, workflows and checks write access. Commit status publishing also needs statuses write (GitHub App) or repo scope (classic PAT)."
                     try:
                         response = await client.get(f"/repos/{name}")

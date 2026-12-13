@@ -11,13 +11,13 @@ def render_callers(repo: str, sha: str) -> dict[str, str]:
         raise ValueError("Configure MSP_WORKFLOWS_REF with a full 40-character commit SHA and an MSP repository.")
     files = {}
     for name, contract in CONTRACTS.items():
-        inputs = re.findall(r"^      ([a-z_]+):", contract["inputs"], re.M)
+        inputs = re.findall(r"^      ([a-z_][a-z_0-9]*):", contract["inputs"], re.M)
         permissions = "  contents: read\n  id-token: write\n"
         if name == "msp-pr-check.yml":
             permissions += "  checks: write\n  pull-requests: write\n  statuses: write\n"
         files[f".github/workflows/{name}"] = (f"name: {name}\n{contract['run_name']}\n\non:\n  workflow_dispatch:\n    inputs:\n"
             + contract["inputs"] + "\n\npermissions:\n" + permissions + "\njobs:\n  msp:\n"
-            + f"    uses: {repo}/.github/workflows/{name}@{sha}\n    with:\n"
+            + f"    uses: {repo}/.github/workflows/{name}@{sha}\n    secrets: inherit\n    with:\n"
             + "".join(f"      {key}: ${{{{ inputs.{key} }}}}\n" for key in inputs))
     return files
 
@@ -40,7 +40,7 @@ async def caller_status(settings, target: dict, gh: GitHubClient) -> dict:
             changed.append(path)
     url = target.get("workflow_install_url") or f"https://github.com/{target['repo']}/pulls"
     return {"status": "missing" if missing else "changed" if changed else "installed", "missing": missing,
-            "changed": changed, "message": f"Install MSP workflows: merge PR {url}" if missing else
+            "changed": changed, "workflow_install_url": target.get("workflow_install_url", ""), "message": f"Install MSP workflows: merge PR {url}" if missing else
             f"MSP workflow files differ from the expected version; update from PR {url}" if changed else "MSP workflows installed."}
 
 async def install_callers(settings, target: dict) -> dict:
@@ -51,6 +51,13 @@ async def install_callers(settings, target: dict) -> dict:
         return {"workflow_install_status": "installed", "workflows_ref": settings.workflows_ref}
     branch = f"msp/install-workflows-{settings.workflows_ref[:12]}"
     existing = await gh.find_branch_pull_request(branch)
+    if existing and existing.get("state") == "closed":
+        # A merged or rejected installation is no longer a PR the engineer can merge.
+        head = await gh.get_branch_head(gh.default_branch)
+        branch += f"-{head[:12]}"
+        existing = await gh.find_branch_pull_request(branch)
+        if existing and existing.get("state") == "closed":
+            raise ValueError("The workflow installation PR was closed; reopen it or move the target branch before retrying.")
     if existing:
         return {"workflow_install_status": status["status"], "workflow_install_url": existing["html_url"], "workflows_ref": settings.workflows_ref}
     await gh.commit_workflow_files(branch, files)

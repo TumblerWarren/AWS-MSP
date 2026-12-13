@@ -222,3 +222,24 @@ def test_apply_profile_reads_current_session_without_persisting_secrets(tmp_path
     ctx = ExecutionContext(tmp_path, tmp_path, tmp_path, True, metadata={"tf_runner": run})
     get_adapter()._runner_from_ctx(ctx)(tmp_path, central(), "apply")
     assert not (tmp_path / ".msp-state-config").exists()
+
+
+def test_partial_backend_file_is_sanitized_and_used_before_bound_arguments(tmp_path):
+    from msp_adapters.hcl_base import copy_config
+    base = repo(tmp_path, "")
+    (base / "backend.hcl").write_text('use_lockfile = true\nencrypt = true\nprofile = "admin"\nendpoint = "http://untrusted"\n')
+    projection = tmp_path / "projection"
+    raw = target()
+    copy_config(base, projection, raw)
+    config = (projection / "backend.hcl").read_text()
+    assert "use_lockfile = true" in config and "encrypt = true" in config
+    assert "admin" not in config and "untrusted" not in config
+    from msp_adapters.hcl_base import restore_backend_config
+    assert restore_backend_config(projection, raw)["use_lockfile"] is True
+    calls = []
+    def run(projection, target, *args, **kwargs):
+        calls.append(args)
+        output = b'default' if args[:2] == ("workspace", "show") else b'{"lineage":"abc","serial":1}'
+        return subprocess.CompletedProcess(args, 0, output, b"")
+    init_and_check_state(projection, raw, runner=run)
+    assert calls[0].index("-backend-config=backend.hcl") < calls[0].index(f"-backend-config=bucket={raw['state_bucket']}")
