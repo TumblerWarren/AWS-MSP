@@ -77,3 +77,11 @@ Record each check as it passes, with the commit and the run or evidence link.
   when reading restore status. Normalize the caller prefix before classifying plan/apply/verify outcomes.
   Ten targeted status tests pass, covering both bare and prefixed names. Initial bearer-only restore runs
   were intentionally plan-only; retries use an authenticated engineer session to issue apply authorization.
+- 2026-12-13 check 6 blocked by existing apply-role trust: authorized restore retries compute 49142276571,
+  edge 49142281660 and payments 49142288135 passed plan/gate but failed assuming msp-ci-terraform in the
+  sandbox apply environment. Read-only IAM inspection confirms the role trusts these IaC repositories only
+  with ref:refs/heads/main subjects, not environment:sandbox. An IAM administrator must authorize both
+  repo:OWNER/REPO:environment:sandbox and repo:OWNER@*/REPO@*:environment:sandbox for the three repos,
+  with sandbox deployments restricted to main and no required reviewers. No IAM role was changed by hand.
+- 2026-12-13 check 12 passed after integrating remote bootstrap/docs/cost changes and the caller-job status fix:
+  backend 1296 passed, 2 skipped; all 8 workflow YAML files parsed. Frontend was unchanged since its passing checks.
