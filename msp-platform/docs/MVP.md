@@ -35,6 +35,7 @@ Everything else is a warning or a "Needs your review" item. Only these stop an a
 
 Design decisions: [engine adapters and trust model](design/engine-adapters.md), [multi-account](design/multi-account.md),
 [workflows in IaC repos](design/repo-owned-workflows.md), [research: 51 real-world scenarios](research/scenario-matrix.md).
+Step-by-step operator and repository pattern guides: [user guides](guides/README.md).
 
 ## How it fits together
 

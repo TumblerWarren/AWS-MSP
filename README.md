@@ -39,7 +39,7 @@ uv run pytest
 
 ## Deploying to AWS and onboarding repositories
 
-Follow [Setup from zero](msp-platform/docs/MVP.md#setup-from-zero) for the ordered checklist and required variables. Bootstrap creates state/OIDC and the platform deployment role; platform deploy creates the hub plan role and hosts the app with SQLite on encrypted EFS. Deploy sets the workflow revision to its commit.
+Follow [Setup from zero](msp-platform/docs/MVP.md#setup-from-zero) for the ordered checklist and required variables, or browse the [user guides](msp-platform/docs/guides/README.md). Bootstrap creates state/OIDC and the platform deployment role; platform deploy creates the hub plan role and hosts the app with SQLite on encrypted EFS. Deploy sets the workflow revision to its commit.
 
 Each IaC repo owns its deploy workflow and apply role. Set Actions variables `AWS_ROLE_ARN` and `AWS_CI_PLAN_ROLE_ARN` there, deploy its infrastructure, then discover/approve bindings in MSP, merge the workflow installation PR and Verify. MSP's reusable workflows execute in that repository.
 
