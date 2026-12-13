@@ -39,13 +39,13 @@ variable "platform_github_repo" {
 variable "additional_github_repositories" {
   type        = set(string)
   default     = []
-  description = "Optional additional Terraform repositories allowed to assume the CI roles."
+  description = "Additional IaC repositories allowed to assume the CI role from main."
 }
 
 variable "onboarded_github_repositories" {
   type        = set(string)
   default     = []
-  description = "IaC repositories trusted as their own CI (owner/repo). Apply requires the sandbox GitHub environment."
+  description = "IaC repositories trusted as their own CI (owner/repo), restricted to main."
 }
 
 variable "state_bucket_name" {
@@ -57,12 +57,20 @@ variable "state_bucket_name" {
 locals {
   bucket_name             = var.state_bucket_name != "" ? var.state_bucket_name : "msp-sandbox-tfstate-${data.aws_caller_identity.current.account_id}"
   drift_report_bucket_arn = "arn:aws:s3:::msp-drift-reports-${data.aws_caller_identity.current.account_id}-${var.aws_region}"
-  repo_parts              = split("/", var.github_repo)
-  allowed_subs = compact(concat([
-    "repo:${var.github_repo}:*",
-    "repo:${local.repo_parts[0]}@*/${local.repo_parts[1]}@*:*",
-    var.platform_github_repo != "" ? "repo:${var.platform_github_repo}:*" : ""
-  ], [for repo in setunion(var.additional_github_repositories, var.onboarded_github_repositories) : "repo:${repo}:*"]))
+  # Platform workflows use branches and environments; customer deploys run only on main.
+  platform_repositories = toset(compact([var.github_repo, var.platform_github_repo]))
+  iac_repositories      = setsubtract(setunion(var.additional_github_repositories, var.onboarded_github_repositories), local.platform_repositories)
+  allowed_subs = concat(flatten([
+    for repo in local.platform_repositories : [
+      "repo:${repo}:*",
+      "repo:${split("/", repo)[0]}@*/${split("/", repo)[1]}@*:*",
+    ]
+    ]), flatten([
+    for repo in local.iac_repositories : [
+      "repo:${repo}:ref:refs/heads/main",
+      "repo:${split("/", repo)[0]}@*/${split("/", repo)[1]}@*:ref:refs/heads/main",
+    ]
+  ]))
 
 }
 

@@ -37,9 +37,10 @@ cd msp-platform\backend
 uv run pytest
 ```
 
-## Deploying to AWS & Onboarding External Repositories
-1. Bootstrap state & GitHub OIDC once via [`msp-platform/scripts/deploy_aws.ps1`](msp-platform/scripts/deploy_aws.ps1) (targeting `msp-platform/bootstrap`), or ensure `AWS_CI_ROLE_ARN` (platform deploy secret), `AWS_CI_PLAN_ROLE_ARN` (Actions variable), `TF_STATE_BUCKET`, and `AWS_REGION` are configured on the repository.
-2. Run **Deploy Platform AWS Infrastructure** ([deploy-platform-infra.yml](.github/workflows/deploy-platform-infra.yml)) with `host_on_aws_fargate=true` (requires `MSP_API_TOKEN`, distinct `MSP_AGENT_TOKEN`, and `MSP_GITHUB_PAT` secrets plus the `MSP_ALLOWED_UI_CIDRS` variable) or `false` for IAM/ECR/S3/DynamoDB only.
-3. Deploy target IaC repositories (if not already deployed) with **Deploy Target Terraform Repository** ([terraform-deploy.yml](.github/workflows/terraform-deploy.yml)): pick a preset or `custom`, run `plan`, then `apply`. It reuses the OIDC role from step 1 and needs `MSP_GITHUB_PAT` (Contents: read on the target repos) and `TF_STATE_BUCKET`. The job summary prints the values for the MSP onboarding form.
-5. Use the **Repositories** page to discover, approve, and verify external Terraform repositories (`msp-verify.yml`), then run drift scans (`msp-drift.yml`), PR policy gates (`msp-pr-check.yml`), and guarded restores (`msp-restore.yml`).
-6. Tear down platform AWS resources when done using **Destroy Platform AWS Infrastructure** ([destroy-platform-infra.yml](.github/workflows/destroy-platform-infra.yml)) — recommended when ECS/DynamoDB/report bucket are deployed — or [`msp-platform/scripts/destroy.ps1`](msp-platform/scripts/destroy.ps1).
+## Deploying to AWS and onboarding repositories
+
+Follow [Setup from zero](msp-platform/docs/MVP.md#setup-from-zero) for the ordered checklist and required variables. Bootstrap creates state/OIDC and the platform deployment role; platform deploy creates the hub plan role and hosts the app with SQLite on encrypted EFS. Deploy sets the workflow revision to its commit.
+
+Each IaC repo owns its deploy workflow and apply role. Set Actions variables `AWS_ROLE_ARN` and `AWS_CI_PLAN_ROLE_ARN` there, deploy its infrastructure, then discover/approve bindings in MSP, merge the workflow installation PR and Verify. MSP's reusable workflows execute in that repository.
+
+See [supply-chain pins](msp-platform/docs/supply-chain-pins.md) before changing Terraform/providers/Actions. Use platform destroy when retiring the service; remove org roles and bootstrap separately.

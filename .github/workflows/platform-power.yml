@@ -1,0 +1,79 @@
+name: Platform power
+on:
+  workflow_dispatch:
+    inputs:
+      state:
+        description: Platform power state
+        required: true
+        type: choice
+        options: ['on', 'off']
+permissions:
+  id-token: write
+  contents: read
+concurrency:
+  group: terraform-platform-deploy
+  cancel-in-progress: false
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+jobs:
+  power:
+    runs-on: ubuntu-latest
+    environment: sandbox
+    steps:
+      - name: Configure AWS credentials (Apply Role or Fallback)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (secrets.AWS_CI_APPLY_ROLE_ARN == '' && secrets.AWS_CI_ROLE_ARN == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ secrets.AWS_CI_APPLY_ROLE_ARN != '' && secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set power state
+        shell: bash
+        env:
+          POWER_STATE: ${{ inputs.state }}
+        run: |
+          set -euo pipefail
+          cluster=msp-platform-cluster
+          service=msp-platform-service
+          if [[ "$POWER_STATE" == off ]]; then
+            aws ecs update-service --cluster "$cluster" --service "$service" --desired-count 0 >/dev/null
+            aws ecs wait services-stable --cluster "$cluster" --services "$service"
+          fi
+          worker=$(aws ec2 describe-instances --filters Name=tag:Name,Values=msp-platform-coding-worker Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)
+          if [[ -n "$worker" && "$worker" != None ]]; then
+            read -ra workers <<< "$worker"
+            [[ "${#workers[@]}" == 1 ]] || { echo 'Expected one worker' >&2; exit 1; }
+            state=$(aws ec2 describe-instances --instance-ids "$worker" --query 'Reservations[0].Instances[0].State.Name' --output text)
+            if [[ "$POWER_STATE" == on ]]; then
+              if [[ "$state" == stopping ]]; then
+                aws ec2 wait instance-stopped --instance-ids "$worker"
+                state=stopped
+              fi
+              if [[ "$state" == stopped ]]; then aws ec2 start-instances --instance-ids "$worker" >/dev/null; fi
+              aws ec2 wait instance-running --instance-ids "$worker"
+            fi
+          fi
+          [[ -n "$worker" && "$worker" != None ]] || { echo 'Managed worker missing' >&2; exit 1; }
+          case "$POWER_STATE" in
+            off)
+              if [[ "$state" == pending ]]; then aws ec2 wait instance-running --instance-ids "$worker"; fi
+              if [[ "$state" != stopped && "$state" != stopping ]]; then
+                aws ec2 stop-instances --instance-ids "$worker" >/dev/null
+              fi
+              aws ec2 wait instance-stopped --instance-ids "$worker"
+              echo 'Platform paused; storage, endpoints and secrets remain billed.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            on)
+              aws ecs update-service --cluster "$cluster" --service "$service" --desired-count 1 >/dev/null
+              aws ecs wait services-stable --cluster "$cluster" --services "$service"
+              task=$(aws ecs list-tasks --cluster "$cluster" --service-name "$service" --desired-status RUNNING --query 'taskArns[0]' --output text)
+              [[ -n "$task" && "$task" != None ]]
+              eni=$(aws ecs describe-tasks --cluster "$cluster" --tasks "$task" --query 'tasks[0].attachments[].details[?name==`networkInterfaceId`].value[] | [0]' --output text)
+              ip=$(aws ec2 describe-network-interfaces --network-interface-ids "$eni" --query 'NetworkInterfaces[0].Association.PublicIp' --output text)
+              [[ -n "$ip" && "$ip" != None ]]
+              echo "App URL: http://$ip:8080" | tee -a "$GITHUB_STEP_SUMMARY"
+              ;;
+            *) exit 1 ;;
+          esac

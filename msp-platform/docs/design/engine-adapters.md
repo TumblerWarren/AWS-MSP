@@ -7,11 +7,17 @@
 
 Execution and IAM update (2026-12-11): [repo-owned-workflows.md](repo-owned-workflows.md) and [multi-account.md](multi-account.md) define the current topology. MSP has read-only customer AWS access; all AWS changes run in the IaC repository using its own pipeline role. The five hard blocks and two human checkpoints below are unchanged. Earlier references to central runners identify the shared runner protocol, not a separate execution mode.
 
+Current implementation (2026-12-13): the detailed architecture, sketches and migration phases below are retained as design history; proposed capabilities are not a claim of current support. The implementation limits in this note and the per-engine notes take precedence.
+
+- Platform deploy creates `msp-ci-plan-readonly` in `infra/ci_plan_role.tf`. It trusts the MSP repository plus every repository in `MSP_TERRAFORM_REPOSITORIES`, with OIDC subjects `repo:owner/repo:*` and `repo:owner@*/repo@*:*`. Member-plan/state-reader provide cross-account reads; investigation uses the finding account's member-investigator. Restore directly assumes the repository's own apply role; MSP owns no customer write identity.
+- The platform SQLite database persists on encrypted EFS (`infra/data.tf`). Current supply-chain pins are recorded in [supply-chain-pins.md](../supply-chain-pins.md).
+- IaC repositories configure `AWS_ROLE_ARN` and `AWS_CI_PLAN_ROLE_ARN` as Actions variables. SHA-pinned callers execute the four reusable `msp-*` workflows in those repositories.
+
 ---
 
 ## Executive Summary & Safety Invariants
 
-MSP currently reconciles AWS drift exclusively for Terraform repositories via a central GitHub Actions runner (`msp-platform/scripts/central_runner.py`), a stdlib-only deterministic policy package (`msp-platform/packages/msp_policy`), and FastAPI orchestration (`msp-platform/backend/app/services/orchestrator.py`, `onboarding*.py`).
+MSP reconciles AWS drift for Terraform, OpenTofu, Terragrunt, CloudFormation, SAM, CDK and Pulumi via repository-owned GitHub Actions using the shared runner (`msp-platform/scripts/central_runner.py`), a stdlib-only deterministic policy package (`msp-platform/packages/msp_policy`), and FastAPI orchestration (`msp-platform/backend/app/services/orchestrator.py`, `onboarding*.py`).
 
 This design introduces:
 1. A **stdlib-only, engine-neutral `ChangeSet` model** in `msp_policy` with a canonical AWS resource taxonomy and lossless signature hash, making `gate.py`, `drift.py`, `redact.py`, `adoption.py`, and `workspace.py` independent of Terraform JSON.
@@ -765,7 +771,7 @@ Every workflow strictly splits untrusted repository inspection/synthesis (`ctx.a
 | **Unit Identity** | Root dir + TF workspace | Root dir + OT workspace | Leaf `terragrunt.hcl` unit | CFN Stack (name + account + region) | Project dir + Pulumi stack |
 | **Drift Source** | `terraform plan -lock=false` (`resource_drift` + `resource_changes`) | `tofu plan -lock=false` (same JSON schema) | `terragrunt run -- plan -lock=false` (per unit) | `DetectStackDrift` + `DescribeStackResourceDrifts` (+ template diff) | `pulumi refresh --preview-only --json` (zero user code!) |
 | **Desired Preview** | `plan -out` + `show -json` | `tofu plan -out` + `show -json` | `terragrunt run --out-dir --json-out-dir -- plan` | `CreateChangeSet(DeploymentMode=REVERT_DRIFT)` + `DescribeChangeSet(IncludePropertyValues=True)` | `pulumi preview --refresh --save-plan --json` |
-| **Restore AWS** | `terraform apply restore.tfplan` | `tofu apply restore.tfplan` | `terragrunt run -- apply restore.tfplan` (per unit) | `ExecuteChangeSet` on reviewed `REVERT_DRIFT` ChangeSet (whole stack) | Guarded 2-step: `refresh --yes` + `up --plan=restore.plan.json` |
+| **Restore AWS** | `terraform apply restore.tfplan` | `tofu apply restore.tfplan` | `terragrunt run -- apply restore.tfplan` (per unit) | `ExecuteChangeSet` on reviewed `REVERT_DRIFT` ChangeSet (whole stack) | Opt-in tag-only updates on existing EC2 instances/security groups |
 | **Targeted Restore** | Yes (`-target=<addr>`) | Yes (`-target=<addr>`) | Yes (`-target=<addr>` inside unit) | **No** (whole-stack change set only) | Yes (`--target=<urn>`) |
 | **User Code Executed?** | No (declarative HCL) | No (declarative HCL) | No (hooks/`run_cmd` blocked) | Raw CFN: No · SAM: No (v1) · **CDK: Yes (synth)** | Drift/Verify: **No** · Preview/Up: **Yes** |
 | **State Fencing (`StateSnapshot`)** | `lineage` + integer `serial` | `lineage` + integer `serial` | Per-unit TF/OT `lineage` + `serial` + rendered HCL hash | `StackId` GUID + `LastUpdatedTime` + deployed template/params SHA-256 | Backend stack URI + checkpoint version/timestamp + state metadata SHA-256 |
@@ -814,6 +820,8 @@ OpenTofu shares the `HclPlanAdapter` base class with Terraform (`tofu show -json
 
 ### 3.4 Terragrunt
 
+**Current code:** `terragrunt.py` requires upstream dependencies to resolve to approved `dependency_state_keys`. Dependency output reads with a separately bound state-reader role are unsupported and fail closed. Restore refuses mock outputs; unsafe hooks/commands and unresolved inputs fail checks. The design below applies only within these limits.
+
 **Official documentation:**
 - Units & Stacks: <https://terragrunt.gruntwork.io/docs/features/units/>, <https://terragrunt.gruntwork.io/docs/features/stacks/>
 - CLI Reference & Redesign (`run --all`, `dag graph`, `list`, `--out-dir`, `--json-out-dir`, `TG_*`): <https://terragrunt.gruntwork.io/docs/reference/cli/>, <https://terragrunt.gruntwork.io/docs/migrate/cli-redesign/>
@@ -834,6 +842,8 @@ OpenTofu shares the `HclPlanAdapter` base class with Terraform (`tofu show -json
 ---
 
 ### 3.5 CloudFormation, AWS SAM, and AWS CDK
+
+**Current code:** drift and whole-stack restore use reviewed drift-aware change sets; every drifted resource must be selected, and incomplete/unsupported evidence fails closed. Backend `orchestrator.decide_update_terraform` rejects Update IaC until stack-bound approvals are supported, even though the adapter advertises preview capability. The Update IaC row below is a future design, not an available product path. SAM/CDK prepare templates for the CloudFormation path.
 
 **Official documentation:**
 - Drift Detection (`DetectStackDrift`, `DescribeStackResourceDrifts`): <https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-cfn-stack-drift.html>, <https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DetectStackDrift.html>, <https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DescribeStackResourceDrifts.html>
@@ -857,6 +867,8 @@ CloudFormation is the shared execution substrate for three adapters (`cloudforma
 ---
 
 ### 3.6 Pulumi
+
+**Current code:** only S3 backends are supported. Restore defaults off; `MSP_ENABLE_PULUMI_RESTORE=true` enables only tag updates on existing EC2 instances and security groups (`pulumi.py`, `_pulumi_changes.py`). General restore, the proposed two-step Pulumi apply below, and Pulumi Cloud are not implemented. Read-only drift and guarded PR previews are available. The broader restore/backend rows below are retained proposals.
 
 **Official documentation:**
 - `pulumi preview`: <https://www.pulumi.com/docs/iac/cli/commands/pulumi_preview/>
@@ -1063,7 +1075,7 @@ Shared across backend (`onboarding.py`), UI (`RepositoryPage.tsx`), and runner (
 | CFN / SAM / CDK | `CFN_DRIFT_TYPE_COVERAGE` | `warning` | Checks template resource types against AWS drift-supported type list | Resources without AWS drift support will be flagged `not_checked` and excluded from automated restore. |
 | CDK | `CDK_LOCKFILE_PRESENT` | `blocker` | Committed `package-lock.json` / `yarn.lock` / `pnpm-lock.yaml` / `uv.lock` / `poetry.lock` | Commit a lockfile so sandboxed synthesis installs deterministic dependencies. |
 | CDK | `CDK_CONTEXT_COMMITTED` | `warning` | `cdk.context.json` present when code calls `.fromLookup()` | Run `cdk synth` locally and commit `cdk.context.json` so `--no-lookups` succeeds offline. |
-| Pulumi | `PULUMI_BACKEND_SUPPORTED` | `blocker` | Backend is `s3://` or `https://api.pulumi.com` (not local `file://`) | Migrate stack state to an S3 backend (`pulumi login s3://...`) or Pulumi Cloud. |
+| Pulumi | `PULUMI_BACKEND_SUPPORTED` | `blocker` | Backend is `s3://` only (Pulumi Cloud and local `file://` unsupported) | Migrate stack state to an S3 backend (`pulumi login s3://...`). |
 | Pulumi | `PULUMI_LOCKFILE_PRESENT` | `blocker` | Committed language lockfile (`package-lock.json`, `uv.lock`, `go.sum`, etc.) | Commit your package manager lockfile for deterministic sandbox installs. |
 | Pulumi | `PULUMI_SECRETS_PROVIDER` | `blocker` | Secrets provider is `awskms://`, Pulumi Cloud, or runner-managed secret ref | Configure `awskms://` (recommended) or register the passphrase secret in MSP runner config. |
 
@@ -1110,7 +1122,7 @@ Engine-specific fields live in `engine_config` and are validated identically by 
 | **CloudFormation** | `stack_name`, `template_path` | `parameter_files[]`, `capabilities[]` (`CAPABILITY_IAM`, `CAPABILITY_NAMED_IAM`, `CAPABILITY_AUTO_EXPAND`), `stack_role_arn`, `drift_revert_enabled` (default `true`) |
 | **AWS SAM** | `stack_name`, `template_path`, `config_env` (default `"default"`) | `samconfig_path`, `parameter_files[]`, `capabilities[]` (always includes `CAPABILITY_AUTO_EXPAND`), `stack_role_arn`, `drift_revert_enabled` |
 | **AWS CDK** | `stack_name`, `cdk_app_dir`, `runtime` (`node20` \| `python312` \| `go122` \| `java21`), `cdk_version` | `context_overrides{}` (non-secret), `capabilities[]`, `bootstrap_qualifier` (default `"hnb659fds"`), `stack_role_arn`, `drift_revert_enabled` |
-| **Pulumi** | `project_path`, `stack_name`, `backend_type` (`"s3"` \| `"pulumi_cloud"`), `backend_url`, `secrets_provider`, `pulumi_version`, `runtime` | `pulumi_token_secret_ref` (required if `pulumi_cloud`), `passphrase_secret_ref` (if passphrase secrets), `kms_key_arn` (derived if `awskms://`), `allow_refresh_run_program` (default `false`) |
+| **Pulumi** | `project_path`, `stack_name`, `backend_type` (`"s3"`; `"pulumi_cloud"` is a future proposal), `backend_url`, `secrets_provider`, `pulumi_version`, `runtime` | `pulumi_token_secret_ref` (required if `pulumi_cloud`), `passphrase_secret_ref` (if passphrase secrets), `kms_key_arn` (derived if `awskms://`), `allow_refresh_run_program` (default `false`) |
 
 ---
 
@@ -1173,7 +1185,7 @@ The four reusable workflows (`msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.ym
 | 3 | **Pulumi state backend priority** | (A) S3 DIY + AWS KMS first, Pulumi Cloud second (Phase 6b); (B) Both in Phase 6a. | **(A) S3 DIY + AWS KMS first** — zero third-party SaaS token management, pure AWS STS OIDC; add Pulumi Cloud in Phase 6b. |
 | 4 | **CDK / Pulumi Stage-1 dependency installation network policy** | (A) Allow locked Stage-1 install (`--ignore-scripts`, zero creds) against public/private registries via allow-listed egress proxy, then `--network=none` for CDK synth; (B) Require pre-baked org runner images (`--network=none` end-to-end). | **(A) default with enterprise strict toggle (`MSP_SANDBOX_OFFLINE_ONLY=true`)** supporting (B) for air-gapped orgs. |
 | 5 | **Phase 4 unregistered consumers & fan-out cap** | Confirm hard-block on unregistered consumers (vs admin override) and default `MSP_MAX_CONSUMER_UNITS`. | **Hard-block unregistered consumers** (Invariant #3) with default `MSP_MAX_CONSUMER_UNITS=25`. |
-| 6 | **Central runner exclusivity for new engines** | Confirm OpenTofu, Terragrunt, CFN/SAM/CDK, and Pulumi support `runner="central"` only (no generated in-target-repo workflows). | **Central runner only** for all new engines; keep legacy `existing` mode solely for existing Terraform repos. |
+| 6 | **Central runner exclusivity for new engines** | Confirm OpenTofu, Terragrunt, CFN/SAM/CDK, and Pulumi support `runner="central"` only (no generated in-target-repo workflows). | **Superseded:** all engines execute through repository-owned SHA-pinned callers of the reusable `msp-*` workflows; no central execution mode. |
 | 7 | **AI Patcher scope for imperative languages (CDK / Pulumi)** | (A) Enable AI Patcher for all engines behind AST + diff-size + synth/preview gates; (B) Limit AI Patcher initially to declarative HCL/YAML/JSON while CDK/Pulumi launch with Investigation + human PR gating. | **Gate via `MSP_PATCHER_ENABLED_ENGINES`** (default declarative engines first; opt-in CDK/Pulumi once sandbox synth/preview tests soak). |
 | 8 | **Remediation direction naming (`update_terraform` → `update_iac`)** | Introduce `update_iac` in Phase 1 (accepting `update_terraform` as legacy alias) vs deferring rename to Phase 3. | **Add `update_iac` alias in Phase 1** with full backward compatibility in SQLite rows and frontend types. |
 
@@ -1218,6 +1230,8 @@ All fixtures live under `msp-platform/backend/tests/fixtures/engines/<engine>/` 
 
 ## Accepted decisions (product owner defaults, 2026-12-09)
 
+Historical decisions: the current implementation notes above supersede broader Pulumi restore/backend and CloudFormation Update IaC proposals.
+
 These are the recommended answers to the open questions above. They apply until the product owner overrides them.
 
 1. CloudFormation Restore AWS: whole-stack drift-aware change set (`REVERT_DRIFT`) only when every drifted resource in the stack is selected. Partial-stack drift, `NOT_CHECKED` resources, or `ResourceDriftIgnoredProperties` fail closed to Update IaC or manual handoff.
@@ -1240,7 +1254,7 @@ Supersedes the per-step approval designs above.
 
 ### Implementation notes
 
-- **Restore authorization.** `msp_policy.restore_authorization` defines a document that binds the engineer (`decided_by`), finding fingerprints, addresses, drift hash, commit, a digest of the dispatched target JSON (which carries the reviewed identity), state lineage and serial, engine, correlation ID and targeted flag, with `issued_at` and `expires_at`. Only a signed-in engineer session can obtain it at selection time. The backend writes it create-only and server-side encrypted to `restore-authorizations/<correlation_id>.json` in the approvals bucket and dispatches only the correlation ID and the document's SHA-256 (`authorization_sha256`). This is the trust model of the PR approval records: the bucket policy denies writes to `approvals/*` and `restore-authorizations/*` for every principal except the backend role, and the CI roles can only read. There is no shared secret (the earlier `MSP_RESTORE_RECEIPT_KEY` HMAC design is removed). The plan job fetches the document with the plan role under a session policy limited to that object, requires the hash to match and checks it against the dispatch before checking out the candidate. The apply job fetches and hashes it again and checks the gated plan against it before the apply role is assumed. Any fetch error fails closed. `MSP_ENABLE_RESTORE` is an operator kill switch (enabled unless set to `false`). The `sandbox` environment stays on the apply job only for the apply role's OIDC subject claim and carries no required reviewers.
+- **Restore authorization.** `msp_policy.restore_authorization` defines a document that binds the engineer (`decided_by`), finding fingerprints, addresses, drift hash, commit, a digest of the dispatched target JSON (which carries the reviewed identity), state lineage and serial, engine, correlation ID and targeted flag, with `issued_at` and `expires_at`. Only a signed-in engineer session can obtain it at selection time. The backend writes it create-only and server-side encrypted to `restore-authorizations/<correlation_id>.json` in the approvals bucket and dispatches only the correlation ID and the document's SHA-256 (`authorization_sha256`). This is the trust model of the PR approval records: the bucket policy denies writes to `approvals/*` and `restore-authorizations/*` for every principal except the backend role, and the CI roles can only read. There is no shared secret (the earlier shared-key HMAC design is removed). The plan job fetches the document with the plan role under a session policy limited to that object, requires the hash to match and checks it against the dispatch before checking out the candidate. The apply job fetches and hashes it again and checks the gated plan against it before the apply role is assumed. Any fetch error fails closed. `MSP_ENABLE_RESTORE` is an operator kill switch (enabled unless set to `false`). The `sandbox` environment stays on the apply job only for the apply role's OIDC subject claim and carries no required reviewers.
 - **PR gate.** Gate checks have four statuses: `pass`, `warn`, `review` and `fail`. Only `fail` blocks. `COMPANION_UPDATES`, `HIGH_RISK_CHANGE`, `ENVIRONMENT_CHANGES`, `OUTPUT_CHANGES`, `NEW_RESOURCES_CREATED`, `APPROVED_REPLACE` and `IMMUTABLE_REVISION` are `review`. Environments the engineer did not select run with `collateral=True`: every planned change there is a `review` item, and the hard blocks still apply. `msp_policy.pr_report` renders the check run (`MSP Policy Gate`), the commit status and the single updating PR comment from redacted ChangeSets only.
 - **Removed.** `approved_companions`, `acknowledged_high_risk`, collateral consumer approvals (amendment documents, `approve_consumers`, `/consumer-approvals`), the post-plan restore receipt (`approve-apply`, `apply-review`, `restore_approval.py`), the reapprove endpoint (replaced by an unprivileged `rerun-gate`) and the sandbox reviewer onboarding check. Approval records written by earlier releases are still read. Their companion, high-risk and amendment fields grant nothing.
 

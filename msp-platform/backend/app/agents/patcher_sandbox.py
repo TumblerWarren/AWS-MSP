@@ -35,14 +35,15 @@ class _SandboxContainers(ContainerCollection):
             use_config_proxy=False,
             read_only=True,
             tmpfs={
-                "/workspace": "size=2g,mode=0755,nosuid,nodev,exec",
+                "/workspace": "size=1g,mode=0755,nosuid,nodev,exec",
                 "/tmp": "size=256m,mode=1777,nosuid,nodev,exec",
             },
             cap_drop=["ALL"],
             cap_add=["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL"],
             security_opt=["no-new-privileges:true"],
-            mem_limit="3g",
-            memswap_limit="3g",
+            # Reserve 512 MiB for the OS and Docker on the 2 GiB worker.
+            mem_limit="1536m",
+            memswap_limit="1536m",
             nano_cpus=2_000_000_000,
             pids_limit=128,
             init=True,

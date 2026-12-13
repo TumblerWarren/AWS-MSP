@@ -33,7 +33,7 @@ variable "worker_subnet_cidr" {
 
 variable "worker_instance_type" {
   type    = string
-  default = "t3.medium"
+  default = "t3.small"
 }
 
 variable "bedrock_region" {

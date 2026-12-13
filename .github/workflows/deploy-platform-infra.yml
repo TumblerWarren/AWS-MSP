@@ -88,6 +88,24 @@ jobs:
           role-to-assume: ${{ secrets.AWS_CI_APPLY_ROLE_ARN != '' && secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      # aws_instance does not enforce running state on an unchanged instance.
+      - name: Resume managed worker before apply
+        if: ${{ inputs.host_on_aws_fargate == true && env.TF_VAR_patcher_docker_host == '' }}
+        shell: bash
+        run: |
+          worker=$(aws ec2 describe-instances --filters Name=tag:Name,Values=msp-platform-coding-worker Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)
+          if [[ -n "$worker" && "$worker" != None ]]; then
+            read -ra workers <<< "$worker"
+            [[ "${#workers[@]}" == 1 ]] || { echo 'Expected one worker' >&2; exit 1; }
+            state=$(aws ec2 describe-instances --instance-ids "$worker" --query 'Reservations[0].Instances[0].State.Name' --output text)
+            if [[ "$state" == stopping ]]; then
+              aws ec2 wait instance-stopped --instance-ids "$worker"
+              state=stopped
+            fi
+            if [[ "$state" == stopped ]]; then aws ec2 start-instances --instance-ids "$worker" >/dev/null; fi
+            aws ec2 wait instance-running --instance-ids "$worker"
+          fi
+
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:

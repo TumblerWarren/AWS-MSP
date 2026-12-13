@@ -46,24 +46,9 @@ known wrong results; they do not replace Terraform's evaluation or PR review.
 
 ## Runner and gate integration
 
-The backend changes do not modify runner/policy behavior. The coordinated runner
-change must remove `cmd_pr_gate`'s `pr_meta["private_edits"]` requirement whose
-message is "Use a caller-level change inside the reviewed root." A local module
-edit can be valid even when its blast radius is shared. Include all affected
-bindings in the head/base planning matrix and report their changes for PR review.
+`cmd_pr_gate` treats shared-input/module edits as review information rather than a private-edit requirement. It plans affected consumers and reports their effects. Path checks retain repository containment, regular-file checks and the diff-only security ban while accepting bound variable files and local module sources. Baseline and head projections retain the same input ordering and source closure.
 
-Path validation must accept bound `.tfvars`/`.tfvars.json` and the resolved local
-module closure, retaining repository containment, regular-file checks and the
-diff-only security ban. Existing `validate_changed_paths` already accepts those
-extensions; do not replace the exact backend file allow-list with whole-directory
-authorization. Projections must carry the same automatic/bound variable files in
-the same order and the recursive local module source for both baseline and head.
-Affected-binding discovery must account for variable files as well as shared
-module edits. Adoption outcome checks must compare effective planned values at
-full instance addresses and segmented paths; other-resource/environment effects
-are review information under the December 11 trust decision. Plan failure and
-head/base binding checks still apply. The edit-plan JSON is source guidance,
-never trusted proof of the candidate's runtime effects.
+Adoption checks compare effective planned values at full instance addresses and segmented paths. Other-resource/environment effects are review information; plan failures and head/base identity checks still block. The edit-plan JSON is source guidance, never proof of runtime effects.
 
 ## Offline verification
 

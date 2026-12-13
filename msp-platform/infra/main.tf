@@ -186,6 +186,11 @@ resource "aws_ecs_cluster" "main" {
   name = "msp-platform-cluster"
 }
 
+resource "aws_ecs_cluster_capacity_providers" "main" {
+  cluster_name       = aws_ecs_cluster.main.name
+  capacity_providers = ["FARGATE_SPOT", "FARGATE"]
+}
+
 resource "aws_secretsmanager_secret" "github_token" {
   count                   = var.deploy_ecs_service ? 1 : 0
   name_prefix             = "msp-platform/github-token-"
@@ -374,7 +379,18 @@ resource "aws_ecs_service" "platform" {
   cluster         = aws_ecs_cluster.main.id
   task_definition = aws_ecs_task_definition.platform.arn
   desired_count   = 1
-  launch_type     = "FARGATE"
+  # ECS requires a new deployment when migrating from launch_type to capacity providers.
+  force_new_deployment = true
+
+  capacity_provider_strategy {
+    capacity_provider = "FARGATE_SPOT"
+    weight            = 1
+    base              = 0
+  }
+  capacity_provider_strategy {
+    capacity_provider = "FARGATE"
+    weight            = 0
+  }
   # One SQLite writer at a time on the shared volume: stop the old task before starting the new one.
   deployment_minimum_healthy_percent = 0
   deployment_maximum_percent         = 100
@@ -385,7 +401,7 @@ resource "aws_ecs_service" "platform" {
     assign_public_ip = true
   }
 
-  depends_on = [aws_iam_role_policy.ecs_execution_secrets, aws_instance.worker, aws_efs_mount_target.platform_data]
+  depends_on = [aws_ecs_cluster_capacity_providers.main, aws_iam_role_policy.ecs_execution_secrets, aws_instance.worker, aws_efs_mount_target.platform_data]
 
   lifecycle {
     precondition {

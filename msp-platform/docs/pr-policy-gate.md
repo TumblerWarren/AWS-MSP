@@ -14,7 +14,7 @@ The onboarding prerequisites report two checks for each target branch. One repor
 - A commit status with the same name, `MSP Policy Gate`, so branch protection that predates check runs keeps working.
 - One PR comment with the same report. MSP updates that comment on each run instead of adding a new one.
 
-A GitHub Actions `GITHUB_TOKEN` cannot create check runs on a repository other than the one running the workflow. For a target repository that differs from the MSP worker repository, set the worker secret `MSP_CHECKS_TOKEN` to a GitHub App installation token with **Checks: write** on the target repository. Without it the workflow warns and the commit status carries the result.
+The reusable workflow executes in the IaC repository with its `GITHUB_TOKEN` and caller permissions including `checks: write`. Configure `AWS_CI_PLAN_ROLE_ARN` as an Actions variable for the hub role created by platform deploy.
 
 **Needs your review** starts with protected-resource deletes or replacements and changes to MSP trust or IAM controls. It also lists risky changes, companion operations, lifecycle suppression, lockfile or path changes, incomplete evidence, and affected environments that are unregistered, opaque, or above `MSP_MAX_CONSUMER_UNITS`. Review the current plans and any gaps before merging. Ask the agent in MSP to revise the PR if needed. MSP evaluates the new head again.
 

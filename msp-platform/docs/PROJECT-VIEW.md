@@ -1,8 +1,8 @@
 # MSP project view
 
-This file describes the MSP repository on branch `t3/project-view`, which starts from local `master`. Facts come from
-the docs listed below and from counts measured in this worktree. Items that could not be checked are marked
-"not verified".
+This file describes the MSP repository. The original overview and measured inventory are retained;
+counts below are a snapshot from the original project-view pass, not a fresh inventory. Current engine and IAM
+behavior has been checked against the implementation. Live AWS/GitHub behavior is not verified here.
 
 Docs read: `msp-platform/docs/MVP.md`, `README.md`, `msp-platform/README.md`,
 `msp-platform/docs/design/engine-adapters.md` (status "Proposed"; read through section 5.2),
@@ -206,14 +206,16 @@ Page purposes below come from file names only. The files were not read.
 
 ## 6. AWS side
 
-The hub roles are defined in `msp-platform/bootstrap/main.tf` and `msp-platform/infra/main.tf`. The member roles are
+The platform SQLite database persists on encrypted EFS (`infra/data.tf`), preserving onboarding, findings and decisions across redeploys. Supply-chain pins are documented in [supply-chain-pins.md](supply-chain-pins.md). IaC repositories set `AWS_ROLE_ARN` and `AWS_CI_PLAN_ROLE_ARN` as Actions variables. StackSets skip the management account; install the same role template separately there when needed.
+
+The hub roles are defined in `msp-platform/bootstrap/main.tf`, `msp-platform/infra/ci_plan_role.tf` and `msp-platform/infra/main.tf`. The member roles are
 a StackSet in `msp-platform/bootstrap/org/roles.json`. The role prefix defaults to `msp-` and can be changed with
 `MSP_ROLE_PREFIX`.
 
 | Role | Where | What it can do (from the docs and code) |
 |---|---|---|
-| `msp-ci-terraform` | Hub | MSP's own platform role for deploy and teardown. The validation record keeps it for "MSP platform deployment/teardown". `iac-deploy-actions.md` describes it as `AdministratorAccess`. Policy content not verified. |
-| `msp-ci-plan-readonly` | Hub | `ReadOnlyAccess`, read and list on the state bucket, and may assume `msp-member-plan` and `msp-state-reader`. Used as the read-only plan role. Created by the platform deploy workflow (`infra/ci_plan_role.tf`). |
+| `msp-ci-terraform` | Hub | MSP's own platform role for deploy and teardown. The validation record keeps it for "MSP platform deployment/teardown". Its inline permissions are defined in `bootstrap/main.tf`; this code attaches no `AdministratorAccess` policy. |
+| `msp-ci-plan-readonly` | Hub | `ReadOnlyAccess`, read and list on the state bucket, and may assume `msp-member-plan` and `msp-state-reader`. Used as the read-only plan role. Created by platform deploy (`infra/ci_plan_role.tf`), trusting the MSP repo plus every repo in `MSP_TERRAFORM_REPOSITORIES` in both `repo:owner/repo:*` and `repo:owner@*/repo@*:*` subject forms. Also handles state lockfiles and report/plan prefixes. |
 | `msp-platform-task-role` | Hub (ECS task) | The backend's runtime role. Per the validation record, it may use only MSP's own storage, Bedrock, logs and `member-investigator` assumptions. The docs do not name it; the name is from `infra/main.tf`. |
 | `msp-member-plan` | Every account | `ReadOnlyAccess`. May assume only `msp-state-reader`. Trusts the hub `msp-ci-plan-readonly` role. |
 | `msp-state-reader` | Every account | Reads `*.tfstate` objects and lists buckets in its own account. Optional bucket-name prefix and customer KMS key list. No writes, lock files or DynamoDB. |
@@ -316,17 +318,17 @@ remain unchanged. That record reports a final backend run of "1262 passed, 2 ski
 - Costs: ECS Fargate, Bedrock calls and a DynamoDB table. `terraform destroy` in `infra/` and `bootstrap/org/`
   removes everything.
 
-**Where the docs disagree or are not verified.**
+**Earlier documentation disagreements, current resolutions and unverified live evidence.**
 
 | Topic | One doc says | Another doc says | Status |
 |---|---|---|---|
-| MSP workflow names | `MVP.md` ("Where things are") lists `central-*` workflows in `../.github/workflows/`. | No `central-*` file exists. `validation/no-msp-write-roles.md` says `central-drift-check.yml`, `central-pr-plan.yml`, `central-restore.yml` and `verify-target.yml` were deleted. | Fixed: `MVP.md` now lists the reusable `msp-*` workflows. |
-| Target repo deploy workflow | `README.md` step 3 names `terraform-deploy.yml` as a deploy step in this flow. | `validation/no-msp-write-roles.md` says `deploy-target-repo.yml` was deleted and each IaC repository owns `terraform-deploy.yml`. `iac-deploy-actions.md` agrees. | Docs disagree. `README.md` reads as if the file is here. |
-| Pulumi restore scope | `MVP.md` says "restore limited to tags". | `engine-adapters.md` section 3.6 designs a guarded restore of general Pulumi changes; that doc is "Proposed". `msp_adapters/pulumi.py` says restore is off unless `MSP_ENABLE_PULUMI_RESTORE=true`. | Docs disagree. Current behavior not verified. |
-| Update IaC for CloudFormation, SAM, CDK | `MVP.md` and `msp-platform/README.md` say Update IaC is not available for them. | `engine-adapters.md` section 3.5 designs Update IaC for them. | Docs disagree. |
-| Engines supported today | `MVP.md` lists Terraform, OpenTofu, Terragrunt, CloudFormation, SAM, CDK and Pulumi. | `engine-adapters.md` says MSP "currently reconciles AWS drift exclusively for Terraform repositories". Adapters for the other engines exist. | Docs disagree. The design doc predates the adapters. |
-| Terragrunt dependency blocks | `MVP.md` says `dependency` blocks are not supported with central state, and not with a separate state role. | `engine-adapters.md` section 3.4 designs support for upstream `dependency` outputs with allow-listed state keys. | Docs disagree in scope. Not verified which is current. |
-| Hub write role | `multi-account.md` and `repo-owned-workflows.md` say MSP owns no customer write role. | `iac-deploy-actions.md` describes `msp-ci-terraform` as `AdministratorAccess`. The validation record keeps it for MSP's own platform. | No conflict on customer roles. Policy content of `msp-ci-terraform` not verified. |
+| MSP workflow names | Earlier `MVP.md` wording listed removed `central-*` workflows. | No `central-*` file exists. `validation/no-msp-write-roles.md` says `central-drift-check.yml`, `central-pr-plan.yml`, `central-restore.yml` and `verify-target.yml` were deleted. | Fixed: `MVP.md` now lists the reusable `msp-*` workflows. |
+| Target repo deploy workflow | Earlier wording implied a local deploy workflow. | `deploy-target-repo.yml` was removed. | Resolved: each IaC repository owns its normal deploy workflow; MSP uses its four reusable `msp-*` workflows. |
+| Pulumi restore scope | The original design proposed general restore. | `pulumi.py` and `_pulumi_changes.py` implement tag-only updates on existing EC2 instances/security groups. | Resolved: restore defaults off; opt in with `MSP_ENABLE_PULUMI_RESTORE=true`. S3 backend only; general restore and Pulumi Cloud unsupported. |
+| Update IaC for CloudFormation, SAM, CDK | The design describes preview capability. | `orchestrator.decide_update_terraform` rejects this lane until stack-bound approvals exist. | Resolved: Update IaC unavailable; drift and whole-stack restore supported only with all drifted resources selected and complete supported evidence. |
+| Engines supported today | The design originally described Terraform only. | Adapters exist for Terraform, OpenTofu, Terragrunt, CloudFormation, SAM, CDK and Pulumi. | Resolved: all seven have adapters, subject to the engine limits here and in the design implementation notes. |
+| Terragrunt dependency blocks | The design describes upstream dependency outputs. | `terragrunt.py` requires approved `dependency_state_keys` and rejects dependency output reads with a separate bound state-reader role. | Resolved: approved upstream keys required; separate-role dependency reads unsupported. Restore refuses mock outputs; unsafe hooks/commands and unresolved inputs fail checks. |
+| Hub write role | MSP owns no customer write role. | `msp-ci-terraform` deploys/tears down MSP infrastructure using inline bootstrap permissions. | Resolved: platform role only; no AdministratorAccess attachment in bootstrap code. |
 | Live run | `MVP.md` status line says it was "run against one real AWS account". | `MVP.md` also says no live calls were made "for this change". | Not a conflict. The doc does not say which run the status refers to. Not verified. |
 
 ## 11. How to run
