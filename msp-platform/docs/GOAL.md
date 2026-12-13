@@ -39,3 +39,9 @@ Record each check as it passes, with the commit and the run or evidence link.
 - 2026-12-13 check 3 passed: plan and apply succeeded for orders, payments, compute-security prod and edge prod
   (monorepo runs 49136657714, 49136660526; compute 49136663378; edge 49136666001).
 - Supply chain: Terraform, providers and actions pinned to pre-incident releases (`bf6ae93`, `supply-chain-pins.md`).
+- 2026-12-13 live acceptance setup: deploy run [49138699139](https://github.com/TumblerWarren/AWS-MSP/actions/runs/49138699139)
+  passed on `b46d876b10235e5927cd5b832d4d4bba8b28c3b4` after updating MSP_GITHUB_PAT to the supplied PAT.
+  The previously deployed token returned HTTP 403 for Actions variables and could not install workflow callers.
+  Installed and merged compute-security PR 2, edge-platform PR 1 and microservices-monorepo PR 1.
+- 2026-12-13 check 12 passed locally with the saved-plan discovery regression fix: backend 1287 passed, 2 skipped;
+  frontend TypeScript, ESLint and Vite build passed; all 7 workflow YAML files parsed successfully.

@@ -270,6 +270,25 @@ jobs:
     assert not onboarding._should_fetch_for_discovery(".github/workflows/archive/deploy.yml")
 
 
+def test_saved_plan_without_extension_keeps_its_variable_files():
+    source = tree({
+        WORKFLOW: """
+jobs:
+  deploy:
+    steps:
+      - run: |
+          terraform plan -var-file=prod.tfvars -out=tfplan
+          terraform apply -input=false tfplan
+""",
+        "main.tf": PARTIAL,
+        "prod.tfvars": "",
+    })
+    plan, apply = list(infer_workflows(source))
+    assert plan.fields["var_files"].value == ["prod.tfvars"]
+    assert apply.fields["var_files"].value == ["prod.tfvars"]
+    assert len(discover_repo(source)) == 1
+
+
 def test_shell_assignments_are_step_scoped_and_never_expose_tf_vars():
     source = tree({
         WORKFLOW: """

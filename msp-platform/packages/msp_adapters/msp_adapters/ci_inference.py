@@ -314,6 +314,7 @@ def _workflow_job(
     fallback: dict[tuple[str, str], EnvironmentHints] = {}
     deployed: set[tuple[str, str]] = set()
     last_plan: dict[tuple[str, str], EnvironmentHints] = {}
+    saved_plans: dict[tuple[str, str, str], EnvironmentHints] = {}
     for raw_step in _items(job.get("steps")):
         step = _map(raw_step)
         step_env = env | _env(path, step, {**contexts, "env": env})
@@ -415,14 +416,20 @@ def _workflow_job(
                 files = _var_files(tree, root, options, source)
                 fields["var_files"] = files
                 prior = last_plan.get(key)
+                saved = next((saved_plans[(*key, arg)] for arg in options
+                              if (*key, arg) in saved_plans), None)
+                if saved is not None:
+                    prior = saved
                 if verb == "apply" and not files.value and not files.needs_input and prior and any(
-                    arg.endswith((".tfplan", ".plan")) for arg in options
+                    (*key, arg) in saved_plans or arg.endswith((".tfplan", ".plan")) for arg in options
                 ):
                     fields["var_files"] = prior.fields["var_files"]
                     tf_vars = prior.tf_vars | tf_vars
             candidate = EnvironmentHints(engine, root, fields, tf_vars)
             if verb == "plan":
                 last_plan[key] = candidate
+                for output in _options(options, "-out"):
+                    saved_plans[(*key, output)] = candidate
             if verb in {"plan", "apply", "destroy"}:
                 yield candidate
                 deployed.add(key)
