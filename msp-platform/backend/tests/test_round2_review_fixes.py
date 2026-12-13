@@ -125,7 +125,7 @@ def test_ci_roles_read_but_never_write_the_approval_prefixes_and_the_bucket_poli
 def test_the_plan_role_session_for_the_authorization_is_limited_to_the_one_object_the_role_can_read():
     steps = _workflow("msp-restore.yml")["jobs"]["plan-and-gate"]["steps"]
     read = next(step for step in steps if step.get("id") == "authorization-read")
-    assert read["with"]["role-to-assume"] == "${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}"  # the dedicated plan role, never the legacy one
+    assert read["with"]["role-to-assume"] == "${{ vars.AWS_CI_PLAN_ROLE_ARN }}"  # the dedicated plan role, never the legacy one
     assert read["with"]["inline-session-policy"] == "${{ steps.authorization-scope.outputs.policy }}"
 
 

@@ -102,6 +102,22 @@ def assume_plan_session(target: dict[str, Any], policy: dict[str, Any] | None) -
     ambient = _ambient_plan_session(target)
     if ambient is not None:
         return ambient
+    hub_role = os.environ.get("MSP_HUB_PLAN_ROLE_ARN", "")
+    role = target["plan_role_arn"]
+    if hub_role and role != hub_role and role.rsplit("/", 1)[-1].endswith("member-plan"):
+        # Member roles trust the hub IAM role, never GitHub's OIDC provider. This
+        # also covers secondary provider sessions and restore preflight sessions.
+        hub = assume_plan_session({**target, "account_id": hub_role.split(":")[4],
+                                   "plan_role_arn": hub_role}, None)
+        credentials = _aws_json(
+            "sts", "assume-role", "--region", target["region"], env={**os.environ, **hub},
+            document={"RoleArn": role, "RoleSessionName": "msp-member-" + os.environ.get("GITHUB_RUN_ID", "runner"),
+                      **({"Policy": json.dumps(policy, separators=(",", ":"))} if policy is not None else {})},
+        )["Credentials"]
+        return {f"AWS_{name}": credentials[field] for name, field in [
+            ("ACCESS_KEY_ID", "AccessKeyId"), ("SECRET_ACCESS_KEY", "SecretAccessKey"),
+            ("SESSION_TOKEN", "SessionToken"),
+        ]}
     url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
     token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
     if not url or not token:

@@ -553,7 +553,7 @@ def test_the_authorization_is_verified_before_the_candidate_runs_and_before_appl
     read = next(i for i, step in enumerate(plan_steps) if step.get("id") == "authorization-read")
     assert scope < read < check < candidate
     assert plan_steps[read]["with"]["inline-session-policy"] == "${{ steps.authorization-scope.outputs.policy }}"
-    assert plan_steps[read]["with"]["role-to-assume"] == "${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}"
+    assert plan_steps[read]["with"]["role-to-assume"] == "${{ vars.AWS_CI_PLAN_ROLE_ARN }}"
     assert plan_steps[read]["with"]["output-env-credentials"] is False and plan_steps[read]["with"]["output-credentials"] is True
     assert plan_steps[check]["env"]["AWS_ACCESS_KEY_ID"] == "${{ steps.authorization-read.outputs.aws-access-key-id }}"
     apply_steps = jobs["apply"]["steps"]

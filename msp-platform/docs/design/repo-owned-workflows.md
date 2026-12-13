@@ -4,6 +4,8 @@ MSP never changes AWS directly. It creates branches and PRs and dispatches workf
 
 MSP publishes four reusable workflows: `msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, `msp-restore.yml`. Onboarding opens an installation PR with thin callers pinned to `MSP_WORKFLOWS_REF`, a published 40-character MSP commit SHA. Merge those callers on the target branch and default branch before Verify. Missing callers prevent Verify; edited callers produce guidance. Repository maintainers are trusted with their own CI.
 
+Fargate hosting requires the `MSP_API_TOKEN`, distinct `MSP_AGENT_TOKEN`, and `MSP_GITHUB_PAT` repository secrets. The deploy workflow passes them through Secrets Manager to ECS.
+
 Configure `msp-onboarding` and `sandbox` GitHub environments and read-only plan identity variables. For Restore AWS, enter the repository pipeline's existing apply role and configure `AWS_CI_APPLY_ROLE_ARN` and the approved-role allowlist accordingly. The restore apply job assumes that role directly, with its usual backend access. With no apply binding, Restore AWS is unavailable; Update IaC and Defer are unaffected.
 
 The engineer's repository-level decision and subsequent PR merge remain the two human checkpoints. The five hard blocks and saved-plan gate are unchanged: restore authorizations bind run, revision, target, reviewed state and drift; only the saved gated plan is applied. Agents never receive credentials or mutation tools.
@@ -16,4 +18,4 @@ The reusable workflows still call `central_runner.py` and `verify_target.py`: th
 
 MSP's platform deploy/destroy workflows are separate from customer reconciliation. Artifact cleanup remains scheduled through `cleanup-operation-artifacts.yml`.
 
-Read-only standard member-plan sessions first sign in with the configured hub AWS_CI_PLAN_ROLE_ARN, then use STS role chaining into the member role with the existing scoped session policy. Custom repository plan identities continue to sign in directly. Apply always signs in directly with the repository apply role.
+Read-only standard member-plan sessions first sign in with the configured hub `AWS_CI_PLAN_ROLE_ARN` Actions variable, then use STS role chaining into the member role with the existing scoped session policy. Custom repository plan identities continue to sign in directly. Apply always signs in directly with the repository apply role.

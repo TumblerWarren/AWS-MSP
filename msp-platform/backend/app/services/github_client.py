@@ -45,7 +45,11 @@ class GitHubClient:
             tree = await request("POST", "/git/trees", {"base_tree": commit["tree"]["sha"], "tree": [
                 {"path": path, "mode": "100644", "type": "blob", "content": content} for path, content in files.items()]})
             new = await request("POST", "/git/commits", {"message": "Install MSP workflows", "tree": tree["sha"], "parents": [head]})
-            await request("POST", "/git/refs", {"ref": "refs/heads/" + branch, "sha": new["sha"]})
+            if await self.get_branch_head(branch):
+                # A previous attempt may have committed the branch before PR creation failed.
+                await request("PATCH", "/git/refs/heads/" + branch, {"sha": new["sha"], "force": True})
+            else:
+                await request("POST", "/git/refs", {"ref": "refs/heads/" + branch, "sha": new["sha"]})
 
     def _headers(self) -> dict[str, str]:
         return {

@@ -21,8 +21,6 @@ on:
     secrets:
       AWS_ACCESS_KEY_ID:
         required: false
-      AWS_CI_PLAN_ROLE_ARN:
-        required: false
       AWS_CI_ROLE_ARN:
         required: false
       AWS_SECRET_ACCESS_KEY:
@@ -41,6 +39,9 @@ on:
 permissions:
   contents: read
   id-token: write
+
+env:
+  MSP_HUB_PLAN_ROLE_ARN: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
 
 jobs:
   drift-check:
@@ -67,7 +68,7 @@ jobs:
       MSP_PULUMI_APPROVED_VERSIONS: ${{ vars.MSP_PULUMI_APPROVED_VERSIONS || '' }}
       MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY || '' }}
       AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
-      HAS_CENTRAL_AWS_AUTH: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) != '' || secrets.AWS_ACCESS_KEY_ID != '') && 'true' || 'false' }}
+      HAS_CENTRAL_AWS_AUTH: ${{ (vars.AWS_CI_PLAN_ROLE_ARN != '' || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) != '' || secrets.AWS_ACCESS_KEY_ID != '') && 'true' || 'false' }}
       MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
     steps:
       - name: Require the trusted default branch
@@ -124,7 +125,7 @@ jobs:
       - id: inputs
         name: Validate target binding and session policy
         env:
-          MSP_APPROVED_ROLE: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          MSP_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
         run: python -I trusted/msp-platform/scripts/central_runner.py drift-inputs
@@ -151,10 +152,10 @@ jobs:
         run: python -I trusted/msp-platform/scripts/central_runner.py drift-prepare
 
       - name: Sign in with the hub read-only plan role before member access
-        if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.inputs.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+        if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ steps.inputs.outputs.region }}
           unset-current-credentials: true
           role-session-name: msp-hub-read-${{ github.run_id }}
@@ -162,7 +163,8 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
-          role-chaining: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.inputs.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-skip-session-tagging: true
+          role-chaining: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ steps.inputs.outputs.region }}
           allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
           inline-session-policy: ${{ steps.inputs.outputs.policy }}
@@ -188,10 +190,10 @@ jobs:
         if: env.HAS_CENTRAL_AWS_AUTH == 'true'
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
-          aws-access-key-id: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
-          aws-secret-access-key: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
-          aws-session-token: ${{ ((vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SESSION_TOKEN || '' }}
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          aws-access-key-id: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN != '' && vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Store redacted drift report in central S3

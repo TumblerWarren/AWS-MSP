@@ -19,8 +19,6 @@ on:
         default: "terraform"
 
     secrets:
-      AWS_CI_PLAN_ROLE_ARN:
-        required: false
       AWS_CI_ROLE_ARN:
         required: false
       MSP_GITHUB_PAT:
@@ -35,6 +33,9 @@ on:
 permissions:
   contents: read
   id-token: write
+
+env:
+  MSP_HUB_PLAN_ROLE_ARN: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
 
 jobs:
   verify:
@@ -60,7 +61,7 @@ jobs:
       MSP_PULUMI_REGISTRY_PROXY: ${{ vars.MSP_PULUMI_REGISTRY_PROXY || '' }}
       MSP_PULUMI_APPROVED_VERSIONS: ${{ vars.MSP_PULUMI_APPROVED_VERSIONS || '' }}
       MSP_SANDBOX_OFFLINE_ONLY: ${{ vars.MSP_SANDBOX_OFFLINE_ONLY || '' }}
-      MSP_APPROVED_ROLE: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+      MSP_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
       MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
       MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
       MSP_APPROVED_MODULE_NAMESPACES: ${{ vars.MSP_APPROVED_MODULE_NAMESPACES || '' }}
@@ -142,10 +143,10 @@ jobs:
         run: python -I trusted/msp-platform/scripts/verify_target.py prepare
 
       - name: Sign in with the hub read-only plan role before member access
-        if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.inputs.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+        if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ steps.inputs.outputs.region }}
           unset-current-credentials: true
           role-session-name: msp-hub-read-${{ github.run_id }}
@@ -154,7 +155,8 @@ jobs:
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
-          role-chaining: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.inputs.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-skip-session-tagging: true
+          role-chaining: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ steps.inputs.outputs.region }}
           allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
           inline-session-policy: ${{ steps.inputs.outputs.policy }}

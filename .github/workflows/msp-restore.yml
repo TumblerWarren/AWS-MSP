@@ -55,8 +55,6 @@ on:
     secrets:
       AWS_CI_APPLY_ROLE_ARN:
         required: false
-      AWS_CI_PLAN_ROLE_ARN:
-        required: false
       AWS_CI_ROLE_ARN:
         required: false
       MSP_GITHUB_PAT:
@@ -77,6 +75,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  MSP_HUB_PLAN_ROLE_ARN: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
   MSP_TARGET: ${{ inputs.target }}
   MSP_CORRELATION_ID: ${{ inputs.correlation_id }}
   MSP_FINDING_ID: ${{ inputs.finding_id }}
@@ -201,7 +200,7 @@ jobs:
       - id: inputs
         name: Validate target binding and roles
         env:
-          MSP_APPROVED_ROLE: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          MSP_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
           MSP_APPROVED_APPLY_ROLE: ${{ (vars.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_APPLY_ROLE_ARN) || '' }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
@@ -221,7 +220,7 @@ jobs:
         if: ${{ steps.restore-mode.outputs.apply_enabled == 'true' }}
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           inline-session-policy: ${{ steps.authorization-scope.outputs.policy }}
           output-credentials: true
@@ -260,10 +259,10 @@ jobs:
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
 
       - name: Sign in with the hub read-only plan role before member access
-        if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.inputs.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+        if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ steps.inputs.outputs.region }}
           unset-current-credentials: true
           role-session-name: msp-hub-read-${{ github.run_id }}
@@ -271,7 +270,8 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
-          role-chaining: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.inputs.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-skip-session-tagging: true
+          role-chaining: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ steps.inputs.outputs.region }}
           allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
           inline-session-policy: ${{ steps.inputs.outputs.policy }}
@@ -298,7 +298,7 @@ jobs:
       - name: Configure central AWS credentials to store reviewed plan
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           unset-current-credentials: true
           inline-session-policy: >-
@@ -326,9 +326,8 @@ jobs:
     if: needs.plan-and-gate.outputs.apply_enabled == 'true'
     runs-on: ${{ inputs.engine == 'pulumi' && vars.MSP_PULUMI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
-    # The target apply role's OIDC trust matches the `environment:sandbox` subject claim (see bootstrap/main.tf).
-    # The environment exists only for that claim. It needs no required reviewers and none is checked: the
-    # engineer's selection in MSP is the authorization.
+    # The repository's apply role OIDC trust must allow this job's sandbox environment (plain and ID subjects).
+    # The environment needs no required reviewers: the engineer's selection in MSP is the authorization.
     environment: sandbox
     # The Pulumi preflight preview and Terragrunt render call assume_plan_session in the adapter and need the OIDC token.
     permissions:
@@ -402,7 +401,7 @@ jobs:
       - id: inputs
         name: Validate target binding and roles
         env:
-          MSP_APPROVED_ROLE: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          MSP_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
           MSP_APPROVED_APPLY_ROLE: ${{ (vars.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_APPLY_ROLE_ARN) || '' }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
@@ -430,7 +429,7 @@ jobs:
       - name: Configure central AWS credentials to download reviewed plan
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           unset-current-credentials: true
           inline-session-policy: >-
@@ -457,7 +456,7 @@ jobs:
         name: Assume the plan role limited to the authorization object
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           unset-current-credentials: true
           inline-session-policy: ${{ steps.authorization-scope.outputs.policy }}
@@ -554,7 +553,7 @@ jobs:
       - id: inputs
         name: Validate target binding and roles
         env:
-          MSP_APPROVED_ROLE: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          MSP_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
           MSP_APPROVED_APPLY_ROLE: ${{ (vars.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_APPLY_ROLE_ARN) || '' }}
           MSP_APPROVED_ROLES: ${{ vars.MSP_APPROVED_ROLES || '' }}
           MSP_APPROVED_PLAN_ROLES: ${{ vars.MSP_APPROVED_PLAN_ROLES || vars.MSP_APPROVED_ROLES || '' }}
@@ -580,10 +579,10 @@ jobs:
         run: python -I trusted/msp-platform/scripts/central_runner.py restore-prepare
 
       - name: Sign in with the hub read-only plan role before member access
-        if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.inputs.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+        if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
-          role-to-assume: ${{ (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ steps.inputs.outputs.region }}
           unset-current-credentials: true
           role-session-name: msp-hub-read-${{ github.run_id }}
@@ -591,7 +590,8 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
-          role-chaining: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) != '' && steps.inputs.outputs.plan_role_arn != (vars.AWS_CI_PLAN_ROLE_ARN || secrets.AWS_CI_PLAN_ROLE_ARN) }}
+          role-skip-session-tagging: true
+          role-chaining: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
           aws-region: ${{ steps.inputs.outputs.region }}
           allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
           inline-session-policy: ${{ steps.inputs.outputs.verify_policy || steps.inputs.outputs.policy }}

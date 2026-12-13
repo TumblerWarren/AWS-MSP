@@ -41,9 +41,10 @@ export function OnboardingSteps({ current }: { current: number }) {
   </ol>;
 }
 
-function WorkflowInstall({ targetId }: { targetId: string }) {
+function WorkflowInstall({ targetId, installUrl }: { targetId: string; installUrl?: string }) {
   const [busy, setBusy] = useState(false);
   const [url, setUrl] = useState("");
+  const prUrl = url || installUrl;
   const [error, setError] = useState("");
   async function install() {
     setBusy(true);
@@ -59,7 +60,7 @@ function WorkflowInstall({ targetId }: { targetId: string }) {
   }
   return <div>
     <button type="button" className="console-btn" disabled={busy} onClick={() => void install()}>{busy ? "Opening PR?" : "Install or update workflows"}</button>
-    {url && <a href={url} target="_blank" rel="noreferrer">Review workflow PR</a>}
+    {prUrl && <a href={prUrl} target="_blank" rel="noreferrer">Review workflow PR</a>}
     {error && <p role="alert">{error}</p>}
   </div>;
 }
@@ -73,7 +74,7 @@ export function Prerequisites({ data, error }: { data: OnboardingPrerequisites |
           {data.checks.map(check => <li key={check.id}>
             <Status value={check.status} label={check.title} />
             <p>{check.message}</p>
-            {check.install_target_id && <WorkflowInstall targetId={check.install_target_id} />}
+            {check.install_target_id && <WorkflowInstall key={check.install_target_id} targetId={check.install_target_id} installUrl={check.workflow_install_url} />}
             {check.setup_url && <a href={check.setup_url} target="_blank" rel="noreferrer">Set up AWS account roles</a>}
             {check.fix_hint && <p className="console-secondary">{check.fix_hint}</p>}
           </li>)}
