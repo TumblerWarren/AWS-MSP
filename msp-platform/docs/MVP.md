@@ -16,7 +16,7 @@ It is a working MVP, not a hardened product.
 | Detection | Read-only plan per target; drift is redacted before MSP stores it; noise (values the plan doesn't act on) is dropped |
 | Investigation | An AI agent (Bedrock) explains the drift using read-only AWS and CloudTrail access. It never receives credentials or state |
 | Decisions | One page per repository: every drift item must be Restore, Update or Defer before anything runs |
-| Update IaC | One branch and one PR per repository; the agent patches the code; a policy check posts **Needs your review** items and blocks only the hard-safety violations |
+| Update IaC | One PR per repository by default or approved root group; the agent patches the code; a policy check posts **Needs your review** items and blocks only the hard-safety violations |
 | Restore AWS | A saved plan for only the selected resources is checked, applied and verified in GitHub Actions. No deletes or replacements |
 | Mixed decisions | Restore on other resources runs at once; a Restore on the same resource as an Update waits for the merge, then rescans and continues |
 | Multi-account | Several state files and AWS accounts per repo; central state accounts; one root deploying into several accounts via provider aliases |
@@ -38,16 +38,15 @@ Design decisions: [engine adapters and trust model](design/engine-adapters.md), 
 
 ## How it fits together
 
-```
- Engineer ── MSP console (React) ── MSP backend (FastAPI on ECS, read-only)
-                                     │  dispatches workflows, reads redacted reports
-                                     ▼
-              GitHub Actions in the IaC repo (or MSP's repo)
-              verify · drift scan · PR check · restore (plan → gate → apply → verify)
-                                     │  OIDC → roles          │  reports
-                                     ▼                        ▼
-             AWS accounts (plan/apply roles,            S3 reports + approvals buckets
-             state buckets, resources)                  (restore authorizations, write-once)
+```text
+Engineer -> React -> FastAPI on ECS (SQLite on EFS)
+                         | workflow dispatch / redacted reports
+                         v
+              GitHub Actions in the IaC repository
+              verify / drift / PR gate / restore
+                         | OIDC          | reports
+                         v               v
+                    AWS accounts     S3 + DynamoDB
 ```
 
 ## Demo
@@ -73,7 +72,7 @@ The offline demo cannot show Restore, Update or AI investigation, because those 
 
 ### B. Live demo (against the real deployment)
 
-Prerequisites: the checklist in [Deploy checklist](#deploy-checklist) is done and the target repo is verified.
+Prerequisites: the checklist in [Setup from zero](#setup-from-zero) is done and the target repo is verified.
 
 1. **Show a clean scan.** *Repositories → Run drift scan.* Findings stay empty (or resolved).
 2. **Inject drift by hand,** as someone in the console would:
@@ -90,14 +89,16 @@ Prerequisites: the checklist in [Deploy checklist](#deploy-checklist) is done an
 
 MSP writes only GitHub branches, PRs and workflow dispatches, and its own report, approval and operations storage. It never writes customer AWS resources or state and never assumes a customer apply role. Every AWS change runs in the IaC repository's GitHub Actions pipeline under that repository's own apply role.
 
-## Deploy checklist
+## Setup from zero
 
-1. Apply `bootstrap/` for MSP's state bucket, GitHub OIDC, platform deployment role and read-only plan role.
-2. Apply `infra/` for the backend, report/approval storage, operations table and worker.
-3. Deploy `bootstrap/org` read-only investigator, plan and state-reader roles in all accounts, including the hub; target the organization root for all present and future member accounts.
-4. Set backend authentication, GitHub token, repository and `MSP_WORKFLOWS_REF` to a published MSP SHA. Merge the caller installation PR in each IaC repository.
-5. Configure repository GitHub environments and read-only plan roles. Enter the repository's existing apply role only when enabling Restore AWS; the workflow signs in directly with it.
-6. Discover, review, approve and verify each target, then scan. Repository decisions, Update IaC PR checks and the saved-plan restore gate retain the five hard blocks and two human checkpoints.
+1. Create an AWS Organization with all features, hub and member accounts. Enable CloudFormation StackSets trusted access. Choose a region (default `ap-south-1`), enable the chosen Bedrock models and provide a default VPC/subnets for hosted deployment.
+2. Create and populate the MSP and IaC GitHub repositories. Install Docker, Terraform 1.10.5 and local AWS bootstrap/organization administrator credentials. Keep the committed lockfiles and [supply-chain pins](supply-chain-pins.md).
+3. Apply `bootstrap/` locally with `github_repo`, optional `platform_github_repo`, and `additional_github_repositories` or `onboarded_github_repositories`. See `bootstrap/terraform.tfvars.example`. Optional `aws_region` and `state_bucket_name` override defaults. Save outputs `ci_role_arn` and `state_bucket_name`. Bootstrap creates state/OIDC and `msp-ci-terraform`; platform repos trust both plain and ID subjects with `:*`, IaC entries both forms on `main` only.
+4. Configure the MSP repository's `sandbox` environment. Set Actions secret `AWS_CI_ROLE_ARN` from the bootstrap output. Set variables `TF_STATE_BUCKET`, `AWS_REGION`, `MSP_ORGANIZATION_ID`, `MSP_TERRAFORM_REPOSITORIES` (JSON map of full repo names to deployment branches, e.g. `{"TumblerWarren/msp-iac-compute-security":"main"}`), and `MSP_ALLOWED_UI_CIDRS` (JSON CIDR list). Set secrets `MSP_API_TOKEN`, a different `MSP_AGENT_TOKEN`, and `MSP_GITHUB_PAT` with contents, pull requests, actions, workflows and checks access. Optional `MSP_ROLE_PREFIX` defaults to `msp-`; use it consistently.
+5. Run **Deploy Platform AWS Infrastructure** with `host_on_aws_fargate=true`. It creates the hub `msp-ci-plan-readonly` role in `infra/ci_plan_role.tf`, trusting the MSP repo plus every repo in `MSP_TERRAFORM_REPOSITORIES` in plain and ID forms. Deploy sets `MSP_WORKFLOWS_REF` to its commit and `MSP_CENTRAL_RUNNER_REPO` to the MSP repo. It provisions ECS, the coding worker, S3 reports/approvals, DynamoDB operations and SQLite on encrypted EFS (`infra/data.tf`). Save the service URL and plan-role ARN. Model/worker overrides are optional variables listed in the deploy workflow.
+6. Apply `bootstrap/org/` with `hub_account_id`, `organization_id`, `target_ids` (org root), and `region`. Optional `call_as`, `role_prefix`, `hub_backend_role_name`, `state_bucket_prefix` and `state_kms_key_arns` must match your setup. Deploy member-plan, state-reader and member-investigator in every resource/state account and hub. StackSets skip the management account; install `roles.json` there as a regular stack when needed. Configure customer KMS key policies for state-reader. See [org setup](../bootstrap/org/README.md).
+7. Give each IaC repo its own deploy workflow, apply role and state/lock access. Set Actions variables `AWS_ROLE_ARN` (its apply role), `AWS_CI_PLAN_ROLE_ARN` (hub plan role), `TF_STATE_BUCKET` and optional `AWS_REGION`. Deploy from the default branch. Configure `msp-onboarding` and `sandbox` environments; restore's apply role must trust sandbox in both subject forms, with no required reviewers and deployments restricted to the trusted branch. Main-only bootstrap trust alone does not authorize an environment subject.
+8. Sign in with the API token. Discover and approve each root/workspace binding, merge the caller installation PR into target/default branches, enter the repo apply-role ARN for Restore, Verify every target and scan. Require **MSP Policy Gate**, an up-to-date branch and an approving PR review in branch protection. Check onboarding prerequisites, then exercise Restore and Update IaC. Agent tokens cannot authorize restore.
 
 ## Verified and not verified
 
@@ -113,13 +114,12 @@ No live AWS or GitHub calls were made for this change. Exercise installation, or
 - Terragrunt units with `dependency` blocks and a separate state role are not supported.
 - A provider configured inside a child module can't be bound to a role; move it to the root.
 - `provider_roles` needs Terraform 1.10+ or OpenTofu 1.11+.
-- Pulumi restore only handles tags; CloudFormation, SAM and CDK restore whole stacks only, and Update IaC isn't
+- Pulumi restore defaults off (`MSP_ENABLE_PULUMI_RESTORE=true` opts in), requires S3 and only handles tags on existing EC2 instances/security groups; CloudFormation, SAM and CDK restore whole stacks only, and Update IaC isn't
   available for them.
 - One repository decision batch at a time per repository.
 - A PR check plans at most as many units as fit in one workflow input (about 50 KB of target data).
 - State and plan evidence is stored redacted, but state files themselves contain secrets; keep state buckets private.
-- Costs: ECS Fargate, Bedrock calls and a DynamoDB table. `terraform destroy` in `infra/` and `bootstrap/org/`
-  removes everything.
+- Costs include ECS, worker, EFS, S3, Bedrock and DynamoDB. Use platform destroy, then separately remove organization roles and bootstrap resources when retiring deployment.
 
 ## Where things are
 
@@ -130,7 +130,7 @@ No live AWS or GitHub calls were made for this change. Exercise installation, or
 | `packages/msp_policy`, `packages/msp_adapters` | Plan parsing, redaction, the hard-block gate; one adapter per IaC engine |
 | `scripts/` | The runner used by workflows; `scripts/demo/` for the offline demo |
 | `bootstrap/`, `bootstrap/org/`, `infra/` | Terraform for the AWS side and the StackSet |
-| `../.github/workflows/` | The reusable `msp-*` workflows that run inside each IaC repo, and MSP's own deploy, destroy and cleanup workflows |
+| `../../.github/workflows/` | The reusable `msp-*` workflows that run inside each IaC repo, and MSP's own deploy, destroy and cleanup workflows |
 | `docs/design/` | Decisions and designs; `docs/research/` the scenario matrix |
 
 Tests: `cd backend; uv sync; .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider`.

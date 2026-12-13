@@ -191,6 +191,11 @@ def test_missing_investigator_role_fails_with_setup_guidance(monkeypatch):
 def test_iam_repository_and_environment_trust_preserves_approval_denies():
     hub = (ROOT / "msp-platform/bootstrap/main.tf").read_text()
     assert "var.onboarded_github_repositories" in hub
+    assert 'for repo in local.platform_repositories' in hub
+    assert 'for repo in local.iac_repositories' in hub
+    assert '"repo:${repo}:ref:refs/heads/main"' in hub
+    assert '"repo:${split("/", repo)[0]}@*/${split("/", repo)[1]}@*:ref:refs/heads/main"' in hub
+    assert 'repo_parts' not in hub
     assert "msp-ci-apply" not in hub
     assert "token.actions.githubusercontent.com:job_workflow_ref" not in hub
     assert "DenyApprovalPrefixDeletesExceptTeardown" in (ROOT / "msp-platform/infra/drift-reports.tf").read_text()

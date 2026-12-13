@@ -63,3 +63,7 @@ SSE-S3 and default AWS-managed S3 encryption need no KMS setting. For a customer
   "Condition": {"StringLike": {"kms:ViaService": "s3.*.amazonaws.com"}}
 }
 ```
+
+## Hub prerequisite
+
+Bootstrap creates OIDC and `msp-ci-terraform`; platform deploy creates `msp-ci-plan-readonly` in `infra/ci_plan_role.tf`, trusting the MSP repo and every key in `MSP_TERRAFORM_REPOSITORIES` in plain and ID forms. IaC repos set Actions variables `AWS_CI_PLAN_ROLE_ARN` to this role and `AWS_ROLE_ARN` to their apply role. See [Setup from zero](../../docs/MVP.md#setup-from-zero).

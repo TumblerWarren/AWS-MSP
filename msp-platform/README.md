@@ -3,9 +3,9 @@
 Application and platform infrastructure for the AWS AI Infrastructure Drift Investigation & Reconciliation Platform.
 
 ## Structure
-- `bootstrap/` — One-time AWS bootstrap Terraform creating the Terraform S3 state bucket, GitHub OIDC provider, and CI roles (`msp-ci-terraform`, `msp-ci-plan-readonly`).
+- `bootstrap/` — One-time AWS bootstrap Terraform creating the Terraform S3 state bucket, GitHub OIDC provider, and platform CI role (`msp-ci-terraform`). The hub plan role `msp-ci-plan-readonly` is created by platform deploy in `infra/ci_plan_role.tf`.
 - `packages/msp_policy/` — Stdlib-only deterministic Terraform plan parser, redactor, evidence fingerprinter, adoption coverage analyzer, and remediation policy gate.
-- `infra/` — Application infrastructure Terraform: creates ECS Fargate service, ECR repositories, managed Docker worker, `msp-platform-operations` DynamoDB table, and private S3 drift-reports bucket.
+- `infra/` — Application infrastructure Terraform: creates ECS Fargate service, ECR repositories, managed Docker worker, `msp-platform-operations` DynamoDB table, private S3 drift-reports bucket, and encrypted EFS for the SQLite database.
 - `backend/` — FastAPI + SQLModel (SQLite) backend:
   - `app/agents/investigator.py` — **AWS Strands Agents SDK** (`BedrockModel`) mounting official AWS Labs MCP servers (`awslabs.aws-api-mcp-server` in `READ_OPERATIONS_ONLY=true` mode + `awslabs.cloudtrail-mcp-server`) under the read-only STS role.
   - `app/agents/patcher.py` — **OpenAI Agents SDK SandboxAgent** with built-in coding tools on an isolated checkout for **Update Terraform** PRs.
@@ -170,3 +170,5 @@ Missing callers block Verify; modified callers only warn. After changing the pin
 environment, secrets, update and rollback details.
 
 MSP never changes customer AWS directly: it writes GitHub branches/PRs/dispatches and its own reports, approvals and operations records. Restore runs in the IaC repository using its existing pipeline apply role. Without that engineer-entered binding Restore is unavailable. Deploy the three read-only roles organization-wide with [bootstrap/org](bootstrap/org/README.md); no MSP apply roles or fallback investigator identity exist.
+
+For complete deployment variables and ordered prerequisites, see [Setup from zero](docs/MVP.md#setup-from-zero) and [supply-chain pins](docs/supply-chain-pins.md).

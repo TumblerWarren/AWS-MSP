@@ -50,5 +50,4 @@ The reusable checkout uses OIDC `job_workflow_sha`, with the MSP repository deri
 environment for apply; member and state roles retain hub role chaining. Callers that differ
 from the expected version warn; missing callers block Verify. Binding hashes are unchanged.
 
-Manual publishing, repository permissions/environments, AWS bootstrap deployment, merging caller
-[repo-owned-workflows.md](repo-owned-workflows.md#implementation-and-manual-setup).
+For current setup, including repository permissions/environments, bootstrap and caller installation, see [MVP](../MVP.md#setup-from-zero). This file records the historical offline run, not current live acceptance.

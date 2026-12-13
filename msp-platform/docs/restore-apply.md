@@ -1,4 +1,4 @@
-# Central restore apply
+# Repository restore apply
 
 Restore uses verified central targets. Onboard and verify older targets with the central runner before requesting a restore. Retire external restore workflows that still have deployment privileges.
 
@@ -19,14 +19,14 @@ If the engineer's authorization is missing, tampered with, expired or bound to s
 | Principal | `approvals/*` and `restore-authorizations/*` |
 | --- | --- |
 | MSP backend role (`platform_task`, plus any role in `approval_writer_principal_arns`) | `s3:PutObject` with `If-None-Match: *` (write-once). No delete. |
-| CI plan, apply and legacy roles (`bootstrap/`) | `s3:GetObject` only. |
+| Hub plan role (`infra/ci_plan_role.tf`) | `s3:GetObject` only. |
 | Everyone else | Denied by the bucket policy. |
 
 The drift report bucket policy (`infra/drift-reports.tf`) denies `s3:PutObject`, `s3:PutObjectAcl` and `s3:PutObjectVersionAcl` on both prefixes to every principal whose `aws:PrincipalArn` is not in the writer allow-list: the platform task role plus the `approval_writer_principal_arns` variable of the `infra/` stack. A second statement denies `s3:DeleteObject` and `s3:DeleteObjectVersion` on both prefixes to everyone except the platform role that runs the destroy workflow (`msp-ci-terraform`). Deleting a record cannot authorize anything; it only makes the gate or the restore stop. The backend role can never delete records. Records also expire through a 14 day lifecycle rule. Whoever can change the bucket policy (`s3:PutBucketPolicy`, held by the infrastructure deploy role) can change these rules, so protect that role like the backend role.
 
 ## Provision the worker
 
-1. Set `MSP_DRIFT_REPORT_BUCKET` consistently on the backend and the worker. Deploy the `infra/` stack so the backend role can write `restore-authorizations/*` and the bucket policy is in place. If the backend runs outside ECS (local, Docker Compose, another account), list its IAM **role** ARN in `approval_writer_principal_arns` and give that role `s3:PutObject` with `s3:if-none-match: *` on `approvals/*` and `restore-authorizations/*`. Apply `bootstrap/` so the CI roles can read both prefixes. Without an approvals bucket the backend still prepares a plan but writes no authorization, so restore stops after the plan.
+1. Set `MSP_DRIFT_REPORT_BUCKET` consistently on the backend and the worker. Deploy the `infra/` stack so the backend role can write `restore-authorizations/*` and the bucket policy is in place. If the backend runs outside ECS (local, Docker Compose, another account), list its IAM **role** ARN in `approval_writer_principal_arns` and give that role `s3:PutObject` with `s3:if-none-match: *` on `approvals/*` and `restore-authorizations/*`. Apply `infra/` so the hub plan role can read both prefixes. Without an approvals bucket the backend still prepares a plan but writes no authorization, so restore stops after the plan.
 2. Keep the `sandbox` environment in the worker repository. The repository pipeline's apply role must trust this repository's sandbox environment in both plain and ID subject forms, so the apply job still declares `environment: sandbox`. The environment needs no required reviewers and MSP no longer checks for them. Restrict its deployments to the trusted default branch.
 3. Set the worker's dedicated central plan role in the `AWS_CI_PLAN_ROLE_ARN` Actions variable. Give that role access to read and store reviewed objects under `restore-plans/`. The platform infra module grants `s3:GetObject` on `restore-plans/*`, `approvals/*` and `restore-authorizations/*` in the drift report bucket. The workflow narrows each session to one prefix or object. The target apply role needs permissions for the exact workspace state and its configured lock and approved AWS write actions. The workflow intersects those permissions with a session policy. AWS STS limits an inline session policy to 2,048 characters. Plan, drift and verify use the target read-only role by default. The authorization fetch keeps its exact-object policy independently of the plan setting.
 4. `MSP_ENABLE_RESTORE` is an operator kill switch. Leave the worker Actions variable unset (or `true`) and restore apply is enabled whenever a valid authorization exists. Set it to `false`, `0`, `no`, `off` or `disabled` to stop all restore applies at once: the workflow still plans and gates but does not apply. Pulumi restore stays behind its own engine switch, `MSP_ENABLE_PULUMI_RESTORE`.
@@ -39,7 +39,7 @@ The destroy workflow (`destroy-platform-infra.yml`) empties the whole drift repo
 
 `MSP_RESTORE_RECEIPT_KEY` is gone. Remove it from the backend secret configuration and delete the worker repository secret. The backend ignores a leftover value. A dispatch that still carries the old `authorization` input is not accepted by the new workflow, so deploy the backend and the worker workflow together. In-flight restores started before the change stop after the plan.
 
-Check `GET /api/onboarding/prerequisites`. `restore_apply_ready` requires an approvals bucket that the backend can write the authorization prefix of (the check writes one create-only marker object, `restore-authorizations/_write-check.json`), a distinct agent token, the dedicated plan role secret, and a kill switch that is not engaged. Each capability is reported as its own check. The backend needs GitHub Actions read access to inspect the worker.
+Check `GET /api/onboarding/prerequisites`. `restore_apply_ready` requires an approvals bucket that the backend can write the authorization prefix of (the check writes one create-only marker object, `restore-authorizations/_write-check.json`), a distinct agent token, the dedicated plan role Actions variable, and a kill switch that is not engaged. Each capability is reported as its own check. The backend needs GitHub Actions read access to inspect the worker.
 
 ## Restore a finding
 

@@ -578,8 +578,8 @@ def test_the_shared_receipt_secret_is_removed_everywhere():
         if path.is_file() and not skipped & set(path.parts) and path.suffix in {".py", ".yml", ".yaml", ".md", ".tf", ".example", ".json", ".toml", ".txt", ".ts", ".tsx"}:
             if "MSP_RESTORE_RECEIPT_KEY" in path.read_text(encoding="utf-8", errors="ignore") and path.name not in {"test_restore_autonomy.py", "test_round2_review_fixes.py"}:
                 offenders.append(path.relative_to(root).as_posix())
-    # Only the runbook migration note and the dated design decision name the removed variable.
-    assert sorted(offenders) == ["msp-platform/docs/design/engine-adapters.md", "msp-platform/docs/restore-apply.md"], offenders
+    # Only the runbook migration note names the removed variable.
+    assert sorted(offenders) == ["msp-platform/docs/restore-apply.md"], offenders
     assert not hasattr(Settings(_env_file=None), "restore_receipt_key")
 
 
