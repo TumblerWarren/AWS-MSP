@@ -2656,7 +2656,8 @@ class HclPlanAdapter:
         lineage, serial = init_and_check_state(projection, target, runner=runner)
         if pre_state.lineage is not None:
             require(lineage == pre_state.lineage, "Terraform state lineage changed during restore verification.")
-        runner(projection, target, "plan", "-input=false", "-lock=false", "-no-color", *var_args(target, region_vars), "-out=verification.tfplan")
+        target_flags = list(ctx.metadata.get("target_flags") or [])
+        runner(projection, target, "plan", "-input=false", "-lock=false", "-no-color", *var_args(target, region_vars), *target_flags, "-out=verification.tfplan")
         require(check_state(projection, target, runner=runner) == (lineage, serial),
                 "State changed during restore verification")
         raw_plan = json.loads(runner(projection, target, "show", "-json", "verification.tfplan").stdout)

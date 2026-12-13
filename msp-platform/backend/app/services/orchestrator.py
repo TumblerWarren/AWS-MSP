@@ -1003,7 +1003,9 @@ class Orchestrator:
             clean = {row.address: row for row in cs.resource_changes
                      if row.is_noop and not row.is_state_only and row.provider_native_id
                      and row.before == row.after and row.address not in pending}
-            if any(address.startswith("output.") for address in pending):
+            if any(address.startswith("output.") for address in pending) and not any(
+                not address.startswith("output.") for address in pending
+            ):
                 clean.clear()
             try:
                 observed = datetime.fromisoformat(str(cs.timestamp).replace("Z", "+00:00"))
@@ -1073,7 +1075,9 @@ class Orchestrator:
                 clean[address] = (entry.get("type"), before["id"])
         ws_name = str(meta.get("workspace") or "default")
         pending = set(verification_unresolved(verification_plan))
-        if any(address.startswith("output.") for address in pending):
+        if any(address.startswith("output.") for address in pending) and not any(
+            not address.startswith("output.") for address in pending
+        ):
             clean.clear()
         else:
             clean = {address: identity for address, identity in clean.items() if address not in pending}

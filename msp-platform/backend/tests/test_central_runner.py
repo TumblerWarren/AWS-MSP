@@ -861,3 +861,50 @@ def test_central_runner_pr_prepare_and_pr_gate_parity(monkeypatch, tmp_path: Pat
     assert "acknowledged_high_risk" not in gate_kwargs[0]
     policy_out = json.loads((work / "out" / "policy.json").read_text(encoding="utf-8"))
     assert any(c["id"] == "ADOPTION_INTENT" and c["status"] == "review" for c in policy_out["checks"])
+
+
+def test_restore_verify_passes_targeted_flags_to_terraform_plan(monkeypatch, tmp_path: Path):
+    runner = central_runner
+    target = runner.parse_target({
+        "target_id": "target", "repo": "acme/infra", "root": ".", "account_id": "123456789012",
+        "region": "us-east-1", "state_bucket": "state-test", "state_key": "app.tfstate",
+        "plan_role_arn": "arn:aws:iam::123456789012:role/plan",
+    })
+    address = "aws_cloudwatch_log_group.app"
+    (tmp_path / "main.tf").write_text('resource "aws_cloudwatch_log_group" "app" {}\n', encoding="utf-8")
+    plan_cmds: list[tuple[str, ...]] = []
+    clean_plan = {
+        "format_version": "1.2",
+        "terraform_version": "1.10.5",
+        "complete": True,
+        "errored": False,
+        "resource_drift": [],
+        "resource_changes": [{"address": address, "type": "aws_cloudwatch_log_group", "mode": "managed", "change": {"actions": ["no-op"]}}],
+        "output_changes": {},
+    }
+
+    def fake_tf(proj, tgt, *args, **kwargs):
+        if args[:2] == ("state", "pull"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"lineage": "lin-1", "serial": 1}).encode(), stderr=b"")
+        if args[:2] == ("workspace", "show"):
+            return SimpleNamespace(returncode=0, stdout=b"default\n", stderr=b"")
+        if args[:1] == ("plan",):
+            plan_cmds.append(args)
+        if args[:2] == ("show", "-json"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(clean_plan).encode(), stderr=b"")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("TARGETED_RESTORE", "true")
+    monkeypatch.setenv("ALLOWED_ADDRESSES", json.dumps([address]))
+    monkeypatch.setenv("EXPECTED_LINEAGE", "lin-1")
+    monkeypatch.setenv("EXPECTED_SERIAL", "1")
+    monkeypatch.setenv("MSP_TARGET", json.dumps({**target, "reviewed_identity": reviewed_identity(target)}))
+    monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: "123456789012")
+    monkeypatch.setattr(runner, "_verify_checkout_revision", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "_restore_projection", lambda *a: (tmp_path, []))
+    monkeypatch.setattr(runner, "run_tf_docker", fake_tf)
+
+    runner.cmd_restore_verify(target)
+    assert len(plan_cmds) == 1
+    assert f"-target={address}" in plan_cmds[0]

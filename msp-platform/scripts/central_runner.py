@@ -1829,6 +1829,7 @@ def cmd_restore_verify(target: dict[str, Any]) -> None:
         metadata={
             "projection": str(proj),
             "region_vars": rvars,
+            "target_flags": _restore_target_flags(),
             "tf_runner": run_tf_docker,
             **_tg_meta(engine),
             **(_pulumi_runtime(adapter, unit, target) if engine == _PULUMI else {}),

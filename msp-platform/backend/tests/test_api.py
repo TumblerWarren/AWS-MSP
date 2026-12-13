@@ -2012,3 +2012,68 @@ def test_restore_workspace_records_actor_from_session_or_token(tmp_path: Path):
         )
         assert res2.status_code == 200
         assert res2.json()["remediation"]["decided_by"] == "api-token"
+
+
+@pytest.mark.parametrize("with_pending_resource,expected_status", [(False, "open"), (True, "resolved")])
+def test_sync_drift_report_resolves_clean_resource_when_unrelated_resource_drives_output(
+    tmp_path: Path, with_pending_resource: bool, expected_status: str,
+):
+    from datetime import datetime, timedelta, timezone
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'resolve.db'}",
+        github_repo="example/infra",
+        github_default_branch="main",
+        github_token="tok",
+        dry_run_github=False,
+        allow_insecure_local=True,
+        _env_file=None,
+    )
+    meta_base = {
+        "repo": "example/infra", "root_dir": "envs/prod", "workspace": "default",
+        "commit_sha": "1" * 40, "state_serial": 1, "state_lineage": "lin-1",
+        "account_id": "111122223333", "region": "ap-south-1",
+    }
+    drift_plan = {
+        "msp_redacted": True, "complete": True, "errored": False,
+        "timestamp": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+        "resource_drift": [{
+            "address": "aws_cloudwatch_log_group.app", "type": "aws_cloudwatch_log_group", "mode": "managed",
+            "change": {"actions": ["update"], "before": {"id": "/app", "retention_in_days": 14}, "after": {"id": "/app", "retention_in_days": 90}},
+        }],
+        "resource_changes": [{
+            "address": "aws_cloudwatch_log_group.app", "type": "aws_cloudwatch_log_group", "mode": "managed",
+            "change": {"actions": ["update"], "before": {"id": "/app", "retention_in_days": 90}, "after": {"id": "/app", "retention_in_days": 14}},
+        }],
+        "output_changes": {},
+    }
+    clean_changes = [{
+        "address": "aws_cloudwatch_log_group.app", "type": "aws_cloudwatch_log_group", "mode": "managed",
+        "change": {"actions": ["no-op"], "before": {"id": "/app", "retention_in_days": 14}, "after": {"id": "/app", "retention_in_days": 14}},
+    }]
+    if with_pending_resource:
+        clean_changes.append({
+            "address": "aws_instance.app", "type": "aws_instance", "mode": "managed",
+            "change": {"actions": ["delete", "create"], "before": {"id": "i-1"}, "after": None},
+        })
+    run = {"id": 99, "run_attempt": 1, "run_number": 2, "head_branch": "main", "head_sha": "1" * 40, "status": "completed", "conclusion": "success"}
+    sync_meta = {**meta_base, "run_id": 99, "ref": "refs/heads/main", "workflow": "drift-check"}
+
+    with (
+        TestClient(create_app(settings)) as client,
+        patch("app.services.github_client.GitHubClient.list_workflow_runs", return_value=[run]),
+        patch("app.services.github_client.GitHubClient.list_run_artifacts", return_value=[{"name": "drift-report-99", "id": 5}]),
+    ):
+        f = client.post("/api/scans/ingest", json={"plan": drift_plan, "meta": meta_base}).json()["findings"][0]
+        import time
+        time.sleep(0.02)
+        sync_plan = {
+            "msp_redacted": True, "complete": True, "errored": False,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "resource_drift": [],
+            "resource_changes": clean_changes,
+            "output_changes": {"instance_id": {"actions": ["update"], "before": "i-1", "after": None, "after_unknown": True}},
+        }
+        with patch("app.services.github_client.GitHubClient.download_artifact_files", return_value={"plan.redacted.json": sync_plan, "meta.json": sync_meta}):
+            assert client.post("/api/scans/sync").status_code == 200
+        assert client.get(f"/api/findings/{f['id']}").json()["status"] == expected_status
