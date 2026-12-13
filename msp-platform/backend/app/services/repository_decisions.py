@@ -293,7 +293,7 @@ class RepositoryDecisions:
             target = self.o._verified_target_for(f)
             reviewed = self.o.reviewed_identity(f, target) if target else None
             prepared = {}
-            if adoptions and not (target and target.engine == "terragrunt"):
+            if adoptions and not (target and target.get("engine") == "terragrunt"):
                 payload = self.o._target_payload(target) if target else {}
                 secret_names = frozenset(v["name"] for v in payload.get("secret_vars", []))
                 prepared["prepared_adoption"] = prepare_adoption(work, f.root_dir,

@@ -45,6 +45,40 @@ def test_undecided_lists_every_missing_item(tmp_path):
     assert {i["finding_id"] for i in exc.value.detail["undecided"]} == {"f0", "f1"}
 
 
+@pytest.mark.parametrize("engine", ["terraform", "terragrunt"])
+def test_prepare_adoption_reads_verified_target_dictionary(tmp_path, monkeypatch, engine):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    store, orch, service = setup(tmp_path)
+    finding = store.get_finding("f0")
+    target = {"engine": engine, "id": "target"}
+    adoptions = [{"address": finding.address, "path": "instance_type", "value": "t3.small"}]
+    monkeypatch.setattr(orch, "_verified_target_for", lambda f: target)
+    monkeypatch.setattr(orch, "reviewed_identity", Mock(return_value={}))
+    monkeypatch.setattr(orch, "_target_payload", Mock(return_value={"var_files": ["prod.tfvars"]}))
+    monkeypatch.setattr("app.services.orchestrator._approved_adoptions", lambda *args: adoptions)
+    prepare = Mock(return_value="prepared")
+    monkeypatch.setattr("app.agents.patcher_workspace.prepare_adoption", prepare)
+    patch = AsyncMock(return_value=SimpleNamespace(modified_files=["main.tf"], diff="changed", summary="adopt"))
+    monkeypatch.setattr("app.agents.patcher.patch_terraform_workspace", patch)
+    monkeypatch.setattr(orch, "_validate_and_scan_patch_files", lambda *args: ({"main.tf"}, []))
+    updates = [{"finding_id": finding.id, "expected_fingerprint": finding.fingerprint,
+                "extra_instructions": "", "scoped_addresses": [finding.address]}]
+
+    files, _, scope, meta = asyncio.run(service.prepare(tmp_path, updates))
+
+    assert files == {"main.tf"} and scope == {finding.address}
+    assert meta["approved_adoptions"] == adoptions
+    if engine == "terraform":
+        prepare.assert_called_once()
+        assert prepare.call_args.args[2] == ("prod.tfvars",)
+        assert patch.call_args.kwargs["prepared_adoption"] == "prepared"
+    else:
+        prepare.assert_not_called()
+        assert "prepared_adoption" not in patch.call_args.kwargs
+
+
 def test_defer_persists_and_replays_exact_request(tmp_path):
     store, _, service = setup(tmp_path)
     req = request(service)
