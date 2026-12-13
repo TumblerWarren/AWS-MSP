@@ -1844,7 +1844,9 @@ def cmd_restore_verify(target: dict[str, Any]) -> None:
     require(ver_cs.state.lineage == pre_state.lineage, REVIEW_CHANGED)
     unresolved = verification_unresolved(ver_cs, () if engine in _CFN_ENGINES else targets)
     require(
-        not ver_cs.completeness.errored and ver_cs.completeness.complete and not unresolved,
+        not ver_cs.completeness.errored
+        and (ver_cs.completeness.complete or ver_cs.completeness.targeted)
+        and not unresolved,
         f"Verification still sees drift or changes on: {unresolved}",
     )
     print("Verified restored resources: " + ", ".join(sorted(targets)))

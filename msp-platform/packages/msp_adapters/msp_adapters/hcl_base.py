@@ -2667,4 +2667,5 @@ class HclPlanAdapter:
             unit=unit.identity, provider_roles=target.get("provider_roles"),
             state=StateSnapshot(commit_sha=pre_state.commit_sha, lineage=lineage, serial=serial),
             mode="verify",
+            targeted=bool(target_flags),
         )

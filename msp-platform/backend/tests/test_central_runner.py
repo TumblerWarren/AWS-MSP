@@ -876,7 +876,7 @@ def test_restore_verify_passes_targeted_flags_to_terraform_plan(monkeypatch, tmp
     clean_plan = {
         "format_version": "1.2",
         "terraform_version": "1.10.5",
-        "complete": True,
+        "complete": False,
         "errored": False,
         "resource_drift": [],
         "resource_changes": [{"address": address, "type": "aws_cloudwatch_log_group", "mode": "managed", "change": {"actions": ["no-op"]}}],
