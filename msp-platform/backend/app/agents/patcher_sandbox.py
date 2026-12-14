@@ -29,7 +29,7 @@ class _SandboxContainers(ContainerCollection):
             raise RuntimeError("Terraform sandbox requires an isolated Docker container.")
         if os.environ.get("MSP_PATCHER_SINGLE_WORKER_SLOT") == "true":
             # Docker reserves the name atomically across ECS tasks during rollout.
-            kwargs["name"] = "msp-terraform-sandbox-active"
+            kwargs["name"] = SLOT_CONTAINER
         return super().create(
             **kwargs,
             use_config_proxy=False,
@@ -71,6 +71,22 @@ def _connect():
     return _SandboxDockerConnection.from_env(timeout=30)
 
 
+SLOT_CONTAINER = "msp-terraform-sandbox-active"
+
+
+def _remove_orphan_slot(connection) -> bool:
+    """Remove the single-slot sandbox container left by a stopped platform task. Only ever
+    removes a container with the slot name AND the MSP sandbox label; returns False otherwise."""
+    try:
+        container = connection.containers.get(SLOT_CONTAINER)
+    except docker.errors.NotFound:
+        return True
+    if (container.labels or {}).get(IMAGE_LABEL) != "1":
+        return False
+    container.remove(force=True)
+    return True
+
+
 @asynccontextmanager
 async def patcher_sandbox(settings: Settings):
     if settings.patcher_sandbox_backend != "docker":
@@ -93,17 +109,24 @@ async def patcher_sandbox(settings: Settings):
                 raise RuntimeError("The Terraform Docker worker must use the MSP sandbox image without image volumes.")
 
             client = DockerSandboxClient(connection)
+            options = DockerSandboxClientOptions(image=image.id, network_mode="none", labels={IMAGE_LABEL: "1"})
+            manifest = Manifest(environment=Environment(value={"GIT_PAGER": "cat", "PAGER": "cat"}))
             try:
-                session = await client.create(
-                    manifest=Manifest(environment=Environment(value={"GIT_PAGER": "cat", "PAGER": "cat"})),
-                    options=DockerSandboxClientOptions(
-                        image=image.id, network_mode="none", labels={IMAGE_LABEL: "1"}
-                    ),
-                )
+                session = await client.create(manifest=manifest, options=options)
             except docker.errors.APIError as exc:
-                if exc.status_code == 409 and os.environ.get("MSP_PATCHER_SINGLE_WORKER_SLOT") == "true":
+                if exc.status_code != 409 or os.environ.get("MSP_PATCHER_SINGLE_WORKER_SLOT") != "true":
+                    raise
+                # This process holds the only slot and the platform runs one task at a time
+                # (ECS stops the old task before starting the new one), so an existing slot
+                # container was left behind by a stopped task. Remove it once and retry.
+                if not await asyncio.to_thread(_remove_orphan_slot, connection):
                     raise RuntimeError("A Terraform coding sandbox is already running. Try again after it completes.") from None
-                raise
+                try:
+                    session = await client.create(manifest=manifest, options=options)
+                except docker.errors.APIError as retry_exc:
+                    if retry_exc.status_code == 409:
+                        raise RuntimeError("A Terraform coding sandbox is already running. Try again after it completes.") from None
+                    raise
             try:
                 async with session:
                     yield session
