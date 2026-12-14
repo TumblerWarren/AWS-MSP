@@ -932,11 +932,28 @@ class PulumiAdapter:
                 markers=self._markers(unit), targeted=bool(targets), version=unit.engine_config["pulumi_version"])
             self._same_state(unit, ctx, snapshot, "Pulumi state changed while previewing")
             if restore:
+                changeset = self._with_refresh_drift(unit, ctx, changeset, snapshot, targets)
                 artifact = self._artifact(unit, changeset, snapshot, plan_dir, targets)
         finally:
             if plan_dir is not None and artifact is None:
                 shutil.rmtree(plan_dir)
         return PreviewResult(changeset, artifact, baseline)
+
+    def _with_refresh_drift(self, unit, ctx, changeset, snapshot, targets):
+        """Attach the refresh drift of the targeted resources.
+
+        ``pulumi preview --refresh --json`` does not list the refresh steps, so the drift that the reviewer approved
+        comes from the same read-only refresh preview the scan uses, limited to the reviewed target resources.
+        """
+        doc = parse_document(self._invoke(unit, ctx, drift_args(unit.identity.workspace)).stdout)
+        drift = drift_changeset(doc, unit=unit.identity, state=snapshot, version=unit.engine_config["pulumi_version"])
+        if drift.completeness.errored:
+            raise ValueError("Pulumi refresh preview failed under the plan role")
+        wanted = set(targets)
+        by_urn = {c.address: c for c in changeset.resource_changes}
+        entries = tuple(replace(e, restore_actions=by_urn[e.address].actions if e.address in by_urn else None)
+                        for e in drift.drift_entries if not wanted or e.address in wanted)
+        return replace(changeset, drift_entries=entries)
 
     def _artifact(self, unit, changeset, snapshot, plan_dir, targets):
         plan_path = plan_dir / PLAN_NAME
@@ -989,6 +1006,7 @@ class PulumiAdapter:
             doc, unit=unit.identity, state=artifact.state, mode="restore_plan",
             markers=self._markers(unit), targeted=bool(targets), version=unit.engine_config["pulumi_version"],
         )
+        current = self._with_refresh_drift(unit, preview_ctx, current, artifact.state, targets)
         if not current.completeness.applyable or current.signature() != artifact.changeset_signature:
             raise ValueError("The live Pulumi preview no longer matches the reviewed operations")
         if _tag_operations(current) != operations:

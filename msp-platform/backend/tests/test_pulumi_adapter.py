@@ -794,7 +794,8 @@ def test_full_restore_flow(adapter, env, restore_on):
     assert applied.succeeded and applied.applied_addresses == (SG,)
     up = next(c for c in fake.calls if c.args[0] == "up")
     assert up.args[:3] == ["up", "--plan", "/out/restore.plan.json"] and "--refresh" in up.args and up.program
-    assert not up.live_preview and "refresh" not in fake.verbs  # no standalone checkpoint-writing refresh
+    assert not up.live_preview  # no standalone checkpoint-writing refresh, only read-only refresh previews
+    assert all("--preview-only" in c.args for c in fake.calls if c.args[0] == "refresh")
     previews = [c for c in fake.calls if c.args[0] == "preview" and c.live_preview]
     assert len(previews) == 1 and "--refresh" in previews[0].args and "--save-plan" not in previews[0].args
     assert fake.verbs.index("up") > max(i for i, c in enumerate(fake.calls) if c.live_preview)
