@@ -775,6 +775,9 @@ class PulumiAdapter:
                         writable=writable, baseline=baseline)
         if result.returncode and not allow_nonzero:
             stderr = result.stderr.decode("utf-8", "replace").strip()
+            if not stderr and isinstance(result.stdout, bytes):
+                # ``--non-interactive`` runs print diagnostics on stdout, so show the tail when stderr is empty.
+                stderr = "\n".join(result.stdout.decode("utf-8", "replace").strip().splitlines()[-12:])
             for secret in ctx.metadata.get("secret_env", {}).values():
                 if isinstance(secret, str) and secret:
                     stderr = stderr.replace(secret, "[REDACTED]")
