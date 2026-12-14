@@ -321,6 +321,24 @@ def test_passphrase_with_secret_ref_is_accepted():
     assert not any("kms" in json.dumps(s) for s in get_adapter("pulumi").session_policy(unit, "preview")["Statement"] if s["Effect"] == "Allow")
 
 
+def test_passphrase_ssm_session_policy_includes_ssm_kms_decrypt(monkeypatch):
+    monkeypatch.setenv("MSP_APPROVED_SECRET_PREFIXES", "ssm:/msp/iac-secrets/")
+    unit = bound(secrets_provider="passphrase", kms_key_arn=None,
+                 passphrase_secret_ref="/msp/iac-secrets/app-passphrase")
+    policy = get_adapter("pulumi").passphrase_session_policy(unit)
+    assert policy["Statement"][0] == {
+        "Effect": "Allow",
+        "Action": "ssm:GetParameter",
+        "Resource": "arn:aws:ssm:us-east-1:123456789012:parameter/msp/iac-secrets/app-passphrase",
+    }
+    assert policy["Statement"][1] == {
+        "Effect": "Allow",
+        "Action": "kms:Decrypt",
+        "Resource": "arn:aws:kms:us-east-1:123456789012:key/*",
+        "Condition": {"StringEquals": {"kms:ViaService": "ssm.us-east-1.amazonaws.com"}},
+    }
+
+
 def test_kms_alias_needs_explicit_key_arn():
     unit = bound(secrets_provider="awskms://alias/infra?region=us-east-1",
                  kms_key_arn="arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab")

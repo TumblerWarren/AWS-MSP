@@ -641,7 +641,16 @@ class PulumiAdapter:
         source = "secretsmanager" if ref.startswith("arn:aws:secretsmanager:") else "ssm"
         arn = secret_resource_arn(source, ref, {"region": unit.identity.region, "account_id": unit.identity.account_id})
         action = "secretsmanager:GetSecretValue" if source == "secretsmanager" else "ssm:GetParameter"
-        return {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": action, "Resource": arn}]}
+        stmts = [{"Effect": "Allow", "Action": action, "Resource": arn}]
+        if source == "ssm":
+            partition = inputs.partition_for(unit.identity.region)
+            stmts.append({
+                "Effect": "Allow",
+                "Action": "kms:Decrypt",
+                "Resource": f"arn:{partition}:kms:{unit.identity.region}:{unit.identity.account_id}:key/*",
+                "Condition": {"StringEquals": {"kms:ViaService": f"ssm.{unit.identity.region}.amazonaws.com"}},
+            })
+        return {"Version": "2012-10-17", "Statement": stmts}
 
     def egress_allowlist(self, unit):
         cfg = unit.engine_config

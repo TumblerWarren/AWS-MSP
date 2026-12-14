@@ -280,6 +280,32 @@ def test_assume_plan_session_bypasses_ambient_when_scoped_sessions_enabled(monke
         runner_credentials.assume_plan_session(binding, {"Version": "2012-10-17", "Statement": []})
 
 
+def test_verify_target_inputs_respects_scoped_sessions_flag(monkeypatch, tmp_path):
+    import verify_target
+
+    out_file = tmp_path / "gh_output.txt"
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+    monkeypatch.setenv("MSP_APPROVED_ROLES", "*")
+    monkeypatch.setenv("MSP_APPROVED_SECRET_PREFIXES", "ssm:/msp/iac-secrets/")
+    monkeypatch.setenv("MSP_VERIFICATION_ID", "ver-1")
+    monkeypatch.setenv("MSP_ENGINE", "pulumi")
+    monkeypatch.setenv(
+        "MSP_TARGET",
+        json.dumps(target(secrets_provider="passphrase", passphrase_secret_ref="/msp/iac-secrets/app-passphrase")),
+    )
+    monkeypatch.delenv("MSP_SCOPED_SESSIONS", raising=False)
+    verify_target._run("inputs", tmp_path, tmp_path / "result")
+    parsed = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert parsed["policy"] == ""
+
+    out_file.write_text("", encoding="utf-8")
+    monkeypatch.setenv("MSP_SCOPED_SESSIONS", "1")
+    verify_target._run("inputs", tmp_path, tmp_path / "result")
+    parsed_scoped = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert "s3:GetObject" in parsed_scoped["policy"]
+
+
 def test_pulumi_update_iac_is_cleanly_refused(tmp_path):
     import asyncio
     from fastapi import HTTPException

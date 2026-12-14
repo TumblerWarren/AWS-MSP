@@ -20,6 +20,7 @@ for _p in (str(_SCRIPTS_DIR), *(str(d) for d in _CANDIDATE_PACKAGE_DIRS if d.is_
         sys.path.insert(0, _p)
 
 from central_runner import (  # noqa: E402
+    _plan_policy,
     _resolve_engine,
     check_approved_role,
     require,
@@ -158,7 +159,7 @@ def _run(phase: str, work_dir: Path, result_dir: Path):
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             for key, value in fields.items():
                 print(f"{key}={value}", file=stream)
-            print("policy=" + json.dumps(adapter.session_policy(unit, "verify"), separators=(",", ":")), file=stream)
+            print("policy=" + _plan_policy(adapter, unit, "verify"), file=stream)
     elif phase == "prepare":
         source = Path("candidate").resolve()
         require(
