@@ -7,7 +7,7 @@ This guide catalogs errors encountered during live deployment, onboarding, and a
 - **Symptom:** GitHub Actions fails `sts:AssumeRoleWithWebIdentity` on `ballast-ci-terraform`, `ballast-ci-plan-readonly`, or the repository's own deploy/apply role even though `owner/repo` looks correct.
 - **Cause:** GitHub Enterprise / repository-ID OIDC tokens send `repo:<owner>@<id>/<repo>@<id>:ref:refs/heads/main` instead of `repo:<owner>/<repo>:ref:refs/heads/main`.
 - **Fix:**
-  - Ensure `ballast-platform/bootstrap/main.tf` and `ballast-platform/infra/ci_plan_role.tf` trust **both** `repo:${repo}:...` and `repo:${owner}@*/${name}@*:...`.
+  - Ensure `ballast-platform/bootstrap/org/roles.json` and `ballast-platform/infra/ci_plan_role.tf` trust both plain and repository-ID subject forms.
   - On your IaC repository's own deploy role, include both subject patterns in the trust policy:
     ```json
     "token.actions.githubusercontent.com:sub": [

@@ -68,7 +68,7 @@ def test_assume_denied_is_safe(monkeypatch, suffix):
 
 def test_template_contract():
     template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
-    roles = template["Resources"]
+    roles = {k: v for k, v in template["Resources"].items() if "Condition" not in v}
     assert set(roles) == {"MemberPlan", "MemberInvestigator", "StateReader"}
     for name, resource in roles.items():
         props = resource["Properties"]
@@ -143,3 +143,32 @@ def test_member_investigator_has_the_hub_investigator_guardrails():
     denies = {a for p in props["Policies"] for s in p["PolicyDocument"]["Statement"] if s["Effect"] == "Deny" for a in s["Action"]}
     assert {"secretsmanager:GetSecretValue", "ssm:GetParameter", "kms:Decrypt", "s3:GetObject"} <= denies
     assert not [s for p in props["Policies"] for s in p["PolicyDocument"]["Statement"] if s["Effect"] == "Allow"]
+
+
+def test_stackset_hub_bootstrap_conditions_and_retention():
+    template = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
+    conditions = template["Conditions"]
+    assert conditions["IsHub"] == {"Fn::Equals": [{"Ref": "AWS::AccountId"}, {"Ref": "HubAccountId"}]}
+    resources = template["Resources"]
+    role = resources["CiTerraformRole"]
+    assert role["Condition"] == "IsHub"
+    assert "AdministratorAccess" not in json.dumps(role)
+    assert resources["PlatformPermissionsBoundary"]["Condition"] == "IsHub"
+    for name, parameter in [("GitHubOidcProvider", "CreateGitHubOidcProvider"), ("PlatformStateBucket", "CreatePlatformStateBucket")]:
+        assert template["Parameters"][parameter]["Default"] == "true"
+        assert conditions[resources[name]["Condition"]] == {"Fn::And": [
+            {"Condition": "IsHub"}, {"Fn::Equals": [{"Ref": parameter}, "true"]}]}
+    trust = role["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]["Principal"]["Federated"]
+    assert trust["Fn::If"] == ["CreateHubGitHubOidcProvider", {"Ref": "GitHubOidcProvider"},
+        {"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"}]
+    bucket = resources["PlatformStateBucket"]
+    assert bucket["DeletionPolicy"] == bucket["UpdateReplacePolicy"] == "Retain"
+    props = bucket["Properties"]
+    assert props["VersioningConfiguration"] == {"Status": "Enabled"}
+    assert all(props["PublicAccessBlockConfiguration"].values())
+    assert props["BucketEncryption"]["ServerSideEncryptionConfiguration"][0]["ServerSideEncryptionByDefault"]["SSEAlgorithm"] == "AES256"
+    for output in ["CiRoleArn", "StateBucketName"]:
+        assert template["Outputs"][output]["Condition"] == "IsHub"
+    assert template["Outputs"]["StateBucketName"]["Value"] == props["BucketName"]
+    assert props["BucketName"]["Fn::If"] == ["HasPlatformStateBucketName", {"Ref": "PlatformStateBucketName"},
+        {"Fn::Sub": "ballast-tfstate-${AWS::AccountId}"}]

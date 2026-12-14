@@ -1,7 +1,7 @@
 # The hub role that the IaC repositories' Ballast workflows (ballast-verify, ballast-drift, ballast-pr-check) sign in to through GitHub
 # OIDC. It only reads: ReadOnlyAccess, the Terraform state, and a few report prefixes. It then assumes the
 # <role_prefix>member-plan and <role_prefix>state-reader roles that the StackSet deploys in every account.
-# The GitHub OIDC provider is created once by bootstrap/ and only looked up here.
+# The GitHub OIDC provider is created once by the organization StackSet (or reused) and only looked up here.
 
 variable "state_bucket_name" {
   type        = string
@@ -56,8 +56,9 @@ data "aws_iam_policy_document" "ci_plan_assume" {
 }
 
 resource "aws_iam_role" "ci_plan_readonly" {
-  name               = "ballast-ci-plan-readonly"
-  assume_role_policy = data.aws_iam_policy_document.ci_plan_assume.json
+  permissions_boundary = var.platform_permissions_boundary_arn
+  name                 = "ballast-ci-plan-readonly"
+  assume_role_policy   = data.aws_iam_policy_document.ci_plan_assume.json
 }
 
 resource "aws_iam_role_policy_attachment" "ci_plan_readonly" {

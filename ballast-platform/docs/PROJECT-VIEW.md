@@ -8,7 +8,7 @@ Docs read: `ballast-platform/docs/MVP.md`, `README.md`, `ballast-platform/README
 `ballast-platform/docs/design/engine-adapters.md` (status "Proposed"; read through section 5.2),
 `ballast-platform/docs/design/multi-account.md`, `ballast-platform/docs/design/repo-owned-workflows.md`,
 `ballast-platform/bootstrap/org/README.md`, `ballast-platform/docs/iac-deploy-actions.md`. Also checked against:
-`ballast-platform/docs/validation/no-ballast-write-roles.md`, `ballast-platform/bootstrap/main.tf`,
+`ballast-platform/docs/validation/no-ballast-write-roles.md`, `ballast-platform/bootstrap/org/roles.json`,
 `ballast-platform/bootstrap/org/roles.json`, `ballast-platform/infra/main.tf`, `ballast-platform/backend/app/main.py`, and the
 module docstrings in `ballast-platform/backend/app` and `ballast-platform/packages`.
 
@@ -78,14 +78,14 @@ Source: the idea comes from `MVP.md` ("How it fits together"). Bedrock and sandb
 | Folder | Files | Purpose |
 |---|---|---|
 | `ballast-platform/backend/` | 102 | FastAPI app, investigator and patcher agents, services, and 43 test files in `tests/`. |
-| `ballast-platform/bootstrap/` | 4 | One-time Terraform (`main.tf`) for Ballast's state bucket, GitHub OIDC provider and Ballast's CI roles. |
+| `ballast-platform/bootstrap/` | 4 | Organization StackSet for member read-only roles and hub-only CI role, optional state bucket and GitHub OIDC provider. |
 | `ballast-platform/bootstrap/org/` | in the 4 above | Terraform, README and `roles.json`: the StackSet template for read-only roles in every account. |
 | `ballast-platform/docs/` | 21 | Design docs, operations notes, review and validation records, IAM policies for IaC repositories. |
 | `ballast-platform/frontend/` | 361 | React, TypeScript, Vite and Tailwind console. 36 `.ts` and `.tsx` files under `src/`. |
 | `ballast-platform/infra/` | 8 | Terraform for the ECS service, ECR, managed worker, operations table and drift report bucket. |
 | `ballast-platform/packages/` | 50 | `ballast_policy` (stdlib-only policy core) and `ballast_adapters` (one adapter per IaC engine). |
 | `ballast-platform/sandbox/` | 1 | `Dockerfile` for the coding sandbox image used by the patcher. |
-| `ballast-platform/scripts/` | 7 | `central_runner.py`, `verify_target.py`, `deploy_aws.ps1`, `destroy.ps1`, a requirements file, and `demo/`. |
+| `ballast-platform/scripts/` | 7 | `central_runner.py`, `verify_target.py`, `destroy.ps1`, a requirements file, and `demo/`. |
 | `.github/workflows/` | 7 | Ballast's reusable workflows, platform deploy and destroy, and artifact cleanup. See section 7. |
 
 Counts are files under each folder, excluding `node_modules`, `.venv`, `dist`, `__pycache__` and `.pytest_cache`.
@@ -208,13 +208,13 @@ Page purposes below come from file names only. The files were not read.
 
 The platform SQLite database persists on encrypted EFS (`infra/data.tf`), preserving onboarding, findings and decisions across redeploys. Supply-chain pins are documented in [supply-chain-pins.md](supply-chain-pins.md). IaC repositories set `AWS_ROLE_ARN` and `AWS_CI_PLAN_ROLE_ARN` as Actions variables. StackSets skip the management account; install the same role template separately there when needed.
 
-The hub roles are defined in `ballast-platform/bootstrap/main.tf`, `ballast-platform/infra/ci_plan_role.tf` and `ballast-platform/infra/main.tf`. The member roles are
+The hub bootstrap resources are defined in `ballast-platform/bootstrap/org/roles.json`, `ballast-platform/infra/ci_plan_role.tf` and `ballast-platform/infra/main.tf`. The member roles are
 a StackSet in `ballast-platform/bootstrap/org/roles.json`. The role prefix defaults to `ballast-` and can be changed with
 `BALLAST_ROLE_PREFIX`.
 
 | Role | Where | What it can do (from the docs and code) |
 |---|---|---|
-| `ballast-ci-terraform` | Hub | Ballast's own platform role for deploy and teardown. The validation record keeps it for "Ballast platform deployment/teardown". Its inline permissions are defined in `bootstrap/main.tf`; this code attaches no `AdministratorAccess` policy. |
+| `ballast-ci-terraform` | Hub | Ballast's own platform role for deploy and teardown. The validation record keeps it for "Ballast platform deployment/teardown". Its inline permissions are defined in `bootstrap/org/roles.json`; it has generated, scoped deployment permissions; no AdministratorAccess. |
 | `ballast-ci-plan-readonly` | Hub | `ReadOnlyAccess`, read and list on the state bucket, and may assume `ballast-member-plan` and `ballast-state-reader`. Used as the read-only plan role. Created by platform deploy (`infra/ci_plan_role.tf`), trusting the Ballast repo plus every repo in `BALLAST_TERRAFORM_REPOSITORIES` in both `repo:owner/repo:*` and `repo:owner@*/repo@*:*` subject forms. Also handles state lockfiles and report/plan prefixes. |
 | `ballast-platform-task-role` | Hub (ECS task) | The backend's runtime role. Per the validation record, it may use only Ballast's own storage, Bedrock, logs and `member-investigator` assumptions. The docs do not name it; the name is from `infra/main.tf`. |
 | `ballast-member-plan` | Every account | `ReadOnlyAccess`. May assume only `ballast-state-reader`. Trusts the hub `ballast-ci-plan-readonly` role. |
@@ -328,7 +328,7 @@ remain unchanged. That record reports a final backend run of "1262 passed, 2 ski
 | Update IaC for CloudFormation, SAM, CDK | The design describes preview capability. | `orchestrator.decide_update_terraform` rejects this lane until stack-bound approvals exist. | Resolved: Update IaC unavailable; drift and whole-stack restore supported only with all drifted resources selected and complete supported evidence. |
 | Engines supported today | The design originally described Terraform only. | Adapters exist for Terraform, OpenTofu, Terragrunt, CloudFormation, SAM, CDK and Pulumi. | Resolved: all seven have adapters, subject to the engine limits here and in the design implementation notes. |
 | Terragrunt dependency blocks | The design describes upstream dependency outputs. | `terragrunt.py` requires approved `dependency_state_keys` and rejects dependency output reads with a separate bound state-reader role. | Resolved: approved upstream keys required; separate-role dependency reads unsupported. Restore refuses mock outputs; unsafe hooks/commands and unresolved inputs fail checks. |
-| Hub write role | Ballast owns no customer write role. | `ballast-ci-terraform` deploys/tears down Ballast infrastructure using inline bootstrap permissions. | Resolved: platform role only; no AdministratorAccess attachment in bootstrap code. |
+| Hub write role | Ballast owns no customer write role. | `ballast-ci-terraform` deploys/tears down Ballast infrastructure using inline bootstrap permissions. | Resolved: platform role only; scoped permissions and runtime boundary managed by the hub StackSet. |
 | Live run | `MVP.md` status line says it was "run against one real AWS account". | `MVP.md` also says no live calls were made "for this change". | Not a conflict. The doc does not say which run the status refers to. Not verified. |
 
 ## 11. How to run

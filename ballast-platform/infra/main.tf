@@ -64,8 +64,9 @@ data "aws_iam_policy_document" "ecs_assume" {
 }
 
 resource "aws_iam_role" "ecs_execution" {
-  name               = "ballast-platform-ecs-execution"
-  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
+  permissions_boundary = var.platform_permissions_boundary_arn
+  name                 = "ballast-platform-ecs-execution"
+  assume_role_policy   = data.aws_iam_policy_document.ecs_assume.json
 }
 
 resource "aws_iam_role_policy_attachment" "ecs_execution_default" {
@@ -74,8 +75,9 @@ resource "aws_iam_role_policy_attachment" "ecs_execution_default" {
 }
 
 resource "aws_iam_role" "platform_task" {
-  name               = "ballast-platform-task-role"
-  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
+  permissions_boundary = var.platform_permissions_boundary_arn
+  name                 = "ballast-platform-task-role"
+  assume_role_policy   = data.aws_iam_policy_document.ecs_assume.json
 }
 
 data "aws_iam_policy_document" "platform_task_permissions" {

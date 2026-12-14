@@ -32,7 +32,7 @@ def test_unpinned_terraform_version_is_refused():
         engine_image({"engine": "terraform", "terraform_version": "1.17.3"})
 
 
-@pytest.mark.parametrize("root", ["infra", "bootstrap", "bootstrap/org"])
+@pytest.mark.parametrize("root", ["infra", "bootstrap/org"])
 def test_platform_roots_pin_the_aws_provider_exactly_and_commit_the_lockfile(root):
     directory = REPO_ROOT / "ballast-platform" / root
     assert 'version = "= 5.100.0"' in (directory / "main.tf").read_text(encoding="utf-8")

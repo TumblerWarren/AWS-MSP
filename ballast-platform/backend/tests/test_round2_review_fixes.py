@@ -79,14 +79,17 @@ def test_ci_roles_read_but_never_write_the_approval_prefixes_and_the_bucket_poli
         if name == "ci_plan_s3_and_lock":
             granted = statements("ballast-platform/infra/ci_plan_role.tf", name)
         else:
-            template = json.loads((REPO_ROOT / "ballast-platform/bootstrap/ci-role.json").read_text())
-            policy = template["Resources"]["CiTerraformRole"]["Properties"]["Policies"][0]["PolicyDocument"]
+            template = json.loads((REPO_ROOT / "ballast-platform/bootstrap/org/roles.json").read_text())
+            role = template["Resources"]["CiTerraformRole"]["Properties"]
+            policies = [p["PolicyDocument"] for p in role["Policies"]]
+            policies.extend(template["Resources"][arn["Ref"]]["Properties"]["PolicyDocument"]
+                            for arn in role.get("ManagedPolicyArns", []))
             granted = [
                 {"effect": s["Effect"], "actions": s["Action"], "resources": [
-                    (r["Fn::Sub"] if isinstance(r, dict) else r)
+                    ((r["Fn::Sub"][0] if isinstance(r["Fn::Sub"], list) else r["Fn::Sub"]) if isinstance(r, dict) else r)
                     .replace("${AWS::AccountId}", "123456789012").replace("${Region}", "us-east-1")
                     for r in s["Resource"]
-                ]} for s in policy["Statement"]
+                ]} for policy in policies for s in policy["Statement"] if s["Effect"] == "Allow"
             ]
         for arn in protected:
             reads = _allowed_resources(granted, "s3:GetObject", bucket)

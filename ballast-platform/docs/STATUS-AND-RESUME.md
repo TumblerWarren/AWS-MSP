@@ -1,5 +1,10 @@
 # Status and resume guide
 
+Current installation: deploy the single `bootstrap/org/roles.json` StackSet, take hub outputs `CiRoleArn` and `StateBucketName` into `AWS_CI_ROLE_ARN` and `TF_STATE_BUCKET`, then run Deploy Platform. The StackSet creates `ballast-ci-terraform`; hub Terraform bootstrap and the separate CI-role workflow are removed. For hub 135443845882 reuse the existing OIDC provider and msp-sandbox-tfstate-135443845882 bucket (both creation flags false). See [installation](guides/install-platform.md). The hub CI role uses generated scoped grants (no AdministratorAccess); all infra roles require the StackSet runtime boundary. The deploy preflight checks release permissions; see [permission maintenance](permissions.md).
+
+StackSet consolidation local validation (2026-12-14): `uv sync`; full backend suite **1538 passed, 2 skipped** (443.48s), including supply-chain pins; final permission-contract suite **6 passed**. Terraform `infra` and optional `bootstrap/org` wrapper: fmt-check and validate passed in the digest-pinned 1.10.5 container. Both StackSet templates passed cfn-lint in python:3.12-slim. All eight workflow YAML files parsed. The original member-role resources and test-only iac-test-deploy.json remain unchanged. No AWS/GitHub API calls, push or deployment performed.
+
+
 Snapshot: 14 December 2026, after live validation on master `31adf37` plus the scan persistence and batch settle fixes
 described below. No AWS calls were made to write this update. It was written from the reports in
 [validation/](validation/) and the code on master. Run status can change after this snapshot.

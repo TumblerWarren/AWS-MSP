@@ -32,10 +32,11 @@ def test_ecs_role_selection_and_agent_credential_are_wired():
     assert "TF_VAR_agent_token: ${{ secrets.BALLAST_AGENT_TOKEN }}" in deploy
 
 
-def test_bootstrap_script_only_reads_existing_outputs():
-    bootstrap = (ROOT / "ballast-platform/bootstrap/main.tf").read_text()
-    script = (ROOT / "ballast-platform/scripts/deploy_aws.ps1").read_text()
-    assert set(re.findall(r'"output", "-raw", "([^"]+)"', script)) <= set(re.findall(r'output "([^"]+)"', bootstrap))
+def test_stackset_exposes_hub_outputs():
+    import json
+    bootstrap = json.loads((ROOT / "ballast-platform/bootstrap/org/roles.json").read_text())
+    assert {"CiRoleArn", "StateBucketName"} <= set(bootstrap["Outputs"])
+    assert not (ROOT / "ballast-platform/scripts/deploy_aws.ps1").exists()
 
 
 def test_workflows_parse_and_member_chaining_needs_no_tag_session_permission():

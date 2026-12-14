@@ -20,7 +20,7 @@ Follow [Setup from zero](MVP.md#setup-from-zero). Each repository owns its deplo
 
 Set Actions variables `AWS_ROLE_ARN` (repo apply role), `TF_STATE_BUCKET` and optional `AWS_REGION` (default `ap-south-1`). Ballast sets `AWS_CI_PLAN_ROLE_ARN` (hub plan role created by platform deploy) when you approve a binding.
 
-Bootstrap can trust IaC repos through `additional_github_repositories` or `onboarded_github_repositories`, generating both plain and ID forms restricted to main. See `bootstrap/terraform.tfvars.example` for the reported live trust inputs. Prefer repo-owned roles scoped to deployed resources. Bootstrap's platform role has inline permissions in `bootstrap/main.tf`; no AdministratorAccess attachment is defined there.
+Deploy the single organization StackSet in `bootstrap/org/roles.json`; it creates `ballast-ci-terraform` only in the hub. Reuse existing OIDC/state resources with creation flags false. See [installation guide](guides/install-platform.md). Preserve old Terraform state and never apply or destroy the retired hub bootstrap root.
 
 The hub plan role separately trusts the Ballast repo and every key in `BALLAST_TERRAFORM_REPOSITORIES` with both forms and any suffix for PR/environment runs. Restore apply uses no environment and the same default-branch subject as the repository deploy workflow, reusing its existing apply-role trust.
 

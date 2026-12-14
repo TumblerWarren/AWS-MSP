@@ -1,4 +1,0 @@
-# Keep the existing live state bucket when managing bootstrap resources.
-state_bucket_name = "msp-tfstate-135443845882"
-aws_region = "ap-south-1"
-# CI role trust and permissions are managed separately by ci-role.json.

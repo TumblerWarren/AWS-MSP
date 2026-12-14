@@ -7,18 +7,18 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$StateBucket,
     [string]$Region = "ap-south-1",
-    [switch]$DeployEcsService,
-    [switch]$IncludeBootstrap
+    [switch]$DeployEcsService
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $InfraDir = Join-Path $Root "ballast-platform\infra"
-$BootstrapDir = Join-Path $Root "ballast-platform\bootstrap"
 
 Write-Host "Destroying Ballast platform infra in $InfraDir..." -ForegroundColor Yellow
 Push-Location $InfraDir
 try {
+    $Account = (aws sts get-caller-identity --query Account --output text).Trim()
+    $env:TF_VAR_platform_permissions_boundary_arn = "arn:aws:iam::${Account}:policy/ballast-platform-boundary"
     terraform init -input=false `
         -backend-config="bucket=$StateBucket" `
         -backend-config="region=$Region"
@@ -27,15 +27,4 @@ try {
         -var="deploy_ecs_service=$($DeployEcsService.IsPresent.ToString().ToLowerInvariant())"
 } finally {
     Pop-Location
-}
-
-if ($IncludeBootstrap) {
-    Write-Host "Destroying bootstrap resources in $BootstrapDir..." -ForegroundColor Red
-    Push-Location $BootstrapDir
-    try {
-        terraform init -input=false
-        terraform destroy -var="aws_region=$Region"
-    } finally {
-        Pop-Location
-    }
 }

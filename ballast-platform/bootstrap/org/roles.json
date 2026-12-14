@@ -1,419 +1,2280 @@
 {
-  "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "Organization-wide read-only plan, state-reader and investigator roles",
-  "Parameters": {
-    "HubAccountId": {
-      "Type": "String",
-      "AllowedPattern": "[0-9]{12}"
-    },
-    "OrganizationId": {
-      "Type": "String",
-      "Default": "",
-      "AllowedPattern": "^$|^o-[a-z0-9]{10,32}$"
-    },
-    "RolePrefix": {
-      "Type": "String",
-      "Default": "ballast-",
-      "AllowedPattern": "[A-Za-z0-9+=,.@_-]{1,40}"
-    },
-    "HubBackendRoleName": {
-      "Type": "String",
-      "Default": "ballast-platform-task-role",
-      "AllowedPattern": "[A-Za-z0-9+=,.@_/-]{1,64}",
-      "Description": "Hub role the Ballast backend runs as. It assumes member-investigator to investigate findings here."
-    },
-    "StateKmsKeyArns": {
-      "Type": "CommaDelimitedList",
-      "Default": "",
-      "Description": "Customer-managed KMS key ARNs for state objects; empty needs no KMS permission."
-    },
-    "StateBucketPrefix": {
-      "Type": "String",
-      "Default": "",
-      "AllowedPattern": "^[a-z0-9.-]*$",
-      "MaxLength": 40,
-      "Description": "Prefix shared by all state bucket names; empty allows all buckets in this account."
-    }
-  },
-  "Conditions": {
-    "HasOrganization": {
-      "Fn::Not": [
-        {
-          "Fn::Equals": [
-            {
-              "Ref": "OrganizationId"
-            },
-            ""
-          ]
-        }
-      ]
-    },
-    "HasStateKmsKeys": {
-      "Fn::Not": [
-        {
-          "Fn::Equals": [
-            {
-              "Fn::Join": [
-                "",
-                {
-                  "Ref": "StateKmsKeyArns"
-                }
-              ]
-            },
-            ""
-          ]
-        }
-      ]
-    }
-  },
-  "Resources": {
-    "MemberPlan": {
-      "Type": "AWS::IAM::Role",
-      "Properties": {
-        "RoleName": {
-          "Fn::Sub": "${RolePrefix}member-plan"
-        },
-        "MaxSessionDuration": 3600,
-        "AssumeRolePolicyDocument": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Effect": "Allow",
-              "Action": "sts:AssumeRole",
-              "Principal": {
-                "AWS": {
-                  "Fn::If": [
-                    "HasOrganization",
-                    "*",
-                    {
-                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
-                    }
-                  ]
-                }
-              },
-              "Condition": {
-                "Fn::If": [
-                  "HasOrganization",
-                  {
-                    "StringEquals": {
-                      "aws:PrincipalOrgID": {
-                        "Ref": "OrganizationId"
-                      }
-                    },
-                    "ArnLike": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
-                        }
-                      ]
-                    }
-                  },
-                  {
-                    "ArnEquals": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
-                        }
-                      ]
-                    }
-                  }
-                ]
-              }
-            }
-          ]
-        },
-        "ManagedPolicyArns": [
-          {
-            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
-          }
-        ],
-        "Policies": [
-          {
-            "PolicyName": "MemberAccess",
-            "PolicyDocument": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "sts:AssumeRole"
-                  ],
-                  "Resource": {
-                    "Fn::Sub": "arn:${AWS::Partition}:iam::*:role/${RolePrefix}state-reader"
-                  },
-                  "Condition": {
-                    "Fn::If": [
-                      "HasOrganization",
-                      {
-                        "StringEquals": {
-                          "aws:ResourceOrgID": {
-                            "Ref": "OrganizationId"
-                          }
-                        }
-                      },
-                      {
-                        "StringEquals": {
-                          "aws:ResourceAccount": {
-                            "Ref": "HubAccountId"
-                          }
-                        }
-                      }
-                    ]
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      }
-    },
-    "MemberInvestigator": {
-      "Type": "AWS::IAM::Role",
-      "Properties": {
-        "RoleName": {
-          "Fn::Sub": "${RolePrefix}member-investigator"
-        },
-        "MaxSessionDuration": 3600,
-        "AssumeRolePolicyDocument": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Effect": "Allow",
-              "Action": "sts:AssumeRole",
-              "Principal": {
-                "AWS": {
-                  "Fn::If": [
-                    "HasOrganization",
-                    "*",
-                    {
-                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
-                    }
-                  ]
-                }
-              },
-              "Condition": {
-                "Fn::If": [
-                  "HasOrganization",
-                  {
-                    "StringEquals": {
-                      "aws:PrincipalOrgID": {
-                        "Ref": "OrganizationId"
-                      }
-                    },
-                    "ArnLike": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${HubBackendRoleName}"
-                        }
-                      ]
-                    }
-                  },
-                  {
-                    "ArnEquals": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${HubBackendRoleName}"
-                        }
-                      ]
-                    }
-                  }
-                ]
-              }
-            }
-          ]
-        },
-        "ManagedPolicyArns": [
-          {
-            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
-          },
-          {
-            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/AWSCloudTrail_ReadOnlyAccess"
-          }
-        ],
-        "Policies": [
-          {
-            "PolicyName": "InvestigatorGuardrails",
-            "PolicyDocument": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Sid": "ExplicitDenySecretsAndKeys",
-                  "Effect": "Deny",
-                  "Action": [
-                    "secretsmanager:GetSecretValue",
-                    "ssm:GetParameter",
-                    "ssm:GetParameters",
-                    "ssm:GetParametersByPath",
-                    "kms:Decrypt"
-                  ],
-                  "Resource": "*"
-                },
-                {
-                  "Sid": "ExplicitDenyObjectReads",
-                  "Effect": "Deny",
-                  "Action": [
-                    "s3:GetObject",
-                    "s3:GetObjectVersion"
-                  ],
-                  "Resource": "*"
-                }
-              ]
-            }
-          }
-        ]
-      }
-    },
-    "StateReader": {
-      "Type": "AWS::IAM::Role",
-      "Properties": {
-        "RoleName": {
-          "Fn::Sub": "${RolePrefix}state-reader"
-        },
-        "MaxSessionDuration": 3600,
-        "AssumeRolePolicyDocument": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Effect": "Allow",
-              "Action": "sts:AssumeRole",
-              "Principal": {
-                "AWS": {
-                  "Fn::If": [
-                    "HasOrganization",
-                    "*",
-                    {
-                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
-                    }
-                  ]
-                }
-              },
-              "Condition": {
-                "Fn::If": [
-                  "HasOrganization",
-                  {
-                    "StringEquals": {
-                      "aws:PrincipalOrgID": {
-                        "Ref": "OrganizationId"
-                      }
-                    },
-                    "ArnLike": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
-                        },
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::*:role/${RolePrefix}member-plan"
-                        }
-                      ]
-                    }
-                  },
-                  {
-                    "ArnEquals": {
-                      "aws:PrincipalArn": [
-                        {
-                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
-                        }
-                      ]
-                    }
-                  }
-                ]
-              }
-            }
-          ]
-        },
-        "Policies": [
-          {
-            "PolicyName": "ReadState",
-            "PolicyDocument": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:GetObject"
-                  ],
-                  "Resource": {
-                    "Fn::Sub": "arn:aws:s3:::${StateBucketPrefix}*/*.tfstate"
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      }
-                    }
-                  }
-                },
-                {
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:ListBucket",
-                    "s3:GetBucketLocation"
-                  ],
-                  "Resource": {
-                    "Fn::Sub": "arn:aws:s3:::${StateBucketPrefix}*"
-                  },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": {
-                        "Ref": "AWS::AccountId"
-                      }
-                    }
-                  }
-                },
-                {
-                  "Fn::If": [
-                    "HasStateKmsKeys",
-                    {
-                      "Effect": "Allow",
-                      "Action": [
-                        "kms:Decrypt",
-                        "kms:DescribeKey"
-                      ],
-                      "Resource": {
-                        "Ref": "StateKmsKeyArns"
-                      },
-                      "Condition": {
-                        "StringLike": {
-                          "kms:ViaService": "s3.*.amazonaws.com"
-                        }
-                      }
-                    },
-                    {
-                      "Ref": "AWS::NoValue"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-  },
-  "Outputs": {
-    "MemberPlanArn": {
-      "Value": {
-        "Fn::GetAtt": [
-          "MemberPlan",
-          "Arn"
-        ]
-      }
-    },
-    "MemberInvestigatorArn": {
-      "Value": {
-        "Fn::GetAtt": [
-          "MemberInvestigator",
-          "Arn"
-        ]
-      }
-    },
-    "StateReaderArn": {
-      "Value": {
-        "Fn::GetAtt": [
-          "StateReader",
-          "Arn"
-        ]
-      }
-    }
-  }
+"AWSTemplateFormatVersion": "2010-09-09",
+"Description": "Ballast organization roles and hub bootstrap. StackSets never deploy to the management account; the hub must be a member account.",
+"Parameters": {
+"HubAccountId": {
+"Type": "String",
+"AllowedPattern": "[0-9]{12}"
+},
+"OrganizationId": {
+"Type": "String",
+"Default": "",
+"AllowedPattern": "^$|^o-[a-z0-9]{10,32}$"
+},
+"RolePrefix": {
+"Type": "String",
+"Default": "ballast-",
+"AllowedPattern": "[A-Za-z0-9+=,.@_-]{1,40}"
+},
+"HubBackendRoleName": {
+"Type": "String",
+"Default": "ballast-platform-task-role",
+"AllowedPattern": "[A-Za-z0-9+=,.@_/-]{1,64}",
+"Description": "Hub role the Ballast backend runs as. It assumes member-investigator to investigate findings here."
+},
+"StateKmsKeyArns": {
+"Type": "CommaDelimitedList",
+"Default": "",
+"Description": "Customer-managed KMS key ARNs for state objects; empty needs no KMS permission."
+},
+"StateBucketPrefix": {
+"Type": "String",
+"Default": "",
+"AllowedPattern": "^[a-z0-9.-]*$",
+"MaxLength": 40,
+"Description": "Prefix shared by all state bucket names; empty allows all buckets in this account."
+},
+"PlatformRepository": {
+"Type": "String",
+"Default": "TumblerWarren/AWS-MSP",
+"AllowedPattern": "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+},
+"IacRepositoryPattern": {
+"Type": "String",
+"Default": "msp-iac-*",
+"AllowedPattern": "[A-Za-z0-9_.*-]+"
+},
+"Region": {
+"Type": "String",
+"Default": "ap-south-1"
+},
+"CreateGitHubOidcProvider": {
+"Type": "String",
+"Default": "true",
+"AllowedValues": [
+"true",
+"false"
+]
+},
+"CreatePlatformStateBucket": {
+"Type": "String",
+"Default": "true",
+"AllowedValues": [
+"true",
+"false"
+]
+},
+"PlatformStateBucketName": {
+"Type": "String",
+"Default": "",
+"AllowedPattern": "^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$",
+"Description": "Empty selects ballast-tfstate-<hub account ID>. Set the existing bucket name when creation is false."
+}
+},
+"Conditions": {
+"HasOrganization": {
+"Fn::Not": [
+{
+"Fn::Equals": [
+{
+"Ref": "OrganizationId"
+},
+""
+]
+}
+]
+},
+"HasStateKmsKeys": {
+"Fn::Not": [
+{
+"Fn::Equals": [
+{
+"Fn::Join": [
+"",
+{
+"Ref": "StateKmsKeyArns"
+}
+]
+},
+""
+]
+}
+]
+},
+"IsHub": {
+"Fn::Equals": [
+{
+"Ref": "AWS::AccountId"
+},
+{
+"Ref": "HubAccountId"
+}
+]
+},
+"HasPlatformStateBucketName": {
+"Fn::Not": [
+{
+"Fn::Equals": [
+{
+"Ref": "PlatformStateBucketName"
+},
+""
+]
+}
+]
+},
+"CreateHubGitHubOidcProvider": {
+"Fn::And": [
+{
+"Condition": "IsHub"
+},
+{
+"Fn::Equals": [
+{
+"Ref": "CreateGitHubOidcProvider"
+},
+"true"
+]
+}
+]
+},
+"CreateHubPlatformStateBucket": {
+"Fn::And": [
+{
+"Condition": "IsHub"
+},
+{
+"Fn::Equals": [
+{
+"Ref": "CreatePlatformStateBucket"
+},
+"true"
+]
+}
+]
+}
+},
+"Resources": {
+"MemberPlan": {
+"Type": "AWS::IAM::Role",
+"Properties": {
+"RoleName": {
+"Fn::Sub": "${RolePrefix}member-plan"
+},
+"MaxSessionDuration": 3600,
+"AssumeRolePolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Effect": "Allow",
+"Action": "sts:AssumeRole",
+"Principal": {
+"AWS": {
+"Fn::If": [
+"HasOrganization",
+"*",
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
+}
+]
+}
+},
+"Condition": {
+"Fn::If": [
+"HasOrganization",
+{
+"StringEquals": {
+"aws:PrincipalOrgID": {
+"Ref": "OrganizationId"
+}
+},
+"ArnLike": {
+"aws:PrincipalArn": [
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
+}
+]
+}
+},
+{
+"ArnEquals": {
+"aws:PrincipalArn": [
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
+}
+]
+}
+}
+]
+}
+}
+]
+},
+"ManagedPolicyArns": [
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
+}
+],
+"Policies": [
+{
+"PolicyName": "MemberAccess",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Effect": "Allow",
+"Action": [
+"sts:AssumeRole"
+],
+"Resource": {
+"Fn::Sub": "arn:${AWS::Partition}:iam::*:role/${RolePrefix}state-reader"
+},
+"Condition": {
+"Fn::If": [
+"HasOrganization",
+{
+"StringEquals": {
+"aws:ResourceOrgID": {
+"Ref": "OrganizationId"
+}
+}
+},
+{
+"StringEquals": {
+"aws:ResourceAccount": {
+"Ref": "HubAccountId"
+}
+}
+}
+]
+}
+}
+]
+}
+}
+]
+}
+},
+"MemberInvestigator": {
+"Type": "AWS::IAM::Role",
+"Properties": {
+"RoleName": {
+"Fn::Sub": "${RolePrefix}member-investigator"
+},
+"MaxSessionDuration": 3600,
+"AssumeRolePolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Effect": "Allow",
+"Action": "sts:AssumeRole",
+"Principal": {
+"AWS": {
+"Fn::If": [
+"HasOrganization",
+"*",
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
+}
+]
+}
+},
+"Condition": {
+"Fn::If": [
+"HasOrganization",
+{
+"StringEquals": {
+"aws:PrincipalOrgID": {
+"Ref": "OrganizationId"
+}
+},
+"ArnLike": {
+"aws:PrincipalArn": [
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${HubBackendRoleName}"
+}
+]
+}
+},
+{
+"ArnEquals": {
+"aws:PrincipalArn": [
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${HubBackendRoleName}"
+}
+]
+}
+}
+]
+}
+}
+]
+},
+"ManagedPolicyArns": [
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
+},
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/AWSCloudTrail_ReadOnlyAccess"
+}
+],
+"Policies": [
+{
+"PolicyName": "InvestigatorGuardrails",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Sid": "ExplicitDenySecretsAndKeys",
+"Effect": "Deny",
+"Action": [
+"secretsmanager:GetSecretValue",
+"ssm:GetParameter",
+"ssm:GetParameters",
+"ssm:GetParametersByPath",
+"kms:Decrypt"
+],
+"Resource": "*"
+},
+{
+"Sid": "ExplicitDenyObjectReads",
+"Effect": "Deny",
+"Action": [
+"s3:GetObject",
+"s3:GetObjectVersion"
+],
+"Resource": "*"
+}
+]
+}
+}
+]
+}
+},
+"StateReader": {
+"Type": "AWS::IAM::Role",
+"Properties": {
+"RoleName": {
+"Fn::Sub": "${RolePrefix}state-reader"
+},
+"MaxSessionDuration": 3600,
+"AssumeRolePolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Effect": "Allow",
+"Action": "sts:AssumeRole",
+"Principal": {
+"AWS": {
+"Fn::If": [
+"HasOrganization",
+"*",
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
+}
+]
+}
+},
+"Condition": {
+"Fn::If": [
+"HasOrganization",
+{
+"StringEquals": {
+"aws:PrincipalOrgID": {
+"Ref": "OrganizationId"
+}
+},
+"ArnLike": {
+"aws:PrincipalArn": [
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
+},
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::*:role/${RolePrefix}member-plan"
+}
+]
+}
+},
+{
+"ArnEquals": {
+"aws:PrincipalArn": [
+{
+"Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
+}
+]
+}
+}
+]
+}
+}
+]
+},
+"Policies": [
+{
+"PolicyName": "ReadState",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Effect": "Allow",
+"Action": [
+"s3:GetObject"
+],
+"Resource": {
+"Fn::Sub": "arn:aws:s3:::${StateBucketPrefix}*/*.tfstate"
+},
+"Condition": {
+"StringEquals": {
+"aws:ResourceAccount": {
+"Ref": "AWS::AccountId"
+}
+}
+}
+},
+{
+"Effect": "Allow",
+"Action": [
+"s3:ListBucket",
+"s3:GetBucketLocation"
+],
+"Resource": {
+"Fn::Sub": "arn:aws:s3:::${StateBucketPrefix}*"
+},
+"Condition": {
+"StringEquals": {
+"aws:ResourceAccount": {
+"Ref": "AWS::AccountId"
+}
+}
+}
+},
+{
+"Fn::If": [
+"HasStateKmsKeys",
+{
+"Effect": "Allow",
+"Action": [
+"kms:Decrypt",
+"kms:DescribeKey"
+],
+"Resource": {
+"Ref": "StateKmsKeyArns"
+},
+"Condition": {
+"StringLike": {
+"kms:ViaService": "s3.*.amazonaws.com"
+}
+}
+},
+{
+"Ref": "AWS::NoValue"
+}
+]
+}
+]
+}
+}
+]
+}
+},
+"CiTerraformRole": {
+"Type": "AWS::IAM::Role",
+"Properties": {
+"RoleName": "ballast-ci-terraform",
+"AssumeRolePolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Effect": "Allow",
+"Action": "sts:AssumeRoleWithWebIdentity",
+"Principal": {
+"Federated": {
+"Fn::If": [
+"CreateHubGitHubOidcProvider",
+{
+"Ref": "GitHubOidcProvider"
+},
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+}
+]
+}
+},
+"Condition": {
+"StringEquals": {
+"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+},
+"StringLike": {
+"token.actions.githubusercontent.com:sub": [
+{
+"Fn::Sub": "repo:${PlatformRepository}:*"
+},
+{
+"Fn::Sub": [
+"repo:${Owner}@*/${Repository}@*:*",
+{
+"Owner": {
+"Fn::Select": [
+0,
+{
+"Fn::Split": [
+"/",
+{
+"Ref": "PlatformRepository"
+}
+]
+}
+]
+},
+"Repository": {
+"Fn::Select": [
+1,
+{
+"Fn::Split": [
+"/",
+{
+"Ref": "PlatformRepository"
+}
+]
+}
+]
+}
+}
+]
+},
+{
+"Fn::Sub": [
+"repo:${Owner}/${IacRepositoryPattern}:ref:refs/heads/main",
+{
+"Owner": {
+"Fn::Select": [
+0,
+{
+"Fn::Split": [
+"/",
+{
+"Ref": "PlatformRepository"
+}
+]
+}
+]
+}
+}
+]
+},
+{
+"Fn::Sub": [
+"repo:${Owner}@*/${IacRepositoryPattern}@*:ref:refs/heads/main",
+{
+"Owner": {
+"Fn::Select": [
+0,
+{
+"Fn::Split": [
+"/",
+{
+"Ref": "PlatformRepository"
+}
+]
+}
+]
+}
+}
+]
+}
+]
+}
+}
+}
+]
+},
+"Policies": [
+{
+"PolicyName": "ballast-ci-terraform-policy",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Sid": "InspectPlatform",
+"Effect": "Allow",
+"Action": [
+"ec2:Describe*",
+"ecs:Describe*",
+"ecs:List*",
+"elasticfilesystem:Describe*",
+"ecr:Describe*",
+"ecr:List*",
+"logs:Describe*",
+"logs:List*",
+"dynamodb:Describe*",
+"dynamodb:List*",
+"iam:GetRole",
+"iam:GetRolePolicy",
+"iam:ListRolePolicies",
+"iam:ListAttachedRolePolicies",
+"iam:GetInstanceProfile",
+"iam:ListInstanceProfilesForRole",
+"iam:GetOpenIDConnectProvider",
+"iam:ListOpenIDConnectProviders",
+"iam:ListRoleTags",
+"iam:ListInstanceProfileTags",
+"sts:GetCallerIdentity"
+],
+"Resource": [
+"*"
+]
+},
+{
+"Sid": "ManageOperationRegistry",
+"Effect": "Allow",
+"Action": [
+"dynamodb:CreateTable",
+"dynamodb:DeleteTable",
+"dynamodb:UpdateTable",
+"dynamodb:UpdateContinuousBackups",
+"dynamodb:UpdateTimeToLive",
+"dynamodb:TagResource",
+"dynamodb:UntagResource",
+"dynamodb:GetItem",
+"dynamodb:Scan"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:dynamodb:${Region}:${AWS::AccountId}:table/ballast-platform*"
+}
+]
+},
+{
+"Sid": "RecordCompletedArtifactCleanup",
+"Effect": "Allow",
+"Action": [
+"dynamodb:PutItem"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:dynamodb:${Region}:${AWS::AccountId}:table/ballast-platform-operations"
+}
+],
+"Condition": {
+"ForAllValues:StringLike": {
+"dynamodb:LeadingKeys": [
+"cleanup:*"
+]
+}
+}
+},
+{
+"Sid": "TerraformStateBucket",
+"Effect": "Allow",
+"Action": [
+"s3:ListBucket",
+"s3:GetBucketLocation",
+"s3:GetBucketVersioning",
+"s3:GetObject",
+"s3:PutObject",
+"s3:DeleteObject"
+],
+"Resource": [
+{
+"Fn::Sub": [
+"arn:aws:s3:::${StateBucketName}",
+{
+"StateBucketName": {
+"Fn::If": [
+"HasPlatformStateBucketName",
+{
+"Ref": "PlatformStateBucketName"
+},
+{
+"Fn::Sub": "ballast-tfstate-${AWS::AccountId}"
+}
+]
+}
+}
+]
+},
+{
+"Fn::Sub": [
+"arn:aws:s3:::${StateBucketName}/*",
+{
+"StateBucketName": {
+"Fn::If": [
+"HasPlatformStateBucketName",
+{
+"Ref": "PlatformStateBucketName"
+},
+{
+"Fn::Sub": "ballast-tfstate-${AWS::AccountId}"
+}
+]
+}
+}
+]
+}
+]
+},
+{
+"Sid": "ManageDriftReportBucket",
+"Effect": "Allow",
+"Action": [
+"s3:CreateBucket",
+"s3:DeleteBucket",
+"s3:ListBucket",
+"s3:ListBucketVersions",
+"s3:GetBucket*",
+"s3:GetAccelerateConfiguration",
+"s3:GetEncryptionConfiguration",
+"s3:GetLifecycleConfiguration",
+"s3:GetReplicationConfiguration",
+"s3:PutBucketPolicy",
+"s3:DeleteBucketPolicy",
+"s3:PutBucketTagging",
+"s3:PutBucketPublicAccessBlock",
+"s3:PutEncryptionConfiguration",
+"s3:PutLifecycleConfiguration"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}"
+}
+]
+},
+{
+"Sid": "EmptyDriftReportBucketOnDestroy",
+"Effect": "Allow",
+"Action": [
+"s3:DeleteObject",
+"s3:DeleteObjectVersion"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/drift-reports/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/restore-plans/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/deploy-plans/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/operations/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/approvals/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/restore-authorizations/*"
+}
+]
+},
+{
+"Sid": "PublishDriftReports",
+"Effect": "Allow",
+"Action": [
+"s3:PutObject"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/drift-reports/*"
+}
+]
+},
+{
+"Sid": "TransferPlansAndReadApprovals",
+"Effect": "Allow",
+"Action": [
+"s3:GetObject",
+"s3:PutObject"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/restore-plans/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/deploy-plans/*"
+}
+]
+},
+{
+"Sid": "ReadApprovalRecordsAndRestoreAuthorizations",
+"Effect": "Allow",
+"Action": [
+"s3:GetObject"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/approvals/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/restore-authorizations/*"
+}
+]
+}
+]
+}
+}
+],
+"ManagedPolicyArns": [
+{
+"Ref": "CiPermissions1"
+},
+{
+"Ref": "CiPermissions2"
+},
+{
+"Ref": "CiPermissions3"
+}
+]
+},
+"Condition": "IsHub"
+},
+"GitHubOidcProvider": {
+"Type": "AWS::IAM::OIDCProvider",
+"Condition": "CreateHubGitHubOidcProvider",
+"Properties": {
+"Url": "https://token.actions.githubusercontent.com",
+"ClientIdList": [
+"sts.amazonaws.com"
+],
+"ThumbprintList": [
+"6938fd4d98bab03faadb97b34396831e3780aea1",
+"1c58a3a8518e8759bf075b76b750d4f2df264fcd"
+]
+}
+},
+"PlatformStateBucket": {
+"Type": "AWS::S3::Bucket",
+"Condition": "CreateHubPlatformStateBucket",
+"DeletionPolicy": "Retain",
+"UpdateReplacePolicy": "Retain",
+"Properties": {
+"BucketName": {
+"Fn::If": [
+"HasPlatformStateBucketName",
+{
+"Ref": "PlatformStateBucketName"
+},
+{
+"Fn::Sub": "ballast-tfstate-${AWS::AccountId}"
+}
+]
+},
+"VersioningConfiguration": {
+"Status": "Enabled"
+},
+"BucketEncryption": {
+"ServerSideEncryptionConfiguration": [
+{
+"ServerSideEncryptionByDefault": {
+"SSEAlgorithm": "AES256"
+}
+}
+]
+},
+"PublicAccessBlockConfiguration": {
+"BlockPublicAcls": true,
+"BlockPublicPolicy": true,
+"IgnorePublicAcls": true,
+"RestrictPublicBuckets": true
+}
+}
+},
+"PlatformPermissionsBoundary": {
+"Type": "AWS::IAM::ManagedPolicy",
+"Condition": "IsHub",
+"Properties": {
+"ManagedPolicyName": "ballast-platform-boundary",
+"Description": "Runtime ceiling for platform task, execution, worker and read-only plan roles",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Sid": "InventoryReadOnly",
+"Effect": "Allow",
+"Action": [
+"ec2:Describe*",
+"ecs:Describe*",
+"ecs:List*",
+"elasticfilesystem:Describe*",
+"ecr:Describe*",
+"ecr:List*",
+"logs:Describe*",
+"logs:List*",
+"dynamodb:Describe*",
+"dynamodb:List*",
+"iam:GetRole",
+"iam:GetRolePolicy",
+"iam:ListRolePolicies",
+"iam:ListAttachedRolePolicies",
+"iam:GetInstanceProfile",
+"iam:ListInstanceProfilesForRole",
+"iam:ListRoleTags",
+"iam:ListInstanceProfileTags",
+"sts:GetCallerIdentity",
+"rds:Describe*",
+"rds:ListTagsForResource",
+"s3:ListAllMyBuckets",
+"s3:GetBucket*",
+"cloudformation:Describe*",
+"cloudformation:List*",
+"cloudformation:GetTemplate",
+"cloudformation:GetTemplateSummary",
+"cloudtrail:DescribeTrails",
+"cloudtrail:GetTrailStatus",
+"cloudtrail:LookupEvents",
+"cloudwatch:Get*",
+"cloudwatch:List*",
+"cloudwatch:Describe*"
+],
+"Resource": [
+"*"
+]
+},
+{
+"Sid": "RuntimeEcrRead",
+"Effect": "Allow",
+"Action": [
+"ecr:GetAuthorizationToken"
+],
+"Resource": [
+"*"
+]
+},
+{
+"Sid": "PullPlatformImages",
+"Effect": "Allow",
+"Action": [
+"ecr:BatchGetImage",
+"ecr:GetDownloadUrlForLayer",
+"ecr:BatchCheckLayerAvailability"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ecr:${Region}:${AWS::AccountId}:repository/ballast-*"
+}
+]
+},
+{
+"Sid": "RuntimeLogs",
+"Effect": "Allow",
+"Action": [
+"logs:CreateLogStream",
+"logs:PutLogEvents"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:logs:${Region}:${AWS::AccountId}:log-group:/ecs/ballast-platform*:*"
+}
+]
+},
+{
+"Sid": "InvokeConfiguredModels",
+"Effect": "Allow",
+"Action": [
+"bedrock:InvokeModel",
+"bedrock:InvokeModelWithResponseStream"
+],
+"Resource": [
+"arn:aws:bedrock:*::foundation-model/*",
+{
+"Fn::Sub": "arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*"
+},
+{
+"Fn::Sub": "arn:aws:bedrock:*:${AWS::AccountId}:application-inference-profile/*"
+}
+]
+},
+{
+"Sid": "RuntimeOperations",
+"Effect": "Allow",
+"Action": [
+"dynamodb:GetItem",
+"dynamodb:PutItem"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:dynamodb:${Region}:${AWS::AccountId}:table/ballast-platform-operations"
+}
+]
+},
+{
+"Sid": "RuntimeArtifacts",
+"Effect": "Allow",
+"Action": [
+"s3:GetObject",
+"s3:PutObject"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/operations/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/drift-reports/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/restore-plans/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/deploy-plans/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/approvals/*"
+},
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/restore-authorizations/*"
+}
+]
+},
+{
+"Sid": "ListRuntimeArtifacts",
+"Effect": "Allow",
+"Action": [
+"s3:ListBucket"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}"
+}
+]
+},
+{
+"Sid": "RuntimePlatformSecrets",
+"Effect": "Allow",
+"Action": [
+"secretsmanager:GetSecretValue"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:secretsmanager:${Region}:${AWS::AccountId}:secret:ballast-platform/*"
+}
+]
+},
+{
+"Sid": "ReadTerraformState",
+"Effect": "Allow",
+"Action": [
+"s3:ListBucket",
+"s3:GetObject"
+],
+"Resource": [
+{
+"Fn::Sub": [
+"arn:aws:s3:::${StateBucketName}",
+{
+"StateBucketName": {
+"Fn::If": [
+"HasPlatformStateBucketName",
+{
+"Ref": "PlatformStateBucketName"
+},
+{
+"Fn::Sub": "ballast-tfstate-${AWS::AccountId}"
+}
+]
+}
+}
+]
+},
+{
+"Fn::Sub": [
+"arn:aws:s3:::${StateBucketName}/*",
+{
+"StateBucketName": {
+"Fn::If": [
+"HasPlatformStateBucketName",
+{
+"Ref": "PlatformStateBucketName"
+},
+{
+"Fn::Sub": "ballast-tfstate-${AWS::AccountId}"
+}
+]
+}
+}
+]
+}
+]
+},
+{
+"Sid": "TerraformLockFiles",
+"Effect": "Allow",
+"Action": [
+"s3:PutObject",
+"s3:DeleteObject"
+],
+"Resource": [
+{
+"Fn::Sub": [
+"arn:aws:s3:::${StateBucketName}/*.tflock",
+{
+"StateBucketName": {
+"Fn::If": [
+"HasPlatformStateBucketName",
+{
+"Ref": "PlatformStateBucketName"
+},
+{
+"Fn::Sub": "ballast-tfstate-${AWS::AccountId}"
+}
+]
+}
+}
+]
+}
+]
+},
+{
+"Sid": "AssumeReadOnlyMembers",
+"Effect": "Allow",
+"Action": [
+"sts:AssumeRole"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::*:role/${RolePrefix}member-plan"
+},
+{
+"Fn::Sub": "arn:aws:iam::*:role/${RolePrefix}state-reader"
+},
+{
+"Fn::Sub": "arn:aws:iam::*:role/${RolePrefix}member-investigator"
+}
+]
+},
+{
+"Sid": "IacPassphrases",
+"Effect": "Allow",
+"Action": [
+"ssm:GetParameter"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ssm:${Region}:${AWS::AccountId}:parameter/ballast/iac-secrets/*"
+}
+]
+},
+{
+"Sid": "DecryptPassphrasesViaSsm",
+"Effect": "Allow",
+"Action": [
+"kms:Decrypt"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:kms:${Region}:${AWS::AccountId}:key/*"
+}
+],
+"Condition": {
+"StringEquals": {
+"kms:ViaService": {
+"Fn::Sub": "ssm.${Region}.amazonaws.com"
+}
+}
+}
+},
+{
+"Sid": "CloudFormationDrift",
+"Effect": "Allow",
+"Action": [
+"cloudformation:DetectStackDrift",
+"cloudformation:DetectStackResourceDrift"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:cloudformation:*:${AWS::AccountId}:stack/*/*"
+}
+]
+},
+{
+"Sid": "CloudFormationPreview",
+"Effect": "Allow",
+"Action": [
+"cloudformation:CreateChangeSet",
+"cloudformation:DeleteChangeSet"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:cloudformation:*:${AWS::AccountId}:stack/*/*"
+}
+],
+"Condition": {
+"StringLike": {
+"cloudformation:ChangeSetName": [
+"ballast-*",
+{
+"Fn::Sub": "arn:aws:cloudformation:*:${AWS::AccountId}:changeSet/ballast-*/*"
+}
+]
+}
+}
+},
+{
+"Sid": "CloudFormationTransforms",
+"Effect": "Allow",
+"Action": [
+"cloudformation:CreateChangeSet"
+],
+"Resource": [
+"arn:aws:cloudformation:*:aws:transform/LanguageExtensions",
+"arn:aws:cloudformation:*:aws:transform/Serverless-2016-10-31"
+]
+}
+]
+}
+}
+},
+"CiPermissions1": {
+"Type": "AWS::IAM::ManagedPolicy",
+"Condition": "IsHub",
+"Properties": {
+"ManagedPolicyName": "ballast-ci-permissions-1",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Sid": "EcrAuthorization",
+"Effect": "Allow",
+"Action": [
+"ecr:GetAuthorizationToken"
+],
+"Resource": [
+"*"
+]
+},
+{
+"Sid": "ManagePlatformImages",
+"Effect": "Allow",
+"Action": [
+"ecr:CreateRepository",
+"ecr:DeleteRepository",
+"ecr:PutImageTagMutability",
+"ecr:PutImageScanningConfiguration",
+"ecr:TagResource",
+"ecr:UntagResource",
+"ecr:GetLifecyclePolicy",
+"ecr:GetRepositoryPolicy",
+"ecr:BatchGetImage",
+"ecr:GetDownloadUrlForLayer",
+"ecr:BatchCheckLayerAvailability",
+"ecr:InitiateLayerUpload",
+"ecr:UploadLayerPart",
+"ecr:CompleteLayerUpload",
+"ecr:PutImage",
+"ecr:BatchDeleteImage"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ecr:${Region}:${AWS::AccountId}:repository/ballast-*"
+}
+]
+},
+{
+"Sid": "ManagePlatformLogs",
+"Effect": "Allow",
+"Action": [
+"logs:CreateLogGroup",
+"logs:DeleteLogGroup",
+"logs:PutRetentionPolicy",
+"logs:DeleteRetentionPolicy",
+"logs:TagResource",
+"logs:UntagResource",
+"logs:TagLogGroup",
+"logs:UntagLogGroup"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:logs:${Region}:${AWS::AccountId}:log-group:/ecs/ballast-platform*:*"
+},
+{
+"Fn::Sub": "arn:aws:logs:${Region}:${AWS::AccountId}:log-group:/ecs/ballast-platform*"
+}
+]
+},
+{
+"Sid": "ManagePlatformSecrets",
+"Effect": "Allow",
+"Action": [
+"secretsmanager:CreateSecret",
+"secretsmanager:DeleteSecret",
+"secretsmanager:RestoreSecret",
+"secretsmanager:DescribeSecret",
+"secretsmanager:GetSecretValue",
+"secretsmanager:GetResourcePolicy",
+"secretsmanager:ListSecretVersionIds",
+"secretsmanager:PutSecretValue",
+"secretsmanager:UpdateSecretVersionStage",
+"secretsmanager:TagResource",
+"secretsmanager:UntagResource",
+"secretsmanager:UpdateSecret"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:secretsmanager:${Region}:${AWS::AccountId}:secret:ballast-platform/*"
+}
+]
+},
+{
+"Sid": "ResolveAmazonLinuxWorkerImage",
+"Effect": "Allow",
+"Action": [
+"ssm:GetParameter"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ssm:${Region}::parameter/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+}
+]
+},
+{
+"Sid": "awssubnetCreate",
+"Effect": "Allow",
+"Action": [
+"ec2:CreateSubnet"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:subnet/*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awssubnetManage",
+"Effect": "Allow",
+"Action": [
+"ec2:DeleteSubnet",
+"ec2:ModifySubnetAttribute"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awsroutetableCreate",
+"Effect": "Allow",
+"Action": [
+"ec2:CreateRouteTable"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:route-table/*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awsroutetableManage",
+"Effect": "Allow",
+"Action": [
+"ec2:DeleteRouteTable"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awsroutetableassociationManage",
+"Effect": "Allow",
+"Action": [
+"ec2:AssociateRouteTable",
+"ec2:DisassociateRouteTable",
+"ec2:ReplaceRouteTableAssociation"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awssecuritygroupCreate",
+"Effect": "Allow",
+"Action": [
+"ec2:CreateSecurityGroup"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:security-group/*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awssecuritygroupManage",
+"Effect": "Allow",
+"Action": [
+"ec2:DeleteSecurityGroup",
+"ec2:AuthorizeSecurityGroupIngress",
+"ec2:AuthorizeSecurityGroupEgress",
+"ec2:RevokeSecurityGroupIngress",
+"ec2:RevokeSecurityGroupEgress"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awsnetworkinterfaceCreate",
+"Effect": "Allow",
+"Action": [
+"ec2:CreateNetworkInterface"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:network-interface/*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awsnetworkinterfaceManage",
+"Effect": "Allow",
+"Action": [
+"ec2:DeleteNetworkInterface",
+"ec2:ModifyNetworkInterfaceAttribute",
+"ec2:AttachNetworkInterface",
+"ec2:DetachNetworkInterface"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awsvpcendpointCreate",
+"Effect": "Allow",
+"Action": [
+"ec2:CreateVpcEndpoint"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:vpc-endpoint/*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awsvpcendpointManage",
+"Effect": "Allow",
+"Action": [
+"ec2:DeleteVpcEndpoints",
+"ec2:ModifyVpcEndpoint"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awsinstanceCreate",
+"Effect": "Allow",
+"Action": [
+"ec2:RunInstances"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:instance/*"
+},
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:volume/*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "awsinstanceManage",
+"Effect": "Allow",
+"Action": [
+"ec2:TerminateInstances",
+"ec2:StartInstances",
+"ec2:StopInstances",
+"ec2:ModifyInstanceAttribute",
+"ec2:ModifyInstanceMetadataOptions"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+}
+]
+}
+}
+},
+"CiPermissions2": {
+"Type": "AWS::IAM::ManagedPolicy",
+"Condition": "IsHub",
+"Properties": {
+"ManagedPolicyName": "ballast-ci-permissions-2",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Sid": "Ec2TagOnCreate",
+"Effect": "Allow",
+"Action": [
+"ec2:CreateTags"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+},
+"ForAnyValue:StringEquals": {
+"ec2:CreateAction": [
+"RunInstances",
+"CreateSubnet",
+"CreateSecurityGroup",
+"CreateRouteTable",
+"CreateNetworkInterface",
+"CreateVpcEndpoint"
+]
+}
+}
+},
+{
+"Sid": "Ec2MaintainTags",
+"Effect": "Allow",
+"Action": [
+"ec2:CreateTags",
+"ec2:DeleteTags"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+},
+"ForAllValues:StringNotEquals": {
+"aws:TagKeys": [
+"Project"
+]
+}
+}
+},
+{
+"Sid": "ecsCreate",
+"Effect": "Allow",
+"Action": [
+"ecs:CreateCluster",
+"ecs:RegisterTaskDefinition"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "ecsManage",
+"Effect": "Allow",
+"Action": [
+"ecs:DeleteCluster",
+"ecs:PutClusterCapacityProviders",
+"ecs:DeregisterTaskDefinition"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "ecsTags",
+"Effect": "Allow",
+"Action": [
+"ecs:TagResource",
+"ecs:UntagResource"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+},
+"ForAllValues:StringNotEquals": {
+"aws:TagKeys": [
+"Project"
+]
+}
+}
+},
+{
+"Sid": "ecsServiceCreate",
+"Effect": "Allow",
+"Action": [
+"ecs:CreateService"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "ecsServiceManage",
+"Effect": "Allow",
+"Action": [
+"ecs:UpdateService",
+"ecs:DeleteService"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "ecsServiceTags",
+"Effect": "Allow",
+"Action": [
+"ecs:TagResource",
+"ecs:UntagResource"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+},
+"ForAllValues:StringNotEquals": {
+"aws:TagKeys": [
+"Project"
+]
+}
+}
+},
+{
+"Sid": "efsCreate",
+"Effect": "Allow",
+"Action": [
+"elasticfilesystem:CreateAccessPoint"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:elasticfilesystem:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "efsManage",
+"Effect": "Allow",
+"Action": [
+"elasticfilesystem:DeleteFileSystem",
+"elasticfilesystem:DeleteAccessPoint",
+"elasticfilesystem:CreateMountTarget",
+"elasticfilesystem:DeleteMountTarget",
+"elasticfilesystem:ModifyMountTargetSecurityGroups",
+"elasticfilesystem:UpdateFileSystem"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:elasticfilesystem:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "efsTags",
+"Effect": "Allow",
+"Action": [
+"elasticfilesystem:TagResource",
+"elasticfilesystem:UntagResource"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:elasticfilesystem:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+},
+"ForAllValues:StringNotEquals": {
+"aws:TagKeys": [
+"Project"
+]
+}
+}
+},
+{
+"Sid": "EcsTagOnCreate",
+"Effect": "Allow",
+"Action": [
+"ecs:TagResource"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform",
+"ecs:CreateAction": [
+"CreateCluster",
+"CreateService",
+"RegisterTaskDefinition"
+]
+}
+}
+},
+{
+"Sid": "EfsTagOnCreate",
+"Effect": "Allow",
+"Action": [
+"elasticfilesystem:TagResource"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:elasticfilesystem:${Region}:${AWS::AccountId}:*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform",
+"elasticfilesystem:CreateAction": [
+"CreateFileSystem",
+"CreateAccessPoint"
+]
+}
+}
+},
+{
+"Sid": "CreateEcsServiceLinkedRole",
+"Effect": "Allow",
+"Action": [
+"iam:CreateServiceLinkedRole"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/aws-service-role/ecs.amazonaws.com/AWSServiceRoleForECS"
+}
+],
+"Condition": {
+"StringEquals": {
+"iam:AWSServiceName": "ecs.amazonaws.com"
+}
+}
+},
+{
+"Sid": "ManageBoundedRoles",
+"Effect": "Allow",
+"Action": [
+"iam:CreateRole",
+"iam:PutRolePolicy"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/ballast-*"
+}
+],
+"Condition": {
+"ArnEquals": {
+"iam:PermissionsBoundary": {
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:policy/ballast-platform-boundary"
+}
+}
+}
+},
+{
+"Sid": "AttachBoundedRuntimePolicies",
+"Effect": "Allow",
+"Action": [
+"iam:AttachRolePolicy"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/ballast-*"
+}
+],
+"Condition": {
+"ArnEquals": {
+"iam:PermissionsBoundary": {
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:policy/ballast-platform-boundary"
+},
+"iam:PolicyARN": [
+"arn:aws:iam::aws:policy/ReadOnlyAccess",
+"arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+]
+}
+}
+},
+{
+"Sid": "MaintainPlatformRoles",
+"Effect": "Allow",
+"Action": [
+"iam:DeleteRole",
+"iam:DeleteRolePolicy",
+"iam:DetachRolePolicy",
+"iam:UpdateAssumeRolePolicy",
+"iam:TagRole",
+"iam:UntagRole"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/ballast-*"
+}
+]
+},
+{
+"Sid": "SetOnlyPlatformBoundary",
+"Effect": "Allow",
+"Action": [
+"iam:PutRolePermissionsBoundary"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/ballast-*"
+}
+],
+"Condition": {
+"ArnEquals": {
+"iam:PermissionsBoundary": {
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:policy/ballast-platform-boundary"
+}
+}
+}
+},
+{
+"Sid": "PlatformInstanceProfiles",
+"Effect": "Allow",
+"Action": [
+"iam:CreateInstanceProfile",
+"iam:DeleteInstanceProfile",
+"iam:AddRoleToInstanceProfile",
+"iam:RemoveRoleFromInstanceProfile",
+"iam:TagInstanceProfile",
+"iam:UntagInstanceProfile"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:instance-profile/ballast-*"
+}
+]
+}
+]
+}
+}
+},
+"CiPermissions3": {
+"Type": "AWS::IAM::ManagedPolicy",
+"Condition": "IsHub",
+"Properties": {
+"ManagedPolicyName": "ballast-ci-permissions-3",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
+{
+"Sid": "PassRuntimeRoles",
+"Effect": "Allow",
+"Action": [
+"iam:PassRole"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/ballast-*"
+}
+],
+"Condition": {
+"StringEquals": {
+"iam:PassedToService": [
+"ecs-tasks.amazonaws.com",
+"ec2.amazonaws.com"
+]
+}
+}
+},
+{
+"Sid": "DenyBoundaryRemoval",
+"Effect": "Deny",
+"Action": [
+"iam:DeleteRolePermissionsBoundary"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/ballast-*"
+}
+]
+},
+{
+"Sid": "DenyOtherBoundaries",
+"Effect": "Deny",
+"Action": [
+"iam:PutRolePermissionsBoundary"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/ballast-*"
+}
+],
+"Condition": {
+"ArnNotEquals": {
+"iam:PermissionsBoundary": {
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:policy/ballast-platform-boundary"
+}
+}
+}
+},
+{
+"Sid": "ProtectBootstrapIdentities",
+"Effect": "Deny",
+"NotAction": [
+"iam:Get*",
+"iam:List*",
+"iam:SimulatePrincipalPolicy"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/ballast-ci-terraform"
+},
+{
+"Fn::GetAtt": [
+"MemberPlan",
+"Arn"
+]
+},
+{
+"Fn::GetAtt": [
+"MemberInvestigator",
+"Arn"
+]
+},
+{
+"Fn::GetAtt": [
+"StateReader",
+"Arn"
+]
+},
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:policy/ballast-platform-boundary"
+}
+]
+},
+{
+"Sid": "SimulateOwnPermissions",
+"Effect": "Allow",
+"Action": [
+"iam:SimulatePrincipalPolicy"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/ballast-ci-terraform"
+}
+]
+},
+{
+"Sid": "Ec2LaunchImage",
+"Effect": "Allow",
+"Action": [
+"ec2:RunInstances"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}::image/ami-*"
+}
+]
+},
+{
+"Sid": "Ec2LaunchTaggedDependencies",
+"Effect": "Allow",
+"Action": [
+"ec2:RunInstances"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:subnet/*"
+},
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:security-group/*"
+},
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:network-interface/*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "Ec2VpcDependencies",
+"Effect": "Allow",
+"Action": [
+"ec2:CreateSubnet",
+"ec2:CreateSecurityGroup",
+"ec2:CreateRouteTable",
+"ec2:CreateVpcEndpoint"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:vpc/*"
+}
+]
+},
+{
+"Sid": "Ec2InterfaceDependencies",
+"Effect": "Allow",
+"Action": [
+"ec2:CreateNetworkInterface",
+"ec2:CreateVpcEndpoint"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:subnet/*"
+},
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:security-group/*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "Ec2EndpointRouteDependencies",
+"Effect": "Allow",
+"Action": [
+"ec2:CreateVpcEndpoint"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:route-table/*"
+}
+],
+"Condition": {
+"StringEquals": {
+"aws:ResourceTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "DescribePlatformKmsKeys",
+"Effect": "Allow",
+"Action": [
+"kms:DescribeKey"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:kms:${Region}:${AWS::AccountId}:key/*"
+}
+]
+},
+{
+"Sid": "GrantPlatformEncryption",
+"Effect": "Allow",
+"Action": [
+"kms:CreateGrant"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:kms:${Region}:${AWS::AccountId}:key/*"
+}
+],
+"Condition": {
+"StringEquals": {
+"kms:ViaService": [
+{
+"Fn::Sub": "ec2.${Region}.amazonaws.com"
+},
+{
+"Fn::Sub": "elasticfilesystem.${Region}.amazonaws.com"
+}
+]
+},
+"Bool": {
+"kms:GrantIsForAWSResource": "true"
+}
+}
+},
+{
+"Sid": "EfsCreateFileSystem",
+"Effect": "Allow",
+"Action": [
+"elasticfilesystem:CreateFileSystem"
+],
+"Resource": [
+"*"
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+}
+}
+}
+]
+}
+}
+}
+},
+"Outputs": {
+"MemberPlanArn": {
+"Value": {
+"Fn::GetAtt": [
+"MemberPlan",
+"Arn"
+]
+}
+},
+"MemberInvestigatorArn": {
+"Value": {
+"Fn::GetAtt": [
+"MemberInvestigator",
+"Arn"
+]
+}
+},
+"StateReaderArn": {
+"Value": {
+"Fn::GetAtt": [
+"StateReader",
+"Arn"
+]
+}
+},
+"CiRoleArn": {
+"Condition": "IsHub",
+"Value": {
+"Fn::GetAtt": [
+"CiTerraformRole",
+"Arn"
+]
+}
+},
+"StateBucketName": {
+"Condition": "IsHub",
+"Value": {
+"Fn::If": [
+"HasPlatformStateBucketName",
+{
+"Ref": "PlatformStateBucketName"
+},
+{
+"Fn::Sub": "ballast-tfstate-${AWS::AccountId}"
+}
+]
+}
+},
+"TemplateVersion": {
+"Value": "2026-12-14.2"
+},
+"PermissionsBoundaryArn": {
+"Condition": "IsHub",
+"Value": {
+"Ref": "PlatformPermissionsBoundary"
+}
+}
+}
 }

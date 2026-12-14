@@ -3,7 +3,7 @@
 Application and platform infrastructure for the AWS AI Infrastructure Drift Investigation & Reconciliation Platform.
 
 ## Structure
-- `bootstrap/` — One-time AWS bootstrap Terraform creating the Terraform S3 state bucket, GitHub OIDC provider, and platform CI role (`ballast-ci-terraform`). The hub plan role `ballast-ci-plan-readonly` is created by platform deploy in `infra/ci_plan_role.tf`.
+- `bootstrap/` — One organization StackSet creating read-only member roles and hub-only the Terraform S3 state bucket, GitHub OIDC provider, and platform CI role (`ballast-ci-terraform`). The hub plan role `ballast-ci-plan-readonly` is created by platform deploy in `infra/ci_plan_role.tf`.
 - `packages/ballast_policy/` — Stdlib-only deterministic Terraform plan parser, redactor, evidence fingerprinter, adoption coverage analyzer, and remediation policy gate.
 - `infra/` — Application infrastructure Terraform: creates ECS Fargate service, ECR repositories, managed Docker worker, `ballast-platform-operations` DynamoDB table, private S3 drift-reports bucket, and encrypted EFS for the SQLite database.
 - `backend/` — FastAPI + SQLModel (SQLite) backend:
@@ -11,13 +11,13 @@ Application and platform infrastructure for the AWS AI Infrastructure Drift Inve
   - `app/agents/patcher.py` — **OpenAI Agents SDK SandboxAgent** with built-in coding tools on an isolated checkout for **Update Terraform** PRs.
   - `app/services/orchestrator.py` — End-to-end orchestration: drift ingestion, investigation, fingerprint-bound decisions (`restore` vs `update_terraform`), deterministic policy checks, verification, and audit logging.
 - `frontend/` — React + TypeScript + Vite + Tailwind Cloudscape-themed console UI.
-- `scripts/` — `central_runner.py`, `verify_target.py`, `deploy_aws.ps1`, `destroy.ps1`.
+- `scripts/` — `central_runner.py`, `verify_target.py`, `destroy.ps1`.
 
 ## Drift reports in S3
 
 The central Drift Check workflow (`ballast-drift.yml`) writes its redacted plan, metadata, and drift summary as one JSON object under `drift-reports/<owner>/<repo>/<run-id>/<attempt>.json`. The platform stack creates a private, encrypted report bucket with a 14-day expiration policy. The ECS task role reads these reports when you click **Sync GitHub**. Older GitHub reports can still be imported while their artifacts are available.
 
-When deploying with the bootstrap OIDC role, apply `bootstrap/` to grant the CI roles access to the report bucket. If CI uses AWS access keys, grant their IAM principal the report bucket permissions defined in the bootstrap policy. Run **Deploy Platform AWS Infrastructure** with `host_on_aws_fargate=true` for ECS, using the same AWS account and region as Drift Check. The deploy summary shows the bucket name. Local backend or Docker Compose users can set `BALLAST_DRIFT_REPORT_BUCKET` in `backend/.env` and use AWS credentials with report read access.
+When deploying with the bootstrap OIDC role, update the organization StackSet to grant the CI roles access to the report bucket. If CI uses AWS access keys, grant their IAM principal the report bucket permissions defined in the bootstrap policy. Run **Deploy Platform AWS Infrastructure** with `host_on_aws_fargate=true` for ECS, using the same AWS account and region as Drift Check. The deploy summary shows the bucket name. Local backend or Docker Compose users can set `BALLAST_DRIFT_REPORT_BUCKET` in `backend/.env` and use AWS credentials with report read access.
 
 For the hosted UI, sign in as `admin` using the value of the `BALLAST_API_TOKEN` deployment secret as your password. The browser session lasts 12 hours and survives a page refresh. Local operators can set `BALLAST_LOGIN_USERNAME` and `BALLAST_API_TOKEN` in the backend environment. Give agent clients a separate `BALLAST_AGENT_TOKEN` bearer credential for `POST /invocations`. It can investigate existing findings. Engineers and authenticated scan ingestion use `BALLAST_API_TOKEN`.
 
@@ -75,7 +75,7 @@ older ungrouped artifacts are retained for manual review. Replaced operations ke
 registry history. Cleanup leaves registry/request tombstones and marks collected attempts before
 deleting files, so retries still return their compact terminal receipt. It also retries partial
 deletions and collects unused blobs belonging to a safely finished operation. No blanket S3 or
-DynamoDB TTL is used for this data. Apply the bootstrap maintenance permissions before enabling
+DynamoDB TTL is used for this data. Update the StackSet CI permissions before enabling
 the workflow; the schedule runs from the default branch and requires the sandbox environment's
 AWS credentials. Local SQLite artifacts are not processed by this AWS maintenance workflow.
 
@@ -91,7 +91,7 @@ history. Complete approved targets and constraints are never truncated. An overs
 input fails before model invocation; optional omitted entries are reported explicitly.
 
 Rollout order: pause new patch submissions and drain active workers; merge the trusted CI/policy
-changes; apply the bootstrap IAM additions; provision the operation table and task-role/S3
+changes; update the StackSet CI permissions; provision the operation table and task-role/S3
 permissions; then deploy the backend/frontend and sync fresh scans. Coordinated CI reads the
 registry before planning and again before the policy verdict. Existing legacy approval records
 retain their original CI validation. Do not roll back to an uncoordinated backend while new
@@ -107,7 +107,7 @@ Set `BALLAST_PATCHER_SANDBOX_BACKEND=docker` in the backend environment. Set `BA
 
 For **ECS Fargate**, leave the two external-worker variables empty to provision a managed worker automatically. The deploy workflow publishes the sandbox image to ECR, creates the TLS bundles in Secrets Manager, and starts a dedicated private EC2 worker. Terraform attaches the worker endpoint and client secret to the ECS task. The workflow then starts a one-off Fargate task that connects over TLS, runs `terraform version` in an isolated sandbox, and cleans it up.
 
-The managed worker is one always-on `t3.small` with an encrypted disk and private service endpoints. The app runs one coding session at a time. If the default worker subnet overlaps an existing subnet, set `BALLAST_WORKER_SUBNET_CIDR` to a free range inside the platform VPC. Apply the updated bootstrap IAM policy before deploying with the repository's OIDC role.
+The managed worker is one always-on `t3.small` with an encrypted disk and private service endpoints. The app runs one coding session at a time. If the default worker subnet overlaps an existing subnet, set `BALLAST_WORKER_SUBNET_CIDR` to a free range inside the platform VPC. Update the StackSet CI policy before deploying with the repository's OIDC role.
 
 The deploy workflow issues new TLS bundles when the current bundles are at least 60 days old. Run the workflow before the certificates expire at 90 days. TLS rotation, sandbox image changes, and AMI updates can replace the single worker, so schedule those redeployments when no patch is running.
 
@@ -147,7 +147,7 @@ Inference is read-only: Ballast does not run workflows, evaluate arbitrary expre
 See [the organization setup kit](bootstrap/org/README.md) for StackSets, individual account quick-create links and full teardown. Backend settings:
 
 - `BALLAST_HUB_ACCOUNT_ID`: hub AWS account ID; empty uses the backend AWS caller's account for setup links.
-- `BALLAST_ROLE_PREFIX`: standard role prefix, default `ballast-`; match `role_prefix` in both bootstrap roots.
+- `BALLAST_ROLE_PREFIX`: standard role prefix, default `ballast-`; match StackSet `RolePrefix`.
 - `BALLAST_ORGANIZATION_ID`: optional organization ID; empty selects explicit hub-account trust for individual account setup.
 
 The existing `BALLAST_DRIFT_REPORT_BUCKET` privately hosts the CloudFormation template with one-hour presigned read links. The backend requires PutObject/GetObject on `drift-reports/bootstrap/*`. The hub read-only role may assume member-plan across the organization.
@@ -155,7 +155,7 @@ The existing `BALLAST_DRIFT_REPORT_BUCKET` privately hosts the CloudFormation te
 ## Workflows in IaC repositories
 
 Publish Ballast's reusable workflows and set `BALLAST_WORKFLOWS_REF` to the full 40-character SHA of the last commit that changed them. Platform deploy does this itself with `ballast-platform/scripts/workflows_pin.py`.
-Add IaC repository names to bootstrap `onboarded_github_repositories`, deploy the hub and organization roles,
+Configure StackSet `PlatformRepository` and `IacRepositoryPattern`, deploy the organization StackSet,
 and keep infra `member_investigator_enabled=true`. Deploy the organization-root StackSet from `bootstrap/org` to every member account, including the hub. Install the same template manually in the management account if needed: StackSets skip it. Investigation always uses member-investigator.
 Create `ballast-onboarding` and `sandbox` environments in each IaC repository. Configure runner variables,
 including plan/apply role ARNs, allowlists and the hub reports/approvals buckets there. Plan roles are read-only;

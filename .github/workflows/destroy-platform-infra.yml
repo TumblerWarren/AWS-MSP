@@ -47,6 +47,11 @@ jobs:
           role-to-assume: ${{ secrets.AWS_CI_APPLY_ROLE_ARN != '' && secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      - name: Configure runtime permissions boundary
+        run: |
+          account=$(aws sts get-caller-identity --query Account --output text)
+          echo "TF_VAR_platform_permissions_boundary_arn=arn:aws:iam::$account:policy/ballast-platform-boundary" >> "$GITHUB_ENV"
+
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:

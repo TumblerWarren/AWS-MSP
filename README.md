@@ -1,10 +1,10 @@
 # Ballast — AWS AI Infrastructure Drift Investigation & Reconciliation Platform
 
-This repository contains the Ballast platform application, its AWS infrastructure, the OIDC/state bootstrap Terraform, and the reusable GitHub Actions workflows executed inside IaC repositories to verify, scan, gate PRs and restore AWS with each repository's own pipeline role.
+This repository contains the Ballast platform application, its AWS infrastructure, the organization bootstrap StackSet, and the reusable GitHub Actions workflows executed inside IaC repositories to verify, scan, gate PRs and restore AWS with each repository's own pipeline role.
 
 | Directory | Role |
 |---|---|
-| [`ballast-platform/bootstrap/`](./ballast-platform/bootstrap) | One-time AWS bootstrap Terraform (S3 state bucket + GitHub OIDC provider and CI role `ballast-ci-terraform`). The read-only `ballast-ci-plan-readonly` role is created by the platform deploy workflow (`ballast-platform/infra/ci_plan_role.tf`). |
+| [`ballast-platform/bootstrap/`](./ballast-platform/bootstrap) | One organization StackSet (read-only roles plus hub state bucket, GitHub OIDC provider and CI role `ballast-ci-terraform`). The read-only `ballast-ci-plan-readonly` role is created by the platform deploy workflow (`ballast-platform/infra/ci_plan_role.tf`). |
 | [`ballast-platform/infra/`](./ballast-platform/infra) | Platform AWS infrastructure Terraform (ECS Fargate cluster/service, ECR repositories, managed coding worker, `ballast-platform-operations` DynamoDB table, private S3 drift-reports bucket). |
 | [`ballast-platform/`](./ballast-platform) | Shared `ballast_policy` safety core, FastAPI backend, **AWS Strands** Investigation Agent (with official AWS Labs MCP servers), **OpenAI Agents SDK** Terraform Patcher on Amazon Bedrock, React UI, and central runner scripts. |
 | [`.github/workflows/`](./.github/workflows) | Platform deploy/destroy workflows (`deploy-platform-infra.yml`, `destroy-platform-infra.yml`), repository-owned reusable workflows (`ballast-verify.yml`, `ballast-drift.yml`, `ballast-pr-check.yml`, `ballast-restore.yml`), and artifact maintenance (`cleanup-operation-artifacts.yml`). |
@@ -43,4 +43,4 @@ Follow [Setup from zero](ballast-platform/docs/MVP.md#setup-from-zero) for the o
 
 Each IaC repo owns its deploy workflow and apply role. Set Actions variables `AWS_ROLE_ARN` and `AWS_CI_PLAN_ROLE_ARN` there, deploy its infrastructure, then discover/approve bindings in Ballast, merge the workflow installation PR and Verify. Ballast's reusable workflows execute in that repository.
 
-See [supply-chain pins](ballast-platform/docs/supply-chain-pins.md) before changing Terraform/providers/Actions. Use platform destroy when retiring the service; remove org roles and bootstrap separately.
+See [supply-chain pins](ballast-platform/docs/supply-chain-pins.md) before changing Terraform/providers/Actions. Use platform destroy when retiring the service; remove the organization StackSet after reviewing retained state and shared OIDC use.

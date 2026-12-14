@@ -176,3 +176,12 @@ variable "approved_secret_prefixes" {
   type        = string
   default     = ""
 }
+
+variable "platform_permissions_boundary_arn" {
+  type        = string
+  description = "Hub StackSet-managed ballast-platform-boundary ARN. Required for every platform role."
+  validation {
+    condition     = can(regex("^arn:aws[a-z-]*:iam::[0-9]{12}:policy/ballast-platform-boundary$", var.platform_permissions_boundary_arn))
+    error_message = "Use the ballast-platform-boundary ARN from the hub StackSet."
+  }
+}

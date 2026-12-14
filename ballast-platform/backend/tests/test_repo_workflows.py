@@ -190,7 +190,7 @@ def test_missing_investigator_role_fails_with_setup_guidance(monkeypatch):
 
 
 def test_iam_repository_and_environment_trust_preserves_approval_denies():
-    hub = json.loads((ROOT / "ballast-platform/bootstrap/ci-role.json").read_text())
+    hub = json.loads((ROOT / "ballast-platform/bootstrap/org/roles.json").read_text())
     role = hub["Resources"]["CiTerraformRole"]["Properties"]
     trust = role["AssumeRolePolicyDocument"]["Statement"][0]
     assert role["RoleName"] == "ballast-ci-terraform"

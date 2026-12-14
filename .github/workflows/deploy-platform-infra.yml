@@ -99,6 +99,13 @@ jobs:
           role-to-assume: ${{ secrets.AWS_CI_APPLY_ROLE_ARN != '' && secrets.AWS_CI_APPLY_ROLE_ARN || secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      - name: Check release CI permissions and configure runtime boundary
+        run: |
+          python3 ballast-platform/scripts/render_ci_permissions.py --check
+          python3 ballast-platform/scripts/ci_permissions_preflight.py
+          account=$(aws sts get-caller-identity --query Account --output text)
+          echo "TF_VAR_platform_permissions_boundary_arn=arn:aws:iam::$account:policy/ballast-platform-boundary" >> "$GITHUB_ENV"
+
       # aws_instance does not enforce running state on an unchanged instance.
       - name: Resume managed worker before apply
         if: ${{ inputs.host_on_aws_fargate == true && env.TF_VAR_patcher_docker_host == '' }}

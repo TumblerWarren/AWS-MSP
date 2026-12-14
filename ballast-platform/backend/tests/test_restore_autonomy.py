@@ -536,7 +536,7 @@ def test_the_apply_job_reuses_the_repository_deploy_branch_subject():
     assert _jobs()["verify"]["environment"] == "ballast-onboarding"
     text = RESTORE_WORKFLOW.read_text(encoding="utf-8")
     assert "default-branch OIDC subject" in text
-    bootstrap = (Path(__file__).resolve().parents[2] / "bootstrap" / "main.tf").read_text(encoding="utf-8")
+    bootstrap = (Path(__file__).resolve().parents[2] / "bootstrap" / "org" / "roles.json").read_text(encoding="utf-8")
     assert "ballast-ci-apply" not in bootstrap  # repository pipeline owns the apply trust
 
 

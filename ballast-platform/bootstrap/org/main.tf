@@ -51,14 +51,20 @@ resource "aws_cloudformation_stack_set" "roles" {
   permission_model = "SERVICE_MANAGED"
   call_as          = var.call_as
   capabilities     = ["CAPABILITY_NAMED_IAM"]
-  template_body    = file("${path.module}/roles.json")
+  template_body    = jsonencode(jsondecode(file("${path.module}/roles.json")))
   parameters = {
-    HubAccountId       = var.hub_account_id
-    OrganizationId     = var.organization_id
-    RolePrefix         = var.role_prefix
-    HubBackendRoleName = var.hub_backend_role_name
-    StateKmsKeyArns    = join(",", var.state_kms_key_arns)
-    StateBucketPrefix  = var.state_bucket_prefix
+    PlatformRepository        = var.platform_repository
+    IacRepositoryPattern      = var.iac_repository_pattern
+    Region                    = var.region
+    CreateGitHubOidcProvider  = var.create_github_oidc_provider
+    CreatePlatformStateBucket = var.create_platform_state_bucket
+    PlatformStateBucketName   = var.platform_state_bucket_name
+    HubAccountId              = var.hub_account_id
+    OrganizationId            = var.organization_id
+    RolePrefix                = var.role_prefix
+    HubBackendRoleName        = var.hub_backend_role_name
+    StateKmsKeyArns           = join(",", var.state_kms_key_arns)
+    StateBucketPrefix         = var.state_bucket_prefix
   }
   auto_deployment {
     enabled                          = true
@@ -71,4 +77,24 @@ resource "aws_cloudformation_stack_set_instance" "members" {
   call_as        = var.call_as
   retain_stack   = false
   deployment_targets { organizational_unit_ids = var.target_ids }
+}
+variable "platform_repository" {
+  type    = string
+  default = "TumblerWarren/AWS-MSP"
+}
+variable "iac_repository_pattern" {
+  type    = string
+  default = "msp-iac-*"
+}
+variable "create_github_oidc_provider" {
+  type    = string
+  default = "true"
+}
+variable "create_platform_state_bucket" {
+  type    = string
+  default = "true"
+}
+variable "platform_state_bucket_name" {
+  type    = string
+  default = ""
 }

@@ -103,8 +103,9 @@ resource "aws_secretsmanager_secret" "worker" {
 }
 
 resource "aws_iam_role" "worker" {
-  count = local.worker_count
-  name  = "ballast-platform-coding-worker"
+  permissions_boundary = var.platform_permissions_boundary_arn
+  count                = local.worker_count
+  name                 = "ballast-platform-coding-worker"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -144,6 +145,7 @@ resource "aws_instance" "worker" {
   instance_type               = var.worker_instance_type
   iam_instance_profile        = aws_iam_instance_profile.worker[0].name
   user_data_replace_on_change = true
+  volume_tags                 = { Project = "ballast-platform" }
 
   network_interface {
     network_interface_id = aws_network_interface.worker[0].id
