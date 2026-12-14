@@ -54,7 +54,7 @@ resource "aws_cloudformation_stack_set" "roles" {
   template_body    = jsonencode(jsondecode(file("${path.module}/roles.json")))
   parameters = {
     PlatformRepository        = var.platform_repository
-    IacRepositoryPattern      = var.iac_repository_pattern
+    PlatformBranch            = var.platform_branch
     Region                    = var.region
     CreateGitHubOidcProvider  = var.create_github_oidc_provider
     CreatePlatformStateBucket = var.create_platform_state_bucket
@@ -82,9 +82,9 @@ variable "platform_repository" {
   type    = string
   default = "TumblerWarren/AWS-MSP"
 }
-variable "iac_repository_pattern" {
+variable "platform_branch" {
   type    = string
-  default = "msp-iac-*"
+  default = "master"
 }
 variable "create_github_oidc_provider" {
   type    = string

@@ -13,7 +13,7 @@ Every target gets member-plan, state-reader and member-investigator read-only ro
 | RolePrefix | ballast- | ballast- |
 | HubBackendRoleName | ballast-platform-task-role | ballast-platform-task-role |
 | PlatformRepository | TumblerWarren/AWS-MSP | TumblerWarren/AWS-MSP |
-| IacRepositoryPattern | msp-iac-* | msp-iac-* |
+| PlatformBranch | master | master (only this branch of PlatformRepository can use the CI role) |
 | Region | ap-south-1 | ap-south-1 |
 | CreateGitHubOidcProvider | true | false (provider already exists) |
 | CreatePlatformStateBucket | true | false (keep existing bucket) |

@@ -194,18 +194,17 @@ def test_iam_repository_and_environment_trust_preserves_approval_denies():
     role = hub["Resources"]["CiTerraformRole"]["Properties"]
     trust = role["AssumeRolePolicyDocument"]["Statement"][0]
     assert role["RoleName"] == "ballast-ci-terraform"
-    assert hub["Parameters"]["IacRepositoryPattern"]["Default"] == "msp-iac-*"
+    # Only the platform repository, and only from its deploy branch, may use the CI role.
+    assert "IacRepositoryPattern" not in hub["Parameters"]
+    assert hub["Parameters"]["PlatformBranch"]["Default"] == "master"
     assert trust["Condition"]["StringEquals"] == {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"}
     subjects = trust["Condition"]["StringLike"]["token.actions.githubusercontent.com:sub"]
     assert subjects == [
-        {"Fn::Sub": "repo:${PlatformRepository}:*"},
-        {"Fn::Sub": ["repo:${Owner}@*/${Repository}@*:*", {
+        {"Fn::Sub": "repo:${PlatformRepository}:ref:refs/heads/${PlatformBranch}"},
+        {"Fn::Sub": ["repo:${Owner}@*/${Repository}@*:ref:refs/heads/${PlatformBranch}", {
             "Owner": {"Fn::Select": [0, {"Fn::Split": ["/", {"Ref": "PlatformRepository"}]}]},
             "Repository": {"Fn::Select": [1, {"Fn::Split": ["/", {"Ref": "PlatformRepository"}]}]},
         }]},
-        *[{"Fn::Sub": [subject, {"Owner": {"Fn::Select": [0, {"Fn::Split": ["/", {"Ref": "PlatformRepository"}]}]}}]}
-          for subject in ("repo:${Owner}/${IacRepositoryPattern}:ref:refs/heads/main",
-                          "repo:${Owner}@*/${IacRepositoryPattern}@*:ref:refs/heads/main")],
     ]
     assert "ballast-ci-apply" not in json.dumps(hub)
     assert "token.actions.githubusercontent.com:job_workflow_ref" not in json.dumps(hub)

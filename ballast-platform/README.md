@@ -155,7 +155,7 @@ The existing `BALLAST_DRIFT_REPORT_BUCKET` privately hosts the CloudFormation te
 ## Workflows in IaC repositories
 
 Publish Ballast's reusable workflows and set `BALLAST_WORKFLOWS_REF` to the full 40-character SHA of the last commit that changed them. Platform deploy does this itself with `ballast-platform/scripts/workflows_pin.py`.
-Configure StackSet `PlatformRepository` and `IacRepositoryPattern`, deploy the organization StackSet,
+Configure StackSet `PlatformRepository` and `PlatformBranch`, deploy the organization StackSet,
 and keep infra `member_investigator_enabled=true`. Deploy the organization-root StackSet from `bootstrap/org` to every member account, including the hub. Install the same template manually in the management account if needed: StackSets skip it. Investigation always uses member-investigator.
 Create `ballast-onboarding` and `sandbox` environments in each IaC repository. Configure runner variables,
 including plan/apply role ARNs, allowlists and the hub reports/approvals buckets there. Plan roles are read-only;

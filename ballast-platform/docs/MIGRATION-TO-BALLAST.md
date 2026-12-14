@@ -21,7 +21,7 @@ Platform resource names change, including DynamoDB, EFS, secrets, ECR and report
    | RolePrefix | `ballast-` |
    | HubBackendRoleName | `ballast-platform-task-role` |
    | PlatformRepository | `TumblerWarren/AWS-MSP` |
-   | IacRepositoryPattern | `msp-iac-*` |
+   | PlatformBranch | `master` |
    | Region | `ap-south-1` |
    | CreateGitHubOidcProvider | `false` (existing hub provider) |
    | CreatePlatformStateBucket | `false` |
