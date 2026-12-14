@@ -73,10 +73,28 @@ def _lookup(value, path):
     return value
 
 
-def _ignored(data):
+def _ignored(data, before=None, after=None):
     items = (data.get("ResourceDriftIgnoredProperties") or []) + (data.get("ResourceDriftIgnoredAttributes") or [])
-    return tuple(str(item.get("Path", item.get("Attribute", "<unknown>"))) if isinstance(item, dict) else str(item)
-                 for item in items)
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            out.append(str(item))
+            continue
+        raw_path = item.get("Path", item.get("Attribute", "<unknown>"))
+        if (
+            item.get("Reason") == "WRITE_ONLY_PROPERTY"
+            and isinstance(raw_path, str)
+            and raw_path.startswith("/")
+            and isinstance(before, dict)
+            and isinstance(after, dict)
+        ):
+            segs = _pointer(raw_path)
+            if segs and segs[0] == "Properties":
+                segs = segs[1:]
+            if segs and _lookup(before, segs) == _lookup(after, segs):
+                continue
+        out.append(str(raw_path))
+    return tuple(out)
 
 
 def _sensitive(path):
@@ -426,14 +444,15 @@ class CloudFormationAdapter(StackInputs):
             mapped = "replace" if replacement == "True" else mapped
             if action == "Remove" and data.get("PolicyAction") in {"Retain", "ReplaceAndRetain"}:
                 mapped = "forget"
+            before = _context(data.get("BeforeContext"))
+            after = _context(data.get("AfterContext"))
             if (replacement not in {None, "True", "False", "Conditional"} or
-                (action == "Modify" and replacement is None) or replacement == "Conditional" or _ignored(data) or
+                (action == "Modify" and replacement is None) or replacement == "Conditional" or
+                _ignored(data, before, after) or
                 kind in {"AWS::CloudFormation::Stack", "AWS::CloudFormation::CustomResource"} or
                 not re.fullmatch(RESOURCE_TYPE, kind) or
                 data.get("ResourceDriftStatus") in {"NOT_CHECKED", "UNKNOWN", "UNSUPPORTED"}):
                 errors.append(f"Unreviewable CloudFormation change: {address}")
-            before = _context(data.get("BeforeContext"))
-            after = _context(data.get("AfterContext"))
             differences = []
             sync_count = 0
             for detail in data.get("Details", []):

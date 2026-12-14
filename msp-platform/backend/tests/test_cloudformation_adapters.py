@@ -540,6 +540,39 @@ def test_sam_restore_tolerates_sam_resource_id_metadata(tmp_path, monkeypatch):
         adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
 
 
+def test_sam_inline_code_write_only_ignored_attribute_allows_unchanged_restore(tmp_path, monkeypatch):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "sam", monkeypatch)
+    describe = fake.describe_change_set
+
+    def with_write_only(**kwargs):
+        result = describe(**kwargs)
+        if kwargs.get("NextToken"):
+            rc = result["Changes"][0]["ResourceChange"]
+            rc["BeforeContext"] = '{"Properties":{"BackupRetentionPeriod":3,"Code":{"ZipFile":"def f(): pass"}}}'
+            rc["AfterContext"] = '{"Properties":{"BackupRetentionPeriod":7,"Code":{"ZipFile":"def f(): pass"}}}'
+            rc["ResourceDriftIgnoredAttributes"] = [{"Path": "/Properties/Code/ZipFile", "Reason": "WRITE_ONLY_PROPERTY"}]
+        return result
+
+    fake.describe_change_set = with_write_only
+    res = adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
+    assert res.artifact is not None
+    assert evaluate(res.changeset, mode="restore", allowed=["Database"])["decision"] == "allow"
+
+    # If the write-only property itself differs between before and after, fail closed.
+    def with_changed_write_only(**kwargs):
+        result = with_write_only(**kwargs)
+        if kwargs.get("NextToken"):
+            result["Changes"][0]["ResourceChange"]["BeforeContext"] = (
+                '{"Properties":{"BackupRetentionPeriod":3,"Code":{"ZipFile":"def changed(): pass"}}}'
+            )
+        return result
+
+    fake.describe_change_set = with_changed_write_only
+    blocked = adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
+    assert blocked.artifact is None
+    assert evaluate(blocked.changeset, mode="restore", allowed=["Database"])["decision"] == "block"
+
+
 def test_cdk_lockfile_allows_nested_bundled_dependencies():
     lock = {
         "lockfileVersion": 3,
