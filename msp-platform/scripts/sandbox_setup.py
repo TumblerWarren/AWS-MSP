@@ -143,10 +143,10 @@ def _start_proxy(image: str, net_name: str, script: str, port: int, *, env: dict
         "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
         "--cpus=1", "--memory=256m", "--pids-limit=64",
         "--network=bridge", "--entrypoint=/usr/bin/env",
+        image, "-i", "PATH=/usr/local/bin:/usr/bin:/bin",
+        *(f"{k}={v}" for k, v in (env or {}).items()),
+        "node", "-e", script,
     ]
-    for k, v in (env or {}).items():
-        cmd.extend(["-e", f"{k}={v}"])
-    cmd.extend([image, "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "node", "-e", script])
     subprocess.run(cmd, check=True, capture_output=True)
     state["containers"].append(cname)
     _save_state(state)

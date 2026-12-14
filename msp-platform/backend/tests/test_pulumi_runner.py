@@ -363,6 +363,8 @@ def test_sandbox_setup_builds_and_cleans_up_proxies(tmp_path, monkeypatch):
     assert written["pulumi_registry_proxy"] == "http://172.20.0.2:8080"
     assert written["pulumi_egress_proxy"] == "http://172.20.0.2:8443"
     assert Path(written["pulumi_plugin_dir"]).name == "pulumi-plugins"
+    egress_run = next(c for c in calls if any("MSP_EGRESS_ALLOWLIST=" in a for a in c))
+    assert egress_run.index("-i") < next(i for i, a in enumerate(egress_run) if a.startswith("MSP_EGRESS_ALLOWLIST=")) < egress_run.index("node")
     setup_mod.cmd_cleanup(SimpleNamespace())
     assert any(c[:3] == ["docker", "rm", "-f"] for c in calls)
     assert any(c[:3] == ["docker", "network", "rm"] for c in calls)
