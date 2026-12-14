@@ -27,10 +27,10 @@ my-cdk-repo/
 ## Required Variables and Pinned Images
 
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`
-  - `AWS_ROLE_ARN` = repository deploy/apply role ARN
-  - `MSP_CDK_NODE20_IMAGE` = **required**, digest-pinned Node.js 20 image, e.g.:
-    `node:20.20.2-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0`
+  - `AWS_ROLE_ARN` = repository deploy/apply role ARN (yours; MSP suggests it as the apply role)
+  - **Set by MSP after approval:** `AWS_CI_PLAN_ROLE_ARN` (`arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`) and `MSP_CDK_NODE20_IMAGE`, a digest-pinned Node.js 20 image. MSP sets
+    `node:20.20.2-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0`.
+    An existing different value is shown as a conflict and never overwritten.
   - Optional self-hosted/offline overrides: `MSP_CDK_RUNNER`, `MSP_CDK_REGISTRY_NETWORK`, `MSP_CDK_REGISTRY_PROXY`, `MSP_SANDBOX_OFFLINE_ONLY=true`. When omitted on `ubuntu-latest`, `sandbox_setup.py` automatically pulls `MSP_CDK_NODE20_IMAGE` and starts an internal Docker registry proxy allowing only `.tgz` downloads from `registry.npmjs.org`.
 - **Environment:** `msp-onboarding`
 
@@ -70,4 +70,4 @@ my-cdk-repo/
 
 ## Live Verification Status
 
-**Not yet verified live.** No `live-pulumi-cdk.md` report exists on `origin/master`.
+**Not verified live.** No CDK live report exists in `msp-platform/docs/validation/`. The last recorded state ([STATUS-AND-RESUME.md](../../STATUS-AND-RESUME.md)) is a successful Verify and scan. Drift decisions (Restore AWS, Defer) and the Update IaC refusal were not exercised live.

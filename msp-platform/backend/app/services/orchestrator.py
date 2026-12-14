@@ -777,6 +777,7 @@ class Orchestrator:
         })
         self._scans[correlation_id] = scan
         self._latest_scan_id = correlation_id
+        self._persist_scan(scan)
         return {
             "mode": "github_actions",
             "correlation_id": correlation_id,
@@ -784,13 +785,34 @@ class Orchestrator:
             "scan": scan,
         }
 
+    def _persist_scan(self, scan: dict[str, Any]) -> None:
+        """Keep scans in the database so a restart or redeploy does not orphan a running scan."""
+        try:
+            self.store.save_scan(scan)
+        except Exception:
+            logger.warning("Could not persist scan %s", scan.get("correlation_id"), exc_info=True)
+
+    def _find_scan(self, correlation_id: str) -> dict[str, Any] | None:
+        scan = self._scans.get(correlation_id)
+        if scan is None:
+            scan = self.store.get_scan(correlation_id)
+            if scan is not None:
+                self._scans[correlation_id] = scan
+        return scan
+
     def get_latest_scan(self) -> dict[str, Any] | None:
-        if not self._latest_scan_id:
+        if self._latest_scan_id and self._latest_scan_id in self._scans:
+            return self._scans[self._latest_scan_id]
+        stored = self.store.list_scans(limit=1)
+        if not stored:
             return None
-        return self._scans.get(self._latest_scan_id)
+        self._latest_scan_id = stored[0]["correlation_id"]
+        return self._scans.setdefault(self._latest_scan_id, stored[0])
 
     def list_scans(self) -> list[dict[str, Any]]:
-        return list(reversed(list(self._scans.values())))
+        known = {s["correlation_id"]: s for s in self.store.list_scans()}
+        known.update(self._scans)  # live in-memory state is newer than the stored copy
+        return sorted(known.values(), key=lambda s: s.get("started_at") or "", reverse=True)
 
     @staticmethod
     def _log_scan_step(scan: dict[str, Any], message: str) -> None:
@@ -800,7 +822,7 @@ class Orchestrator:
 
     async def poll_scan_status(self, correlation_id: str) -> dict[str, Any]:
         """Poll GitHub Actions for a dispatched scan and auto-ingest completed reports."""
-        scan = self._scans.get(correlation_id)
+        scan = self._find_scan(correlation_id)
         if not scan:
             raise HTTPException(status_code=404, detail="Scan not found.")
         if scan["status"] in ("completed", "partial_failure", "failed"):
@@ -938,6 +960,7 @@ class Orchestrator:
         updated = self._recompute_scan_progress(scan)
         if updated["status"] in ("completed", "partial_failure", "failed"):
             self._log_scan_step(updated, updated["message"])
+        self._persist_scan(updated)
         return updated
 
     def _read_s3_drift_report(self, run_id: int, attempt: int, repo: str) -> dict[str, Any] | None:

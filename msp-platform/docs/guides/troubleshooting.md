@@ -28,7 +28,8 @@ This guide catalogs errors encountered during live deployment, onboarding, and a
 - **Cause:** `AWS_ROLE_ARN` was not set as a GitHub Actions variable in the IaC repository, or `apply_role_arn` in the MSP binding did not match an approved apply role variable.
 - **Fix:**
   1. Set the repository Actions variable `AWS_ROLE_ARN` to your repository pipeline's deploy/apply role ARN.
-  2. Enter that same ARN in MSP's **Apply role ARN** binding field. (`msp-restore.yml` reads `AWS_CI_APPLY_ROLE_ARN`, `secrets.AWS_CI_APPLY_ROLE_ARN`, or `vars.AWS_ROLE_ARN`, or `MSP_APPROVED_APPLY_ROLES` / `MSP_APPROVED_ROLES`.)
+  2. Enter that same ARN in MSP's **Apply role ARN** binding field, or accept MSP's suggestion and tick the confirmation. (`msp-restore.yml` reads `AWS_CI_APPLY_ROLE_ARN`, `secrets.AWS_CI_APPLY_ROLE_ARN`, or `vars.AWS_ROLE_ARN`, plus `MSP_APPROVED_APPLY_ROLES` / `MSP_APPROVED_ROLES`.)
+  3. Do not edit `MSP_APPROVED_APPLY_ROLES` by hand. MSP writes it after approval. If the variables step of the onboarding checklist shows a conflict, the repository already holds a different value: compare both values, fix the repository variable yourself (or keep it if it already lists every role), then press the step's retry.
 
 ## 4. Missing Plan Role Trust, Session Tagging Error, or Apply Environment Mismatch
 
@@ -43,10 +44,10 @@ This guide catalogs errors encountered during live deployment, onboarding, and a
   - **Cause:** Earlier `msp-restore.yml` declared `environment: sandbox`, which changed the OIDC `sub` claim to `repo:owner/repo:environment:sandbox`, whereas the repo deploy role only trusted `:ref:refs/heads/main`.
   - **Fix:** `msp-restore.yml` `apply` now declares no GitHub environment, reusing the `:ref:refs/heads/main` subject. Merge the refreshed workflow installation PR so callers point to the current `MSP_WORKFLOWS_REF`.
 
-## 5. `MSP_WORKFLOWS_REF` Mismatch and Install PR Refresh After Platform Redeploy
+## 5. `MSP_WORKFLOWS_REF` Mismatch and Install PR Refresh After Workflow Changes
 
 - **Symptom:** After deploying a new commit to the MSP repository, Verify or Prerequisite checks warn `MSP workflow files differ from the expected version`, or runs fail because callers invoke an older workflow SHA.
-- **Cause:** `deploy-platform-infra.yml` sets `MSP_WORKFLOWS_REF` to the newly deployed commit SHA (`github.sha`). Already-onboarded IaC repositories still have `.github/workflows/msp-*.yml` pinned to the previous SHA.
+- **Cause:** `deploy-platform-infra.yml` sets `MSP_WORKFLOWS_REF` to the last commit that changed `.github/workflows/msp-*.yml`, `msp-platform/scripts`, `msp-platform/packages` or `workflow_contracts.json`. It is not the deployed commit, so a deploy that changes none of those leaves callers valid. You see this warning only when a deploy did change a reusable workflow, and already-onboarded IaC repositories still pin the previous SHA.
 - **Fix:** Open **Repositories** -> **Onboarding prerequisites**, click **Install or update workflows** for each affected target, and merge the generated pull request into the target/default branch. (Also check that `MSP_GITHUB_PAT` has **Workflows: Read and write** and **Variables: Read**; an outdated PAT returned `HTTP 403` for Actions variables in live testing.)
 
 ## 6. Shallow Checkout Breaks Drift/Restore Ancestry Check
@@ -96,6 +97,7 @@ This guide catalogs errors encountered during live deployment, onboarding, and a
 
 | Error | Cause | Fix |
 |---|---|---|
+| Verify fails reading an encrypted-state passphrase, or approval refuses `passphrase_secret_ref` | The parameter is not at `/msp/iac-secrets/<owner>/<repo>/<name>` (lowercase), or it does not exist yet. Each run's session policy denies `ssm:GetParameter` outside its own repository path. | Create a `SecureString` at the per-repository path before Verify and enter that exact path in the binding. |
 | `ParamValidation` on `assume-role-with-web-identity` (`file:///dev/stdin`) | AWS CLI v2 cannot reliably read `--cli-input-json file:///dev/stdin` from subprocess pipes. | `runner_credentials.py` now writes a `0600` temp file in a `0700` temp dir (`e838ec7`). |
 | Targeted restore `verify` fails on `data.aws_ami` or `complete=false` | `terraform plan -target=...` sets `complete=false`, and unrelated `data.aws_ami` (`most_recent = true`) changed unrelated outputs. | Runner scopes verification to selected instances and allows `complete=false` when selected instances have positive no-op evidence (`68e3037`, `a409077`). |
 | OpenTofu `-minimal` fails TLS / certificate checks | `ghcr.io/opentofu/opentofu:*-minimal` is `FROM scratch` and omits `/etc/ssl/certs`. | `docker_exec.py` mounts `/etc/ssl/certs/ca-certificates.crt` and sets `SSL_CERT_FILE` (`b8af6fa`). |

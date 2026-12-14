@@ -25,7 +25,7 @@ my-workspace-repo/
 ## Required Variables and Pinned Images
 
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`
+  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly` (set by MSP after approval)
   - `AWS_ROLE_ARN` = repository deploy/apply role ARN
   - `AWS_REGION` = target region (e.g. `ap-south-1`)
 - **Environment:** `msp-onboarding`
@@ -70,4 +70,4 @@ Onboard one target per workspace. Both targets share `root = .` and the same bas
 
 ## Live Verification Status
 
-**Verified live** on **2026-12-13** in [live-acceptance-2026-12-13.md](../../validation/live-acceptance-2026-12-13.md) (Checks 4, 5, and 7 on commit `68e30378134d4953d6d49f85bed33ac569083a59`). Note: `live-terraform-workspaces.md` is not present separately on `origin/master`.
+**Verified live** on **2026-12-14** in [live-terraform-workspaces.md](../../validation/live-terraform-workspaces.md) (`msp-iac-edge-platform`, prod and staging). Passed: repository deploy, clean apply with zero findings in both workspaces, Restore AWS (run 49162829313, clean rescan 49163209383), Update IaC (PR 10, gate 49164326314, clean scans 49164789083 and 49164793144), Defer (deferred log survived a scan and an independent queue restore 49165493439), staging/prod isolation, and one repository batch restoring both workspaces (prod 49164118243, staging 49164121394). The [acceptance report](../../validation/live-acceptance-2026-12-13.md) covers checks 4, 5 and 7 on 2026-12-13.

@@ -25,7 +25,7 @@ my-cfn-repo/
 
 - **No engine container image required:** CloudFormation parsing runs in trusted Python (`awscli` / `boto3` + pinned `cloudformation-ci-requirements.txt` in `ubuntu-latest`).
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly` (with `cloudformation:DetectStackDrift`, `CreateChangeSet`, `DeleteChangeSet`, and `ReadOnlyAccess` from `infra/ci_plan_role.tf` / `roles.json`)
+  - `AWS_CI_PLAN_ROLE_ARN` (set by MSP after approval) = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly` (with `cloudformation:DetectStackDrift`, `CreateChangeSet`, `DeleteChangeSet`, and `ReadOnlyAccess` from `infra/ci_plan_role.tf` / `roles.json`)
   - `AWS_ROLE_ARN` = repository deploy/apply role ARN
   - `AWS_REGION` = `ap-south-1`
 - **CloudFormation service role (`stack_role_arn`):** The deployed stack must have a dedicated CloudFormation service role trusting `cloudformation.amazonaws.com` (for example `arn:aws:iam::<account_id>:role/msp-iac-test-cfn-service`), distinct from the MSP plan/apply roles.
@@ -64,4 +64,6 @@ my-cfn-repo/
 
 ## Live Verification Status
 
-**Not yet verified live.** No `live-cloudformation-sam.md` report exists on `origin/master`.
+**Verified live** on **2026-12-14** in [live-cloudformation-sam.md](../../validation/live-cloudformation-sam.md) (stack `msp-iac-test-cfn`). Passed: deploy from main (apply run 49278300038), clean baseline, Restore AWS (plan, apply and verify), independent deferrals, and a final clean scan `scan-30d521b7` with zero findings. Update IaC is refused with a clear message because the engine does not support it, which matches the limits in this guide.
+
+The report names the MSP fixes this depends on, including `bff4fcd` (typed multi-account scan resolution with string serials) and a regression test for resolving an in-sync finding after a complete CloudFormation drift scan.

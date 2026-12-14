@@ -30,7 +30,8 @@ my-member-repo/
   - `<prefix>state-reader`: assumed by `member-plan` (or `msp-ci-plan-readonly`) to read `*.tfstate` in the member account's state bucket.
   - `<prefix>member-investigator`: assumed directly by MSP's ECS task (`msp-platform-task-role`) when investigating findings in the member account.
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly` (hub role used to start the chain into `<prefix>member-plan`)
+  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly` (hub role used to start the chain into `<prefix>member-plan`; set by MSP after approval)
+  - `MSP_APPROVED_PLAN_ROLES` and `MSP_APPROVED_APPLY_ROLES` are set by MSP after approval. They list the hub role, the member plan role and every apply role you entered. Do not maintain them by hand.
   - `AWS_ROLE_ARN` = member account deploy/apply role ARN (`arn:aws:iam::<member_account_id>:role/<repo-deploy-role>`)
   - `AWS_REGION` = `ap-south-1`
 - **Member deploy role OIDC trust:** Must include the member account's GitHub OIDC provider and trust both `repo:owner/repo:ref:refs/heads/main` and `repo:owner@*/repo@*:ref:refs/heads/main`.
@@ -64,7 +65,7 @@ my-member-repo/
 - **Refusals:**
   - `plan_role_arn` and `apply_role_arn` must belong to `account_id`.
   - `state_role_arn` (if set) must belong to `state_account_id`.
-  - If `plan_role_arn` is a non-standard custom role (not `<prefix>member-plan`), you must also list it in `MSP_APPROVED_PLAN_ROLES` (or `MSP_APPROVED_ROLES`).
+  - A plan role that is not `<prefix>member-plan` must be in `MSP_APPROVED_PLAN_ROLES`. MSP adds every bound plan role to that variable. If the repository already holds a different list, the checklist shows a conflict and MSP does not overwrite it.
   - If the member state bucket uses a customer-managed KMS key, `StateKmsKeyArns` and the KMS key policy must allow `msp-state-reader` before Verify or scans succeed.
 
 ## Worked Example (`msp-iac-test-member` -> `stacks/member`)
@@ -76,4 +77,6 @@ my-member-repo/
 
 ## Live Verification Status
 
-**Not yet verified live.** Check 10 (Multi-account) was blocked in [live-acceptance-2026-12-13.md](../../validation/live-acceptance-2026-12-13.md) because organization-admin / member-account deployment access was unavailable, and no `live-multi-account.md` report exists on `origin/master`.
+**Verified live** on **2026-12-14** in [live-multi-account.md](../../validation/live-multi-account.md) (`msp-iac-test-member`, member account `334741109785`). Passed: own deploy, onboarding and Verify with chained `member-plan`, clean baselines, drift scans that attribute each finding to the correct account, Restore AWS on the member root (run 49256389168), member-account investigation through `msp-member-investigator` (CloudTrail event `482b9e56-a00f-30c9-b30f-ab83060ffb45`), Defer, grouped cross-account Restore in one run (49272258076, both logs back to 14 days, clean rescan `scan-9b300158`), and Update IaC on the member root (PR 8, gate 49274491365, merged, final scans with zero findings).
+
+During the run, hub restore first failed because the repository lacked `MSP_APPROVED_PLAN_ROLES` and `MSP_APPROVED_APPLY_ROLES`. MSP now sets both after approval, so that setup step is gone. The report does not claim a separate Update IaC loop on the `stacks/two-accounts` root.

@@ -571,6 +571,9 @@ class RepositoryDecisions:
 
     async def advance_batch(self, batch):
         if not batch.active_repo:
+            # Older or interrupted batches can keep a waiting label after the repository lane was released.
+            if batch.status == "waiting_restore":
+                await self.settle_restore_wait(batch, json.loads(batch.lanes_json))
             return
         lanes = json.loads(batch.lanes_json)
         if batch.status in {"running", "waiting_error"}:
@@ -654,15 +657,23 @@ class RepositoryDecisions:
                 self.save(batch, "waiting_restore" if lanes.get("restore_runs") else
                           json.loads(batch.lanes_json).get("final_status", "completed"))
         if batch.status == "waiting_restore":
-            for run in lanes.get("restore_runs", []):
-                rem = self.store.get_remediation(run["remediation_id"])
-                if rem and rem.status in {"running", "dispatching", "awaiting_approval"}:
-                    await self.o.refresh_workspace_restore(rem.id)
-            rems = [self.store.get_remediation(r["remediation_id"]) for r in lanes.get("restore_runs", [])]
-            if all(r and r.status in {"succeeded", "applied", "verified", "completed", "resolved"} for r in rems):
-                self.save(batch, lanes.get("final_status", "completed"))
-            elif any(r and r.status in {"blocked", "failed", "lost", "plan_ready"} for r in rems):
-                self.save(batch, "needs_decisions", message="A restore ended without verified success; review its result")
+            await self.settle_restore_wait(batch, lanes)
+
+    RESTORE_ACTIVE = {"running", "dispatching", "awaiting_approval"}
+    RESTORE_SUCCESS = {"succeeded", "applied", "verified", "completed", "resolved"}
+
+    async def settle_restore_wait(self, batch, lanes):
+        """Move a waiting_restore batch to its terminal state once nothing it started is still running."""
+        for run in lanes.get("restore_runs", []):
+            rem = self.store.get_remediation(run["remediation_id"])
+            if rem and rem.status in self.RESTORE_ACTIVE and batch.active_repo:
+                await self.o.refresh_workspace_restore(rem.id)
+        rems = [self.store.get_remediation(r["remediation_id"]) for r in lanes.get("restore_runs", [])]
+        if all(r and r.status in self.RESTORE_SUCCESS for r in rems):
+            self.save(batch, lanes.get("final_status", "completed"))
+        # Any other finished state (failed, blocked, lost, cancelled, or a record that no longer exists) holds nothing.
+        elif any(r is None or r.status not in self.RESTORE_ACTIVE | self.RESTORE_SUCCESS for r in rems):
+            self.save(batch, "needs_decisions", message="A restore ended without verified success; review its result")
 
     async def resume_held(self, batch):
         lanes = json.loads(batch.lanes_json)
@@ -714,10 +725,15 @@ class RepositoryDecisions:
             try:
                 await self.refresh_started_restores()
                 repos = {f.repo.lower() for f in self.store.list_findings()}
-                active = [b for repo in repos for b in self.store.list_repository_batches(repo) if b.active_repo]
-                if not active:
+                batches = [b for repo in repos for b in self.store.list_repository_batches(repo)]
+                if not any(b.active_repo or b.status == "waiting_restore" for b in batches):
                     continue
-                await sync_pr_statuses(self.o.settings, self.store, self.o.verify_finding)
+                if any(b.active_repo for b in batches):
+                    try:
+                        await sync_pr_statuses(self.o.settings, self.store, self.o.verify_finding)
+                    except Exception:
+                        # A failing PR sync must not keep finished batches from reaching their terminal state.
+                        logging.getLogger(__name__).exception("PR status sync failed; advancing batches anyway")
                 await self.advance()
             except Exception:
                 logging.getLogger(__name__).exception("Repository decision lane refresh failed; retrying")

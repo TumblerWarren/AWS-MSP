@@ -25,11 +25,11 @@ my-pulumi-repo/
 ## Required Variables and Pinned Images
 
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly` (grants `ssm:GetParameter` on `/msp/iac-secrets/*` and `kms:Decrypt` via SSM in `infra/ci_plan_role.tf` when using SSM passphrases)
-  - `AWS_ROLE_ARN` = repository deploy/apply role ARN
-  - `MSP_PULUMI_IMAGE` = **required**, digest-pinned image containing Pulumi CLI (`>= 3.100.0`) and Node 20/npm, e.g.:
-    `pulumi/pulumi-nodejs:3.277.0@sha256:51e19c518f2e0e0054117b9eb3563c7e06f80744830db1f8f07e3fb8943cd118`
-  - `MSP_APPROVED_SECRET_PREFIXES` = required when using `passphrase` secrets, e.g. `ssm:/msp/iac-secrets/`
+  - `AWS_ROLE_ARN` = repository deploy/apply role ARN (yours; MSP suggests it as the apply role)
+  - `MSP_APPROVED_SECRET_PREFIXES` = required when using `passphrase` secrets, e.g. `ssm:/msp/iac-secrets/<owner>/<repo>/`
+  - **Set by MSP after approval:** `AWS_CI_PLAN_ROLE_ARN` (`arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`), which may read `/msp/iac-secrets/*` while each run's session policy narrows that to the repository's own path, and `MSP_PULUMI_IMAGE`, a digest-pinned image with Pulumi CLI (`>= 3.100.0`) and Node 20/npm. For Pulumi `3.277.0` MSP sets
+    `pulumi/pulumi-nodejs:3.277.0@sha256:51e19c518f2e0e0054117b9eb3563c7e06f80744830db1f8f07e3fb8943cd118`.
+    For another version MSP sets nothing and the checklist asks you to pin an image yourself. An existing different value is shown as a conflict and never overwritten.
   - `MSP_ENABLE_PULUMI_RESTORE` = `true` to opt in to Restore AWS (**defaults to `false`**)
   - Optional overrides: `MSP_PULUMI_PLUGIN_DIR`, `MSP_PULUMI_REGISTRY_NETWORK`/`PROXY`, `MSP_PULUMI_EGRESS_NETWORK`/`PROXY`, `MSP_PULUMI_APPROVED_VERSIONS`, `MSP_PULUMI_RUNNER`, `MSP_SANDBOX_OFFLINE_ONLY=true`. When omitted on `ubuntu-latest`, `sandbox_setup.py` automatically installs the locked `@pulumi/aws` resource plugin from `package-lock.json` and starts internal Docker registry and egress proxies.
 - **Environment:** `msp-onboarding`
@@ -45,7 +45,7 @@ my-pulumi-repo/
 | `backend_type` | `s3` |
 | `backend_url` | `s3://<bucket>/msp-iac-test-pulumi?region=ap-south-1` |
 | `secrets_provider` | `passphrase` (or `awskms://...`) |
-| `passphrase_secret_ref` | `ssm:/msp/iac-secrets/msp-iac-test-pulumi-passphrase` |
+| `passphrase_secret_ref` | `ssm:/msp/iac-secrets/<owner>/<repo>/<name>` (lowercase; approval refuses any other path; create the `SecureString` before Verify) |
 | `kms_key_arn` | Required only when `secrets_provider` uses an `awskms://` alias or key ID |
 | `pulumi_version` | `3.277.0` (`>= 3.100.0`) |
 | `runtime` | `nodejs` |
@@ -64,9 +64,9 @@ my-pulumi-repo/
 ## Worked Example (`msp-iac-test-pulumi`)
 
 - **Repository:** `TumblerWarren/msp-iac-test-pulumi` (`main` branch).
-- **Stack:** `dev` (`Pulumi.yaml`, `Pulumi.dev.yaml`), S3 backend `s3://msp-sandbox-tfstate-135443845882/msp-iac-test-pulumi?region=ap-south-1`, passphrase stored in SSM `/msp/iac-secrets/msp-iac-test-pulumi-passphrase`.
+- **Stack:** `dev` (`Pulumi.yaml`, `Pulumi.dev.yaml`), S3 backend `s3://msp-sandbox-tfstate-135443845882/msp-iac-test-pulumi?region=ap-south-1`, passphrase stored in SSM. The test repository predates the per-repository rule and used `/msp/iac-secrets/msp-iac-test-pulumi-passphrase`. On current master use `/msp/iac-secrets/tumblerwarren/msp-iac-test-pulumi/<name>`.
 - **Resources (`index.ts`):** CloudWatch log group `/msp/test-pulumi/app`, SQS queue `msp-test-pulumi-queue`, and tagged EC2 security group `msp-test-pulumi-sg` (supporting `--scenario tag-only` for Restore AWS tag tests and `--scenario non-tag` for refusal testing).
 
 ## Live Verification Status
 
-**Not yet verified live.** No `live-pulumi-cdk.md` report exists on `origin/master`, and `pulumi-operations.md` notes that `up --plan --refresh` has not been verified against a live S3 backend.
+**Not verified live.** No Pulumi live report exists in `msp-platform/docs/validation/`. The last recorded state ([STATUS-AND-RESUME.md](../../STATUS-AND-RESUME.md)) is a successful deploy and a Verify run that failed and was not diagnosed. `pulumi-operations.md` notes that `up --plan --refresh` has not been verified against a live S3 backend. Treat Verify, scans and the opt-in Restore AWS as unproven until a report is added.

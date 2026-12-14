@@ -24,11 +24,11 @@ my-opentofu-repo/
 ## Required Variables and Pinned Images
 
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`
-  - `AWS_ROLE_ARN` = repository deploy/apply role ARN
-  - `MSP_OPENTOFU_IMAGE` = **required**, digest-pinned minimal image matching the bound `engine_version`, e.g.:
-    `ghcr.io/opentofu/opentofu:1.11.14-minimal@sha256:11d0bbe4d7c6cf7ce5f3b516908db4eaa0f3561dd5b444cab444c72471e541a5`
-  - `MSP_APPROVED_SECRET_PREFIXES` = required if using `encryption_passphrase_secret_ref` or `secret_vars` (e.g. `ssm:/msp/iac-secrets/,ssm:/msp/iac-test-opentofu/`)
+  - `AWS_ROLE_ARN` = repository deploy/apply role ARN (yours; MSP suggests it as the apply role)
+  - `MSP_APPROVED_SECRET_PREFIXES` = required if using `encryption_passphrase_secret_ref` or `secret_vars` (e.g. `ssm:/msp/iac-secrets/<owner>/<repo>/`)
+  - **Set by MSP after approval:** `AWS_CI_PLAN_ROLE_ARN` (`arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`) and `MSP_OPENTOFU_IMAGE`, the digest-pinned minimal image matching the bound `engine_version`. For `1.11.14` MSP sets
+    `ghcr.io/opentofu/opentofu:1.11.14-minimal@sha256:11d0bbe4d7c6cf7ce5f3b516908db4eaa0f3561dd5b444cab444c72471e541a5`.
+    For another version MSP sets nothing and the checklist asks you to pin an image yourself. An existing different value is shown as a conflict and never overwritten.
 - **Environment:** `msp-onboarding`
 
 ## Binding Values
@@ -46,7 +46,7 @@ my-opentofu-repo/
 | `plan_role_arn` | `arn:aws:iam::<hub>:role/msp-ci-plan-readonly` |
 | `apply_role_arn` | Repository apply role ARN |
 | `encryption_kms_key_arn` | Optional: KMS key ARN if using `key_provider "aws_kms"` |
-| `encryption_passphrase_secret_ref` | Optional: SSM parameter or Secrets Manager ARN for `pbkdf2` (`TF_ENCRYPTION`) |
+| `encryption_passphrase_secret_ref` | Optional: for `pbkdf2` (`TF_ENCRYPTION`), an SSM `SecureString` at `/msp/iac-secrets/<owner>/<repo>/<name>` (lowercase). Approval refuses any other path. Create the parameter before Verify. |
 
 ## Supported Actions and Refusals
 
@@ -63,9 +63,11 @@ my-opentofu-repo/
 ## Worked Example (`msp-iac-test-opentofu`)
 
 - **Repository:** `TumblerWarren/msp-iac-test-opentofu` (`main` branch), `.opentofu-version` = `1.11.14`, root `infra/`.
-- **Encryption:** `infra/versions.tofu` configures `key_provider "pbkdf2" "msp" {}` with `method "aes_gcm" "msp"` and `enforced = true` for both `state` and `plan`. `.github/workflows/deploy.yml` fetches the passphrase from SSM `/msp/iac-test-opentofu/encryption-passphrase` and exports `TF_ENCRYPTION`.
+- **Encryption:** `infra/versions.tofu` configures `key_provider "pbkdf2" "msp" {}` with `method "aes_gcm" "msp"` and `enforced = true` for both `state` and `plan`. `.github/workflows/deploy.yml` fetches the passphrase from SSM and exports `TF_ENCRYPTION`. The test repository predates the per-repository rule and kept its passphrase at `/msp/iac-test-opentofu/encryption-passphrase`. On current master use `/msp/iac-secrets/tumblerwarren/msp-iac-test-opentofu/<name>`.
 - **Resources:** SQS queue `msp-iac-test-opentofu-events` and CloudWatch log group `/msp/iac-test-opentofu/app` in `infra/main.tofu`.
 
 ## Live Verification Status
 
-**Not yet verified live.** No `live-opentofu-terragrunt.md` report exists on `origin/master`.
+**Verified live** on **2026-12-14** in [live-opentofu-terragrunt.md](../../validation/live-opentofu-terragrunt.md). A to F passed on `msp-iac-test-opentofu`: deploy (apply run 49298704730), onboarding and Verify, clean scan `scan-17c5ccf0` (run 49279525128), Restore AWS (central restore run 49278688960), Update IaC (PR #8, policy gate run 49295907341, clean rescan `scan-e355c219`) and Defer (finding stayed `deferred` through `scan-5d6682ea`).
+
+The report records two side effects. A batch can show `failed` with repeated `publication_lease` audit entries right after the PR is created and then moves to `waiting_pr`. Scan polling returned 404 for two scans (`scan-8cf2714a`, `scan-5be3aae9`) because scans were kept only in memory and an app restart dropped them. Scans are now stored in the database, so polling survives a restart.

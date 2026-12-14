@@ -120,7 +120,7 @@ Scope the fine-grained PAT to the MSP repository and all onboarded IaC repositor
 2. Select branch `master` (or your release branch) and set **`host_on_aws_fargate` = `true`**.
 3. The workflow performs these actions:
    - Validates `MSP_API_TOKEN`, distinct `MSP_AGENT_TOKEN`, `MSP_GITHUB_PAT`, and restricted `MSP_ALLOWED_UI_CIDRS`.
-   - Sets `MSP_WORKFLOWS_REF` to the workflow's commit SHA (`github.sha`) and `MSP_CENTRAL_RUNNER_REPO` to the MSP repository.
+   - Sets `MSP_WORKFLOWS_REF` to the last commit that changed the reusable workflows (`msp-platform/scripts/workflows_pin.py`), which can be older than the commit being deployed, and `MSP_CENTRAL_RUNNER_REPO` to the MSP repository. The checkout uses `fetch-depth: 0` for this. A deploy that changes no workflow leaves the pin unchanged, so onboarded repositories need no install PR.
    - Creates `msp-ci-plan-readonly` (`msp-platform/infra/ci_plan_role.tf`), trusting the MSP repo and every key in `MSP_TERRAFORM_REPOSITORIES` in both plain and ID subject forms (`repo:owner/repo:*` and `repo:owner@*/repo@*:*`).
    - Provisions ECR repositories (`msp-platform`, `msp-terraform-sandbox`), DynamoDB table `msp-platform-operations` (with deletion protection), private S3 bucket `msp-drift-reports-<account_id>-<region>`, encrypted EFS (`msp-platform-data`) for persistent SQLite storage (`/data/msp.db`), Secrets Manager secrets, ECS Fargate cluster/service (`msp-platform-service`), and the managed EC2 coding worker (`msp-platform-coding-worker`, `t3.small`).
    - Builds and pushes the platform and sandbox Docker images by digest, configures mutual TLS on the worker, and runs `python -m app.agents.worker_probe` on ECS to verify the coding sandbox.

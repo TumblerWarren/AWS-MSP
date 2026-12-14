@@ -14,7 +14,8 @@ of `master`, with no manual fix-ups between steps. Until then, the work is not f
 ## Acceptance checks
 
 1. **Deploy.** "Deploy Platform AWS Infrastructure" on `master` succeeds on the first run. ECS runs the image of that
-   commit, and `MSP_WORKFLOWS_REF` equals that commit.
+   commit, and `MSP_WORKFLOWS_REF` equals the last commit that changed the reusable workflows (`scripts/workflows_pin.py`).
+   It is not the deployed commit, so a deploy that changes no workflow needs no install PR.
 2. **Roles.** The StackSet `msp-member-roles` is deployed to the org root. `msp-member-plan`, `msp-state-reader` and
    `msp-member-investigator` exist in 135443845882 and 334741109785. `msp-ci-plan-readonly` trusts the AWS-MSP repo
    and all three IaC repos (plain and ID subject forms).
@@ -34,6 +35,55 @@ of `master`, with no manual fix-ups between steps. Until then, the work is not f
 ## Progress log
 
 Record each check as it passes, with the commit and the run or evidence link.
+
+### Status on 14 December 2026 (latest first; older entries below are history)
+
+Every check has passed on live AWS and GitHub except where a report says otherwise. Reports are in
+[validation/](validation/); the area-by-area table is in [STATUS-AND-RESUME.md](STATUS-AND-RESUME.md).
+
+- Check 12 (tests): backend suite passed on the commit that adds scan persistence and the `waiting_restore` settle fix
+  (1520 passed, 2 skipped). Two backend defects found in live runs are fixed with
+  regression tests:
+  - Scans were kept only in memory, so an app restart or ECS redeploy made `GET /api/scans/{id}` return 404 for scans
+    whose GitHub run had succeeded (`scan-8cf2714a`, `scan-5be3aae9` in
+    [live-opentofu-terragrunt.md](validation/live-opentofu-terragrunt.md)). Scans are now stored in the `scanrecord`
+    table, loaded on a lookup miss, and saved after every poll.
+  - Repository batches labelled `waiting_restore` stayed in that state after their restore runs finished, for two
+    reasons: the watcher skipped batches whose repository lane was already released, and a failing PR sync stopped the
+    advance step. The watcher now settles such batches (completed, or `needs_decisions` when a restore failed or its
+    record is gone) and no longer lets a PR sync error block it.
+- Onboarding automation (`9df68f2`, [onboarding-automation.md](onboarding-automation.md)): after approval MSP sets
+  `AWS_CI_PLAN_ROLE_ARN`, `MSP_APPROVED_PLAN_ROLES`, `MSP_APPROVED_APPLY_ROLES` and the pinned engine image variables in the
+  IaC repository (a differing existing value is a conflict, never overwritten). Apply roles are prefilled and need a
+  confirmation tick. A checklist tracks each step. Passphrases live at `/msp/iac-secrets/<owner>/<repo>/<name>`.
+  `MSP_WORKFLOWS_REF` is the last workflow-changing commit, not the deployed commit. The manually maintained allow-lists
+  are gone.
+- Check 11 (docs): user guides merged in `msp-platform/docs/guides/` and updated to match master, with each pattern marked
+  verified live where its report passed.
+- Check 10 (multi-account) passed for a single repository root in member account 334741109785
+  ([live-multi-account.md](validation/live-multi-account.md)): onboarding and Verify, clean baselines, Restore AWS,
+  grouped cross-account Restore in one run (49272258076), Update IaC (PR 8, gate 49274491365, merged, clean scans) and
+  Defer. The multi-account monorepo `msp-iac-test-multi` passed apply, Verify, baselines, Restore, Defer and clean
+  rescans; its Update IaC is not proven because the shared coding sandbox was busy
+  ([live-multi-account-monorepo.md](validation/live-multi-account-monorepo.md)).
+- Check 9 (investigation) passed again in the member account: `inv_43823b98b8` assumed `msp-member-investigator` in
+  334741109785 (CloudTrail event `482b9e56-a00f-30c9-b30f-ab83060ffb45`).
+- Checks 4 to 8 re-passed on a recreated database for the original repositories
+  ([live-regression-original-repos.md](validation/live-regression-original-repos.md)) and for Terraform workspaces
+  ([live-terraform-workspaces.md](validation/live-terraform-workspaces.md)).
+- Engine areas ([validation/](validation/)): OpenTofu and Terragrunt A to F passed
+  ([live-opentofu-terragrunt.md](validation/live-opentofu-terragrunt.md)). CloudFormation and SAM passed, with Update IaC
+  refused cleanly ([live-cloudformation-sam.md](validation/live-cloudformation-sam.md)). CDK and Pulumi have no live
+  report: the last recorded state is a successful Verify and scan for CDK, and a Pulumi Verify that failed and was
+  followed by several Pulumi fixes on master. They are the open item.
+- Check 1: platform deploys on 14 December succeeded
+  ([49253178742](https://github.com/TumblerWarren/AWS-MSP/actions/runs/49253178742) on `04683bc`,
+  [49270861937](https://github.com/TumblerWarren/AWS-MSP/actions/runs/49270861937) on `8caccf4`). Since `9df68f2` the
+  workflow ref follows the last workflow-changing commit.
+- Check 2: member roles reached in 334741109785 through Verify, scans and investigation in the member-account runs above.
+  The org-root StackSet coverage still needs a final read-only audit.
+
+### History
 
 - 2026-12-13 check 6 passed on `68e30378134d4953d6d49f85bed33ac569083a59`:
   - Monorepo `stacks/orders` billing queue `fnd_01fdac4edc` restored (`VisibilityTimeout` 240 -> 90) in

@@ -37,10 +37,12 @@ my-multi-account-monorepo/
 ## Required Variables and Pinned Images
 
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`
   - `AWS_ROLE_ARN` = primary/hub deploy role ARN (when all roots share one entry role)
-  - `MSP_APPROVED_PLAN_ROLES` = comma-separated or JSON list of any **non-standard** plan role ARNs (standard `msp-ci-plan-readonly` and chained `<prefix>member-plan` are automatically accepted when `AWS_CI_PLAN_ROLE_ARN` is set).
-  - `MSP_APPROVED_APPLY_ROLES` = comma-separated or JSON list of apply role ARNs when multiple roots use **different** apply roles (for example both `arn:aws:iam::135443845882:role/msp-iac-test-deploy` and `arn:aws:iam::334741109785:role/msp-iac-test-deploy`), since `AWS_ROLE_ARN` only holds one ARN.
+  - **Set by MSP after approval, not by hand:**
+    - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`
+    - `MSP_APPROVED_PLAN_ROLES` = JSON list of the hub role, every target `plan_role_arn` and every provider alias `plan_role_arn`.
+    - `MSP_APPROVED_APPLY_ROLES` = JSON list of the apply roles you entered, including every provider alias apply role (for example both `arn:aws:iam::135443845882:role/msp-iac-test-deploy` and `arn:aws:iam::334741109785:role/msp-iac-test-deploy`), since `AWS_ROLE_ARN` only holds one ARN.
+    - If the repository already holds a different value, MSP shows a conflict and leaves it. It keeps an existing value that already allows every role (a longer list or `*`), and updates a value it wrote itself when a later binding needs more roles.
 - **IAM trust for provider-alias roots (`stacks/shared` / `stacks/two-accounts`):**
   - The member apply role (`arn:aws:iam::<member>:role/<deploy-role>`) must allow `sts:AssumeRole` from the root's primary session role (e.g. `arn:aws:iam::<hub>:role/<deploy-role>`), because `apply` runs under the primary apply role and Terraform assumes the alias role.
   - Member accounts must also have `<prefix>member-plan`, `<prefix>state-reader`, and `<prefix>member-investigator` from `bootstrap/org/roles.json`.
@@ -80,7 +82,7 @@ MSP generates ephemeral `variable "msp_role_*"` declarations and a temporary `zz
   - Any `provider` block with `assume_role` inside a **child module** is refused (`move the provider configuration to the root and pass its alias to the module`).
   - Any root `provider` declaring `assume_role` that is not listed in `provider_roles` is refused.
   - Binding an alias to a hub role (`msp-ci-plan-readonly`) when the root's own runner session is a member role is refused (hub roles do not trust member roles).
-  - Unapproved member-account apply roles missing from `MSP_APPROVED_APPLY_ROLES` / `MSP_APPROVED_ROLES` are refused.
+  - Member-account apply roles missing from `MSP_APPROVED_APPLY_ROLES` / `MSP_APPROVED_ROLES` are refused. MSP writes the variable after approval, so this appears only when a conflicting value already in the repository blocks the update (the checklist shows it).
 
 ## Worked Examples (`msp-iac-test-multi` and `msp-iac-test-member`)
 
@@ -89,4 +91,8 @@ MSP generates ephemeral `variable "msp_role_*"` declarations and a temporary `zz
 
 ## Live Verification Status
 
-**Not yet verified live.** Check 10 (Multi-account) was blocked in [live-acceptance-2026-12-13.md](../../validation/live-acceptance-2026-12-13.md), and neither `live-multi-account.md` nor `live-multi-account-monorepo.md` is present on `origin/master`.
+**Verified live on 2026-12-14, except Update IaC.** Reports: [live-multi-account-monorepo.md](../../validation/live-multi-account-monorepo.md) (`msp-iac-test-multi`: `stacks/hub-app`, `stacks/member-app`, `stacks/shared`) and [live-multi-account.md](../../validation/live-multi-account.md) (`msp-iac-test-member`: `stacks/member`, `stacks/two-accounts`).
+
+Passed: own deploy, Verify (hub-app 49254632215, member-app 49254622797, shared 49254613754), clean baselines, a mixed repository batch with hub Restore AWS (run 49255780192) and Defer, a shared provider-alias restore into the member account (run 49257333431, CloudTrail attributes the change to the member deploy role), and final scans with zero findings in all three roots. A grouped cross-account Restore on `stacks/two-accounts` ran as one restore run (49272258076).
+
+Not proven: Update IaC for the `msp-iac-test-multi` roots. The shared coding sandbox was busy, so no member adoption PR was opened, and the report says to repeat it when the sandbox is free. Update IaC on the single-repository member root did pass (see [terraform-multi-account.md](terraform-multi-account.md)).

@@ -26,7 +26,7 @@ my-sam-repo/
 
 - **No SAM build container required:** SAM templates are parsed directly by Python and submitted to CloudFormation with `CAPABILITY_AUTO_EXPAND` (`sam build` / `sam package` are not executed by MSP).
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly` (grants `cloudformation:CreateChangeSet` on `arn:aws:cloudformation:*:aws:transform/Serverless-2016-10-31` in `infra/ci_plan_role.tf`)
+  - `AWS_CI_PLAN_ROLE_ARN` (set by MSP after approval) = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly` (grants `cloudformation:CreateChangeSet` on `arn:aws:cloudformation:*:aws:transform/Serverless-2016-10-31` in `infra/ci_plan_role.tf`)
   - `AWS_ROLE_ARN` = repository deploy/apply role ARN
   - `AWS_REGION` = `ap-south-1`
 - **CloudFormation service role (`stack_role_arn`):** Must trust `cloudformation.amazonaws.com` and hold permissions to manage the SAM resources (for example `iam:CreateRole`/`PassRole` for the Lambda execution role).
@@ -67,4 +67,4 @@ MSP detects one unit per environment section in `samconfig.toml` (for example `d
 
 ## Live Verification Status
 
-**Not yet verified live.** No `live-cloudformation-sam.md` report exists on `origin/master`.
+**Verified live** on **2026-12-14** in [live-cloudformation-sam.md](../../validation/live-cloudformation-sam.md) (stack `msp-iac-test-sam`). Passed: deploy, clean baseline, and two consecutive Restore AWS runs on a Lambda `Timeout` and `Description` change (restore runs 49314643488 and 49315591208, each with plan, apply and verify success, and the template still carries the SAM `Transform`). Rescan `scan-f3b32d26` reports zero findings. The SAM log group finding stayed deferred while the function finding was restored. Update IaC is refused with a clear message because the engine does not support it.

@@ -36,11 +36,11 @@ my-terragrunt-repo/
 ## Required Variables and Pinned Images
 
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`
-  - `AWS_ROLE_ARN` = repository deploy/apply role ARN
-  - `MSP_TERRAGRUNT_IMAGE` = **required**, digest-pinned image containing both `terragrunt` (`>= 0.88.0`) and the bound `terraform` or `tofu` binary, e.g.:
-    `alpine/terragrunt:1.15.9@sha256:215e7aa339c5ea619cd6cd742907587faf02acbd9187dd09b4c9cc4b18317f53`
-  - `MSP_OPENTOFU_IMAGE` = required as well if `underlying_engine = opentofu`
+  - `AWS_ROLE_ARN` = repository deploy/apply role ARN (yours; MSP suggests it as the apply role)
+  - **Set by MSP after approval:** `AWS_CI_PLAN_ROLE_ARN` (`arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`) and `MSP_TERRAGRUNT_IMAGE`, a digest-pinned image containing both `terragrunt` (`>= 0.88.0`) and the bound `terraform` or `tofu` binary. For Terragrunt 1.15.9 with Terraform 1.10.5 MSP sets
+    `alpine/terragrunt:1.15.9@sha256:215e7aa339c5ea619cd6cd742907587faf02acbd9187dd09b4c9cc4b18317f53`.
+    `MSP_OPENTOFU_IMAGE` is set the same way when `underlying_engine = opentofu` and a pinned OpenTofu version matches. For any other combination MSP sets nothing and the checklist asks you to pin an image yourself. An existing different value is shown as a conflict and never overwritten.
+  - OpenTofu underneath with an encrypted-state passphrase: store it as an SSM `SecureString` at `/msp/iac-secrets/<owner>/<repo>/<name>` and reference that path.
   - `MSP_APPROVED_MODULE_SOURCES` = required if using remote `terraform.source` or remote Terraform modules
   - `MSP_TERRAGRUNT_ALLOWED_ENV` = optional comma-separated env variable names allowed inside `get_env()`
   - `MSP_TERRAGRUNT_GENERATE_PATTERNS` = optional comma-separated `*.tf` patterns beyond `backend.tf`, `provider.tf`, `providers.tf`, `versions.tf`, `terraform.tf`
@@ -83,4 +83,4 @@ my-terragrunt-repo/
 
 ## Live Verification Status
 
-**Not yet verified live.** No `live-opentofu-terragrunt.md` report exists on `origin/master`.
+**Verified live** on **2026-12-14** in [live-opentofu-terragrunt.md](../../validation/live-opentofu-terragrunt.md). A to F passed on `msp-iac-test-terragrunt` (`live/network` and `live/app`): deploy run 49274430775, clean baseline scans, Update IaC finding `fnd_69437c7d78` through PR #5 (policy gate run 49273058426, verify run 49273847012), clean rescans (for example 49277066172 and 49277071130), and Defer on `live/app`.

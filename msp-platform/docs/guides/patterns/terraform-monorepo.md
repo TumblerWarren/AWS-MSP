@@ -36,7 +36,7 @@ my-monorepo/
 ## Required Variables and Pinned Images
 
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`
+  - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly` (set by MSP after approval)
   - `AWS_ROLE_ARN` = repository deploy/apply role ARN
   - `AWS_REGION` = target region (e.g. `ap-south-1`)
 - **Environment:** `msp-onboarding`
@@ -78,4 +78,4 @@ Onboard each stack as its own target and check **Open a separate PR for this roo
 
 ## Live Verification Status
 
-**Verified live** on **2026-12-13** in [live-acceptance-2026-12-13.md](../../validation/live-acceptance-2026-12-13.md) (Checks 4–9 on commit `68e30378134d4953d6d49f85bed33ac569083a59`).
+**Verified live** on **2026-12-13** in [live-acceptance-2026-12-13.md](../../validation/live-acceptance-2026-12-13.md) (checks 4 to 9 on `msp-iac-microservices-monorepo`, commit `68e30378134d4953d6d49f85bed33ac569083a59`; `pr_group=root` opened separate PRs 8 and 9 for `stacks/orders` and `stacks/payments`), and again on **2026-12-14** in [live-regression-original-repos.md](../../validation/live-regression-original-repos.md) on a recreated database (orders own apply 49253578472, payments 49253582435, both verified, restored and rescanned clean).

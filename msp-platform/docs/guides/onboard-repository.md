@@ -12,17 +12,19 @@ Prepare the IaC repository before onboarding it in MSP:
    All four MSP workflows (`msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, `msp-restore.yml`) require `$GITHUB_REF_TYPE = "branch"` and are dispatched on your configured target/default branch.
 3. **Create the `msp-onboarding` GitHub environment.**
    Read-only jobs (`msp-verify`, `msp-drift`, `msp-pr-check`, and `msp-restore` plan/verify) run in `environment: msp-onboarding`. Restore `apply` declares no environment so it uses the branch OIDC subject already trusted by your deploy role.
-4. **Set repository GitHub Actions variables.**
+4. **Set the repository's own GitHub Actions variables.**
+   These belong to your pipeline. MSP does not set them.
 
    | Variable | Required | Description |
    |---|---|---|
-   | `AWS_CI_PLAN_ROLE_ARN` | Yes | Hub read-only plan role ARN created by platform deploy (`arn:aws:iam::<hub_account_id>:role/msp-ci-plan-readonly`) |
-   | `AWS_ROLE_ARN` | Yes (for repo deploy & Restore AWS) | The repository pipeline's own deploy/apply role ARN |
+   | `AWS_ROLE_ARN` | Yes (for repo deploy & Restore AWS) | The repository pipeline's own deploy/apply role ARN. MSP reads it from your deploy workflow and suggests it as the apply role (see step 2 below). |
    | `AWS_REGION` | Recommended | Default AWS region (workflow defaults to `ap-south-1`) |
    | `TF_STATE_BUCKET` | If used by deploy workflow | S3 state bucket name (also set in `backend.hcl` for discovery) |
    | `MSP_SCOPED_SESSIONS` | Optional | Set `1` to derive tighter STS inline session policies per phase (subject to 2,048-char STS limit) |
-   | `MSP_APPROVED_PLAN_ROLES` / `MSP_APPROVED_APPLY_ROLES` | When using custom/multi-account roles | Comma-separated or JSON array of extra approved role ARNs (fallback: `MSP_APPROVED_ROLES`) |
+   | `MSP_APPROVED_SECRET_PREFIXES` | When state or inputs use SSM secrets | Comma-separated `ssm:/` or `secretsmanager:` prefixes for passphrase and `secret_vars` references |
    | `MSP_ENABLE_RESTORE` | Optional | Operator kill switch (`false`, `0`, `no`, `off`, `disabled` blocks restore apply; unset/true enables) |
+
+   MSP writes these variables itself after you approve a binding: `AWS_CI_PLAN_ROLE_ARN`, `MSP_APPROVED_PLAN_ROLES`, `MSP_APPROVED_APPLY_ROLES`, and the engine image variables (`MSP_OPENTOFU_IMAGE`, `MSP_TERRAGRUNT_IMAGE`, `MSP_PULUMI_IMAGE`, `MSP_CDK_NODE20_IMAGE`). See step 3 of the onboarding flow below. The MSP token needs **Variables: Read and write** on the IaC repository.
 
 5. **Configure the repository deploy role's OIDC trust in both subject forms.**
    GitHub OIDC tokens can send either plain `owner/repo` or numeric-ID `owner@<id>/repo@<id>` in the `sub` claim. Trust both on your deploy/apply role for the default branch:
@@ -43,6 +45,7 @@ Prepare the IaC repository before onboarding it in MSP:
    - Commit `.terraform.lock.hcl` with exact provider checksums (for example `hashicorp/aws = 5.100.0`). If omitted, **Verify** generates an MSP-managed lockfile pin, though committed lockfiles are recommended so your own CI and MSP share exact versions.
    - Pin Terraform to a version in MSP's allow-list (for example `1.10.5` in `.terraform-version` or `required_version`), and pin any GitHub Actions in your own deploy workflow to 40-character commit SHAs.
    - Ensure your own deploy workflow has already run `apply` at least once so remote state (or the CloudFormation/SAM/CDK/Pulumi stack) exists before Verify.
+   - **Encrypted-state passphrases** (OpenTofu, Terragrunt on OpenTofu, Pulumi): create a `SecureString` SSM parameter at `/msp/iac-secrets/<owner>/<repo>/<name>` (lowercase owner and repo) before Verify. Approval refuses any other path. MSP cannot create it, because MSP never handles the secret value.
 
 7. **Configure branch protection on the target branch.**
    - Enable **Require status checks to pass before merging** and require **`MSP Policy Gate`**.
@@ -69,7 +72,7 @@ Prepare the IaC repository before onboarding it in MSP:
    | **State account ID** & **State reader role ARN** (optional) | Needed only when Terraform state lives in a different account than the resources (defaults to `arn:aws:iam::<state_account>:role/<prefix>state-reader`) |
    | **Workspace key prefix** | Shown when workspace != `default` (default `env:`) |
    | **Read-only plan role ARN** | `arn:aws:iam::<hub>:role/msp-ci-plan-readonly` (hub) or `arn:aws:iam::<member>:role/<prefix>member-plan` (member) |
-   | **Apply role ARN** (`apply_role_arn`) | Your repository pipeline's own apply role (`AWS_ROLE_ARN`). Required only for **Restore AWS**; leave blank to allow only Update IaC / Defer. |
+   | **Apply role ARN** (`apply_role_arn`) | Your repository pipeline's own apply role. MSP suggests it from the deploy workflow (`role-to-assume`, or the variable it names such as `AWS_ROLE_ARN`) or a provider `assume_role` block. Tick the confirmation before approval: the server refuses an inferred role you have not confirmed. Required only for **Restore AWS**; leave blank to allow only Update IaC / Defer. |
    | **Engine version** (`terraform_version`) | Exact `x.y.z` (default `1.10.5`) |
    | **Variable files** (`variable_files`) | One relative `.tfvars` or `.tfvars.json` path per line |
    | **Provider accounts** (`provider_roles`, optional) | For Terraform/OpenTofu roots deploying to multiple accounts via provider aliases (`aws`, `aws.member`) |
@@ -77,9 +80,24 @@ Prepare the IaC repository before onboarding it in MSP:
 
    Non-HCL engines (Terragrunt, CloudFormation, SAM, CDK, Pulumi) show engine-specific `engine_config` fields instead of HCL workspace/state-locator inputs. Click **Approve deployment target**.
 
-3. **Install caller workflows via PR.**
-   On the **Onboarding prerequisites** panel (or target alert), click **Install or update workflows**. MSP opens a pull request in the IaC repository adding `.github/workflows/msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, and `msp-restore.yml`, each pinned to `MSP_WORKFLOWS_REF` (40-character commit SHA) with `secrets: inherit`.
-   Review and merge that PR into the target branch (and default branch if different).
+3. **What MSP sets for you, then install caller workflows.**
+   Right after approval (and after every binding edit) MSP writes Actions variables in the IaC repository through the GitHub API. It writes variables only, never secrets, and takes values only from the approved binding or MSP's pinned image table.
+
+   | Variable | Value | Set when |
+   |---|---|---|
+   | `AWS_CI_PLAN_ROLE_ARN` | Hub plan role `msp-ci-plan-readonly` in `MSP_HUB_ACCOUNT_ID` (or the hub role the binding already uses) | Always |
+   | `MSP_APPROVED_PLAN_ROLES` | JSON list: the hub role, every target `plan_role_arn`, every provider alias `plan_role_arn` | More than one plan role |
+   | `MSP_APPROVED_APPLY_ROLES` | JSON list of the apply roles you entered | More than one plan role and at least one apply role |
+   | `MSP_OPENTOFU_IMAGE`, `MSP_TERRAGRUNT_IMAGE`, `MSP_PULUMI_IMAGE`, `MSP_CDK_NODE20_IMAGE` | Digest-pinned image from MSP's table | The repository has a matching engine and version |
+
+   **Conflicts.** A variable that already holds a different value is never overwritten. MSP shows both values with a retry button. Two exceptions: if the existing value already allows every role MSP needs (a longer list, or `*`), MSP keeps it; and if MSP wrote that exact value earlier and nobody changed it, MSP updates it when a later binding in the same repository needs more roles. If MSP has no pinned image for your engine version, it sets nothing and the checklist asks you to set a digest-pinned image yourself (see [supply-chain-pins.md](../supply-chain-pins.md)).
+
+   **Install the callers.**
+   On the **Onboarding prerequisites** panel (or target alert), click **Install or update workflows**. MSP opens a pull request in the IaC repository adding `.github/workflows/msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, and `msp-restore.yml`, each pinned to a 40-character commit SHA with `secrets: inherit`. The pin is the last commit that changed the reusable workflows (`.github/workflows/msp-*.yml`, `msp-platform/scripts`, `msp-platform/packages`, `workflow_contracts.json`), not the commit the platform was last deployed from. A platform deploy that changes none of them needs no new install PR.
+   Review and merge that PR into the target branch (and default branch if different). Missing callers block Verify. An edited or outdated caller is a warning, and the checklist names it.
+
+   **Follow the checklist.**
+   The Repositories page shows one onboarding checklist per repository (`GET /api/onboarding/checklist?repo=owner/repo`): repository access, workflows installed, variables set, roles reachable, Verify and first scan, plus the passphrase step for encrypted-state engines. Each step shows its status, what MSP did, the one action left for you, and a retry.
 
 4. **Verify (or Verify all).**
    Click **Verify deployment target** (or **Verify all** to check every approved unit in the repository in parallel). `msp-verify.yml` checks out the pinned revision, runs a zero-credential prepare check, assumes the plan role (chaining from `AWS_CI_PLAN_ROLE_ARN` for `member-plan`), verifies state existence and non-empty identity, and returns a signed verification receipt. If no `.terraform.lock.hcl` is committed, Verify records an MSP-managed provider lockfile pin on the binding.

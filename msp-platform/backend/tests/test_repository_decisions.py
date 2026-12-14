@@ -605,3 +605,88 @@ def test_watcher_refreshes_failed_restore_after_batch_becomes_inactive(tmp_path,
     assert store.get_remediation(rem.id).status == "blocked"
     asyncio.run(service.refresh_started_restores())
     assert refresh_mock.await_count == 1
+
+
+def _restore_batch(store, statuses, *, active, status="waiting_restore", lanes=None):
+    from app.models import Remediation
+    runs = []
+    for i, st in enumerate(statuses):
+        if st is None:
+            runs.append({"remediation_id": f"missing-{i}", "finding_ids": ["f0"]})
+            continue
+        rem = store.save_remediation(Remediation(
+            finding_id="f0", direction="restore", status=st, correlation_id=f"restore-{i}",
+            bound_fingerprint="fp0", bound_drift_hash="drift0"))
+        runs.append({"remediation_id": rem.id, "finding_ids": ["f0"]})
+    return store.save_repository_batch(RepositoryDecisionBatch(
+        repo="acme/infra", request_id="r", status=status, active_repo="acme/infra" if active else None,
+        lanes_json=json.dumps({"restore_runs": runs, **(lanes or {})})))
+
+
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("statuses,expected", [
+    (["succeeded"], "completed"),
+    (["succeeded", "resolved"], "completed"),
+    (["failed"], "needs_decisions"),
+    (["succeeded", "blocked"], "needs_decisions"),
+    (["succeeded", "cancelled"], "needs_decisions"),
+    (["succeeded", None], "needs_decisions"),
+    ([], "completed"),
+])
+def test_finished_restores_leave_waiting_restore(tmp_path, active, statuses, expected):
+    store, _, service = setup(tmp_path)
+    _restore_batch(store, statuses, active=active)
+    asyncio.run(service.advance())
+    batch = store.list_repository_batches("acme/infra")[0]
+    assert batch.status == expected
+    assert batch.active_repo is None
+
+
+def test_running_restore_keeps_waiting_restore(tmp_path, monkeypatch):
+    store, orch, service = setup(tmp_path)
+    monkeypatch.setattr(orch, "refresh_workspace_restore", AsyncMock())
+    _restore_batch(store, ["succeeded", "running"], active=True)
+    asyncio.run(service.advance())
+    batch = store.list_repository_batches("acme/infra")[0]
+    assert (batch.status, batch.active_repo) == ("waiting_restore", "acme/infra")
+
+
+def test_watcher_settles_finished_batch_even_when_pr_sync_fails(tmp_path, monkeypatch):
+    store, orch, service = setup(tmp_path)
+    _restore_batch(store, ["succeeded"], active=True)
+    monkeypatch.setattr("app.services.pr_sync.sync_pr_statuses", AsyncMock(side_effect=RuntimeError("github down")))
+
+    async def one_cycle():
+        calls = 0
+        real_sleep = asyncio.sleep
+
+        async def sleep(_):
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                raise asyncio.CancelledError
+            await real_sleep(0)
+        monkeypatch.setattr("app.services.repository_decisions.asyncio.sleep", sleep)
+        with pytest.raises(asyncio.CancelledError):
+            await service.watch()
+    asyncio.run(one_cycle())
+    assert store.list_repository_batches("acme/infra")[0].status == "completed"
+
+
+def test_watcher_settles_inactive_waiting_restore_batch(tmp_path, monkeypatch):
+    store, orch, service = setup(tmp_path)
+    _restore_batch(store, ["failed"], active=False)
+
+    async def one_cycle():
+        calls = 0
+
+        async def sleep(_):
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                raise asyncio.CancelledError
+        monkeypatch.setattr("app.services.repository_decisions.asyncio.sleep", sleep)
+        with pytest.raises(asyncio.CancelledError):
+            await service.watch()
+    asyncio.run(one_cycle())
+    assert store.list_repository_batches("acme/infra")[0].status == "needs_decisions"

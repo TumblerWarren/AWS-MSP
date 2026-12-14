@@ -11,11 +11,18 @@ from sqlalchemy import event, func, text, update
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from .models import RepositoryDecisionBatch, OnboardingRecord, AuditEvent, Finding, Investigation, ModelPreferences, ModelTrace, Remediation
+from .models import ScanRecord, RepositoryDecisionBatch, OnboardingRecord, AuditEvent, Finding, Investigation, ModelPreferences, ModelTrace, Remediation
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _parse_dt(value: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
 
 
 def _target_covers(target: dict[str, Any], account_id: str | None, region: str | None) -> bool:
@@ -437,3 +444,25 @@ class Store:
             session.commit()
             session.refresh(batch)
             return batch
+
+    # --- Scans ---
+    def save_scan(self, scan: dict[str, Any]) -> None:
+        started = _parse_dt(scan.get("started_at")) or _utcnow()
+        values = {"status": str(scan.get("status") or "running"), "payload_json": json.dumps(scan, default=str),
+                  "started_at": started, "updated_at": _utcnow()}
+        stmt = insert(ScanRecord).values(id=scan["correlation_id"], **values).on_conflict_do_update(
+            index_elements=["id"], set_=values)
+        with Session(self.engine) as session:
+            session.execute(stmt)
+            session.commit()
+
+    def get_scan(self, correlation_id: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.get(ScanRecord, correlation_id)
+            return json.loads(row.payload_json) if row else None
+
+    def list_scans(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Most recent first."""
+        with Session(self.engine) as session:
+            rows = session.exec(select(ScanRecord).order_by(ScanRecord.started_at.desc()).limit(limit)).all()
+            return [json.loads(r.payload_json) for r in rows]

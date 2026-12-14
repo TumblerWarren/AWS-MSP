@@ -7,7 +7,7 @@ MSP detects configuration drift between your AWS infrastructure and your IaC rep
 | Guide | What it covers |
 |---|---|
 | [install-platform.md](install-platform.md) | Deploy MSP from zero: org prerequisites, bootstrap, read-only StackSet, Fargate deploy, login, pause, and teardown |
-| [onboard-repository.md](onboard-repository.md) | Discover units, approve bindings, merge caller PRs, verify, scan, decide, and configure IaC repo prerequisites |
+| [onboard-repository.md](onboard-repository.md) | Discover units, approve bindings, see what MSP sets automatically, merge caller PRs, verify, scan, decide, and configure IaC repo prerequisites |
 | [limitations.md](limitations.md) | Current engine, multi-account, sandbox, Spot, SQLite, Bedrock, expiry, and supply-chain limits |
 | [troubleshooting.md](troubleshooting.md) | Live testing errors, root causes, and exact fixes |
 

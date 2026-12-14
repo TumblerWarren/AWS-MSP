@@ -412,6 +412,16 @@ class RepositoryDecisionBatch(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=_utcnow)
 
 
+class ScanRecord(SQLModel, table=True):
+    """Durable copy of a dispatched drift scan so polling survives an app restart."""
+
+    id: str = Field(primary_key=True)
+    status: str = "running"
+    payload_json: str = "{}"
+    started_at: datetime = Field(default_factory=_utcnow, index=True)
+    updated_at: datetime = Field(default_factory=_utcnow)
+
+
 class RepositoryFindingDecision(BaseModel):
     finding_id: str
     decision: ExecuteDecisionSurfaceRequest
