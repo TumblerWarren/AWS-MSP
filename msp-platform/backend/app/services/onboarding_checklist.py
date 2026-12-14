@@ -11,7 +11,7 @@ from ..config import Settings
 from ..store import Store
 from msp_adapters.session_policy import iac_secret_prefix
 from .github_client import GitHubClient, GitHubError
-from .repo_variables import active_targets, sync_repo_variables
+from .repo_variables import active_targets, evaluate_repo_variables, sync_repo_variables
 from .repo_workflows import caller_status
 
 _ROLE_FAILURES = frozenset({"aws_auth", "aws_identity", "plan_role"})
@@ -65,13 +65,17 @@ def _workflows(status: dict[str, Any] | None, error: str, target: dict[str, Any]
                  action="Open the install PR, then review and merge it.")
 
 
-def _variables(targets: list[dict[str, Any]]) -> dict[str, Any]:
+def _variables(targets: list[dict[str, Any]], live: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """``live`` is the read-only comparison of the repository's current variables with the approved bindings.
+
+    Without it (GitHub unreachable) the step falls back to what MSP recorded at the last attempt.
+    """
     title = "Repository variables"
     retry = {"id": "set_variables", "label": "Set variables"}
     approved = [t for t in targets if t.get("status") != "needs_input"]
     if not approved:
         return _step("variables_set", title, "pending", detail="MSP sets the variables after you approve a binding.")
-    results = next((t["repo_variables"] for t in approved if t.get("repo_variables")), None)
+    results = live if live else next((t["repo_variables"] for t in approved if t.get("repo_variables")), None)
     if results is None:
         return _step("variables_set", title, "pending", retry=retry, detail="MSP has not set the variables yet.")
     items = [{key: entry.get(key) for key in ("name", "status", "value", "existing", "message")} for entry in results]
@@ -80,6 +84,11 @@ def _variables(targets: list[dict[str, Any]]) -> dict[str, Any]:
     unchanged = [entry["name"] for entry in results if entry["status"] in {"unchanged", "kept"}]
     if unchanged:
         automatic.append("Already correct: " + ", ".join(unchanged))
+    waiting = [entry for entry in results if entry["status"] in {"missing", "outdated"}]
+    if live and waiting and not any(entry["status"] in {"failed", "conflict", "needs_input"} for entry in results):
+        names = ", ".join(entry["name"] for entry in waiting)
+        return _step("variables_set", title, "pending", automatic=automatic, items=items, retry=retry,
+                     detail=f"{names} not set to the approved value yet. MSP sets it when you retry.")
     failed = [entry for entry in results if entry["status"] == "failed"]
     conflicts = [entry for entry in results if entry["status"] == "conflict"]
     missing = [entry for entry in results if entry["status"] == "needs_input"]
@@ -185,7 +194,8 @@ def _encryption(repo: str, targets: list[dict[str, Any]]) -> dict[str, Any] | No
 
 
 def build_checklist(*, repo: str, targets: list[dict[str, Any]], permissions: dict[str, Any] | None, access_error: str,
-                    workflows: dict[str, Any] | None, workflows_error: str) -> dict[str, Any]:
+                    workflows: dict[str, Any] | None, workflows_error: str,
+                    variables: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     active = [t for t in targets if t.get("status") in {"approved", "verified", "verification_failed", "verifying"}]
     groups = _verified_state(active)
     anchor = active[0] if active else targets[0]
@@ -193,7 +203,7 @@ def build_checklist(*, repo: str, targets: list[dict[str, Any]], permissions: di
     steps = [
         _repo_access(permissions, access_error, len(targets)),
         workflow_step,
-        _variables(targets),
+        _variables(targets, variables),
         _roles(groups, len(active)),
         _verify(groups, len(active), workflow_step["status"] in {"done", "warning"}),
         _scan(groups, len(active)),
@@ -226,6 +236,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
         access_error = ""
         workflows = None
         workflows_error = ""
+        variables = None
         anchor = next((t for t in targets if t.get("status") != "needs_input"), targets[0])
         if not settings.github_token.strip() or settings.dry_run_github:
             access_error = "Live GitHub access is not configured."
@@ -240,8 +251,13 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 workflows = await caller_status(settings, anchor, gh)
             except (GitHubError, httpx.HTTPError, ValueError) as exc:
                 workflows_error = str(exc) if isinstance(exc, ValueError) else "Could not read the repository workflows."
+            try:
+                # Read-only on every read: the repository's variables as they are now, not as MSP last left them.
+                variables = await evaluate_repo_variables(settings, store, anchor['repo'], gh) or None
+            except (GitHubError, httpx.HTTPError):
+                variables = None
         return build_checklist(repo=anchor["repo"], targets=targets, permissions=permissions, access_error=access_error,
-                               workflows=workflows, workflows_error=workflows_error)
+                               workflows=workflows, workflows_error=workflows_error, variables=variables)
 
     @routes.post("/variables")
     async def set_variables(body: dict[str, str]) -> list[dict]:

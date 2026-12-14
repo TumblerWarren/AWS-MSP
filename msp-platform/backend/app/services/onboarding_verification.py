@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import time
 from uuid import uuid4
 from zipfile import BadZipFile
@@ -63,27 +64,138 @@ def _receipt_lockfile(target: dict, raw: object) -> dict | None:
     return managed if managed["sha256"] == raw["sha256"] else None
 
 
-def router(settings: Settings, store: Store) -> APIRouter:
-    routes = APIRouter(prefix="/api/onboarding/targets")
+class VerificationReconciler:
+    """Reads finished central Verify runs and binds each result to its target.
 
-    def current(target_id: str) -> dict:
-        target = store.get_target(target_id)
+    Used by the refresh endpoints and by the background watcher, so a finished run is picked up without a request.
+    """
+
+    def __init__(self, settings: Settings, store: Store):
+        self.settings = settings
+        self.store = store
+
+    def current(self, target_id: str) -> dict:
+        target = self.store.get_target(target_id)
         if not target:
             raise HTTPException(404, "Unknown onboarding target.")
         return target
 
-    def update(target: dict, changes: dict) -> dict:
-        result = store.transition_target(target["id"], target, changes)
+    def update(self, target: dict, changes: dict) -> dict:
+        result = self.store.transition_target(target["id"], target, changes)
         if result is None:
             raise HTTPException(409, "Target changed. Reload its current review.")
         return result
 
-    def client(target: dict) -> GitHubClient:
-        if not (settings.resolved_central_runner_repo and settings.github_token.strip() and not settings.dry_run_github):
+    def client(self, target: dict) -> GitHubClient:
+        if not (self.settings.resolved_central_runner_repo and self.settings.github_token.strip() and not self.settings.dry_run_github):
             raise HTTPException(400, "Configure the central GitHub repository and credentials first.")
         central_repo = target["repo"]
-        branch = target.get("branch") or settings.registered_repositories.get(target["repo"], "main")
-        return GitHubClient(central_repo, settings.github_token, branch)
+        branch = target.get("branch") or self.settings.registered_repositories.get(target["repo"], "main")
+        return GitHubClient(central_repo, self.settings.github_token, branch)
+
+    async def refresh_from_runs(self, target: dict, gh: GitHubClient, runs: list[dict]) -> dict:
+        nonce = target["verification_id"]
+        try:
+            run = next((r for r in runs if r.get("event") == "workflow_dispatch"
+                        and r.get("display_title") == f"Verify MSP target {nonce}"
+                        and r.get("head_branch") == gh.default_branch), None)
+            if run is None:
+                if time.time() - target["verification_started"] > 3600:
+                    return self.update(target, {"status": "verification_failed",
+                                          "verification_message": "Could not locate the matching verification run."})
+                return target
+            changes = {"verification_url": run["html_url"]}
+            if run["status"] != "completed":
+                return self.update(target, changes)
+            conclusion = run.get("conclusion")
+            if conclusion in {"cancelled", "timed_out"}:
+                changes.update(
+                    status="verification_failed",
+                    verification_message="The verification run was cancelled." if conclusion == "cancelled"
+                    else "The verification run timed out.",
+                )
+                return self.update(target, changes)
+            artifacts = await gh.list_run_artifacts(run["id"])
+            artifact = next((a for a in artifacts if a["name"] == f"target-verification-{nonce}"
+                             and not a.get("expired")), None)
+            try:
+                files = await gh.download_artifact_files(artifact["id"]) if artifact else {}
+            except (BadZipFile, ValueError):
+                files = {}
+            changes.update(status="verification_failed")
+            if conclusion == "success":
+                receipt = files.get("verification.json")
+                if (isinstance(receipt, dict) and receipt.get("verification_id") == nonce
+                        and receipt.get("target") == _inputs(target, self.settings.default_terraform_version)
+                        and receipt.get("actual_account_id") == target["account_id"]
+                        and isinstance(receipt.get("state_lineage"), str) and receipt["state_lineage"].strip()):
+                    managed = _receipt_lockfile(target, receipt.get("managed_lockfile"))
+                    if "managed_lockfile" in receipt and managed is None:
+                        changes["verification_message"] = "The workflow receipt carried an invalid provider lockfile."
+                        return self.update(target, changes)
+                    changes.update(status="verified", verification_message="Read-only plan verified." + (" " + target["workflow_warning"] if target.get("workflow_warning") else ""),
+                                   verification_repin=False,
+                                   state_lineage=receipt["state_lineage"], state_digest=receipt.get("state_digest"))
+                    if managed is not None:
+                        changes["managed_lockfile"] = managed
+                        changes["compatibility"] = with_pinned_message(target.get("compatibility"), managed)
+                    elif target.get("verification_repin"):
+                        # The repository now commits its own lockfile, which always wins.
+                        changes["managed_lockfile"] = None
+                else:
+                    changes["verification_message"] = "The workflow receipt did not match the approved deployment target."
+            else:
+                receipt = files.get("failure.json")
+                code = receipt.get("code") if isinstance(receipt, dict) and receipt.get("verification_id") == nonce else None
+                if not isinstance(code, str) or code not in _FAILURE_MESSAGES:
+                    code = "workflow"
+                guidance = None
+                if isinstance(receipt, dict) and receipt.get("verification_id") == nonce:
+                    guidance = role_setup_error(str(receipt.get("aws_error_code") or ""), str(receipt.get("role_arn") or ""),
+                                                target.get("region") or self.settings.aws_region, self.settings.role_prefix)
+                changes.update(verification_error_category="aws_auth" if guidance else code,
+                               verification_message=guidance or _FAILURE_MESSAGES[code])
+            return self.update(target, changes)
+        except (GitHubError, httpx.RequestError) as exc:
+            raise HTTPException(502, "GitHub verification status is temporarily unavailable.") from exc
+
+    async def refresh_verifying(self, repo: str | None = None) -> list[dict]:
+        """Refresh every verifying target (of one repository, or of all) from its central workflow runs."""
+        targets = [target for target in self.store.list_targets() if target.get("status") == "verifying"
+                   and (repo is None or target.get("repo", "").lower() == repo)]
+        if not targets:
+            return []
+        results = []
+        groups = {}
+        for target in targets:
+            gh = self.client(target)
+            groups.setdefault((gh.repo, gh.default_branch), (gh, []))[1].append(target)
+        for gh, grouped in groups.values():
+            try:
+                runs = await gh.list_workflow_runs("msp-verify.yml", per_page=100)
+            except (GitHubError, httpx.RequestError) as exc:
+                raise HTTPException(502, "GitHub verification status is temporarily unavailable.") from exc
+            results.extend([await self.refresh_from_runs(target, gh, runs) for target in grouped])
+        return results
+
+    async def watch(self, interval: float = 15.0) -> None:
+        """Pick up finished Verify runs without a browser request, like the scan and restore watchers."""
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await self.refresh_verifying()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logging.getLogger(__name__).warning("Verify status refresh failed; retrying", exc_info=True)
+
+
+def router(settings: Settings, store: Store) -> APIRouter:
+    routes = APIRouter(prefix="/api/onboarding/targets")
+    rec = VerificationReconciler(settings, store)
+
+    current, update, client = rec.current, rec.update, rec.client
+    refresh_from_runs = rec.refresh_from_runs
 
     async def start_verification(target_id: str, *, repin: bool) -> dict:
         target = current(target_id)
@@ -172,22 +284,8 @@ def router(settings: Settings, store: Store) -> APIRouter:
         repo = body.get("repo", "").lower()
         if not repo:
             raise HTTPException(422, "A repository is required.")
-        targets = [target for target in store.list_targets()
-                   if target.get("repo", "").lower() == repo and target.get("status") == "verifying"]
-        if not targets:
-            return []
-        results = []
-        groups = {}
-        for target in targets:
-            gh = client(target)
-            groups.setdefault((gh.repo, gh.default_branch), (gh, []))[1].append(target)
-        for gh, grouped in groups.values():
-            try:
-                runs = await gh.list_workflow_runs("msp-verify.yml", per_page=100)
-            except (GitHubError, httpx.RequestError) as exc:
-                raise HTTPException(502, "GitHub verification status is temporarily unavailable.") from exc
-            results.extend([await refresh_from_runs(target, gh, runs) for target in grouped])
-        return results
+        return await rec.refresh_verifying(repo)
+
     @routes.post("/{target_id}/refresh")
     async def refresh(target_id: str) -> dict:
         target = current(target_id)
@@ -199,71 +297,5 @@ def router(settings: Settings, store: Store) -> APIRouter:
         except (GitHubError, httpx.RequestError) as exc:
             raise HTTPException(502, "GitHub verification status is temporarily unavailable.") from exc
         return await refresh_from_runs(target, gh, runs)
-
-    async def refresh_from_runs(target: dict, gh: GitHubClient, runs: list[dict]) -> dict:
-        nonce = target["verification_id"]
-        try:
-            run = next((r for r in runs if r.get("event") == "workflow_dispatch"
-                        and r.get("display_title") == f"Verify MSP target {nonce}"
-                        and r.get("head_branch") == gh.default_branch), None)
-            if run is None:
-                if time.time() - target["verification_started"] > 3600:
-                    return update(target, {"status": "verification_failed",
-                                          "verification_message": "Could not locate the matching verification run."})
-                return target
-            changes = {"verification_url": run["html_url"]}
-            if run["status"] != "completed":
-                return update(target, changes)
-            conclusion = run.get("conclusion")
-            if conclusion in {"cancelled", "timed_out"}:
-                changes.update(
-                    status="verification_failed",
-                    verification_message="The verification run was cancelled." if conclusion == "cancelled"
-                    else "The verification run timed out.",
-                )
-                return update(target, changes)
-            artifacts = await gh.list_run_artifacts(run["id"])
-            artifact = next((a for a in artifacts if a["name"] == f"target-verification-{nonce}"
-                             and not a.get("expired")), None)
-            try:
-                files = await gh.download_artifact_files(artifact["id"]) if artifact else {}
-            except (BadZipFile, ValueError):
-                files = {}
-            changes.update(status="verification_failed")
-            if conclusion == "success":
-                receipt = files.get("verification.json")
-                if (isinstance(receipt, dict) and receipt.get("verification_id") == nonce
-                        and receipt.get("target") == _inputs(target, settings.default_terraform_version)
-                        and receipt.get("actual_account_id") == target["account_id"]
-                        and isinstance(receipt.get("state_lineage"), str) and receipt["state_lineage"].strip()):
-                    managed = _receipt_lockfile(target, receipt.get("managed_lockfile"))
-                    if "managed_lockfile" in receipt and managed is None:
-                        changes["verification_message"] = "The workflow receipt carried an invalid provider lockfile."
-                        return update(target, changes)
-                    changes.update(status="verified", verification_message="Read-only plan verified." + (" " + target["workflow_warning"] if target.get("workflow_warning") else ""),
-                                   verification_repin=False,
-                                   state_lineage=receipt["state_lineage"], state_digest=receipt.get("state_digest"))
-                    if managed is not None:
-                        changes["managed_lockfile"] = managed
-                        changes["compatibility"] = with_pinned_message(target.get("compatibility"), managed)
-                    elif target.get("verification_repin"):
-                        # The repository now commits its own lockfile, which always wins.
-                        changes["managed_lockfile"] = None
-                else:
-                    changes["verification_message"] = "The workflow receipt did not match the approved deployment target."
-            else:
-                receipt = files.get("failure.json")
-                code = receipt.get("code") if isinstance(receipt, dict) and receipt.get("verification_id") == nonce else None
-                if not isinstance(code, str) or code not in _FAILURE_MESSAGES:
-                    code = "workflow"
-                guidance = None
-                if isinstance(receipt, dict) and receipt.get("verification_id") == nonce:
-                    guidance = role_setup_error(str(receipt.get("aws_error_code") or ""), str(receipt.get("role_arn") or ""),
-                                                target.get("region") or settings.aws_region, settings.role_prefix)
-                changes.update(verification_error_category="aws_auth" if guidance else code,
-                               verification_message=guidance or _FAILURE_MESSAGES[code])
-            return update(target, changes)
-        except (GitHubError, httpx.RequestError) as exc:
-            raise HTTPException(502, "GitHub verification status is temporarily unavailable.") from exc
 
     return routes

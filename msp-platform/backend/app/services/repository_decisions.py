@@ -26,6 +26,13 @@ class BatchCancelled(Exception):
     """A concurrent cancel must never be overwritten by an in-flight lane."""
 
 
+class PublicationBusy(HTTPException):
+    """Another worker holds a live lease on this publication. It keeps working; this attempt only waits."""
+
+    def __init__(self):
+        super().__init__(409, "Repository publication is already owned by another worker")
+
+
 class RepositoryDecisions:
     MAX_LANE_ATTEMPTS = 3
 
@@ -113,6 +120,11 @@ class RepositoryDecisions:
 
     async def lane_error(self, batch, exc):
         if isinstance(exc, BatchCancelled):
+            return
+        if isinstance(exc, PublicationBusy):
+            # A live lease handover, not a failure: the owner finishes or its lease expires and the next tick recovers.
+            # Do not show it as an error and do not count it against the bounded retries.
+            logging.getLogger(__name__).info("Batch %s: publication is leased by another worker; waiting", batch.id)
             return
         lanes = json.loads(batch.lanes_json)
         attempts = lanes.get("lane_attempts", 0) + 1
@@ -513,7 +525,7 @@ class RepositoryDecisions:
         if group == "repo":
             self.save(batch, update_operation=journals[group])
         if not acquired:
-            raise HTTPException(409, "Repository publication is already owned by another worker")
+            raise PublicationBusy()
         heartbeat = asyncio.create_task(self.o._operation_heartbeat(operation_key, operation))
         try:
             with tempfile.TemporaryDirectory(prefix="msp-repo-patch-") as tmp:

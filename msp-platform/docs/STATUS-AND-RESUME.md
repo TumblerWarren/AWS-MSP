@@ -42,8 +42,8 @@ A successful Actions run alone does not prove zero findings or a complete A to F
 | Terragrunt | Pass | [live-opentofu-terragrunt.md](validation/live-opentofu-terragrunt.md) |
 | CloudFormation | Pass | [live-cloudformation-sam.md](validation/live-cloudformation-sam.md). Update IaC refused cleanly (unsupported). |
 | SAM | Pass | [live-cloudformation-sam.md](validation/live-cloudformation-sam.md), two consecutive restores. Update IaC refused cleanly. |
-| CDK | Partial, no report | [Verify 49166240389](https://github.com/TumblerWarren/msp-iac-test-cdk/actions/runs/49166240389) and [scan 49167401667](https://github.com/TumblerWarren/msp-iac-test-cdk/actions/runs/49167401667) succeeded. D to F and the Update IaC refusal were not run live. |
-| Pulumi | Partial, no report | [Deploy 49164593279](https://github.com/TumblerWarren/msp-iac-test-pulumi/actions/runs/49164593279) succeeded and [Verify 49167367447](https://github.com/TumblerWarren/msp-iac-test-pulumi/actions/runs/49167367447) failed. Several Pulumi fixes landed on master afterwards (restore apply session, refresh preview, sandbox setup). No live rerun is recorded. |
+| CDK | Pass | [live-pulumi-cdk.md](validation/live-pulumi-cdk.md): Verify, scans, Restore AWS (run 49263913532), Update IaC refusal (HTTP 409), Defer and cleanup. |
+| Pulumi | Partial | [live-pulumi-cdk.md](validation/live-pulumi-cdk.md): Verify passed (run 49278466179) and the default Restore refusal is confirmed. Tag-only Restore and the Update IaC refusal are not proven. Testing stopped by decision with `MSP_ENABLE_PULUMI_RESTORE` unset. |
 
 ## Fixes shipped during testing
 

@@ -37,3 +37,12 @@ OpenTofu (and Terragrunt on OpenTofu) and Pulumi passphrases are read from SSM a
 ## Checklist
 
 `GET /api/onboarding/checklist?repo=owner/repo` returns the steps shown in the Repositories page: repository access, workflows installed, variables set, roles reachable, Verify and first scan (plus the passphrase step for encrypted-state engines). Each step has a status, what MSP did, the one action left and a retry (`POST /api/onboarding/variables`, workflow install, Verify, scan).
+
+## Reconciliation the app does itself
+
+These used to need a manual step. Each is now automatic or explains itself.
+
+- **Verify results.** A background watcher (every 15 seconds, like the scan and restore watchers) reads finished `msp-verify.yml` runs and moves `verifying` targets to `verified` or `verification_failed`. `POST /api/onboarding/targets/refresh-repository` still works and uses the same code.
+- **Variables step.** Every checklist read compares the repository's current Actions variables with the approved bindings, read-only. It never writes. Each item shows `unchanged` (the exact value), `kept` (a longer role list or `*` that already allows everything needed), `conflict` (a different value MSP will not overwrite), `missing` or `outdated` (MSP sets it on retry), or `needs_input`. If GitHub cannot be read, the step shows MSP's last recorded result.
+- **Re-approving an approved target.** When the branch head moved and the files under the target's root (outside `.github/`) are unchanged, approving the earlier candidate rebinds to the current head itself, with no new discovery. A changed root returns HTTP 409 `root_changed` and says to review and rebind. If the head has not moved the answer is 409 with a pointer to editing the binding. Apply-role confirmation, binding validation and compatibility still run against the new head.
+- **Publication lease.** If another worker holds a live lease on a repository publication, the batch keeps its status and waits. It is not shown as `waiting_error` and does not count against the three bounded lane retries. The lease holder finishes, or its lease expires and the next tick recovers.

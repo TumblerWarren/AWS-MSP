@@ -690,3 +690,37 @@ def test_watcher_settles_inactive_waiting_restore_batch(tmp_path, monkeypatch):
             await service.watch()
     asyncio.run(one_cycle())
     assert store.list_repository_batches("acme/infra")[0].status == "needs_decisions"
+
+
+def test_publication_leased_by_another_worker_is_a_wait_not_an_error(tmp_path, monkeypatch):
+    from app.services.repository_decisions import PublicationBusy
+    store, _, service = setup(tmp_path)
+    store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra",
+        request_id="old", status="running", request_json=json.dumps({"actor": "engineer"}),
+        lanes_json=json.dumps({"plan": {"updates": [{"finding_id": "f0"}]}})))
+    monkeypatch.setattr(service, "publish_groups", AsyncMock(side_effect=PublicationBusy()))
+    for _ in range(5):
+        asyncio.run(service.advance())
+    batch = store.list_repository_batches("acme/infra")[0]
+    lanes = json.loads(batch.lanes_json)
+    # Still running and owning the repository lane: not waiting_error, no error text, nothing counted toward the retry bound.
+    assert batch.status == "running" and batch.active_repo == "acme/infra"
+    assert "error" not in lanes and "lane_attempts" not in lanes
+    # The next tick publishes once the lease is free.
+    monkeypatch.setattr(service, "publish_groups", AsyncMock())
+    asyncio.run(service.advance())
+    service.publish_groups.assert_awaited_once()
+
+
+def test_publish_signals_a_wait_when_another_worker_holds_the_operation(tmp_path, monkeypatch):
+    from app.services.repository_decisions import PublicationBusy
+    store, orch, service = setup(tmp_path)
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra", request_id="old"))
+    updates = [{"finding_id": "f0"}]
+    rem = {"id": "rem1", "finding_id": "f0", "direction": "update_iac", "status": "running",
+           "bound_fingerprint": "fp0", "bound_drift_hash": "drift0"}
+    monkeypatch.setattr(orch.operations, "claim", lambda *a, **k: ("key", {"phase": "generating"}, False))
+    monkeypatch.setattr(orch.operations, "remediation", lambda op: rem)
+    with pytest.raises(PublicationBusy) as busy:
+        asyncio.run(service.publish(batch, updates, "engineer"))
+    assert busy.value.status_code == 409 and "another worker" in busy.value.detail

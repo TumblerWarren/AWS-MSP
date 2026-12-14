@@ -214,15 +214,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise RuntimeError("MSP_AGENT_TOKEN must be distinct from MSP_API_TOKEN.")
         store.init_db()
         from .services.repository_decisions import RepositoryDecisions
-        watcher = asyncio.create_task(RepositoryDecisions(orch).watch())
+        from .services.onboarding_verification import VerificationReconciler
+        watchers = [asyncio.create_task(RepositoryDecisions(orch).watch()),
+                    asyncio.create_task(VerificationReconciler(cfg, store).watch())]
         try:
             yield
         finally:
-            watcher.cancel()
-            try:
-                await watcher
-            except asyncio.CancelledError:
-                pass
+            for watcher in watchers:
+                watcher.cancel()
+            for watcher in watchers:
+                try:
+                    await watcher
+                except asyncio.CancelledError:
+                    pass
 
     app = FastAPI(title="MSP Drift Investigation & Reconciliation API", version="0.1.0", lifespan=lifespan)
 

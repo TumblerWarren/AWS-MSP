@@ -1030,6 +1030,41 @@ def router(settings: Settings, store: Store) -> APIRouter:
 
         return list_targets(include_archived=True)
 
+    def _root_files(paths: set[str], contents: dict[str, str], root_dir: str) -> dict[str, str | None]:
+        prefix = "" if root_dir in {"", "."} else root_dir.strip("/") + "/"
+        # The MSP install PR and other workflow edits move the head without touching the deployment unit.
+        return {path: contents.get(path) for path in sorted(paths)
+                if path.startswith(prefix) and not path.startswith(".github/")}
+
+    async def _refresh_for_reapproval(candidate: dict[str, Any], body: Approval) -> tuple[dict[str, Any], Approval]:
+        """Re-approve a candidate an earlier approval already consumed, when the branch head moved.
+
+        The deployment unit's own files must be unchanged. MSP then rebinds to the current head itself, so the engineer
+        does not run discovery first. Otherwise it says why it cannot.
+        """
+        active = store.get_target(candidate["superseded_by"])
+        if (not active or active["status"] not in _ACTIVE_TARGET_STATUSES or active.get("candidate_id") != candidate["id"]
+                or active["revision"] != candidate["revision"]):
+            return candidate, body
+        root_dir = str(active.get("root_dir") or ".")
+        repo_id, current, _ = await inventory(settings, active["repo"], active["branch"])
+        if repo_id != active.get("repo_id"):
+            raise HTTPException(409, "Repository identity changed. Run discovery again.")
+        if current == active["revision"]:
+            raise HTTPException(409, (
+                f"This target is already approved at revision {current[:8]} and the branch has not moved, so there is "
+                f"nothing new to approve. To change its settings, edit the binding (PUT /api/onboarding/targets/{active['id']}/binding)."))
+        old = await inventory_tree(settings, active["repo"], active["branch"], pinned_revision=active["revision"])
+        new = await inventory_tree(settings, active["repo"], active["branch"], pinned_revision=current)
+        if _root_files(old[2], old[3], root_dir) != _root_files(new[2], new[3], root_dir):
+            raise HTTPException(409, detail={
+                "code": "root_changed",
+                "message": (f"Files under '{root_dir}' changed between {active['revision'][:8]} and {current[:8]}, so MSP will not "
+                            "carry the earlier approval forward. Review the change, rebind to the current revision, then approve."),
+                "current_revision": current, "candidate_revision": candidate["revision"]})
+        fresh = await rebind_to_current_revision(active["id"])
+        return fresh, body.model_copy(update={"revision": fresh["revision"]})
+
     @result.post("/targets/{target_id}/approve")
     async def approve(target_id: str, body: Approval) -> dict[str, Any]:
         candidate = store.get_target(target_id)
@@ -1042,6 +1077,11 @@ def router(settings: Settings, store: Store) -> APIRouter:
             and candidate["revision"] == body.revision
         ):
             raise _branch_changed(candidate, candidate["superseded_on_revision"])
+
+        if (candidate["status"] == "superseded" and candidate.get("superseded_by")
+                and not candidate.get("superseded_on_revision") and candidate["revision"] == body.revision):
+            candidate, body = await _refresh_for_reapproval(candidate, body)
+            target_id = candidate["id"]
 
         engine = str(candidate.get("engine") or "terraform")
         if candidate["status"] == "detected_unsupported" or not is_registered(engine):

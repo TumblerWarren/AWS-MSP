@@ -159,26 +159,44 @@ def _same(kind: str, existing: str, value: str) -> bool:
     return existing.strip() == value
 
 
+def _classify(item: dict[str, Any], existing: str | None, owned: str | None) -> tuple[str, str]:
+    """What an existing value means for a wanted variable.
+
+    ``unchanged`` and ``kept`` need no write. ``missing`` and ``outdated`` (MSP wrote the old value itself) are what
+    a write would fix. ``conflict`` is a value MSP will not overwrite. Pure, so the checklist can use it read-only.
+    """
+    name, kind, value = item["name"], item["kind"], item["value"]
+    if existing is None:
+        return "missing", "Not set yet."
+    if _same(kind, existing, value):
+        return "unchanged", "Already set to this value."
+    if kind == "role_list":
+        have, need = _parse_roles(existing), _parse_roles(value) or set()
+        if have is not None and (have >= need or "*" in have):
+            return "kept", "Already allows every role MSP needs. MSP left it as it is."
+    if owned is None or existing != owned:
+        return "conflict", (f"{name} already holds a different value and MSP will not overwrite it. "
+                            "Change it in the repository's Actions variables, or delete it and retry.")
+    return "outdated", "MSP set an older value and can update it."
+
+
+def _base_result(item: dict[str, Any]) -> dict[str, Any]:
+    return {"name": item["name"], "kind": item["kind"], "value": item.get("value"), "reason": item.get("reason", ""),
+            "status": "needs_input", "message": item.get("message", ""), "existing": None}
+
+
 async def _apply_one(gh: GitHubClient, item: dict[str, Any], owned: str | None) -> dict[str, Any]:
-    name, kind, value = item["name"], item["kind"], item.get("value")
-    result: dict[str, Any] = {"name": name, "kind": kind, "value": value, "reason": item.get("reason", ""),
-                              "status": "needs_input", "message": item.get("message", ""), "existing": None}
+    name, value = item["name"], item.get("value")
+    result = _base_result(item)
     if value is None:
         return result
     try:
         existing = await gh.get_actions_variable(name)
         if existing is not None:
             result["existing"] = existing
-            if _same(kind, existing, value):
-                return {**result, "status": "unchanged", "message": "Already set to this value."}
-            if kind == "role_list":
-                have, need = _parse_roles(existing), _parse_roles(value) or set()
-                if have is not None and (have >= need or "*" in have):
-                    return {**result, "status": "kept", "message": "Already allows every role MSP needs. MSP left it as it is."}
-            if owned is None or existing != owned:
-                return {**result, "status": "conflict",
-                        "message": f"{name} already holds a different value and MSP will not overwrite it. "
-                                   "Change it in the repository's Actions variables, or delete it and retry."}
+        status, message = _classify(item, existing, owned)
+        if status in {"unchanged", "kept", "conflict"}:
+            return {**result, "status": status, "message": message}
         await gh.write_actions_variable(name, value, exists=existing is not None)
         return {**result, "status": "updated" if existing is not None else "set", "written_value": value,
                 "message": "MSP updated the value it set earlier." if existing is not None else "MSP set this variable."}
@@ -188,6 +206,25 @@ async def _apply_one(gh: GitHubClient, item: dict[str, Any], owned: str | None) 
     except httpx.HTTPError:
         return {**result, "status": "failed", "message": "GitHub could not be reached."}
 
+
+async def evaluate_repo_variables(settings: Settings, store: Store, repo: str, gh: GitHubClient) -> list[dict[str, Any]]:
+    """The state of the repository's variables right now against its approved bindings. Reads only, never writes.
+
+    Raises GitHubError or httpx.HTTPError when a variable cannot be read; the caller decides what to show then.
+    """
+    targets = active_targets(store, repo)
+    if not targets:
+        return []
+    owned = _owned_map([t for t in store.list_targets() if str(t.get("repo", "")).lower() == repo.lower()])
+    results = []
+    for item in desired_variables(settings, targets):
+        result = _base_result(item)
+        if item.get("value") is not None:
+            existing = await gh.get_actions_variable(item["name"])
+            result["existing"] = existing
+            result["status"], result["message"] = _classify(item, existing, owned.get(item["name"]))
+        results.append(result)
+    return results
 
 async def sync_repo_variables(settings: Settings, store: Store, repo: str, branch: str | None = None,
                               gh: GitHubClient | None = None) -> list[dict[str, Any]]:

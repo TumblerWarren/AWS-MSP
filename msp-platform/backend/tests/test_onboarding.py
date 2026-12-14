@@ -548,3 +548,126 @@ def test_every_job_that_runs_the_runner_installs_its_imports_first():
                     assert install_index is not None and install_index < index, (
                         f"{path.name}:{job_id} runs the runner before installing cloudformation-ci-requirements.txt"
                     )
+
+
+def finished_run(nonce):
+    return [{"event": "workflow_dispatch", "display_title": f"Verify MSP target {nonce}", "head_branch": "main", "id": 10,
+             "html_url": "https://github.com/example/worker/actions/runs/10", "status": "completed", "conclusion": "success"}]
+
+
+def verifying_target(client, monkeypatch):
+    [candidate] = discover(client)
+    target = action(client, candidate, "approve", json={**BINDING, "revision": REVISION}).json()
+    dispatch = AsyncMock()
+    monkeypatch.setattr(GitHubClient, "dispatch_workflow", dispatch)
+    nonce = action(client, target, "verify").json()["verification_id"]
+    receipt = {"verification_id": nonce, "target": json.loads(dispatch.call_args.args[1]["target"]),
+               "actual_account_id": BINDING["account_id"], "state_lineage": "lineage"}
+    monkeypatch.setattr(GitHubClient, "list_workflow_runs", AsyncMock(return_value=finished_run(nonce)))
+    monkeypatch.setattr(GitHubClient, "list_run_artifacts", AsyncMock(return_value=[{"id": 5, "name": f"target-verification-{nonce}"}]))
+    monkeypatch.setattr(GitHubClient, "download_artifact_files", AsyncMock(return_value={"verification.json": receipt}))
+    return target
+
+
+def test_watcher_binds_a_finished_verify_run_without_any_request(console, monkeypatch):
+    import asyncio
+    client, store, _ = console
+    target = verifying_target(client, monkeypatch)
+    assert store.get_target(target["id"])["status"] == "verifying"
+    settings = Settings(_env_file=None, api_token="token", github_repo="example/worker", github_token="gh-token",
+                        github_default_branch="main", dry_run_github=False)
+
+    async def run():
+        task = asyncio.create_task(onboarding_verification.VerificationReconciler(settings, store).watch(interval=0.01))
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if store.get_target(target["id"])["status"] == "verified":
+                break
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert store.get_target(target["id"])["status"] == "verified"
+    assert store.list_verified_targets()[0]["state_lineage"] == "lineage"
+
+
+def test_watcher_survives_github_failures_and_keeps_polling(console, monkeypatch):
+    import asyncio
+    client, store, _ = console
+    target = verifying_target(client, monkeypatch)
+    listing = AsyncMock(side_effect=[httpx.ConnectError("down"), finished_run(store.get_target(target["id"])["verification_id"])])
+    monkeypatch.setattr(GitHubClient, "list_workflow_runs", listing)
+    settings = Settings(_env_file=None, api_token="token", github_repo="example/worker", github_token="gh-token",
+                        github_default_branch="main", dry_run_github=False)
+
+    async def run():
+        task = asyncio.create_task(onboarding_verification.VerificationReconciler(settings, store).watch(interval=0.01))
+        for _ in range(300):
+            await asyncio.sleep(0.01)
+            if store.get_target(target["id"])["status"] == "verified":
+                break
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert listing.await_count >= 2 and store.get_target(target["id"])["status"] == "verified"
+
+
+def test_the_app_starts_the_verify_watcher(tmp_path, monkeypatch):
+    from app.main import create_app
+    started = []
+
+    async def fake_watch(self, interval=15.0):
+        started.append(self)
+
+    monkeypatch.setattr(onboarding_verification.VerificationReconciler, "watch", fake_watch)
+    with TestClient(create_app(Settings(_env_file=None, api_token="t", database_url=f"sqlite:///{tmp_path / 'app.db'}"))):
+        pass
+    assert len(started) == 1
+
+
+def moved_root(inventory, *, changed):
+    """Head moves from REVISION to NEXT. Pinned reads return each revision's files."""
+    edited = STATE + ("\n# edited\n" if changed else "")
+
+    async def read(settings, repo, branch, *, fetch_contents=True, pinned_revision=None):
+        files = {"main.tf": edited if pinned_revision == NEXT else STATE, ".github/workflows/msp-verify.yml": "x" if pinned_revision == NEXT else "y"}
+        return 42, pinned_revision or NEXT, set(files), files
+
+    inventory.side_effect = read
+
+
+def test_reapproving_a_consumed_candidate_after_the_head_moved_refreshes_discovery_itself(console):
+    client, store, inventory = console
+    [candidate] = discover(client)
+    target = action(client, candidate, "approve", json={**BINDING, "revision": REVISION}).json()
+    assert store.get_target(candidate["id"])["status"] == "superseded"
+    # Before the fix this was HTTP 409 "Select the current discovery candidate before approving."
+    moved_root(inventory, changed=False)
+    result = action(client, candidate, "approve", json={**BINDING, "revision": REVISION})
+    assert result.status_code == 200, result.text
+    assert result.json()["id"] == target["id"] and result.json()["revision"] == NEXT and result.json()["status"] == "approved"
+    assert store.get_target(target["id"])["revision"] == NEXT
+
+
+def test_reapproval_refuses_when_the_deployment_unit_changed_and_says_why(console):
+    client, store, inventory = console
+    [candidate] = discover(client)
+    target = action(client, candidate, "approve", json={**BINDING, "revision": REVISION}).json()
+    moved_root(inventory, changed=True)
+    result = action(client, candidate, "approve", json={**BINDING, "revision": REVISION})
+    assert result.status_code == 409
+    assert result.json()["detail"]["code"] == "root_changed" and "changed between" in result.json()["detail"]["message"]
+    assert store.get_target(target["id"])["revision"] == REVISION
+
+
+def test_reapproval_without_a_moved_head_points_to_the_binding_edit(console):
+    client, store, _ = console
+    [candidate] = discover(client)
+    target = action(client, candidate, "approve", json={**BINDING, "revision": REVISION}).json()
+    result = action(client, candidate, "approve", json={**BINDING, "revision": REVISION})
+    assert result.status_code == 409
+    assert "branch has not moved" in result.json()["detail"] and f"/targets/{target['id']}/binding" in result.json()["detail"]
+

@@ -1,4 +1,5 @@
 """The per-repository onboarding checklist: what MSP did, the one action left, and a retry for failed steps."""
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -141,6 +142,10 @@ def test_passphrase_path_is_lowercase_and_scoped_to_the_repository():
     assert onboarding_checklist.passphrase_path("Acme/Infra") == "/msp/iac-secrets/acme/infra/<name>"
 
 
+REMOTE: dict[str, str] = {}
+writes: list[str] = []
+
+
 # ---- endpoints ------------------------------------------------------------------------------------------------
 
 @pytest.fixture
@@ -153,6 +158,11 @@ def api(tmp_path, monkeypatch):
     app.include_router(onboarding_checklist.router(settings, store))
     monkeypatch.setattr(onboarding_checklist, "caller_status", AsyncMock(return_value=INSTALLED))
     monkeypatch.setattr(GitHubClient, "repository_permissions", AsyncMock(return_value=PUSH))
+    REMOTE.clear()
+    writes.clear()
+    monkeypatch.setattr(GitHubClient, "get_actions_variable", AsyncMock(side_effect=lambda name: REMOTE.get(name)))
+    monkeypatch.setattr(GitHubClient, "write_actions_variable",
+                        AsyncMock(side_effect=lambda name, value, *, exists: writes.append(name)))
     with TestClient(app) as client:
         yield client, store
 
@@ -184,10 +194,11 @@ def test_retrying_variables_runs_the_sync_and_updates_the_checklist(api, monkeyp
 
     class Fake:
         async def get_actions_variable(self, name):
-            return None
+            return REMOTE.get(name)
 
         async def write_actions_variable(self, name, value, *, exists):
             calls.append((name, value))
+            REMOTE[name] = value
 
     monkeypatch.setattr(GitHubClient, "get_actions_variable", lambda self, name: Fake().get_actions_variable(name))
     monkeypatch.setattr(GitHubClient, "write_actions_variable",
@@ -199,7 +210,8 @@ def test_retrying_variables_runs_the_sync_and_updates_the_checklist(api, monkeyp
     assert calls == [("AWS_CI_PLAN_ROLE_ARN", HUB_PLAN)]
     by = steps(client.get("/api/onboarding/checklist", params={"repo": REPO}).json())
     assert by["variables_set"]["status"] == "done"
-    assert by["variables_set"]["automatic"] == [f"AWS_CI_PLAN_ROLE_ARN = {HUB_PLAN}"]
+    # Read live now: the value MSP wrote is simply correct.
+    assert by["variables_set"]["automatic"] == ["Already correct: AWS_CI_PLAN_ROLE_ARN"]
 
 
 def test_retrying_variables_needs_an_approved_target(api):
@@ -207,3 +219,60 @@ def test_retrying_variables_needs_an_approved_target(api):
     store.transition_target("t1", store.get_target("t1"), {"status": "needs_input"})
     assert client.post("/api/onboarding/variables", json={"repo": REPO}).status_code == 409
     assert repo_variables.active_targets(store, REPO) == []
+
+
+# ---- variables are computed live, read-only --------------------------------------------------------------------
+
+MEMBER_PLAN = "arn:aws:iam::222222222222:role/msp-member-plan"
+
+
+def two_account_binding(store):
+    store.transition_target("t1", store.get_target("t1"), {"account_id": "222222222222", "plan_role_arn": MEMBER_PLAN})
+
+
+def variables(client):
+    body = client.get("/api/onboarding/checklist", params={"repo": REPO}).json()
+    return steps(body)["variables_set"]
+
+
+def test_variables_already_holding_the_right_values_are_done_without_reapproval(api):
+    client, _ = api
+    REMOTE["AWS_CI_PLAN_ROLE_ARN"] = HUB_PLAN
+    step = variables(client)
+    assert step["status"] == "done" and step["automatic"] == ["Already correct: AWS_CI_PLAN_ROLE_ARN"]
+    assert [(i["name"], i["status"]) for i in step["items"]] == [("AWS_CI_PLAN_ROLE_ARN", "unchanged")]
+    assert writes == []
+
+
+def test_a_variable_that_already_allows_every_role_is_kept_and_a_different_one_is_a_conflict(api):
+    client, store = api
+    two_account_binding(store)
+    REMOTE["AWS_CI_PLAN_ROLE_ARN"] = HUB_PLAN
+    REMOTE["MSP_APPROVED_PLAN_ROLES"] = json.dumps(sorted([HUB_PLAN, MEMBER_PLAN, "arn:aws:iam::333333333333:role/other"]))
+    step = variables(client)
+    assert step["status"] == "done"
+    assert {i["name"]: i["status"] for i in step["items"]} == {"AWS_CI_PLAN_ROLE_ARN": "unchanged", "MSP_APPROVED_PLAN_ROLES": "kept"}
+    REMOTE["MSP_APPROVED_PLAN_ROLES"] = json.dumps([HUB_PLAN])
+    step = variables(client)
+    assert step["status"] == "action_needed" and "MSP_APPROVED_PLAN_ROLES" in step["action"]
+    assert {i["name"]: i["status"] for i in step["items"]}["MSP_APPROVED_PLAN_ROLES"] == "conflict"
+    assert writes == []
+
+
+def test_unset_variables_are_pending_and_stored_results_do_not_hide_current_values(api):
+    client, store = api
+    store.transition_target("t1", store.get_target("t1"), {"repo_variables": [{**VARIABLE, "status": "set"}]})
+    step = variables(client)
+    assert step["status"] == "pending" and step["retry"]["id"] == "set_variables"
+    assert [i["status"] for i in step["items"]] == ["missing"]
+    REMOTE["AWS_CI_PLAN_ROLE_ARN"] = "arn:aws:iam::999999999999:role/someone-else"
+    step = variables(client)
+    assert step["status"] == "action_needed" and step["items"][0]["status"] == "conflict"
+    assert writes == []
+
+
+def test_unreadable_variables_fall_back_to_the_last_recorded_result(api, monkeypatch):
+    client, store = api
+    store.transition_target("t1", store.get_target("t1"), {"repo_variables": [{**VARIABLE, "status": "set"}]})
+    monkeypatch.setattr(GitHubClient, "get_actions_variable", AsyncMock(side_effect=GitHubError("x", status_code=500)))
+    assert variables(client)["status"] == "done"

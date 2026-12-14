@@ -70,4 +70,4 @@ my-cdk-repo/
 
 ## Live Verification Status
 
-**Not verified live.** No CDK live report exists in `msp-platform/docs/validation/`. The last recorded state ([STATUS-AND-RESUME.md](../../STATUS-AND-RESUME.md)) is a successful Verify and scan. Drift decisions (Restore AWS, Defer) and the Update IaC refusal were not exercised live.
+**Verified live on 13 and 14 December 2026** ([report](../../validation/live-pulumi-cdk.md)): onboarding and Verify, scans, Restore AWS through the CloudFormation path (Central Restore 49263913532: plan, apply and verify passed), Update IaC refused with HTTP 409, Defer persisting, and cleanup. Update IaC stays unavailable by design. The Update IaC refusal, Defer and cleanup rest on the earlier test agent's notes, since they leave no Actions run.
