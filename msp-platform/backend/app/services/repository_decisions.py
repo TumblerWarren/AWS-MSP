@@ -491,97 +491,105 @@ class RepositoryDecisions:
 
     async def advance(self):
         repos = {f.repo.lower() for f in self.store.list_findings()}
-        for repo in repos:
+        for repo in sorted(repos):
             for batch in self.store.list_repository_batches(repo):
-                lanes = json.loads(batch.lanes_json)
-                if batch.status in {"running", "waiting_error"}:
-                    if lanes.get("publication_lease", 0) > time.time():
+                try:
+                    await self._advance_batch(batch)
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Repository decision batch %s failed to advance for %s; continuing", batch.id, repo
+                    )
+
+    async def _advance_batch(self, batch):
+        lanes = json.loads(batch.lanes_json)
+        if batch.status in {"running", "waiting_error"}:
+            if lanes.get("publication_lease", 0) > time.time():
+                return
+            journals = lanes.get("update_operations") or ({"repo": lanes["update_operation"]} if lanes.get("update_operation") else {})
+            prs = list(lanes.get("prs", []))
+            busy = False
+            for group, journal in journals.items():
+                if any(pr.get("group", "repo") == group for pr in prs):
+                    continue
+                f = self.store.get_finding(journal["finding_id"])
+                _, document = self.o.operations.read(journal["key"])
+                operation = document.get("operation") or {}
+                if operation.get("phase") == "publishing":
+                    rem = Remediation.model_validate(self.o.operations.remediation(operation))
+                    key, claimed, acquired = self.o.operations.claim(f, operation["request"], rem,
+                        request_id=batch.id if group == "repo" else batch.id + ":" + group)
+                    if acquired:
+                        pr, base, head, record = await self.o._recover_publication(f, key, claimed)
+                        rem.pr_number, rem.pr_url = pr["number"], pr["html_url"]
+                        rem.base_sha, rem.head_sha = base, head
+                        rem.approval_record_json = json.dumps(record)
+                        rem.branch_name = record["branch"]
+                        rem = self.store.restore_remediation_projection(rem)
+                        self.o._finish_patch(f, rem, key, claimed)
+                    else:
+                        busy = True
                         continue
-                    journals = lanes.get("update_operations") or ({"repo": lanes["update_operation"]} if lanes.get("update_operation") else {})
-                    prs = list(lanes.get("prs", []))
-                    busy = False
-                    for group, journal in journals.items():
-                        if any(pr.get("group", "repo") == group for pr in prs):
-                            continue
-                        f = self.store.get_finding(journal["finding_id"])
-                        _, document = self.o.operations.read(journal["key"])
-                        operation = document.get("operation") or {}
-                        if operation.get("phase") == "publishing":
-                            rem = Remediation.model_validate(self.o.operations.remediation(operation))
-                            key, claimed, acquired = self.o.operations.claim(f, operation["request"], rem,
-                                request_id=batch.id if group == "repo" else batch.id + ":" + group)
-                            if acquired:
-                                pr, base, head, record = await self.o._recover_publication(f, key, claimed)
-                                rem.pr_number, rem.pr_url = pr["number"], pr["html_url"]
-                                rem.base_sha, rem.head_sha = base, head
-                                rem.approval_record_json = json.dumps(record)
-                                rem.branch_name = record["branch"]
-                                rem = self.store.restore_remediation_projection(rem)
-                                self.o._finish_patch(f, rem, key, claimed)
-                            else:
-                                busy = True
-                                continue
-                        elif operation.get("phase") == "pr_open":
-                            rem = self.store.get_remediation(journal["id"])
-                        elif operation.get("phase") in {"failed", "stale"}:
-                            self.save(batch, final_status="needs_decisions",
-                                      message="Patch preparation ended; review the current drift and choose again")
-                            continue
-                        else:
-                            busy = busy or operation.get("lease", 0) > time.time()
-                            continue
-                        if rem and rem.pr_number:
-                            prs.append({"group": group, "url": rem.pr_url, "number": rem.pr_number, "remediation_id": rem.id})
-                            self.save(batch, prs=prs, pr=prs[0])
-                    lanes = json.loads(batch.lanes_json)
-                    if busy:
-                        continue
-                    elif lanes.get("final_status"):
-                        self.save(batch, "waiting_pr" if prs else "waiting_restore" if lanes.get("restore_runs") else "needs_decisions")
-                    elif lanes.get("pr_groups") or lanes.get("plan", {}).get("updates"):
-                        data = json.loads(batch.request_json)
-                        await self.publish_groups(batch, lanes["plan"]["updates"], data["actor"])
-                    elif lanes.get("plan"):
-                        self.save(batch, "waiting_restore" if lanes.get("restore_runs") else "needs_decisions")
-                    elif prs:  # legacy single-operation batches
-                        self.save(batch, "waiting_pr")
-                lanes = json.loads(batch.lanes_json)
-                if batch.status == "waiting_pr":
-                    prs = lanes.get("prs") or ([lanes["pr"]] if lanes.get("pr") else [])
-                    merged, closed, pending = set(), False, False
-                    for pr in prs:
-                        rem = self.store.get_remediation(pr["remediation_id"])
-                        if rem and rem.status == "pr_merged":
-                            merged.add(pr.get("group", "repo"))
-                        elif rem and rem.status in {"pr_closed", "unexpected_merge"}:
-                            closed = True
-                        else:
-                            pending = True
-                    if closed:
-                        self.save(batch, final_status="needs_decisions", message="PR was closed or merged at unreviewed revisions")
-                    ready = []
-                    for item in lanes.get("held_restores", []):
-                        group = next((g["group"] for g in lanes.get("pr_groups", [])
-                            if item.get("pr_group") in g.get("members", []) or
-                            any(u["finding_id"] == item["finding_id"] for u in g["updates"])), "repo")
-                        if group in merged:
-                            ready.append(item)
-                    if ready:
-                        self.save(batch, refreshing_restores=ready)
-                        await self.refresh(batch, [self.store.get_finding(it["finding_id"]) for it in ready], held=True)
-                    elif not pending:
-                        self.save(batch, "waiting_restore" if lanes.get("restore_runs") else
-                                  json.loads(batch.lanes_json).get("final_status", "completed"))
-                if batch.status == "waiting_restore":
-                    for run in lanes.get("restore_runs", []):
-                        rem = self.store.get_remediation(run["remediation_id"])
-                        if rem and rem.status in {"running", "dispatching", "awaiting_approval"}:
-                            await self.o.refresh_workspace_restore(rem.id)
-                    rems = [self.store.get_remediation(r["remediation_id"]) for r in lanes.get("restore_runs", [])]
-                    if all(r and r.status in {"succeeded", "applied", "verified", "completed", "resolved"} for r in rems):
-                        self.save(batch, lanes.get("final_status", "completed"))
-                    elif any(r and r.status in {"blocked", "failed", "lost", "plan_ready"} for r in rems):
-                        self.save(batch, "needs_decisions", message="A restore ended without verified success; review its result")
+                elif operation.get("phase") == "pr_open":
+                    rem = self.store.get_remediation(journal["id"])
+                elif operation.get("phase") in {"failed", "stale"}:
+                    self.save(batch, final_status="needs_decisions",
+                              message="Patch preparation ended; review the current drift and choose again")
+                    return
+                else:
+                    busy = busy or operation.get("lease", 0) > time.time()
+                    continue
+                if rem and rem.pr_number:
+                    prs.append({"group": group, "url": rem.pr_url, "number": rem.pr_number, "remediation_id": rem.id})
+                    self.save(batch, prs=prs, pr=prs[0])
+            lanes = json.loads(batch.lanes_json)
+            if busy:
+                return
+            elif lanes.get("final_status"):
+                self.save(batch, "waiting_pr" if prs else "waiting_restore" if lanes.get("restore_runs") else "needs_decisions")
+            elif lanes.get("pr_groups") or lanes.get("plan", {}).get("updates"):
+                data = json.loads(batch.request_json)
+                await self.publish_groups(batch, lanes["plan"]["updates"], data["actor"])
+            elif lanes.get("plan"):
+                self.save(batch, "waiting_restore" if lanes.get("restore_runs") else "needs_decisions")
+            elif prs:  # legacy single-operation batches
+                self.save(batch, "waiting_pr")
+        lanes = json.loads(batch.lanes_json)
+        if batch.status == "waiting_pr":
+            prs = lanes.get("prs") or ([lanes["pr"]] if lanes.get("pr") else [])
+            merged, closed, pending = set(), False, False
+            for pr in prs:
+                rem = self.store.get_remediation(pr["remediation_id"])
+                if rem and rem.status == "pr_merged":
+                    merged.add(pr.get("group", "repo"))
+                elif rem and rem.status in {"pr_closed", "unexpected_merge"}:
+                    closed = True
+                else:
+                    pending = True
+            if closed:
+                self.save(batch, final_status="needs_decisions", message="PR was closed or merged at unreviewed revisions")
+            ready = []
+            for item in lanes.get("held_restores", []):
+                group = next((g["group"] for g in lanes.get("pr_groups", [])
+                    if item.get("pr_group") in g.get("members", []) or
+                    any(u["finding_id"] == item["finding_id"] for u in g["updates"])), "repo")
+                if group in merged:
+                    ready.append(item)
+            if ready:
+                self.save(batch, refreshing_restores=ready)
+                await self.refresh(batch, [self.store.get_finding(it["finding_id"]) for it in ready], held=True)
+            elif not pending:
+                self.save(batch, "waiting_restore" if lanes.get("restore_runs") else
+                          json.loads(batch.lanes_json).get("final_status", "completed"))
+        if batch.status == "waiting_restore":
+            for run in lanes.get("restore_runs", []):
+                rem = self.store.get_remediation(run["remediation_id"])
+                if rem and rem.status in {"running", "dispatching", "awaiting_approval"}:
+                    await self.o.refresh_workspace_restore(rem.id)
+            rems = [self.store.get_remediation(r["remediation_id"]) for r in lanes.get("restore_runs", [])]
+            if all(r and r.status in {"succeeded", "applied", "verified", "completed", "resolved"} for r in rems):
+                self.save(batch, lanes.get("final_status", "completed"))
+            elif any(r and r.status in {"blocked", "failed", "lost", "plan_ready"} for r in rems):
+                self.save(batch, "needs_decisions", message="A restore ended without verified success; review its result")
 
     async def resume_held(self, batch):
         lanes = json.loads(batch.lanes_json)

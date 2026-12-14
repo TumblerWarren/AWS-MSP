@@ -462,3 +462,29 @@ def test_each_group_recovers_its_own_publication_journal(tmp_path, monkeypatch):
     assert batch.status == "waiting_pr" and batch.active_repo
     asyncio.run(service.advance())
     assert recovery.await_count == 2
+
+
+def test_advance_isolates_errors_across_repositories(tmp_path, monkeypatch):
+    from app.models import Remediation
+    store, orch, service = setup(tmp_path)
+    other = store.get_finding("f1")
+    other.repo = "acme/other"
+    store.save_finding(other)
+    store.save_repository_batch(RepositoryDecisionBatch(
+        repo="acme/infra", active_repo="acme/infra", request_id="broken", status="waiting_error",
+        request_json=json.dumps({"actor": "engineer"}),
+        lanes_json=json.dumps({"plan": {"updates": [{"finding_id": "f0"}]}}),
+    ))
+    rem = store.save_remediation(Remediation(
+        finding_id="f1", direction="restore", status="blocked",
+        bound_fingerprint=other.fingerprint, bound_drift_hash=other.drift_hash,
+    ))
+    store.save_repository_batch(RepositoryDecisionBatch(
+        repo="acme/other", active_repo="acme/other", request_id="healthy", status="waiting_restore",
+        lanes_json=json.dumps({"restore_runs": [{"remediation_id": rem.id, "finding_ids": ["f1"]}]}),
+    ))
+    monkeypatch.setattr(service, "publish_groups", AsyncMock(side_effect=RuntimeError("boom")))
+    asyncio.run(service.advance())
+    healthy = store.list_repository_batches("acme/other")[0]
+    assert healthy.status == "needs_decisions"
+    assert healthy.active_repo is None
