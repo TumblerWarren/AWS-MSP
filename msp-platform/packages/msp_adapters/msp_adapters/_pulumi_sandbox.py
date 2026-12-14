@@ -127,6 +127,10 @@ def pulumi_command(
     """Hardened Pulumi CLI container. Secret values are passed by name so they never reach argv."""
     name = name or f"msp-pulumi-{uuid4().hex}"
     command = _base(name, network, tmpfs_size="1g", memory="4g")
+    home_opts = "rw,nosuid,nodev,size=256m"
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        home_opts += f",uid={os.getuid()},gid={os.getgid()}"
+    command.extend(["--tmpfs", f"/tmp/pulumi-home:{home_opts}"])
     command.extend(["--entrypoint=pulumi", "--workdir", cwd])
     command.extend(_bind(source, "/source", readonly=True))
     command.extend(_bind(plugins, PLUGIN_MOUNT, readonly=True))

@@ -771,7 +771,11 @@ class PulumiAdapter:
         result = runner(list(args), unit=unit, ctx=ctx, program=program, aws=aws, plan_dir=plan_dir,
                         writable=writable, baseline=baseline)
         if result.returncode and not allow_nonzero:
-            detail = "" if needs_secret else ": " + result.stderr.decode("utf-8", "replace").strip()[-300:]
+            stderr = result.stderr.decode("utf-8", "replace").strip()
+            for secret in ctx.metadata.get("secret_env", {}).values():
+                if isinstance(secret, str) and secret:
+                    stderr = stderr.replace(secret, "[REDACTED]")
+            detail = (": " + stderr[-400:]) if stderr else ""
             raise RuntimeError(f"Pulumi {args[0]} failed (exit {result.returncode}){detail}")
         return result
 

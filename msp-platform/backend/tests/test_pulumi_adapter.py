@@ -616,6 +616,7 @@ def test_program_command_isolation(tmp_path):
     assert "--network=msp-egress" in command and "HTTPS_PROXY=http://proxy:3128" in command
     assert any(c.startswith("type=bind") and c.endswith("dst=/source,readonly") for c in command)
     assert any(c.endswith("dst=/out,readonly") for c in command)
+    assert any(c.startswith("/tmp/pulumi-home:rw,nosuid,nodev") for c in command)
     assert any(c.endswith("dst=/tmp/pulumi-home/plugins,readonly") for c in command)
     assert "--cap-drop=ALL" in command and "--read-only" in command and "AWS_EC2_METADATA_DISABLED=true" in command
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "PULUMI_CONFIG_PASSPHRASE"):
@@ -983,6 +984,13 @@ def test_passphrase_secret_must_be_supplied_by_runner(adapter, env):
     ctx.metadata["secret_env"] = {"PULUMI_CONFIG_PASSPHRASE": "x"}
     fake.state["deployment"]["secrets_providers"]["type"] = "passphrase"
     assert adapter.drift(unit, ctx).completeness.complete
+    ctx.metadata["secret_env"] = {"PULUMI_CONFIG_PASSPHRASE": "super-secret-passphrase"}
+    ctx.metadata["pulumi_runner"] = lambda *a, **k: SimpleNamespace(
+        returncode=1, stdout=b"", stderr=b"error: bad passphrase super-secret-passphrase in stack",
+    )
+    with pytest.raises(RuntimeError) as exc:
+        adapter.drift(unit, ctx)
+    assert "super-secret-passphrase" not in str(exc.value) and "[REDACTED]" in str(exc.value)
 
 
 def test_verify_reports_remaining_drift_and_missing_resources(adapter, env):
