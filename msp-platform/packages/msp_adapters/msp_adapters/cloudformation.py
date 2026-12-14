@@ -570,7 +570,15 @@ class CloudFormationAdapter(StackInputs):
                   "Capabilities": unit.engine_config["capabilities"], "IncludeNestedStacks": False}
         if restore or unit.engine_config.get("drift_revert_enabled", True):
             kwargs["DeploymentMode"] = "REVERT_DRIFT"
-        if restore:
+        if restore and deployed.get("Transform"):
+            # UsePreviousTemplate can promote SAM's expanded template to Original
+            # after REVERT_DRIFT. Preserve the exact deployed source, including its
+            # Transform, so subsequent restores can still prove source equality.
+            original_body = json.dumps(deployed, allow_nan=False, separators=(",", ":"))
+            if len(original_body.encode()) > 51_200:
+                raise ValueError("Transformed stack restore requires an original template within the inline size limit")
+            kwargs["TemplateBody"] = original_body
+        elif restore:
             kwargs["UsePreviousTemplate"] = True
         else:
             kwargs["TemplateBody"] = body

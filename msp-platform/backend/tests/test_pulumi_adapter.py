@@ -617,7 +617,7 @@ def test_program_command_isolation(tmp_path):
     assert any(c.startswith("type=bind") and c.endswith("dst=/source,readonly") for c in command)
     assert any(c.endswith("dst=/out,readonly") for c in command)
     assert "--entrypoint=/bin/sh" in command
-    assert "/tmp/work" in command
+    assert "/tmp/work/app" in command
     assert any('cp -a /source/. /tmp/work/' in c and 'exec pulumi "$@"' in c for c in command)
     assert any(c.startswith("/tmp/pulumi-home:rw,nosuid,nodev") for c in command)
     assert any(c.endswith("dst=/tmp/pulumi-home/plugins,readonly") for c in command)

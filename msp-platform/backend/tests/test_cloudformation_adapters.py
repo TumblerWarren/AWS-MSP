@@ -201,12 +201,50 @@ def test_reviewed_restore_flow(engine, tmp_path, monkeypatch):
     result = adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
     assert result.artifact is not None
     assert fake.created[0]["DeploymentMode"] == "REVERT_DRIFT"
-    assert fake.created[0]["UsePreviousTemplate"]
+    if engine == "sam":
+        assert json.loads(fake.created[0]["TemplateBody"]) == fake.template
+        assert "UsePreviousTemplate" not in fake.created[0]
+    else:
+        assert fake.created[0]["UsePreviousTemplate"]
     assert evaluate(result.changeset, mode="restore", allowed=["Database"])["decision"] == "allow"
     assert adapter.apply_reviewed(unit, result.artifact, ctx).succeeded
     assert fake.executed[0]["ChangeSetName"] == result.artifact.remote_ref
     verified = adapter.verify(unit, ("Database",), result.artifact.state, ctx)
     assert not verified.drift_entries and verified.completeness.complete
+
+
+def test_sam_repeated_restore_preserves_deployed_original_transform(tmp_path, monkeypatch):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "sam", monkeypatch)
+    original = copy.deepcopy(fake.template)
+    logical_id = next(iter(original["Resources"]))
+    original["Resources"][logical_id]["Metadata"] = {"SamResourceId": logical_id}
+    fake.template = original
+    execute = fake.execute_change_set
+
+    def execute_and_store_original(**kwargs):
+        previous_day = fake.serial.day
+        request = fake.created[-1]
+        # Model AWS promoting the processed template for UsePreviousTemplate.
+        if request.get("UsePreviousTemplate"):
+            fake.template.pop("Transform", None)
+        else:
+            fake.template = json.loads(request["TemplateBody"])
+        execute(**kwargs)
+        fake.serial = fake.serial.replace(day=previous_day + 1)
+
+    monkeypatch.setattr(fake, "execute_change_set", execute_and_store_original)
+    for _ in range(2):
+        fake.drift_status = "MODIFIED"
+        result = adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
+        assert result.artifact is not None
+        assert json.loads(fake.created[-1]["TemplateBody"]) == original
+        assert adapter.apply_reviewed(unit, result.artifact, ctx).succeeded
+        assert fake.template == original
+
+    fake.drift_status = "MODIFIED"
+    fake.template["Description"] = "unapproved source change"
+    with pytest.raises(ValueError, match="exact deployed"):
+        adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
 
 
 @pytest.mark.parametrize(("replacement", "more"), [
