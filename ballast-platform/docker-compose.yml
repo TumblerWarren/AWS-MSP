@@ -1,0 +1,35 @@
+services:
+  ballast-platform:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ballast-platform
+    ports:
+      - "8080:8080"
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      # Persist SQLite DB in the mounted /data volume
+      BALLAST_DATABASE_URL: sqlite:////data/ballast.db
+      BALLAST_API_TOKEN: ${BALLAST_API_TOKEN:-}
+      BALLAST_ALLOW_INSECURE_LOCAL: ${BALLAST_ALLOW_INSECURE_LOCAL:-false}
+      BALLAST_DEMO_MODE: ${BALLAST_DEMO_MODE:-false}
+      BALLAST_AWS_REGION: ${BALLAST_AWS_REGION:-ap-south-1}
+      BALLAST_GITHUB_REPO: ${BALLAST_GITHUB_REPO:-TumblerWarren/AWS-MSP}
+      BALLAST_TERRAFORM_ROOTS: ${BALLAST_TERRAFORM_ROOTS:-[]}
+      BALLAST_GITHUB_TOKEN: ${BALLAST_GITHUB_TOKEN:-}
+      BALLAST_STRANDS_MODEL_ID: ${BALLAST_STRANDS_MODEL_ID:-apac.amazon.nova-pro-v1:0}
+      BALLAST_PATCHER_MODEL_ID: ${BALLAST_PATCHER_MODEL_ID:-in.moonshotai.kimi-k3.1}
+      BALLAST_AWS_MCP_ENABLED: ${BALLAST_AWS_MCP_ENABLED:-true}
+      # Temporary AWS credentials passed from host environment or backend/.env
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      AWS_REGION: ${BALLAST_AWS_REGION:-ap-south-1}
+    volumes:
+      - ballast-data:/data
+    restart: unless-stopped
+
+volumes:
+  ballast-data:

@@ -1,0 +1,419 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Organization-wide read-only plan, state-reader and investigator roles",
+  "Parameters": {
+    "HubAccountId": {
+      "Type": "String",
+      "AllowedPattern": "[0-9]{12}"
+    },
+    "OrganizationId": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^$|^o-[a-z0-9]{10,32}$"
+    },
+    "RolePrefix": {
+      "Type": "String",
+      "Default": "ballast-",
+      "AllowedPattern": "[A-Za-z0-9+=,.@_-]{1,40}"
+    },
+    "HubBackendRoleName": {
+      "Type": "String",
+      "Default": "ballast-platform-task-role",
+      "AllowedPattern": "[A-Za-z0-9+=,.@_/-]{1,64}",
+      "Description": "Hub role the Ballast backend runs as. It assumes member-investigator to investigate findings here."
+    },
+    "StateKmsKeyArns": {
+      "Type": "CommaDelimitedList",
+      "Default": "",
+      "Description": "Customer-managed KMS key ARNs for state objects; empty needs no KMS permission."
+    },
+    "StateBucketPrefix": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^[a-z0-9.-]*$",
+      "MaxLength": 40,
+      "Description": "Prefix shared by all state bucket names; empty allows all buckets in this account."
+    }
+  },
+  "Conditions": {
+    "HasOrganization": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "OrganizationId"
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "HasStateKmsKeys": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Fn::Join": [
+                "",
+                {
+                  "Ref": "StateKmsKeyArns"
+                }
+              ]
+            },
+            ""
+          ]
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "MemberPlan": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${RolePrefix}member-plan"
+        },
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "sts:AssumeRole",
+              "Principal": {
+                "AWS": {
+                  "Fn::If": [
+                    "HasOrganization",
+                    "*",
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
+                    }
+                  ]
+                }
+              },
+              "Condition": {
+                "Fn::If": [
+                  "HasOrganization",
+                  {
+                    "StringEquals": {
+                      "aws:PrincipalOrgID": {
+                        "Ref": "OrganizationId"
+                      }
+                    },
+                    "ArnLike": {
+                      "aws:PrincipalArn": [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "ArnEquals": {
+                      "aws:PrincipalArn": [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          {
+            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
+          }
+        ],
+        "Policies": [
+          {
+            "PolicyName": "MemberAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "sts:AssumeRole"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:iam::*:role/${RolePrefix}state-reader"
+                  },
+                  "Condition": {
+                    "Fn::If": [
+                      "HasOrganization",
+                      {
+                        "StringEquals": {
+                          "aws:ResourceOrgID": {
+                            "Ref": "OrganizationId"
+                          }
+                        }
+                      },
+                      {
+                        "StringEquals": {
+                          "aws:ResourceAccount": {
+                            "Ref": "HubAccountId"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "MemberInvestigator": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${RolePrefix}member-investigator"
+        },
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "sts:AssumeRole",
+              "Principal": {
+                "AWS": {
+                  "Fn::If": [
+                    "HasOrganization",
+                    "*",
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
+                    }
+                  ]
+                }
+              },
+              "Condition": {
+                "Fn::If": [
+                  "HasOrganization",
+                  {
+                    "StringEquals": {
+                      "aws:PrincipalOrgID": {
+                        "Ref": "OrganizationId"
+                      }
+                    },
+                    "ArnLike": {
+                      "aws:PrincipalArn": [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${HubBackendRoleName}"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "ArnEquals": {
+                      "aws:PrincipalArn": [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${HubBackendRoleName}"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          {
+            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
+          },
+          {
+            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/AWSCloudTrail_ReadOnlyAccess"
+          }
+        ],
+        "Policies": [
+          {
+            "PolicyName": "InvestigatorGuardrails",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ExplicitDenySecretsAndKeys",
+                  "Effect": "Deny",
+                  "Action": [
+                    "secretsmanager:GetSecretValue",
+                    "ssm:GetParameter",
+                    "ssm:GetParameters",
+                    "ssm:GetParametersByPath",
+                    "kms:Decrypt"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Sid": "ExplicitDenyObjectReads",
+                  "Effect": "Deny",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:GetObjectVersion"
+                  ],
+                  "Resource": "*"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "StateReader": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${RolePrefix}state-reader"
+        },
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "sts:AssumeRole",
+              "Principal": {
+                "AWS": {
+                  "Fn::If": [
+                    "HasOrganization",
+                    "*",
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
+                    }
+                  ]
+                }
+              },
+              "Condition": {
+                "Fn::If": [
+                  "HasOrganization",
+                  {
+                    "StringEquals": {
+                      "aws:PrincipalOrgID": {
+                        "Ref": "OrganizationId"
+                      }
+                    },
+                    "ArnLike": {
+                      "aws:PrincipalArn": [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
+                        },
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::*:role/${RolePrefix}member-plan"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "ArnEquals": {
+                      "aws:PrincipalArn": [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/ballast-ci-plan-readonly"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "ReadState",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:s3:::${StateBucketPrefix}*/*.tfstate"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceAccount": {
+                        "Ref": "AWS::AccountId"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:ListBucket",
+                    "s3:GetBucketLocation"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:s3:::${StateBucketPrefix}*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceAccount": {
+                        "Ref": "AWS::AccountId"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Fn::If": [
+                    "HasStateKmsKeys",
+                    {
+                      "Effect": "Allow",
+                      "Action": [
+                        "kms:Decrypt",
+                        "kms:DescribeKey"
+                      ],
+                      "Resource": {
+                        "Ref": "StateKmsKeyArns"
+                      },
+                      "Condition": {
+                        "StringLike": {
+                          "kms:ViaService": "s3.*.amazonaws.com"
+                        }
+                      }
+                    },
+                    {
+                      "Ref": "AWS::NoValue"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "MemberPlanArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "MemberPlan",
+          "Arn"
+        ]
+      }
+    },
+    "MemberInvestigatorArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "MemberInvestigator",
+          "Arn"
+        ]
+      }
+    },
+    "StateReaderArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "StateReader",
+          "Arn"
+        ]
+      }
+    }
+  }
+}

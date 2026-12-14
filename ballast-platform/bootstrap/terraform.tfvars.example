@@ -1,0 +1,8 @@
+# Reproduces the reported live ballast-ci-terraform trust; copy to terraform.tfvars.
+# Platform gets both subject forms with :*; IaC repositories get both with main only.
+github_repo = "TumblerWarren/AWS-MSP"
+onboarded_github_repositories = [
+  "TumblerWarren/msp-iac-compute-security",
+  "TumblerWarren/msp-iac-edge-platform",
+  "TumblerWarren/msp-iac-microservices-monorepo",
+]

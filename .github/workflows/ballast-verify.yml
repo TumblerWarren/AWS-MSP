@@ -1,0 +1,210 @@
+name: Verify Ballast target
+run-name: Verify Ballast target ${{ inputs.verification_id }}
+
+on:
+  workflow_call:
+    inputs:
+      verification_id:
+        description: Unique verification attempt issued by Ballast
+        required: true
+        type: string
+      target:
+        description: Approved deployment target as JSON
+        required: true
+        type: string
+      engine:
+        description: IaC engine adapter (default terraform)
+        required: false
+        type: string
+        default: "terraform"
+
+    secrets:
+      AWS_CI_ROLE_ARN:
+        required: false
+      BALLAST_GITHUB_PAT:
+        required: false
+      BALLAST_MODULE_GIT_TOKENS:
+        required: false
+      BALLAST_MODULE_REGISTRY_TOKENS:
+        required: false
+      BALLAST_ONBOARDING_READ_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  BALLAST_HUB_PLAN_ROLE_ARN: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
+
+jobs:
+  verify:
+    environment: ballast-onboarding
+    runs-on: ${{ inputs.engine == 'cdk' && vars.BALLAST_CDK_RUNNER || inputs.engine == 'pulumi' && vars.BALLAST_PULUMI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    env:
+      BALLAST_VERIFICATION_ID: ${{ inputs.verification_id }}
+      BALLAST_TARGET: ${{ inputs.target }}
+      BALLAST_ENGINE: ${{ inputs.engine || 'terraform' }}
+      BALLAST_SCOPED_SESSIONS: ${{ vars.BALLAST_SCOPED_SESSIONS || '' }}
+      BALLAST_APPROVED_MODULE_SOURCES: ${{ vars.BALLAST_APPROVED_MODULE_SOURCES || '' }}
+      BALLAST_APPROVED_SECRET_PREFIXES: ${{ vars.BALLAST_APPROVED_SECRET_PREFIXES || '' }}
+      BALLAST_OPENTOFU_IMAGE: ${{ vars.BALLAST_OPENTOFU_IMAGE || '' }}
+      BALLAST_TERRAGRUNT_IMAGE: ${{ vars.BALLAST_TERRAGRUNT_IMAGE || '' }}
+      BALLAST_TERRAGRUNT_ALLOWED_ENV: ${{ vars.BALLAST_TERRAGRUNT_ALLOWED_ENV || '' }}
+      BALLAST_TERRAGRUNT_GENERATE_PATTERNS: ${{ vars.BALLAST_TERRAGRUNT_GENERATE_PATTERNS || '' }}
+      BALLAST_PULUMI_IMAGE: ${{ vars.BALLAST_PULUMI_IMAGE || '' }}
+      BALLAST_PULUMI_PLUGIN_DIR: ${{ vars.BALLAST_PULUMI_PLUGIN_DIR || '' }}
+      BALLAST_PULUMI_EGRESS_NETWORK: ${{ vars.BALLAST_PULUMI_EGRESS_NETWORK || '' }}
+      BALLAST_PULUMI_EGRESS_PROXY: ${{ vars.BALLAST_PULUMI_EGRESS_PROXY || '' }}
+      BALLAST_PULUMI_REGISTRY_NETWORK: ${{ vars.BALLAST_PULUMI_REGISTRY_NETWORK || '' }}
+      BALLAST_PULUMI_REGISTRY_PROXY: ${{ vars.BALLAST_PULUMI_REGISTRY_PROXY || '' }}
+      BALLAST_PULUMI_APPROVED_VERSIONS: ${{ vars.BALLAST_PULUMI_APPROVED_VERSIONS || '' }}
+      BALLAST_SANDBOX_OFFLINE_ONLY: ${{ vars.BALLAST_SANDBOX_OFFLINE_ONLY || '' }}
+      BALLAST_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+      BALLAST_APPROVED_ROLES: ${{ vars.BALLAST_APPROVED_ROLES || '' }}
+      BALLAST_APPROVED_PLAN_ROLES: ${{ vars.BALLAST_APPROVED_PLAN_ROLES || vars.BALLAST_APPROVED_ROLES || '' }}
+      BALLAST_APPROVED_MODULE_NAMESPACES: ${{ vars.BALLAST_APPROVED_MODULE_NAMESPACES || '' }}
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF_TYPE" = "branch"
+
+      - name: Validate engine input against allow-list
+        run: |
+          case "$BALLAST_ENGINE" in
+            terraform|opentofu|terragrunt|cloudformation|sam|cdk|pulumi) ;;
+            *) echo "Unsupported engine: $BALLAST_ENGINE" >&2; exit 1 ;;
+          esac
+
+      - name: Resolve Ballast reusable workflow commit
+        id: ballast-workflow
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const token = await core.getIDToken('ballast-workflow-checkout');
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+            const ref = claims.job_workflow_ref;
+            const sha = claims.job_workflow_sha;
+            if (!/^[0-9a-f]{40}$/.test(sha || '') || !ref || !ref.includes('/.github/workflows/ballast-')) {
+              throw new Error('Missing reusable workflow identity');
+            }
+            core.setOutput('repo', ref.split('/.github/workflows/')[0]);
+            core.setOutput('sha', sha);
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ steps.ballast-workflow.outputs.repo }}
+          ref: ${{ steps.ballast-workflow.outputs.sha }}
+          token: ${{ secrets.BALLAST_ONBOARDING_READ_TOKEN || secrets.BALLAST_GITHUB_PAT || github.token }}
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned HCL parser in trusted workspace
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
+          python-hcl2==7.3.1 --hash=sha256:6bf6036d3dffac04e05e6aa58ff6e9a3710bba2171325584dfd7b3f8c99c6d4d
+          lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
+          regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
+          REQ
+
+      - name: Install pinned CloudFormation client and parser
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/ballast-platform/scripts/cloudformation-ci-requirements.txt
+
+      - id: inputs
+        name: Validate target binding and restrict session permissions
+        run: python -I trusted/ballast-platform/scripts/verify_target.py inputs
+
+      - id: candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ steps.inputs.outputs.repo }}
+          ref: ${{ steps.inputs.outputs.revision }}
+          path: candidate
+          token: ${{ secrets.BALLAST_ONBOARDING_READ_TOKEN || secrets.BALLAST_GITHUB_PAT || github.token }}
+          persist-credentials: false
+          lfs: false
+          submodules: false
+
+      - name: Prepare sandbox image, plugins, and proxies if needed
+        id: sandbox
+        if: ${{ env.BALLAST_ENGINE == 'cdk' || env.BALLAST_ENGINE == 'pulumi' }}
+        env:
+          BALLAST_CDK_NODE20_IMAGE: ${{ vars.BALLAST_CDK_NODE20_IMAGE || '' }}
+          BALLAST_CDK_REGISTRY_NETWORK: ${{ vars.BALLAST_CDK_REGISTRY_NETWORK || '' }}
+          BALLAST_SANDBOX_OFFLINE_ONLY: ${{ vars.BALLAST_SANDBOX_OFFLINE_ONLY || '' }}
+        run: python -I trusted/ballast-platform/scripts/sandbox_setup.py setup ${{ env.BALLAST_ENGINE == 'pulumi' && '--no-registry' || '' }}
+
+      - name: Check exact source and prepare the bound deployment unit
+        env:
+          BALLAST_CDK_NODE20_IMAGE: ${{ vars.BALLAST_CDK_NODE20_IMAGE }}
+          BALLAST_CDK_REGISTRY_NETWORK: ${{ vars.BALLAST_CDK_REGISTRY_NETWORK || steps.sandbox.outputs.cdk_registry_network }}
+          BALLAST_CDK_REGISTRY_PROXY: ${{ vars.BALLAST_CDK_REGISTRY_PROXY || steps.sandbox.outputs.cdk_registry_proxy }}
+          BALLAST_SANDBOX_OFFLINE_ONLY: ${{ vars.BALLAST_SANDBOX_OFFLINE_ONLY }}
+          BALLAST_MODULE_REGISTRY_TOKENS: ${{ secrets.BALLAST_MODULE_REGISTRY_TOKENS }}
+          BALLAST_MODULE_GIT_TOKENS: ${{ secrets.BALLAST_MODULE_GIT_TOKENS }}
+        run: python -I trusted/ballast-platform/scripts/verify_target.py prepare
+
+      - id: tg-egress
+        if: ${{ (inputs.engine || 'terraform') == 'terragrunt' && vars.BALLAST_SANDBOX_OFFLINE_ONLY != 'true' }}
+        name: Start Terragrunt internal egress proxy
+        env:
+          CONFIGURED_TG_EGRESS_NETWORK: ${{ vars.BALLAST_TERRAGRUNT_EGRESS_NETWORK || '' }}
+          CONFIGURED_TG_EGRESS_PROXY: ${{ vars.BALLAST_TERRAGRUNT_EGRESS_PROXY || '' }}
+        run: python -I trusted/ballast-platform/scripts/terragrunt_egress_proxy.py start
+
+      - name: Sign in with the hub read-only plan role before member access
+        if: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
+          aws-region: ${{ steps.inputs.outputs.region }}
+          unset-current-credentials: true
+          role-session-name: ballast-hub-read-${{ github.run_id }}
+
+      - id: aws-auth
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ steps.inputs.outputs.plan_role_arn }}
+          role-skip-session-tagging: true
+          role-chaining: ${{ endsWith(steps.inputs.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.inputs.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
+          aws-region: ${{ steps.inputs.outputs.region }}
+          allowed-account-ids: ${{ steps.inputs.outputs.account_id }}
+          inline-session-policy: ${{ steps.inputs.outputs.policy }}
+          role-session-name: ballast-verify-${{ github.run_id }}
+
+      - name: Verify AWS identity and the bound deployment unit
+        env:
+          BALLAST_PULUMI_PLUGIN_DIR: ${{ vars.BALLAST_PULUMI_PLUGIN_DIR || steps.sandbox.outputs.pulumi_plugin_dir }}
+          BALLAST_PULUMI_EGRESS_NETWORK: ${{ vars.BALLAST_PULUMI_EGRESS_NETWORK || steps.sandbox.outputs.pulumi_egress_network }}
+          BALLAST_PULUMI_EGRESS_PROXY: ${{ vars.BALLAST_PULUMI_EGRESS_PROXY || steps.sandbox.outputs.pulumi_egress_proxy }}
+        run: python -I trusted/ballast-platform/scripts/verify_target.py verify
+
+      - name: Clean up sandbox proxies
+        if: always() && (env.BALLAST_ENGINE == 'cdk' || env.BALLAST_ENGINE == 'pulumi')
+        run: python -I trusted/ballast-platform/scripts/sandbox_setup.py cleanup
+
+      - name: Record failed verification step
+        if: failure()
+        env:
+          BALLAST_CHECKOUT_OUTCOME: ${{ steps.candidate.outcome }}
+          BALLAST_AWS_AUTH_OUTCOME: ${{ steps.aws-auth.outcome }}
+        run: python -I trusted/ballast-platform/scripts/verify_target.py record-workflow-failure
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: success() || failure()
+        with:
+          name: target-verification-${{ inputs.verification_id }}
+          path: ${{ runner.temp }}/ballast-verification-result/*.json
+          if-no-files-found: error
+          retention-days: 3
+
+      - if: ${{ always() && steps.tg-egress.outputs.started == 'true' }}
+        name: Stop Terragrunt internal egress proxy
+        run: python -I trusted/ballast-platform/scripts/terragrunt_egress_proxy.py stop

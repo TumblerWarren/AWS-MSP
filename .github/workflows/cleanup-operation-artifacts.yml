@@ -39,6 +39,6 @@ jobs:
         shell: bash
         run: |
           account=$(aws sts get-caller-identity --query Account --output text)
-          python msp-platform/backend/app/services/operation_cleanup.py \
-            --region "$AWS_REGION" --table msp-platform-operations \
-            --bucket "msp-drift-reports-$account-$AWS_REGION"
+          python ballast-platform/backend/app/services/operation_cleanup.py \
+            --region "$AWS_REGION" --table ballast-platform-operations \
+            --bucket "ballast-drift-reports-$account-$AWS_REGION"

@@ -35,13 +35,13 @@ jobs:
           POWER_STATE: ${{ inputs.state }}
         run: |
           set -euo pipefail
-          cluster=msp-platform-cluster
-          service=msp-platform-service
+          cluster=ballast-platform-cluster
+          service=ballast-platform-service
           if [[ "$POWER_STATE" == off ]]; then
             aws ecs update-service --cluster "$cluster" --service "$service" --desired-count 0 >/dev/null
             aws ecs wait services-stable --cluster "$cluster" --services "$service"
           fi
-          worker=$(aws ec2 describe-instances --filters Name=tag:Name,Values=msp-platform-coding-worker Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)
+          worker=$(aws ec2 describe-instances --filters Name=tag:Name,Values=ballast-platform-coding-worker Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)
           if [[ -n "$worker" && "$worker" != None ]]; then
             read -ra workers <<< "$worker"
             [[ "${#workers[@]}" == 1 ]] || { echo 'Expected one worker' >&2; exit 1; }

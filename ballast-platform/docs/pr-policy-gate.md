@@ -1,0 +1,48 @@
+# Ballast Policy Gate on target repositories
+
+Require the **Ballast Policy Gate** status check and enable **Require branches to be up to date before merging** on every target branch. A commit status lives on the PR head, so strict branch protection is what prevents merging after the target base advances again. If your repository uses a merge queue, the queue must require a gate that evaluates the exact queued merge tree. The central PR workflow evaluates an open PR's head and base and does not publish a check on a synthetic merge-group commit.
+
+Also require **at least one approving pull request review** before merging. Reviewing the PR in GitHub is the engineer's second and last checkpoint for an Update IaC change. Ballast adds no other approval step.
+
+The onboarding prerequisites report two checks for each target branch. One reports whether classic branch protection requires `Ballast Policy Gate` with strict status checks. The other (`merge_review_required`) reports whether branch protection requires the `Ballast Policy Gate` check and an approving review. Each warns with a fix hint when the rule is missing or the branch is unprotected. Use `GET /api/onboarding/prerequisites?target_repo=OWNER/REPO&target_branch=BRANCH` to inspect one target. If GitHub denies access or the protection API does not expose your configuration, the check reports **Unverified** as a warning. Confirm the rule directly in GitHub before relying on the gate.
+
+## What the PR shows
+
+`ballast-pr-check.yml` plans every affected environment and publishes the result in three places:
+
+- A check run named **Ballast Policy Gate** (needs `checks: write`). Its summary starts with **Needs your review**: risky changes, other environments affected by the PR, and every create, delete and replace. Then it has one section per environment with the resource changes table (address, type, action, changed attributes) and that environment's gate checks. Values are redacted: sensitive attributes show as `(sensitive)` and unknown values as `(known after apply)`.
+- A commit status with the same name, `Ballast Policy Gate`, so branch protection that predates check runs keeps working.
+- One PR comment with the same report. Ballast updates that comment on each run instead of adding a new one.
+
+The reusable workflow executes in the IaC repository with its `GITHUB_TOKEN` and caller permissions including `checks: write`. Configure `AWS_CI_PLAN_ROLE_ARN` as an Actions variable for the hub role created by platform deploy.
+
+**Needs your review** starts with protected-resource deletes or replacements and changes to Ballast trust or IAM controls. It also lists risky changes, companion operations, lifecycle suppression, lockfile or path changes, incomplete evidence, and affected environments that are unregistered, opaque, or above `BALLAST_MAX_CONSUMER_UNITS`. Review the current plans and any gaps before merging. Ask the agent in Ballast to revise the PR if needed. Ballast evaluates the new head again.
+
+## Review a PR
+
+1. Sync a central drift scan for the target and every affected onboarded consumer. A scan can supply a consumer's binding and state evidence even when it has no findings.
+2. Review and open the remediation PR. Its immutable record pins the head and base and includes a `reviewed_identity` for the target. Each collateral entry carries the same fields under `unit_identity.reviewed_identity`. The fields are `target_id`, `binding_hash`, `engine`, `workspace`, `state_locator`, and `state` with `lineage`, `serial`, and `digest`. Terraform and OpenTofu use lineage and serial. CloudFormation, SAM, CDK, Pulumi, and Terragrunt also require a digest. Terragrunt checks its rendered digest against the reviewed PR base.
+3. Check the aggregate result for the reviewed base. The commit status description carries the full base SHA. The aggregate artifact records the reviewed head and base plus the base observed at publication.
+4. If the base moves, bring the PR branch up to date and choose **Re-run policy gate** in Ballast so the gate plans the live head and base again. Re-running is not an approval. Review the new report in GitHub. If the binding or state changed, or the record predates the identity fields, sync a fresh central scan and start a new review.
+
+If a PR merges at a different head or base from the one the gate evaluated, Ballast records `unexpected_merge` and leaves the operation open for manual reconciliation.
+
+## What blocks the PR
+
+The gate checks the agent-authored diff for added provisioners, `external` or `http` data sources, providers and module sources. Ballast accepts declarations already in the base revision. The gate's verdict must match the PR head and base commits.
+
+An engineer chooses the reconciliation direction in Ballast and merges in GitHub. Agents can prepare code changes with the evidence they can access.
+
+## How the gate decides
+
+The workflow runs four jobs. `approval` resolves the open PR and downloads the immutable approval record with the central read role. It never checks out the target repository. `prepare` and every `plan-and-gate` job compare their copy with the record's SHA-256. `prepare` builds the matrix from the record: it plans every environment in `registered_consumers_snapshot`, and it blocks if the dispatched consumer inventory cannot supply one of them or if the PR now reaches an environment the record does not list. Changing the onboarded inventory therefore needs a new review.
+
+`aggregate-gate` allows a PR only when all of these hold:
+
+- `needs.plan-and-gate.result` is `success`. Result files from a failed, cancelled or skipped matrix never count.
+- Each unit has exactly one artifact named `ballast-unit-<unit id>-<run attempt>` from the current run attempt. Its verdict carries the run ID, attempt, head and base, and its `unit-outcome.json` records that the job and gate steps succeeded.
+- The record in the approval artifact is the one `prepare` planned against, and the matrix covers exactly its units.
+
+Rerun all jobs of a run. A rerun of only the failed jobs leaves earlier attempts' artifacts unusable, so the gate blocks. Results are structured and tied to the run, but they are not cryptographically signed. A compromised worker could still write them.
+
+Restore readiness (`restore_apply_ready`) needs an approvals bucket the backend can write the authorization prefix of, a distinct `BALLAST_AGENT_TOKEN`, the dedicated `AWS_CI_PLAN_ROLE_ARN` Actions variable and a `BALLAST_ENABLE_RESTORE` kill switch that is not engaged. See [Central restore apply](restore-apply.md). Authenticated callers see each capability as its own check.

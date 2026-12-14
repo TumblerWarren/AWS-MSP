@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  TF_WORKING_DIR: msp-platform/infra
+  TF_WORKING_DIR: ballast-platform/infra
   AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
 
 jobs:
@@ -72,7 +72,7 @@ jobs:
       - name: Stop platform writers and unlock the Terraform-owned operation table
         run: |
           terraform -chdir="$TF_WORKING_DIR" show -json > "$RUNNER_TEMP/platform-destroy-state.json"
-          python msp-platform/backend/app/services/platform_teardown.py \
+          python ballast-platform/backend/app/services/platform_teardown.py \
             --state "$RUNNER_TEMP/platform-destroy-state.json" --region "$AWS_REGION"
 
       - name: Empty the Terraform-managed drift report bucket
@@ -87,7 +87,7 @@ jobs:
             exit 0
           fi
           account=$(aws sts get-caller-identity --query Account --output text)
-          if [[ "$bucket" != "msp-drift-reports-$account-$AWS_REGION" || "$bucket" == "$TF_STATE_BUCKET" ]]; then
+          if [[ "$bucket" != "ballast-drift-reports-$account-$AWS_REGION" || "$bucket" == "$TF_STATE_BUCKET" ]]; then
             echo "Refusing to empty an unexpected bucket." >&2
             exit 1
           fi
@@ -133,7 +133,7 @@ jobs:
       - name: Finish deleting legacy platform secrets
         shell: bash
         run: |
-          for secret in msp-platform/github-token msp-platform/api-token; do
+          for secret in ballast-platform/github-token ballast-platform/api-token; do
             if metadata=$(aws secretsmanager describe-secret --secret-id "$secret" --output json 2>&1); then
               if ! deleted_at=$(jq -er .DeletedDate <<<"$metadata"); then
                 echo "$secret is still active after Terraform destroy. Refusing to delete it." >&2
@@ -161,7 +161,7 @@ jobs:
         shell: bash
         run: |
           if [[ -s "$RUNNER_TEMP/platform-destroy-state.json" ]]; then
-            python msp-platform/backend/app/services/platform_teardown.py \
+            python ballast-platform/backend/app/services/platform_teardown.py \
               --state "$RUNNER_TEMP/platform-destroy-state.json" --region "$AWS_REGION" --restore-protection
           fi
 

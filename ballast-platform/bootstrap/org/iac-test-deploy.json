@@ -1,0 +1,206 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Test-only deploy identity for the msp-iac-test-* repositories: the role each test repo's own GitHub Actions pipeline uses to deploy, plus the GitHub OIDC provider and a Terraform/Pulumi state bucket in member accounts. Ballast itself never uses this role. Delete the StackSet when testing is finished.",
+  "Parameters": {
+    "HubAccountId": {
+      "Type": "String",
+      "AllowedPattern": "^[0-9]{12}$",
+      "Description": "Ballast hub account. It already has the GitHub OIDC provider and a state bucket, so they are not created there."
+    },
+    "GitHubOwner": {
+      "Type": "String",
+      "Default": "TumblerWarren",
+      "AllowedPattern": "^[A-Za-z0-9-]+$"
+    },
+    "RepositoryPattern": {
+      "Type": "String",
+      "Default": "msp-iac-test-*",
+      "AllowedPattern": "^[A-Za-z0-9._*-]+$",
+      "Description": "Repository names allowed to deploy, from their default branch main only."
+    },
+    "RoleName": {
+      "Type": "String",
+      "Default": "ballast-iac-test-deploy",
+      "AllowedPattern": "^[A-Za-z0-9+=,.@_-]{1,64}$"
+    },
+    "CreateSharedResources": {
+      "Type": "String",
+      "Default": "true",
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "Create the member OIDC provider and state bucket. Set false when these resources are already owned by an existing bootstrap stack."
+    }
+  },
+  "Conditions": {
+    "IsMember": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "AWS::AccountId"
+            },
+            {
+              "Ref": "HubAccountId"
+            }
+          ]
+        }
+      ]
+    },
+    "CreateMemberSharedResources": {
+      "Fn::And": [
+        {
+          "Condition": "IsMember"
+        },
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "CreateSharedResources"
+            },
+            "true"
+          ]
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "GitHubOidcProvider": {
+      "Type": "AWS::IAM::OIDCProvider",
+      "Condition": "CreateMemberSharedResources",
+      "Properties": {
+        "Url": "https://token.actions.githubusercontent.com",
+        "ClientIdList": [
+          "sts.amazonaws.com"
+        ],
+        "ThumbprintList": [
+          "6938fd4d98bab03faadb97b34396831e3780aea1",
+          "1c58a3a8518e8759bf075b76b750d4f2df264fcd"
+        ]
+      }
+    },
+    "DeployRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {
+          "Ref": "RoleName"
+        },
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Federated": {
+                  "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+                }
+              },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+                },
+                "StringLike": {
+                  "token.actions.githubusercontent.com:sub": [
+                    {
+                      "Fn::Sub": "repo:${GitHubOwner}/${RepositoryPattern}:ref:refs/heads/main"
+                    },
+                    {
+                      "Fn::Sub": "repo:${GitHubOwner}@*/${RepositoryPattern}@*:ref:refs/heads/main"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": {
+                  "Fn::If": [
+                    "IsMember",
+                    [
+                      {
+                        "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
+                      },
+                      {
+                        "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+                      }
+                    ],
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:root"
+                    }
+                  ]
+                }
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "ArnEquals": {
+                  "aws:PrincipalArn": {
+                    "Fn::If": [
+                      "IsMember",
+                      [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${RoleName}"
+                        },
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RoleName}"
+                        }
+                      ],
+                      {
+                        "Fn::Sub": "arn:${AWS::Partition}:iam::${HubAccountId}:role/${RoleName}"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          {
+            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/AdministratorAccess"
+          }
+        ]
+      }
+    },
+    "StateBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Condition": "CreateMemberSharedResources",
+      "DeletionPolicy": "Delete",
+      "Properties": {
+        "BucketName": {
+          "Fn::Sub": "ballast-tfstate-${AWS::AccountId}"
+        },
+        "VersioningConfiguration": {
+          "Status": "Enabled"
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "DeployRoleArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "DeployRole",
+          "Arn"
+        ]
+      }
+    }
+  }
+}

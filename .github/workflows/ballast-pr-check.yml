@@ -1,0 +1,869 @@
+name: Central PR Terraform Plan & Policy Gate
+run-name: Central PR Policy Gate (#${{ inputs.pr_number }})
+
+# prepare (no target credentials) -> plan-and-gate matrix (one job per affected onboarded unit,
+# each with its own role and session policy) -> aggregate-gate. The aggregate job publishes the plan of every
+# environment on the PR as the "Ballast Policy Gate" check run, a commit status with the same name (branch protection
+# compatibility) and one PR comment that it updates in place. The engineer's review of that output in GitHub,
+# before merging, is the second and last human checkpoint.
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: Verified deployment target JSON (the approved target)
+        required: true
+        type: string
+      pr_number:
+        description: Pull request number on target repository
+        required: true
+        type: string
+      head_sha:
+        description: Approved PR head commit SHA
+        required: true
+        type: string
+      base_sha:
+        description: Approved PR base commit SHA
+        required: true
+        type: string
+      branch:
+        description: PR branch name
+        required: false
+        default: ""
+        type: string
+      engine:
+        description: IaC engine adapter of the approved target (default terraform)
+        required: false
+        type: string
+        default: "terraform"
+      consumer_targets:
+        description: JSON list of every onboarded target in the repository (candidate consumers)
+        required: false
+        default: ""
+        type: string
+
+    secrets:
+      AWS_ACCESS_KEY_ID:
+        required: false
+      AWS_CI_ROLE_ARN:
+        required: false
+      AWS_SECRET_ACCESS_KEY:
+        required: false
+      AWS_SESSION_TOKEN:
+        required: false
+      BALLAST_CHECKS_TOKEN:
+        required: false
+      BALLAST_GITHUB_PAT:
+        required: false
+      BALLAST_MODULE_GIT_TOKENS:
+        required: false
+      BALLAST_MODULE_REGISTRY_TOKENS:
+        required: false
+      BALLAST_ONBOARDING_READ_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+  checks: write
+  pull-requests: write
+  statuses: write
+
+env:
+  BALLAST_HUB_PLAN_ROLE_ARN: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
+
+jobs:
+  approval:
+    name: Resolve the PR and fetch its immutable approval record
+    environment: ballast-onboarding
+    runs-on: ${{ inputs.engine == 'pulumi' && vars.BALLAST_PULUMI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    outputs:
+      owner: ${{ steps.resolve.outputs.owner }}
+      repo: ${{ steps.resolve.outputs.repo }}
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+      branch: ${{ steps.resolve.outputs.branch }}
+      record_sha: ${{ steps.record.outputs.sha }}
+    env:
+      BALLAST_TARGET: ${{ inputs.target }}
+      BALLAST_ENGINE: ${{ inputs.engine || 'terraform' }}
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF_TYPE" = "branch"
+
+      - name: Validate engine input against allow-list
+        run: |
+          case "$BALLAST_ENGINE" in
+            terraform|opentofu|terragrunt|cloudformation|sam|cdk|pulumi) ;;
+            *) echo "Unsupported engine: $BALLAST_ENGINE" >&2; exit 1 ;;
+          esac
+
+      - name: Resolve and verify exact open PR on target repository
+        id: resolve
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+          INPUT_BASE_SHA: ${{ inputs.base_sha }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+        with:
+          github-token: ${{ secrets.BALLAST_ONBOARDING_READ_TOKEN || secrets.BALLAST_GITHUB_PAT || github.token }}
+          script: |
+            const target = JSON.parse(process.env.BALLAST_TARGET);
+            const [owner, repo] = String(target.repo || '').split('/');
+            const prNumber = Number(process.env.INPUT_PR_NUMBER || '');
+            const expectedHead = String(process.env.INPUT_HEAD_SHA || '').trim();
+            const expectedBase = String(process.env.INPUT_BASE_SHA || '').trim();
+            const expectedBranch = String(process.env.INPUT_BRANCH || '').trim();
+            const expectedBaseRef = String(target.branch || 'main').trim();
+            if (!owner || !repo || !prNumber) { core.setFailed('Invalid target repo or pr_number.'); return; }
+            core.setOutput('owner', owner);
+            core.setOutput('repo', repo);
+            core.setOutput('pr_number', String(prNumber));
+            if (expectedHead) core.setOutput('head_sha', expectedHead);
+            if (expectedBase) core.setOutput('base_sha', expectedBase);
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            if (pr.state !== 'open') { core.setFailed(`PR #${prNumber} is ${pr.state}, not open.`); return; }
+            const headRepo = pr.head && pr.head.repo ? pr.head.repo.full_name.toLowerCase() : '';
+            if (headRepo !== `${owner}/${repo}`.toLowerCase()) { core.setFailed(`Cross-fork PRs blocked (${headRepo}).`); return; }
+            if (pr.base.ref !== expectedBaseRef) { core.setFailed(`PR base branch mismatch (expected ${expectedBaseRef}, live ${pr.base.ref}).`); return; }
+            if (pr.head.sha !== expectedHead || pr.base.sha !== expectedBase) {
+              core.setFailed(`PR revision changed (expected ${expectedHead}/${expectedBase}, live ${pr.head.sha}/${pr.base.sha}).`);
+              return;
+            }
+            if (expectedBranch && pr.head.ref !== expectedBranch) {
+              core.setFailed(`PR branch mismatch (expected ${expectedBranch}, live ${pr.head.ref}).`);
+              return;
+            }
+            core.setOutput('branch', pr.head.ref);
+
+      - name: Configure central AWS credentials to read the approval record
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN != '' && vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # This job runs only trusted workflow code. It never checks out the candidate repository, so the credentials
+      # are not reachable by target code. Later jobs compare their own copies with this record's digest.
+      - name: Fetch the immutable approval record
+        id: record
+        env:
+          BALLAST_DRIFT_REPORT_BUCKET: ${{ vars.BALLAST_DRIFT_REPORT_BUCKET }}
+          REPO_LOWER: ${{ steps.resolve.outputs.owner }}/${{ steps.resolve.outputs.repo }}
+          PR_BRANCH: ${{ steps.resolve.outputs.branch }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="${BALLAST_DRIFT_REPORT_BUCKET:-ballast-drift-reports-${ACCOUNT_ID}-${AWS_REGION}}"
+          KEY="approvals/${REPO_LOWER,,}/${PR_BRANCH}/${HEAD_SHA}/${BASE_SHA}.json"
+          mkdir -p approval
+          aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
+            --key "$KEY" --no-cli-pager approval/approval.json >/dev/null
+          echo "sha=$(sha256sum approval/approval.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the approval record
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ballast-approval-record
+          path: approval/approval.json
+          retention-days: 14
+          if-no-files-found: error
+
+  prepare:
+    needs: approval
+    environment: ballast-onboarding
+    runs-on: ${{ inputs.engine == 'cdk' && vars.BALLAST_CDK_RUNNER || inputs.engine == 'pulumi' && vars.BALLAST_PULUMI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    outputs:
+      owner: ${{ needs.approval.outputs.owner }}
+      repo: ${{ needs.approval.outputs.repo }}
+      pr_number: ${{ needs.approval.outputs.pr_number }}
+      head_sha: ${{ needs.approval.outputs.head_sha }}
+      base_sha: ${{ needs.approval.outputs.base_sha }}
+      branch: ${{ needs.approval.outputs.branch }}
+      blocked: ${{ steps.consumers.outputs.blocked }}
+      matrix: ${{ steps.consumers.outputs.matrix }}
+      consumer_count: ${{ steps.consumers.outputs.consumer_count }}
+    env:
+      BALLAST_TARGET: ${{ inputs.target }}
+      BALLAST_ENGINE: ${{ inputs.engine || 'terraform' }}
+      BALLAST_CONSUMER_TARGETS: ${{ inputs.consumer_targets }}
+      BALLAST_MAX_CONSUMER_UNITS: ${{ vars.BALLAST_MAX_CONSUMER_UNITS || '25' }}
+      BALLAST_APPROVED_MODULE_NAMESPACES: ${{ vars.BALLAST_APPROVED_MODULE_NAMESPACES || '' }}
+      BALLAST_APPROVED_MODULE_SOURCES: ${{ vars.BALLAST_APPROVED_MODULE_SOURCES || '' }}
+      BALLAST_APPROVED_SECRET_PREFIXES: ${{ vars.BALLAST_APPROVED_SECRET_PREFIXES || '' }}
+      BALLAST_OPENTOFU_IMAGE: ${{ vars.BALLAST_OPENTOFU_IMAGE || '' }}
+      BALLAST_TERRAGRUNT_IMAGE: ${{ vars.BALLAST_TERRAGRUNT_IMAGE || '' }}
+      BALLAST_TERRAGRUNT_ALLOWED_ENV: ${{ vars.BALLAST_TERRAGRUNT_ALLOWED_ENV || '' }}
+      BALLAST_TERRAGRUNT_GENERATE_PATTERNS: ${{ vars.BALLAST_TERRAGRUNT_GENERATE_PATTERNS || '' }}
+      BALLAST_PULUMI_IMAGE: ${{ vars.BALLAST_PULUMI_IMAGE || '' }}
+      BALLAST_PULUMI_PLUGIN_DIR: ${{ vars.BALLAST_PULUMI_PLUGIN_DIR || '' }}
+      BALLAST_PULUMI_EGRESS_NETWORK: ${{ vars.BALLAST_PULUMI_EGRESS_NETWORK || '' }}
+      BALLAST_PULUMI_EGRESS_PROXY: ${{ vars.BALLAST_PULUMI_EGRESS_PROXY || '' }}
+      BALLAST_PULUMI_REGISTRY_NETWORK: ${{ vars.BALLAST_PULUMI_REGISTRY_NETWORK || '' }}
+      BALLAST_PULUMI_REGISTRY_PROXY: ${{ vars.BALLAST_PULUMI_REGISTRY_PROXY || '' }}
+      BALLAST_PULUMI_APPROVED_VERSIONS: ${{ vars.BALLAST_PULUMI_APPROVED_VERSIONS || '' }}
+      BALLAST_SANDBOX_OFFLINE_ONLY: ${{ vars.BALLAST_SANDBOX_OFFLINE_ONLY || '' }}
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF_TYPE" = "branch"
+
+      - name: Validate engine input against allow-list
+        run: |
+          case "$BALLAST_ENGINE" in
+            terraform|opentofu|terragrunt|cloudformation|sam|cdk|pulumi) ;;
+            *) echo "Unsupported engine: $BALLAST_ENGINE" >&2; exit 1 ;;
+          esac
+
+      - name: Resolve Ballast reusable workflow commit
+        id: ballast-workflow
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const token = await core.getIDToken('ballast-workflow-checkout');
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+            const ref = claims.job_workflow_ref;
+            const sha = claims.job_workflow_sha;
+            if (!/^[0-9a-f]{40}$/.test(sha || '') || !ref || !ref.includes('/.github/workflows/ballast-')) {
+              throw new Error('Missing reusable workflow identity');
+            }
+            core.setOutput('repo', ref.split('/.github/workflows/')[0]);
+            core.setOutput('sha', sha);
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ steps.ballast-workflow.outputs.repo }}
+          ref: ${{ steps.ballast-workflow.outputs.sha }}
+          token: ${{ secrets.BALLAST_ONBOARDING_READ_TOKEN || secrets.BALLAST_GITHUB_PAT || github.token }}
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned HCL parser in trusted workspace
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
+          python-hcl2==7.3.1 --hash=sha256:6bf6036d3dffac04e05e6aa58ff6e9a3710bba2171325584dfd7b3f8c99c6d4d
+          lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
+          regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
+          REQ
+
+      - name: Install pinned CloudFormation client and parser
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/ballast-platform/scripts/cloudformation-ci-requirements.txt
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ needs.approval.outputs.owner }}/${{ needs.approval.outputs.repo }}
+          ref: ${{ needs.approval.outputs.base_sha }}
+          fetch-depth: 0
+          path: candidate
+          token: ${{ secrets.BALLAST_ONBOARDING_READ_TOKEN || secrets.BALLAST_GITHUB_PAT || github.token }}
+          persist-credentials: false
+          lfs: false
+          submodules: false
+
+      - name: Fetch PR head commit into candidate checkout
+        working-directory: candidate
+        env:
+          BASE_SHA: ${{ needs.approval.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.approval.outputs.head_sha }}
+          GH_TOKEN: ${{ secrets.BALLAST_ONBOARDING_READ_TOKEN || secrets.BALLAST_GITHUB_PAT || github.token }}
+        run: |
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
+
+      - name: Download the approval record
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ballast-approval-record
+          path: approval
+
+      - name: Prepare sandbox image and registry proxy if needed
+        id: sandbox
+        if: ${{ env.BALLAST_ENGINE == 'cdk' || env.BALLAST_ENGINE == 'pulumi' || contains(inputs.consumer_targets, '"cdk"') || contains(inputs.consumer_targets, '"pulumi"') }}
+        env:
+          BALLAST_CDK_NODE20_IMAGE: ${{ vars.BALLAST_CDK_NODE20_IMAGE || '' }}
+          BALLAST_CDK_REGISTRY_NETWORK: ${{ vars.BALLAST_CDK_REGISTRY_NETWORK || '' }}
+        run: python -I trusted/ballast-platform/scripts/sandbox_setup.py setup --no-egress --no-plugins
+
+      - id: consumers
+        name: Resolve every affected onboarded unit (no AWS credentials)
+        env:
+          BALLAST_APPROVAL_RECORD: approval/approval.json
+          BALLAST_APPROVAL_SHA: ${{ needs.approval.outputs.record_sha }}
+          BASE_SHA: ${{ needs.approval.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.approval.outputs.head_sha }}
+          PR_BRANCH: ${{ needs.approval.outputs.branch }}
+          BALLAST_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          BALLAST_APPROVED_ROLES: ${{ vars.BALLAST_APPROVED_ROLES || '' }}
+          BALLAST_APPROVED_PLAN_ROLES: ${{ vars.BALLAST_APPROVED_PLAN_ROLES || vars.BALLAST_APPROVED_ROLES || '' }}
+          BALLAST_APPROVED_MODULE_NAMESPACES: ${{ vars.BALLAST_APPROVED_MODULE_NAMESPACES || '' }}
+          BALLAST_CDK_NODE20_IMAGE: ${{ vars.BALLAST_CDK_NODE20_IMAGE }}
+          BALLAST_CDK_REGISTRY_NETWORK: ${{ vars.BALLAST_CDK_REGISTRY_NETWORK || steps.sandbox.outputs.cdk_registry_network }}
+          BALLAST_CDK_REGISTRY_PROXY: ${{ vars.BALLAST_CDK_REGISTRY_PROXY || steps.sandbox.outputs.cdk_registry_proxy }}
+          BALLAST_SANDBOX_OFFLINE_ONLY: ${{ vars.BALLAST_SANDBOX_OFFLINE_ONLY }}
+        run: python -I trusted/ballast-platform/scripts/central_runner.py pr-consumers
+
+      - name: Clean up sandbox proxies
+        if: always() && (env.BALLAST_ENGINE == 'cdk' || env.BALLAST_ENGINE == 'pulumi' || contains(inputs.consumer_targets, '"cdk"') || contains(inputs.consumer_targets, '"pulumi"'))
+        run: python -I trusted/ballast-platform/scripts/sandbox_setup.py cleanup
+
+      - name: Upload consumer resolution report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ballast-blast-radius
+          path: out/blast-radius.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+  plan-and-gate:
+    name: Plan and gate (${{ matrix.label }})
+    needs: [approval, prepare]
+    if: ${{ needs.prepare.outputs.blocked == 'false' }}
+    environment: ballast-onboarding
+    runs-on: ${{ matrix.engine == 'cdk' && vars.BALLAST_CDK_RUNNER || matrix.engine == 'pulumi' && vars.BALLAST_PULUMI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      BALLAST_TARGET: ${{ inputs.target }}
+      BALLAST_ENGINE: ${{ matrix.engine }}
+      BALLAST_UNIT_ID: ${{ matrix.unit_id }}
+      BALLAST_CONSUMER_TARGETS: ${{ inputs.consumer_targets }}
+      BALLAST_MAX_CONSUMER_UNITS: ${{ vars.BALLAST_MAX_CONSUMER_UNITS || '25' }}
+      BALLAST_SCOPED_SESSIONS: ${{ vars.BALLAST_SCOPED_SESSIONS || '' }}
+      BALLAST_APPROVED_MODULE_NAMESPACES: ${{ vars.BALLAST_APPROVED_MODULE_NAMESPACES || '' }}
+      BALLAST_APPROVED_MODULE_SOURCES: ${{ vars.BALLAST_APPROVED_MODULE_SOURCES || '' }}
+      BALLAST_APPROVED_SECRET_PREFIXES: ${{ vars.BALLAST_APPROVED_SECRET_PREFIXES || '' }}
+      BALLAST_OPENTOFU_IMAGE: ${{ vars.BALLAST_OPENTOFU_IMAGE || '' }}
+      BALLAST_TERRAGRUNT_IMAGE: ${{ vars.BALLAST_TERRAGRUNT_IMAGE || '' }}
+      BALLAST_TERRAGRUNT_ALLOWED_ENV: ${{ vars.BALLAST_TERRAGRUNT_ALLOWED_ENV || '' }}
+      BALLAST_TERRAGRUNT_GENERATE_PATTERNS: ${{ vars.BALLAST_TERRAGRUNT_GENERATE_PATTERNS || '' }}
+      BALLAST_PULUMI_IMAGE: ${{ vars.BALLAST_PULUMI_IMAGE || '' }}
+      BALLAST_PULUMI_PLUGIN_DIR: ${{ vars.BALLAST_PULUMI_PLUGIN_DIR || '' }}
+      BALLAST_PULUMI_EGRESS_NETWORK: ${{ vars.BALLAST_PULUMI_EGRESS_NETWORK || '' }}
+      BALLAST_PULUMI_EGRESS_PROXY: ${{ vars.BALLAST_PULUMI_EGRESS_PROXY || '' }}
+      BALLAST_PULUMI_REGISTRY_NETWORK: ${{ vars.BALLAST_PULUMI_REGISTRY_NETWORK || '' }}
+      BALLAST_PULUMI_REGISTRY_PROXY: ${{ vars.BALLAST_PULUMI_REGISTRY_PROXY || '' }}
+      BALLAST_PULUMI_APPROVED_VERSIONS: ${{ vars.BALLAST_PULUMI_APPROVED_VERSIONS || '' }}
+      BALLAST_SANDBOX_OFFLINE_ONLY: ${{ vars.BALLAST_SANDBOX_OFFLINE_ONLY || '' }}
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+      BALLAST_OPERATION_TABLE: ${{ vars.BALLAST_OPERATION_TABLE || '' }}
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF_TYPE" = "branch"
+
+      - name: Validate engine input against allow-list
+        run: |
+          case "$BALLAST_ENGINE" in
+            terraform|opentofu|terragrunt|cloudformation|sam|cdk|pulumi) ;;
+            *) echo "Unsupported engine: $BALLAST_ENGINE" >&2; exit 1 ;;
+          esac
+          [[ "$BALLAST_UNIT_ID" =~ ^[0-9a-f]{16}$ ]] || { echo "Invalid unit id" >&2; exit 1; }
+
+      - name: Resolve Ballast reusable workflow commit
+        id: ballast-workflow
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const token = await core.getIDToken('ballast-workflow-checkout');
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+            const ref = claims.job_workflow_ref;
+            const sha = claims.job_workflow_sha;
+            if (!/^[0-9a-f]{40}$/.test(sha || '') || !ref || !ref.includes('/.github/workflows/ballast-')) {
+              throw new Error('Missing reusable workflow identity');
+            }
+            core.setOutput('repo', ref.split('/.github/workflows/')[0]);
+            core.setOutput('sha', sha);
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ steps.ballast-workflow.outputs.repo }}
+          ref: ${{ steps.ballast-workflow.outputs.sha }}
+          token: ${{ secrets.BALLAST_ONBOARDING_READ_TOKEN || secrets.BALLAST_GITHUB_PAT || github.token }}
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned HCL parser in trusted workspace
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
+          python-hcl2==7.3.1 --hash=sha256:6bf6036d3dffac04e05e6aa58ff6e9a3710bba2171325584dfd7b3f8c99c6d4d
+          lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
+          regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
+          REQ
+
+      - name: Install pinned CloudFormation client and parser
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/ballast-platform/scripts/cloudformation-ci-requirements.txt
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ needs.prepare.outputs.owner }}/${{ needs.prepare.outputs.repo }}
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          fetch-depth: 0
+          path: candidate
+          token: ${{ secrets.BALLAST_ONBOARDING_READ_TOKEN || secrets.BALLAST_GITHUB_PAT || github.token }}
+          persist-credentials: false
+          lfs: false
+          submodules: false
+
+      - name: Fetch PR head commit into candidate checkout
+        working-directory: candidate
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          GH_TOKEN: ${{ secrets.BALLAST_ONBOARDING_READ_TOKEN || secrets.BALLAST_GITHUB_PAT || github.token }}
+        run: |
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
+
+      - name: Download the approval record
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ballast-approval-record
+          path: approval
+
+      - name: Prepare sandbox image, plugins, and proxies if needed
+        id: sandbox
+        if: ${{ env.BALLAST_ENGINE == 'cdk' || env.BALLAST_ENGINE == 'pulumi' }}
+        env:
+          BALLAST_CDK_NODE20_IMAGE: ${{ vars.BALLAST_CDK_NODE20_IMAGE || '' }}
+          BALLAST_CDK_REGISTRY_NETWORK: ${{ vars.BALLAST_CDK_REGISTRY_NETWORK || '' }}
+        run: python -I trusted/ballast-platform/scripts/sandbox_setup.py setup
+
+      - id: prepare
+        name: Select this unit and prepare it without credentials
+        env:
+          BALLAST_APPROVAL_RECORD: approval/approval.json
+          BALLAST_APPROVAL_SHA: ${{ needs.approval.outputs.record_sha }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          PR_BRANCH: ${{ needs.prepare.outputs.branch }}
+          BALLAST_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          BALLAST_APPROVED_ROLES: ${{ vars.BALLAST_APPROVED_ROLES || '' }}
+          BALLAST_APPROVED_PLAN_ROLES: ${{ vars.BALLAST_APPROVED_PLAN_ROLES || vars.BALLAST_APPROVED_ROLES || '' }}
+          BALLAST_APPROVED_MODULE_NAMESPACES: ${{ vars.BALLAST_APPROVED_MODULE_NAMESPACES || '' }}
+          BALLAST_CDK_NODE20_IMAGE: ${{ vars.BALLAST_CDK_NODE20_IMAGE }}
+          BALLAST_CDK_REGISTRY_NETWORK: ${{ vars.BALLAST_CDK_REGISTRY_NETWORK || steps.sandbox.outputs.cdk_registry_network }}
+          BALLAST_CDK_REGISTRY_PROXY: ${{ vars.BALLAST_CDK_REGISTRY_PROXY || steps.sandbox.outputs.cdk_registry_proxy }}
+          BALLAST_PULUMI_REGISTRY_NETWORK: ${{ vars.BALLAST_PULUMI_REGISTRY_NETWORK || steps.sandbox.outputs.pulumi_registry_network }}
+          BALLAST_PULUMI_REGISTRY_PROXY: ${{ vars.BALLAST_PULUMI_REGISTRY_PROXY || steps.sandbox.outputs.pulumi_registry_proxy }}
+          BALLAST_SANDBOX_OFFLINE_ONLY: ${{ vars.BALLAST_SANDBOX_OFFLINE_ONLY }}
+          BALLAST_MODULE_REGISTRY_TOKENS: ${{ secrets.BALLAST_MODULE_REGISTRY_TOKENS }}
+          BALLAST_MODULE_GIT_TOKENS: ${{ secrets.BALLAST_MODULE_GIT_TOKENS }}
+        run: python -I trusted/ballast-platform/scripts/central_runner.py pr-prepare
+
+      - id: tg-egress
+        if: ${{ (inputs.engine || 'terraform') == 'terragrunt' && vars.BALLAST_SANDBOX_OFFLINE_ONLY != 'true' }}
+        name: Start Terragrunt internal egress proxy
+        env:
+          CONFIGURED_TG_EGRESS_NETWORK: ${{ vars.BALLAST_TERRAGRUNT_EGRESS_NETWORK || '' }}
+          CONFIGURED_TG_EGRESS_PROXY: ${{ vars.BALLAST_TERRAGRUNT_EGRESS_PROXY || '' }}
+        run: python -I trusted/ballast-platform/scripts/terragrunt_egress_proxy.py start
+
+      - name: Configure central AWS credentials for S3 approval & operation check
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-session-token: ${{ (vars.AWS_CI_PLAN_ROLE_ARN == '' && (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) == '') && secrets.AWS_SESSION_TOKEN || '' }}
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN != '' && vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Fetch immutable S3 approval record & verify DynamoDB operation
+        env:
+          BALLAST_DRIFT_REPORT_BUCKET: ${{ vars.BALLAST_DRIFT_REPORT_BUCKET }}
+          REPO_LOWER: ${{ needs.prepare.outputs.owner }}/${{ needs.prepare.outputs.repo }}
+          PR_BRANCH: ${{ needs.prepare.outputs.branch }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          BALLAST_OPERATION_REGION: ${{ env.AWS_REGION }}
+          BALLAST_APPROVAL_SHA: ${{ needs.approval.outputs.record_sha }}
+          BALLAST_APPROVED_ROLE: ${{ vars.AWS_CI_PLAN_ROLE_ARN || (vars.AWS_CI_ROLE_ARN || secrets.AWS_CI_ROLE_ARN) }}
+          BALLAST_APPROVED_ROLES: ${{ vars.BALLAST_APPROVED_ROLES || '' }}
+          BALLAST_APPROVED_PLAN_ROLES: ${{ vars.BALLAST_APPROVED_PLAN_ROLES || vars.BALLAST_APPROVED_ROLES || '' }}
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="${BALLAST_DRIFT_REPORT_BUCKET:-ballast-drift-reports-${ACCOUNT_ID}-${AWS_REGION}}"
+          KEY="approvals/${REPO_LOWER,,}/${PR_BRANCH}/${HEAD_SHA}/${BASE_SHA}.json"
+          aws s3api get-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT_ID" \
+            --key "$KEY" --no-cli-pager "$RUNNER_TEMP/ballast-intent.json" >/dev/null
+          # Every unit gates against the exact record the approval job fetched and the prepare job planned for.
+          echo "$BALLAST_APPROVAL_SHA  $RUNNER_TEMP/ballast-intent.json" | sha256sum --check --status
+          python -I trusted/ballast-platform/scripts/central_runner.py pr-op-check
+
+      - name: Sign in with the hub read-only plan role before member access
+        if: ${{ endsWith(steps.prepare.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.prepare.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.AWS_CI_PLAN_ROLE_ARN }}
+          aws-region: ${{ steps.prepare.outputs.region }}
+          unset-current-credentials: true
+          role-session-name: ballast-hub-read-${{ github.run_id }}
+
+      - name: Assume this unit's read-only plan role with restricted session policy
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ steps.prepare.outputs.plan_role_arn }}
+          role-skip-session-tagging: true
+          role-chaining: ${{ endsWith(steps.prepare.outputs.plan_role_arn, 'member-plan') && vars.AWS_CI_PLAN_ROLE_ARN != '' && steps.prepare.outputs.plan_role_arn != vars.AWS_CI_PLAN_ROLE_ARN }}
+          aws-region: ${{ steps.prepare.outputs.region }}
+          allowed-account-ids: ${{ steps.prepare.outputs.account_id }}
+          inline-session-policy: ${{ steps.prepare.outputs.policy }}
+          role-session-name: ballast-pr-${{ github.run_id }}-${{ matrix.unit_id }}
+
+      - id: gate
+        name: Preview this unit and run its policy gate
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          PR_BRANCH: ${{ needs.prepare.outputs.branch }}
+          BALLAST_PULUMI_PLUGIN_DIR: ${{ vars.BALLAST_PULUMI_PLUGIN_DIR || steps.sandbox.outputs.pulumi_plugin_dir }}
+          BALLAST_PULUMI_EGRESS_NETWORK: ${{ vars.BALLAST_PULUMI_EGRESS_NETWORK || steps.sandbox.outputs.pulumi_egress_network }}
+          BALLAST_PULUMI_EGRESS_PROXY: ${{ vars.BALLAST_PULUMI_EGRESS_PROXY || steps.sandbox.outputs.pulumi_egress_proxy }}
+        run: python -I trusted/ballast-platform/scripts/central_runner.py pr-gate
+
+      - name: Clean up sandbox proxies
+        if: always() && (env.BALLAST_ENGINE == 'cdk' || env.BALLAST_ENGINE == 'pulumi')
+        run: python -I trusted/ballast-platform/scripts/sandbox_setup.py cleanup
+
+      - name: Record this unit's job outcome
+        if: always()
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
+          JOB_STATUS: ${{ job.status }}
+        run: python -I trusted/ballast-platform/scripts/central_runner.py pr-unit-outcome
+
+      - name: Upload this unit's verdict
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          # One artifact per unit and run attempt. The aggregate job rejects any other name.
+          name: ballast-unit-${{ matrix.unit_id }}-${{ github.run_attempt }}
+          path: |
+            out/unit-verdict.json
+            out/unit-outcome.json
+            out/summary.md
+            out/policy.json
+            out/plan.redacted.json
+            out/changeset.redacted.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Fail if this unit's policy gate blocked
+        if: steps.gate.outcome != 'success'
+        run: exit 1
+
+      - if: ${{ always() && steps.tg-egress.outputs.started == 'true' }}
+        name: Stop Terragrunt internal egress proxy
+        run: python -I trusted/ballast-platform/scripts/terragrunt_egress_proxy.py stop
+
+  aggregate-gate:
+    name: Aggregate Ballast Policy Gate
+    needs: [approval, prepare, plan-and-gate]
+    if: ${{ always() }}
+    environment: ballast-onboarding
+    # Only this job publishes the "Ballast Policy Gate" check run. A check run on a different (target) repository needs a
+    # GitHub App installation token with Checks: write in BALLAST_CHECKS_TOKEN. The default token only reaches this repository.
+    permissions:
+      contents: read
+      id-token: write
+      checks: write
+      pull-requests: write
+      statuses: write
+    runs-on: ${{ inputs.engine == 'pulumi' && vars.BALLAST_PULUMI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    env:
+      BALLAST_ENGINE: ${{ inputs.engine || 'terraform' }}
+      BALLAST_MAX_CONSUMER_UNITS: ${{ vars.BALLAST_MAX_CONSUMER_UNITS || '25' }}
+    steps:
+      - name: Require the trusted default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF_TYPE" = "branch"
+
+      - name: Validate engine input against allow-list
+        run: |
+          case "$BALLAST_ENGINE" in
+            terraform|opentofu|terragrunt|cloudformation|sam|cdk|pulumi) ;;
+            *) echo "Unsupported engine: $BALLAST_ENGINE" >&2; exit 1 ;;
+          esac
+
+      - name: Resolve Ballast reusable workflow commit
+        id: ballast-workflow
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const token = await core.getIDToken('ballast-workflow-checkout');
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+            const ref = claims.job_workflow_ref;
+            const sha = claims.job_workflow_sha;
+            if (!/^[0-9a-f]{40}$/.test(sha || '') || !ref || !ref.includes('/.github/workflows/ballast-')) {
+              throw new Error('Missing reusable workflow identity');
+            }
+            core.setOutput('repo', ref.split('/.github/workflows/')[0]);
+            core.setOutput('sha', sha);
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ steps.ballast-workflow.outputs.repo }}
+          ref: ${{ steps.ballast-workflow.outputs.sha }}
+          token: ${{ secrets.BALLAST_ONBOARDING_READ_TOKEN || secrets.BALLAST_GITHUB_PAT || github.token }}
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned HCL parser in trusted workspace
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r /dev/stdin <<'REQ'
+          python-hcl2==7.3.1 --hash=sha256:6bf6036d3dffac04e05e6aa58ff6e9a3710bba2171325584dfd7b3f8c99c6d4d
+          lark==1.2.2 --hash=sha256:c2276486b02f0f1b90be155f2c8ba4a8e194d42775786db622faccd652d8e80c
+          regex==2025.11.3 --hash=sha256:a12ab1f5c29b4e93db518f5e3872116b7e9b1646c9f9f426f777b50d44a09e8c
+          REQ
+
+      - name: Install pinned CloudFormation client and parser
+        run: |
+          python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r trusted/ballast-platform/scripts/cloudformation-ci-requirements.txt
+
+      - name: Download consumer resolution report
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ballast-blast-radius
+          path: blast
+
+      - name: Download the approval record
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ballast-approval-record
+          path: approval
+
+      - name: Download every unit verdict
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          # Only this attempt's artifacts. An earlier attempt's results can never satisfy this run.
+          pattern: ballast-unit-*-${{ github.run_attempt }}
+          path: units
+
+      - id: gate
+        name: Aggregate verdicts (missing, stale, failed or blocked results block)
+        continue-on-error: true
+        env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          PLAN_RESULT: ${{ needs.plan-and-gate.result }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          BALLAST_BLAST_REPORT: blast/blast-radius.json
+          BALLAST_VERDICT_DIR: units
+          BALLAST_APPROVAL_RECORD: approval/approval.json
+          BALLAST_APPROVAL_SHA: ${{ needs.approval.outputs.record_sha }}
+        run: python -I trusted/ballast-platform/scripts/central_runner.py pr-aggregate
+
+      - name: Publish the Ballast Policy Gate commit status and the PR comment
+        id: publish
+        if: always()
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PR_HEAD_SHA: ${{ inputs.head_sha }}
+          PR_BASE_SHA: ${{ inputs.base_sha }}
+          BALLAST_TARGET: ${{ inputs.target }}
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
+        with:
+          github-token: ${{ secrets.BALLAST_GITHUB_PAT || secrets.BALLAST_ONBOARDING_READ_TOKEN || github.token }}
+          script: |
+            const fs = require('fs');
+            const target = JSON.parse(process.env.BALLAST_TARGET);
+            const [owner, repo] = String(target.repo || '').split('/');
+            const prNumber = Number(process.env.PR_NUMBER || '');
+            const headSha = String(process.env.PR_HEAD_SHA || '').trim();
+            const baseSha = String(process.env.PR_BASE_SHA || '').trim();
+            if (!owner || !repo || !prNumber || !/^[0-9a-f]{40}$/.test(headSha) || !/^[0-9a-f]{40}$/.test(baseSha)) {
+              core.setFailed('Invalid PR gate status identity.');
+              return;
+            }
+            const marker = '<!-- ballast-policy-gate -->';
+            const reportPath = 'out/aggregate.json';
+            const summaryPath = 'out/summary.md';
+            const checkPath = 'out/check-run.json';
+            let report = {};
+            try {
+              const candidate = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+              if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) report = candidate;
+            } catch {
+              // A missing or unreadable report can only publish failure.
+            }
+            const passed = process.env.GATE_OUTCOME === 'success' && report.decision === 'allow'
+              && report.head_sha === headSha && report.base_sha === baseSha
+              && report.pr_number === String(prNumber) && report.repo === `${owner}/${repo}`.toLowerCase();
+            let live;
+            let reason;
+            try {
+              ({ data: live } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber }));
+              if (live.base?.sha !== baseSha || live.base?.ref !== (target.branch || 'main')) {
+                reason = 'base moved, re-run';
+              } else if (live.state !== 'open' || live.head?.sha !== headSha
+                         || live.head?.repo?.full_name?.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) {
+                reason = 'PR changed, re-run';
+              }
+            } catch {
+              reason = 'PR revision unverified, re-run';
+            }
+            const ok = passed && !reason;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            try {
+              await github.rest.repos.createCommitStatus({
+                owner, repo, sha: headSha,
+                state: ok ? 'success' : 'failure',
+                context: 'Ballast Policy Gate',
+                description: `base=${baseSha} | ${reason || (ok ? 'passed' : 'blocked')}`,
+                target_url: runUrl,
+              });
+            } catch {
+              reason = reason || 'PR status could not be published, re-run';
+            }
+            fs.mkdirSync('out', { recursive: true });
+            report.head_sha ??= headSha;
+            report.base_sha ??= baseSha;
+            report.live_base_sha = live?.base?.sha ?? null;
+            if (reason || !ok) {
+              report.decision = 'block';
+              if (reason) report.reasons = [...(Array.isArray(report.reasons) ? report.reasons : []), reason];
+              core.setFailed(reason || 'Ballast Policy Gate blocked this PR.');
+            }
+            fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
+            const notice = reason ? `**Ballast Policy Gate blocked: ${reason}.**\n\n` : '';
+            const summary = fs.existsSync(summaryPath)
+              ? fs.readFileSync(summaryPath, 'utf8')
+              : `${marker}\n## Ballast Policy Gate: **BLOCKED**\n\nReviewed head: \`${headSha}\`  \nReviewed base: \`${baseSha}\`\n\nNo gate report was produced. [Workflow run](${runUrl})\n`;
+            const body = (summary.includes(marker) ? summary.replace(marker, `${marker}\n${notice}`) : `${marker}\n${notice}${summary}`);
+            fs.writeFileSync(summaryPath, body);
+            // The check run content, with the final decision after the live PR verification.
+            let check = {};
+            try {
+              check = JSON.parse(fs.readFileSync(checkPath, 'utf8'));
+            } catch {
+              check = {};
+            }
+            const checkSummary = `${notice}${check.summary || 'No gate report was produced. See the workflow run.'}`;
+            fs.writeFileSync('out/check-run-final.json', JSON.stringify({
+              conclusion: ok ? 'success' : 'failure',
+              title: (reason ? `Blocked: ${reason}` : (check.title || (ok ? 'Passed' : 'Blocked'))).slice(0, 255),
+              summary: checkSummary.slice(0, 60000),
+              details_url: runUrl,
+            }));
+            // One comment per PR. Update the existing Ballast comment instead of adding a new one each run.
+            let me = null;
+            try {
+              me = (await github.rest.users.getAuthenticated()).data.login;
+            } catch {
+              me = null; // App tokens cannot read the authenticated user. Fall back to bot-authored comments.
+            }
+            let existing;
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number: prNumber, per_page: 100,
+              });
+              existing = comments.filter((c) => typeof c.body === 'string' && c.body.includes(marker)
+                && (me ? c.user?.login === me : c.user?.type === 'Bot')).pop();
+            } catch {
+              existing = undefined;
+            }
+            const commentBody = body.slice(0, 60000);
+            let updated = false;
+            if (existing) {
+              try {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body: commentBody });
+                updated = true;
+              } catch {
+                updated = false;
+              }
+            }
+            if (!updated) {
+              await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: commentBody });
+            }
+
+      - name: Publish the Ballast Policy Gate check run
+        if: always() && steps.publish.outcome != 'skipped'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PR_HEAD_SHA: ${{ inputs.head_sha }}
+          BALLAST_TARGET: ${{ inputs.target }}
+        with:
+          # Check runs can be created only by a GitHub App. Set BALLAST_CHECKS_TOKEN to an App installation token
+          # with Checks: write on the target repository. Without it this step warns and the commit status
+          # named "Ballast Policy Gate" carries the result for branch protection.
+          github-token: ${{ secrets.BALLAST_CHECKS_TOKEN || github.token }}
+          script: |
+            const fs = require('fs');
+            const target = JSON.parse(process.env.BALLAST_TARGET);
+            const [owner, repo] = String(target.repo || '').split('/');
+            const headSha = String(process.env.PR_HEAD_SHA || '').trim();
+            let final;
+            try {
+              final = JSON.parse(fs.readFileSync('out/check-run-final.json', 'utf8'));
+            } catch {
+              core.warning('No check run content was produced.');
+              return;
+            }
+            try {
+              await github.rest.checks.create({
+                owner, repo, name: 'Ballast Policy Gate', head_sha: headSha,
+                status: 'completed', conclusion: final.conclusion,
+                completed_at: new Date().toISOString(),
+                details_url: final.details_url,
+                output: { title: final.title, summary: final.summary },
+              });
+            } catch (error) {
+              core.warning(`The Ballast Policy Gate check run could not be created (${error.status || 'error'}). `
+                + 'Set BALLAST_CHECKS_TOKEN to a GitHub App installation token with Checks: write on the target repository. '
+                + 'The commit status named Ballast Policy Gate still reports the result.');
+            }
+
+      - name: Upload aggregate result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: central-pr-plan-${{ inputs.pr_number }}
+          path: |
+            out/aggregate.json
+            out/summary.md
+            out/check-run.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Fail if the aggregate gate blocked
+        if: steps.gate.outcome != 'success'
+        run: exit 1
