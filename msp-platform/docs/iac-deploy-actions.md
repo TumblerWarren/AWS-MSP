@@ -18,7 +18,7 @@ Safety built into every workflow:
 
 Follow [Setup from zero](MVP.md#setup-from-zero). Each repository owns its deploy workflow, apply role and state/lock permissions. The sample layout above describes external repositories whose files are outside this checkout and were not verified here.
 
-Set Actions variables `AWS_ROLE_ARN` (repo apply role), `AWS_CI_PLAN_ROLE_ARN` (hub plan role created by platform deploy), `TF_STATE_BUCKET` and optional `AWS_REGION` (default `ap-south-1`).
+Set Actions variables `AWS_ROLE_ARN` (repo apply role), `TF_STATE_BUCKET` and optional `AWS_REGION` (default `ap-south-1`). MSP sets `AWS_CI_PLAN_ROLE_ARN` (hub plan role created by platform deploy) when you approve a binding.
 
 Bootstrap can trust IaC repos through `additional_github_repositories` or `onboarded_github_repositories`, generating both plain and ID forms restricted to main. See `bootstrap/terraform.tfvars.example` for the reported live trust inputs. Prefer repo-owned roles scoped to deployed resources. Bootstrap's platform role has inline permissions in `bootstrap/main.tf`; no AdministratorAccess attachment is defined there.
 

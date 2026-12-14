@@ -380,6 +380,8 @@ export interface OnboardingBinding {
   state_locator: string;
   plan_role_arn: string;
   apply_role_arn?: string;
+  /** Sent only on approval: the engineer confirms an apply role MSP inferred from the repository. */
+  apply_role_confirmed?: boolean;
   terraform_version?: string;
   workspace_key_prefix?: string;
   variable_files: string[];
@@ -419,6 +421,47 @@ export interface ManagedLockfile {
   created_at: string;
 }
 
+export interface ApplyRoleSuggestion {
+  value: string;
+  source: string;
+  references: string[];
+}
+
+export interface RepoVariableResult {
+  name: string;
+  status: "set" | "updated" | "unchanged" | "kept" | "conflict" | "failed" | "needs_input";
+  value: string | null;
+  existing?: string | null;
+  message: string;
+}
+
+export type ChecklistStatus = "done" | "warning" | "in_progress" | "pending" | "action_needed" | "failed";
+
+export interface ChecklistRetry {
+  id: "refresh" | "install_workflows" | "set_variables" | "verify" | "scan";
+  label: string;
+  target_id?: string;
+}
+
+export interface ChecklistStep {
+  id: string;
+  title: string;
+  status: ChecklistStatus;
+  automatic: string[];
+  action: string;
+  detail: string;
+  retry: ChecklistRetry | null;
+  items: { name: string; status?: string; value?: string | null; existing?: string | null; message?: string }[];
+}
+
+export interface RepositoryChecklist {
+  repo: string;
+  branch?: string;
+  steps: ChecklistStep[];
+  complete: boolean;
+  next_action: string;
+}
+
 export interface BindingProvenance {
   source: string;
   needs_input: boolean;
@@ -428,6 +471,11 @@ export interface BindingProvenance {
 export interface OnboardingTarget extends Partial<OnboardingBinding> {
   binding_fields?: { name: string; label: string; required?: boolean; type?: string; help?: string; enum?: string[] }[];
   provenance?: Record<string, BindingProvenance>;
+  apply_role_suggestion?: ApplyRoleSuggestion;
+  provider_apply_role_suggestions?: Record<string, { value: string; source: string }>;
+  /** /msp/iac-secrets/<owner>/<repo>/ for engines that can encrypt state with a passphrase. */
+  passphrase_path_prefix?: string;
+  repo_variables?: RepoVariableResult[];
   prefill?: { state_bucket?: string; state_key?: string; ci_role_arn?: string; hub_account_id?: string; role_prefix?: string };
   proposed_secret_vars?: (BindingProvenance & { name: string; fix_hint: string; required?: boolean })[];
   id: string;

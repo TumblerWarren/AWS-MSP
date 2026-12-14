@@ -27,6 +27,7 @@ from msp_adapters import (
 from msp_adapters.ci_inference import AWS_ROLE, Hint, is_workflow
 from msp_adapters.detection import IGNORED_DISCOVERY_DIRS
 from msp_adapters.provider_lock import pinned_message
+from msp_adapters.session_policy import iac_secret_prefix
 
 from .github_client import GitHubError
 from ..config import Settings
@@ -220,6 +221,8 @@ class _BaseBinding(BaseModel):
 
 class Approval(_BaseBinding):
     revision: str = Field(pattern=r"^[0-9a-f]{40}$")
+    #: The engineer confirms apply roles MSP inferred from the repository. They are never used unconfirmed.
+    apply_role_confirmed: bool = False
 
 
 class BindingUpdate(_BaseBinding):
@@ -635,7 +638,53 @@ def _build_candidate_record(
         record["compatibility"] = with_pinned_message(record["compatibility"], record.get("managed_lockfile"))
 
     _derive_candidate_roles(record, hub_account_id=hub_account_id, role_prefix=role_prefix)
+    _propose_apply_roles(record, discovered)
     return record
+
+
+_VARIABLE_REFERENCE = re.compile(r"vars\.([A-Za-z_]\w*)")
+
+
+def _propose_apply_roles(record: dict[str, Any], discovered: DiscoveredUnit) -> None:
+    """Suggest apply roles found in the repository. A suggestion is never a binding: the engineer confirms it."""
+    hint = (discovered.provenance or {}).get("ci_role_arn")
+    if hint is not None and (hint.value or hint.references):
+        record["apply_role_suggestion"] = {"value": hint.value or "", "source": hint.source, "references": list(hint.references)}
+    providers = (discovered.provenance or {}).get("provider_apply_roles")
+    if providers is not None and isinstance(providers.value, dict) and providers.value:
+        if "apply_role_suggestion" not in record and providers.value.get("aws"):
+            record["apply_role_suggestion"] = {"value": providers.value["aws"], "source": providers.source, "references": []}
+        record["provider_apply_role_suggestions"] = {
+            key: {"value": arn, "source": providers.source} for key, arn in providers.value.items() if arn}
+    if (discovered.unit.engine or "terraform") in {"opentofu", "terragrunt", "pulumi"}:
+        record["passphrase_path_prefix"] = iac_secret_prefix(record["repo"])
+
+
+async def _resolve_variable_suggestions(settings: Settings, records: list[dict[str, Any]]) -> None:
+    """Read a referenced repository variable (such as AWS_ROLE_ARN) to complete an apply-role suggestion.
+
+    Only variables are read, never secrets. A value that is not an IAM role ARN is ignored.
+    """
+    from .github_client import GitHubClient
+
+    cache: dict[tuple[str, str], str | None] = {}
+    for record in records:
+        suggestion = record.get("apply_role_suggestion")
+        if not suggestion or suggestion["value"] or len(suggestion["references"]) != 1:
+            continue
+        match = _VARIABLE_REFERENCE.fullmatch(suggestion["references"][0])
+        if not match or not settings.github_token.strip() or settings.dry_run_github:
+            continue
+        key = (record["repo"], match[1])
+        if key not in cache:
+            try:
+                cache[key] = await GitHubClient(record["repo"], settings.github_token, record["branch"]).get_actions_variable(match[1])
+            except (GitHubError, httpx.HTTPError):
+                cache[key] = None
+        value = cache[key]
+        if value and AWS_ROLE.fullmatch(value.strip()):
+            suggestion["value"] = value.strip()
+            suggestion["source"] = f"{suggestion['source']}; repository variable {match[1]}"
 
 
 def _derive_candidate_roles(record: dict[str, Any], *, hub_account_id: str | None = None,
@@ -681,6 +730,22 @@ def _derive_candidate_roles(record: dict[str, Any], *, hub_account_id: str | Non
                         config[field], "derived from standard role names").provenance()
         origins.setdefault("provider_roles", Hint(providers, "derived from standard role names",
             incomplete=any(not c.get("account_id") for c in providers.values())).provenance())
+
+
+def _require_confirmed_apply_roles(candidate: dict[str, Any], binding: dict[str, Any], confirmed: bool) -> None:
+    """An apply role MSP inferred from the repository is a suggestion. It binds only after the engineer confirms it."""
+    inferred: dict[str, str] = {}
+    suggestion = candidate.get("apply_role_suggestion") or {}
+    if suggestion.get("value") and binding.get("apply_role_arn") == suggestion["value"]:
+        inferred["apply_role_arn"] = suggestion.get("source", "the repository")
+    bound = (binding.get("engine_config") or {}).get("provider_roles") or {}
+    for key, found in (candidate.get("provider_apply_role_suggestions") or {}).items():
+        role = bound.get(key) if isinstance(bound, dict) else None
+        if isinstance(role, dict) and role.get("apply_role_arn") and role["apply_role_arn"] == found.get("value"):
+            inferred[f"provider_roles.{key}"] = found.get("source", "the repository")
+    if inferred and not confirmed:
+        field, source = next(iter(inferred.items()))
+        raise _field_error("apply_role_arn", f"Confirm the apply role inferred from {source}: tick the confirmation, or enter the role your pipeline uses.")
 
 
 def _check_proposed_inputs(candidate: dict[str, Any], binding: dict[str, Any]) -> None:
@@ -781,7 +846,9 @@ def _validate_binding_with_adapter(
             specs = getattr(adapter, "binding_fields", None)
             fields = specs() if callable(specs) else []
             field = next((spec["name"] for spec in fields if spec["name"] in msg), None)
-            # Adapter errors may contain user-supplied configuration, including secrets.
+            # Adapter errors may contain user-supplied configuration, including secrets. The passphrase path rule is safe to show.
+            if "passphrase_secret_ref" in msg and "/msp/iac-secrets/" in msg:
+                raise _field_error(field or "engine_config", msg) from exc
             raise _field_error(field or "engine_config", "Invalid engine configuration. Check the required fields and supported values.") from exc
         raise _field_error(_map_adapter_error_to_field(msg), msg) from exc
 
@@ -902,6 +969,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 )
             )
 
+        await _resolve_variable_suggestions(settings, records)
         store.insert_targets([record for record in records if record["id"] not in by_id])
         for record in records:
             old = by_id.get(record["id"])
@@ -911,7 +979,8 @@ def router(settings: Settings, store: Store) -> APIRouter:
                 )}
                 for key in ("provenance", "proposed_secret_vars", "region", "state_region", "state_account_id", "state_locator",
                             "terraform_version", "workspace_key_prefix", "pr_group", "variable_files",
-                            "account_id", "environment", "plan_role_arn", "apply_role_arn", "state_role_arn", "engine_config"):
+                            "account_id", "environment", "plan_role_arn", "apply_role_arn", "state_role_arn", "engine_config",
+                            "apply_role_suggestion", "provider_apply_role_suggestions", "passphrase_path_prefix"):
                     if key in record or key in old:
                         changes[key] = record.get(key)
                 store.transition_target(record["id"], old, changes)
@@ -994,7 +1063,8 @@ def router(settings: Settings, store: Store) -> APIRouter:
         if current != body.revision:
             raise _branch_changed(candidate, current)
 
-        binding = body.model_dump()
+        binding = body.model_dump(exclude={"apply_role_confirmed"})
+        _require_confirmed_apply_roles(candidate, binding, body.apply_role_confirmed)
         _check_proposed_inputs(candidate, binding)
         if not binding.get("terraform_version"):
             binding["terraform_version"] = settings.default_terraform_version
@@ -1046,7 +1116,8 @@ def router(settings: Settings, store: Store) -> APIRouter:
         except (GitHubError, httpx.HTTPError, ValueError):
             fields = {"workflow_install_status": "pending", "workflow_install_message": "Install MSP workflows: check GitHub permissions and MSP_WORKFLOWS_REF, then retry from prerequisites."}
         saved = store.transition_target(saved["id"], saved, fields) or saved
-        return saved
+        from .repo_variables import sync_after_binding
+        return await sync_after_binding(settings, store, saved)
 
     @result.put("/targets/{target_id}/binding")
     async def update_binding(target_id: str, body: BindingUpdate) -> dict[str, Any]:
@@ -1104,7 +1175,8 @@ def router(settings: Settings, store: Store) -> APIRouter:
         )
         if updated is None:
             raise HTTPException(409, "Target changed concurrently. Reload and try again.")
-        return updated
+        from .repo_variables import sync_after_binding
+        return await sync_after_binding(settings, store, updated)
 
     @result.post("/targets/{target_id}/archive")
     def archive_target(target_id: str) -> dict[str, Any]:

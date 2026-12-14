@@ -156,6 +156,9 @@ data "aws_iam_policy_document" "ci_plan_s3_and_lock" {
     ]
   }
 
+  # The role may read anything under /msp/iac-secrets/. Every MSP workflow narrows that for its run: the
+  # session policy it builds denies ssm:GetParameter outside /msp/iac-secrets/<owner>/<repo>/ of the run's own
+  # repository (session_policy.own_repository_ssm_deny), so one repository cannot read another's passphrase.
   statement {
     sid     = "AllowReadIacSecretPassphrases"
     effect  = "Allow"

@@ -292,7 +292,7 @@ def test_verify_target_inputs_respects_scoped_sessions_flag(monkeypatch, tmp_pat
     monkeypatch.setenv("MSP_ENGINE", "pulumi")
     monkeypatch.setenv(
         "MSP_TARGET",
-        json.dumps(target(secrets_provider="passphrase", passphrase_secret_ref="/msp/iac-secrets/app-passphrase")),
+        json.dumps(target(secrets_provider="passphrase", passphrase_secret_ref="/msp/iac-secrets/acme/infra/app-passphrase")),
     )
     monkeypatch.delenv("MSP_SCOPED_SESSIONS", raising=False)
     verify_target._run("inputs", tmp_path, tmp_path / "result")

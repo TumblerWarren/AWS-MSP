@@ -13,6 +13,17 @@ only use releases published before 25 November 2026.
 | `hashicorp/setup-terraform` | `b9cd54a3c349d3f38e8881555d616ced269862dd` (v3.1.2) | 19 Aug 2024 |
 | Other GitHub Actions | full commit SHA, with the tag in a comment | |
 
+Runner images that onboarding sets as repository variables (table in `backend/app/services/engine_images.py`):
+
+| Variable | Pin | Published |
+|---|---|---|
+| `MSP_OPENTOFU_IMAGE` | `ghcr.io/opentofu/opentofu:1.11.14-minimal@sha256:11d0bbe4…` | not checked (see below) |
+| `MSP_TERRAGRUNT_IMAGE` | `alpine/terragrunt:1.15.9@sha256:215e7aa3…` (Terraform 1.10.5) | 23 Aug 2026 |
+| `MSP_PULUMI_IMAGE` | `pulumi/pulumi-nodejs:3.277.0@sha256:51e19c51…` | 18 Nov 2026 |
+| `MSP_CDK_NODE20_IMAGE` | `node:20.20.2-bookworm-slim@sha256:2cf067cf…` | 22 Apr 2026 |
+
+The digests and dates were checked against Docker Hub. The OpenTofu image is on ghcr.io, which was not queried; confirm its push date is before 25 November 2026 before relying on it. MSP proposes an image only for the exact engine version in its table.
+
 Rules:
 
 - Workflows use `uses: owner/action@<40-char sha> # <tag>`. `test_supply_chain_pins.py` fails on any tag reference.

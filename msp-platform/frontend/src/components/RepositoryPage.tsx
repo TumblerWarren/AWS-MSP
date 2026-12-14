@@ -4,6 +4,7 @@ import { ApiError, api, errorMessage } from "../api";
 import type { OnboardingBinding, OnboardingPrerequisites, OnboardingTarget, PlatformConfig } from "../types";
 import { Breadcrumbs, FormErrorBanner, PageHeader } from "./ConsoleUI";
 import { BindingForm, Field, GenericBindingForm } from "./onboarding/BindingForm";
+import { OnboardingChecklist } from "./onboarding/OnboardingChecklist";
 import { OnboardingSteps, Prerequisites } from "./onboarding/OnboardingPanels";
 import { BindingSummary, DiscoveryEvidence, TargetActions, TargetDetails, TargetsTable, VerificationResult } from "./onboarding/TargetReview";
 import { editableStatuses, isHclTarget } from "./onboarding/targets";
@@ -34,6 +35,7 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
   const [message, setMessage] = useState("");
   const [needsRebind, setNeedsRebind] = useState(false);
   const [draft, setDraft] = useState<OnboardingBinding>();
+  const [checklistRepos, setChecklistRepos] = useState<string[]>([]);
 
   useEffect(() => {
     let active = true;
@@ -191,6 +193,8 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
     });
   }
 
+  const reloadTargets = () => { void api.onboardingTargets().then(setTargets).catch(err => setError(errorMessage(err))); };
+  const checklistKey = (repo: string) => targets.filter(item => item.repo === repo).map(item => `${item.id}:${item.status}`).join();
   const target = targets.find(item => item.id === selected);
   const visible = targets.filter(item => item.status !== "archived" || showArchived);
   const currentStage = target ? stage(target.status) : Math.max(0, ...visible.map(item => stage(item.status)));
@@ -211,6 +215,8 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
       {target ? <>
         <div className="console-actions"><button className="console-button" onClick={() => select(null)}>Back to repositories</button></div>
         {target.status === "verified" && <p>Continuous scanning compares deployed AWS resources with the approved infrastructure configuration and sends detected changes to the Drift Inbox.</p>}
+        {!["archived", "superseded"].includes(target.status) && <OnboardingChecklist repo={target.repo}
+          reloadKey={checklistKey(target.repo)} onChanged={reloadTargets} onScan={onScanTarget} />}
         {!showBinding && <TargetActions target={target} busy={busy} scanBusy={scanBusy}
           onVerify={() => verify(target)} onEdit={() => setEditing(true)} onRepin={() => repin(target)}
           onArchive={() => toggleArchive(target)} onRestore={() => toggleArchive(target)}
@@ -254,6 +260,12 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
           </div>
           <TargetsTable targets={visible} loading={busy} onSelect={select} onVerify={verify} onScan={onScanTarget} scanBusy={scanBusy} />
         </section>
+        {[...new Set(visible.filter(item => !["needs_input", "discovered_blocked", "detected_unsupported", "archived"].includes(item.status)).map(item => item.repo))].map(repo =>
+          checklistRepos.includes(repo)
+            ? <OnboardingChecklist key={repo} repo={repo} reloadKey={checklistKey(repo)} onChanged={reloadTargets} onScan={onScanTarget} />
+            : <div key={repo} className="console-actions">
+              <button className="console-button" onClick={() => setChecklistRepos(items => [...items, repo])}>Show onboarding checklist ({repo})</button>
+            </div>)}
       </>}
     </div>
   </main>;

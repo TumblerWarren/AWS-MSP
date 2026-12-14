@@ -276,3 +276,44 @@ async def test_workflow_commit_recovers_branch_left_before_pr_failure(monkeypatc
     monkeypatch.setattr(gh, "get_branch_head", AsyncMock(return_value="a" * 40))
     await gh.commit_workflow_files("msp/install-workflows-test", {".github/workflows/msp-verify.yml": "test"})
     assert calls[-1] == ("PATCH", f"/repos/{REPO}/git/refs/heads/msp/install-workflows-test", {"sha": "commit", "force": True})
+
+
+NEW = "e" * 40
+
+
+@pytest.mark.parametrize("variant", ["stale", "edited", "current"])
+async def test_a_stale_pin_is_told_apart_from_an_edited_caller(variant):
+    settings = Settings(_env_file=None, github_repo="example/worker", github_token="fake", workflows_ref=NEW)
+    old = repo_workflows.render_callers("example/worker", SHA)
+    new = repo_workflows.render_callers("example/worker", NEW)
+    files = old if variant == "stale" else new if variant == "current" else {path: text + "# local edit\n" for path, text in new.items()}
+    gh = SimpleNamespace(default_branch="main", read_file=AsyncMock(side_effect=lambda path, ref: files[path]))
+    status = await repo_workflows.caller_status(settings, {"repo": REPO, "branch": "main"}, gh)
+    if variant == "current":
+        assert status["status"] == "installed" and status["stale"] == []
+    elif variant == "stale":
+        assert status["status"] == "changed" and sorted(status["stale"]) == sorted(status["changed"])
+        assert status["installed_ref"] == SHA and "changed since these callers were installed" in status["message"]
+    else:
+        # An edited caller is still only a warning, and it is not mistaken for a stale pin.
+        assert status["status"] == "changed" and status["stale"] == []
+        assert status["message"].startswith("MSP workflow files differ from the expected version")
+
+
+async def test_missing_callers_still_block_even_when_others_are_stale():
+    settings = Settings(_env_file=None, github_repo="example/worker", github_token="fake", workflows_ref=NEW)
+    old = repo_workflows.render_callers("example/worker", SHA)
+    paths = sorted(old)
+    gh = SimpleNamespace(default_branch="main", read_file=AsyncMock(side_effect=lambda path, ref: None if path == paths[0] else old[path]))
+    status = await repo_workflows.caller_status(settings, {"repo": REPO, "branch": "main"}, gh)
+    assert status["status"] == "missing" and status["missing"] == [paths[0]]
+    assert status["message"].startswith("Install MSP workflows")
+
+
+async def test_a_deploy_that_leaves_the_workflows_alone_keeps_installed_callers_current():
+    # The pin is the last workflow change, so the same pin renders the same callers after any number of deploys.
+    settings = Settings(_env_file=None, github_repo="example/worker", github_token="fake", workflows_ref=SHA)
+    files = repo_workflows.render_callers("example/worker", SHA)
+    gh = SimpleNamespace(default_branch="main", read_file=AsyncMock(side_effect=lambda path, ref: files[path]))
+    for _ in range(3):
+        assert (await repo_workflows.caller_status(settings, {"repo": REPO, "branch": "main"}, gh))["status"] == "installed"

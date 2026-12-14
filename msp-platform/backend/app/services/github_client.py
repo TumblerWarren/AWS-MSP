@@ -33,6 +33,40 @@ class GitHubClient:
                 raise GitHubError("Could not read workflow file.", status_code=response.status_code)
             return base64.b64decode(response.json()["content"]).decode("utf-8", errors="replace")
 
+    async def get_actions_variable(self, name: str) -> str | None:
+        """The repository Actions variable's value, or None when it does not exist. Secrets are never read."""
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(f"{self.base_url}/actions/variables/{name}", headers=self._headers())
+            if response.status_code == 404:
+                return None
+            if response.status_code != 200:
+                raise GitHubError("Could not read the repository variable.", status_code=response.status_code)
+            value = response.json().get("value")
+            return value if isinstance(value, str) else ""
+
+    async def write_actions_variable(self, name: str, value: str, *, exists: bool) -> None:
+        """Create (exists=False) or update a repository Actions variable. Variables only, never secrets."""
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            if exists:
+                response = await client.patch(f"{self.base_url}/actions/variables/{name}", headers=self._headers(),
+                                              json={"name": name, "value": value})
+            else:
+                response = await client.post(f"{self.base_url}/actions/variables", headers=self._headers(),
+                                             json={"name": name, "value": value})
+            if response.status_code not in (200, 201, 204):
+                raise GitHubError("Could not write the repository variable.", status_code=response.status_code)
+
+    async def repository_permissions(self) -> dict[str, Any] | None:
+        """The token's permissions on the repository, or None when the repository is not reachable."""
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(self.base_url, headers=self._headers())
+            if response.status_code in (403, 404):
+                return None
+            if response.status_code != 200:
+                raise GitHubError("Could not read the repository.", status_code=response.status_code)
+            permissions = response.json().get("permissions")
+            return permissions if isinstance(permissions, dict) else {}
+
     async def commit_workflow_files(self, branch: str, files: dict[str, str]) -> None:
         async with httpx.AsyncClient(timeout=30.0) as client:
             async def request(method, route, payload=None):

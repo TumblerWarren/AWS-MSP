@@ -45,7 +45,8 @@ provider "aws" {{ alias = "shared"
 '''}
     result = infer_accounts(tree(files), ".", {})
     assert result["provider_roles"].value == {"aws": {"account_id": A}, "aws.shared": {"account_id": B}}
-    assert "repo-admin" not in str(result)
+    assert 'repo-admin' not in str(result['provider_roles'])
+    assert result['provider_apply_roles'].value == {'aws.shared': f'arn:aws:iam::{B}:role/repo-admin'}
 
 
 @pytest.mark.parametrize("backend,files", [

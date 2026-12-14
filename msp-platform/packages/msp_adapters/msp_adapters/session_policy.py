@@ -15,6 +15,40 @@ STS_INLINE_POLICY_MAX_CHARS = 2048
 
 _SSM_ARN_RE = re.compile(r"^arn:aws:ssm:([a-z0-9-]+):([0-9]{12}):parameter/(.+)$")
 _SM_ARN_RE = re.compile(r"^arn:aws:secretsmanager:([a-z0-9-]+):([0-9]{12}):secret:(.+)$")
+
+#: The plan role may read SSM parameters under this prefix. Each run's session policy narrows it to its own repository.
+IAC_SECRET_ROOT = "/msp/iac-secrets"
+
+
+def iac_secret_prefix(repo: str) -> str:
+    """The SSM path prefix a repository's passphrases must live under: /msp/iac-secrets/<owner>/<repo>/."""
+    owner, _, name = str(repo or "").strip().lower().partition("/")
+    if (not re.fullmatch(r"[a-z0-9][a-z0-9-]*", owner) or not re.fullmatch(r"[a-z0-9_.-]+", name)
+            or name in {".", ".."} or "/" in name):
+        raise ValueError("A repository in owner/name form is required to scope its secret parameters.")
+    return f"{IAC_SECRET_ROOT}/{owner}/{name}/"
+
+
+def _ssm_path(ref: str) -> str:
+    match = _SSM_ARN_RE.fullmatch(ref)
+    return "/" + match.group(3).lstrip("/") if match else ref
+
+
+def validate_passphrase_ref(ref: str, repo: str) -> None:
+    """An SSM passphrase must be the parameter /msp/iac-secrets/<owner>/<repo>/<name> of its own repository."""
+    if str(ref).startswith("arn:aws:secretsmanager:"):
+        return
+    prefix = iac_secret_prefix(repo)
+    name = _ssm_path(str(ref))[len(prefix):] if _ssm_path(str(ref)).startswith(prefix) else ""
+    if not name or "/" in name or name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+        raise ValueError(f"The passphrase must be an SSM parameter named {prefix}<name>, one level below your repository path.")
+
+
+def own_repository_ssm_deny(target: dict[str, Any], other_arns: Iterable[str] = ()) -> dict[str, Any]:
+    """Session-policy statement: read no SSM parameter outside this repository's own secret path."""
+    prefix = iac_secret_prefix(target.get("repo", ""))
+    allowed = [f"arn:aws:ssm:{target['region']}:{target['account_id']}:parameter{prefix}*", *other_arns]
+    return {"Effect": "Deny", "Action": "ssm:GetParameter", "NotResource": allowed[0] if len(allowed) == 1 else allowed}
 _BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _KMS_ARN_RE = re.compile(r"^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:(?:key|alias)/[A-Za-z0-9/_-]+$")
 
@@ -542,6 +576,7 @@ def build_session_policy_bundle(
             stmts.append({"Effect": "Allow", "Action": "sts:AssumeRole", "Resource": target["state_role_arn"]})
 
         ssm_arns: list[str] = []
+        elsewhere: list[str] = []
         sm_arns: list[str] = []
         secret_items = secret_entries(target) if include_secrets and not chained else []
 
@@ -550,6 +585,14 @@ def build_session_policy_bundle(
             ref = item["ref"]
             validate_secret_var_allowed(src, ref, target, prefixes_override=prefixes_override)
             arn = secret_resource_arn(src, ref, target)
+            if src == "ssm":
+                if item["name"] == "TF_ENCRYPTION":
+                    validate_passphrase_ref(ref, target.get("repo", ""))
+                elif _ssm_path(ref).startswith(IAC_SECRET_ROOT + "/"):
+                    if not _ssm_path(ref).startswith(iac_secret_prefix(target.get("repo", ""))):
+                        raise ValueError("SSM parameter under /msp/iac-secrets belongs to another repository.")
+                else:
+                    elsewhere.append(arn)
             if src == "ssm" and arn not in ssm_arns:
                 ssm_arns.append(arn)
             elif src == "secretsmanager" and arn not in sm_arns:
@@ -562,6 +605,9 @@ def build_session_policy_bundle(
                     "Resource": ssm_arns[0] if len(ssm_arns) == 1 else ssm_arns,
                 }
             )
+        if ssm_arns:
+            # The plan role reads /msp/iac-secrets/*. A run may read only its own repository's path.
+            stmts.append(own_repository_ssm_deny(target, elsewhere))
         if sm_arns:
             stmts.append(
                 {

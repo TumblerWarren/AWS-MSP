@@ -80,6 +80,7 @@ from .session_policy import (
     secret_resource_arn,
     secret_entries,
     validate_secret_var_allowed,
+    validate_passphrase_ref,
 )
 
 _SAFE_PROVIDERS = frozenset(
@@ -306,11 +307,11 @@ def parse_target(
     if target.get("managed_lockfile") is not None:
         validate_managed_lockfile(target["managed_lockfile"], target)
     if _PHASE2_FIELDS.intersection(target):
-        validate_phase2_binding(target)
+        validate_phase2_binding(target, require_apply_role=require_apply_role)
     return target
 
 
-def validate_phase2_binding(target: dict[str, Any]) -> None:
+def validate_phase2_binding(target: dict[str, Any], require_apply_role: bool = False) -> None:
     def string_list(field: str, pattern: str) -> list[str]:
         values = target.get(field, [])
         require(isinstance(values, list) and all(
@@ -362,6 +363,11 @@ def validate_phase2_binding(target: dict[str, Any]) -> None:
         item = secret_entries(target)[-1]
         secret_resource_arn(item["source"], item["ref"], target)
         validate_secret_var_allowed(item["source"], item["ref"], target)
+        if item["source"] == "ssm":
+            try:
+                validate_passphrase_ref(item["ref"], target.get("repo", ""))
+            except ValueError as exc:
+                raise ValueError(f"encryption_passphrase_secret_ref: {exc}") from exc
     kms = target.get("encryption_kms_key_arn")
     if kms is not None:
         prefix = f"arn:aws:kms:{target['region']}:{target['account_id']}:key/"

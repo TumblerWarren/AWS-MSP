@@ -140,3 +140,87 @@ test('PR grouping checkbox round trips explicit root and default repo', () => {
     assert.equal(saved.pr_group, group);
   }
 });
+
+function find(tree, predicate, out = []) {
+  if (!tree || typeof tree !== 'object') return out;
+  if (predicate(tree)) out.push(tree);
+  const children = tree.props?.children;
+  for (const child of Array.isArray(children) ? children.flat(Infinity) : [children]) find(child, predicate, out);
+  return out;
+}
+function text(tree) {
+  if (typeof tree === 'string' || typeof tree === 'number') return String(tree);
+  if (!tree || typeof tree !== 'object') return '';
+  const children = tree.props?.children;
+  return (Array.isArray(children) ? children.flat(Infinity) : [children]).map(text).join('');
+}
+const inferred = `arn:aws:iam::${account}:role/deploy`;
+
+test('an apply role inferred from the repository is prefilled but needs an explicit confirmation', () => {
+  const h = harness('onboarding/BindingForm.tsx');
+  let saved;
+  const props = { target: { id: 't', status: 'needs_input', account_id: account, prefill: {},
+    apply_role_suggestion: { value: inferred, source: '.github/workflows/deploy.yml:12', references: [] } },
+  editing: false, errors: {}, onSave: value => { saved = value; } };
+  const tree = h.render('BindingForm', props);
+  assert.equal(input(tree, 'apply_role_arn').value, inferred);
+  const notes = find(tree, node => node.props?.suggestion);
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].props.inferred, true);
+  const NativeFormData = global.FormData;
+  global.FormData = class { get(key) { return key === 'apply_role_confirmed' ? 'on' : key === 'apply_role_arn' ? inferred : ''; } };
+  try { find(tree, node => node.type === 'form')[0].props.onSubmit({ preventDefault() {}, currentTarget: {}, nativeEvent: {} }); }
+  finally { global.FormData = NativeFormData; }
+  assert.equal(saved.apply_role_confirmed, true);
+  assert.equal(saved.apply_role_arn, inferred);
+});
+
+test('an apply role the engineer types is not treated as inferred', () => {
+  const h = harness('onboarding/BindingForm.tsx');
+  const props = { target: { id: 't', status: 'needs_input', account_id: account, prefill: {},
+    apply_role_suggestion: { value: inferred, source: 'deploy.yml', references: [] } }, editing: false, errors: {} };
+  let tree = h.render('BindingForm', props);
+  input(tree, 'apply_role_arn').onChange({ target: { value: `arn:aws:iam::${account}:role/other` } });
+  tree = h.render('BindingForm', props);
+  assert.equal(find(tree, node => node.props?.suggestion)[0].props.inferred, false);
+});
+
+test('editing a binding never prefills an apply role from the suggestion', () => {
+  const h = harness('onboarding/BindingForm.tsx');
+  const props = { target: { id: 't', status: 'approved', account_id: account, apply_role_arn: '', prefill: {},
+    apply_role_suggestion: { value: inferred, source: 'deploy.yml', references: [] } }, editing: true, errors: {} };
+  assert.equal(input(h.render('BindingForm', props), 'apply_role_arn').value, '');
+});
+
+test('the passphrase parameter path is shown for the repository', () => {
+  const h = harness('onboarding/BindingForm.tsx');
+  const props = { target: { id: 't', status: 'needs_input', engine: 'opentofu', prefill: {},
+    passphrase_path_prefix: '/msp/iac-secrets/acme/infra/' }, editing: false, errors: {} };
+  const tree = h.render('BindingForm', props);
+  assert.equal(input(tree, 'encryption_passphrase_secret_ref').placeholder, '/msp/iac-secrets/acme/infra/<name>');
+  assert.equal(find(field(tree, 'encryption_passphrase_secret_ref'), node => node.props?.prefix === '/msp/iac-secrets/acme/infra/').length, 1);
+});
+
+test('a checklist step shows what MSP did, the one action left and its retry', () => {
+  const h = harness('onboarding/OnboardingChecklist.tsx');
+  const retries = [];
+  const step = { id: 'variables_set', title: 'Repository variables', status: 'action_needed',
+    automatic: ['AWS_CI_PLAN_ROLE_ARN = arn:aws:iam::1:role/x'], action: 'Make MSP_APPROVED_PLAN_ROLES match.',
+    detail: 'MSP never overwrites a value it did not set.', retry: { id: 'set_variables', label: 'Set variables' }, items: [] };
+  const tree = h.render('ChecklistStepView', { step, busy: false, onRetry: value => retries.push(value) });
+  const words = text(tree);
+  assert.match(words, /MSP did: AWS_CI_PLAN_ROLE_ARN = /);
+  assert.match(words, /Your action: Make MSP_APPROVED_PLAN_ROLES match\./);
+  const [button] = find(tree, node => node.type === 'button');
+  assert.equal(button.props.disabled, false);
+  button.props.onClick();
+  assert.deepEqual(retries, [{ id: 'set_variables', label: 'Set variables' }]);
+});
+
+test('a finished checklist step asks nothing of the engineer', () => {
+  const h = harness('onboarding/OnboardingChecklist.tsx');
+  const step = { id: 'verify', title: 'Verify', status: 'done', automatic: ['Verified.'], action: 'Run Verify.', detail: '', retry: null, items: [] };
+  const tree = h.render('ChecklistStepView', { step, busy: false, onRetry() {} });
+  assert.ok(!text(tree).includes('Your action'));
+  assert.equal(find(tree, node => node.type === 'button').length, 0);
+});

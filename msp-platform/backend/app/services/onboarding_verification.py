@@ -24,7 +24,7 @@ WORKFLOW = "msp-verify.yml"
 # Codes are produced by the trusted workflow. Never publish raw runner logs,
 # exception text, state contents, or arbitrary strings from an artifact.
 _FAILURE_MESSAGES = {
-    "plan_role": "The plan role is not approved. Add its ARN to MSP_APPROVED_PLAN_ROLES in the worker repository.",
+    "plan_role": "The plan role is not approved. MSP sets MSP_APPROVED_PLAN_ROLES when you approve a binding; open the onboarding checklist to see a conflict with a value already in the repository.",
     "binding": "The worker rejected the binding. Review the deployment target settings before retrying.",
     "checkout": "The worker could not check out the pinned revision. Check its repository read token and revision access.",
     "revision": "The worker checkout differs from the approved revision. Rebind to the current revision.",

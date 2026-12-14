@@ -385,10 +385,15 @@ class PulumiAdapter:
             if not ref:
                 raise ValueError("Invalid Pulumi binding passphrase_secret_ref: a runner-managed secret reference is required "
                                  "for passphrase secrets. Register the passphrase in AWS Secrets Manager or SSM and bind its reference.")
-            from .session_policy import secret_resource_arn
+            from .session_policy import secret_resource_arn, validate_passphrase_ref
 
             source = "secretsmanager" if str(ref).startswith("arn:aws:secretsmanager:") else "ssm"
             secret_resource_arn(source, ref, {"region": region, "account_id": account})
+            if source == "ssm":
+                try:
+                    validate_passphrase_ref(ref, raw.get("repo", ""))
+                except ValueError as exc:
+                    raise ValueError(f"Invalid Pulumi binding passphrase_secret_ref: {exc}") from exc
             if key:
                 raise ValueError("Invalid Pulumi binding kms_key_arn: it applies only to awskms secrets providers")
         else:
@@ -639,13 +644,14 @@ class PulumiAdapter:
         ref = unit.engine_config.get("passphrase_secret_ref")
         if not ref:
             raise ValueError("This Pulumi binding has no passphrase secret")
-        from .session_policy import secret_resource_arn
+        from .session_policy import own_repository_ssm_deny, secret_resource_arn, validate_passphrase_ref
 
         source = "secretsmanager" if ref.startswith("arn:aws:secretsmanager:") else "ssm"
         arn = secret_resource_arn(source, ref, {"region": unit.identity.region, "account_id": unit.identity.account_id})
         action = "secretsmanager:GetSecretValue" if source == "secretsmanager" else "ssm:GetParameter"
         stmts = [{"Effect": "Allow", "Action": action, "Resource": arn}]
         if source == "ssm":
+            validate_passphrase_ref(ref, unit.identity.repo)
             partition = inputs.partition_for(unit.identity.region)
             stmts.append({
                 "Effect": "Allow",
@@ -653,6 +659,8 @@ class PulumiAdapter:
                 "Resource": f"arn:{partition}:kms:{unit.identity.region}:{unit.identity.account_id}:key/*",
                 "Condition": {"StringEquals": {"kms:ViaService": f"ssm.{unit.identity.region}.amazonaws.com"}},
             })
+            stmts.append(own_repository_ssm_deny({"repo": unit.identity.repo, "region": unit.identity.region,
+                                                  "account_id": unit.identity.account_id}))
         return {"Version": "2012-10-17", "Statement": stmts}
 
     def egress_allowlist(self, unit):

@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react";
-import type { BindingProvenance, OnboardingBinding, OnboardingTarget } from "../../types";
+import type { ApplyRoleSuggestion, BindingProvenance, OnboardingBinding, OnboardingTarget } from "../../types";
 import { CopyableCode } from "../ConsoleUI";
 import { engineLabel } from "./targets";
 import { ProviderRolesEditor, derivedRoles, providerRolesError, rolesFromRows, rowsFromRoles, type ProviderRoles } from "./ProviderRolesEditor";
@@ -34,6 +34,39 @@ export function Field({ name, label, error, provenance, children }: {
   </div>;
 }
 
+/** Apply roles MSP found in the repository. They bind only after the engineer ticks the confirmation. */
+export function InferredApplyRoles({ suggestion, providerSuggestions, inferred }: {
+  suggestion?: ApplyRoleSuggestion; providerSuggestions: Record<string, { value: string; source: string }>; inferred: boolean;
+}) {
+  const unresolved = suggestion && !suggestion.value && suggestion.references.length > 0;
+  const providers = Object.entries(providerSuggestions);
+  if (!suggestion?.value && !unresolved && !providers.length) return null;
+  return <div className="console-form-wide" role="note">
+    {suggestion?.value && <p className="console-secondary break-all text-xs">
+      Inferred apply role <code>{suggestion.value}</code> from {suggestion.source}.
+    </p>}
+    {unresolved && <p className="console-secondary text-xs">
+      The repository's deploy workflow assumes a role from {suggestion.references.join(", ")}, which MSP could not read. Enter the role yourself.
+    </p>}
+    {providers.map(([key, found]) => <p key={key} className="console-secondary break-all text-xs">
+      Inferred apply role for {key}: <code>{found.value}</code> from {found.source}.
+    </p>)}
+    {inferred && <label className="flex items-center gap-2">
+      <input type="checkbox" name="apply_role_confirmed" required />
+      I confirm the inferred apply role(s) above are what my repository's pipeline uses to apply.
+    </label>}
+  </div>;
+}
+
+/** Where an encrypted-state passphrase must live for this repository. */
+export function PassphrasePath({ prefix }: { prefix?: string }) {
+  if (!prefix) return null;
+  return <div className="console-secondary text-xs">
+    <p>Store the passphrase as an SSM SecureString at this path. MSP reads only parameters under your repository's own path:</p>
+    <CopyableCode value={`${prefix}<name>`} label="passphrase parameter path" />
+  </div>;
+}
+
 export function BindingForm({ target, region, busy, errors, draft, editing, canRebind, onSave, onRebind, onCancel }: {
   target: OnboardingTarget;
   region?: string;
@@ -52,7 +85,9 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
   const [setupAccount, setSetupAccount] = useState(initial.account_id ?? "");
   const [providerError, setProviderError] = useState("");
   const [setupRegion, setSetupRegion] = useState(initial.region || region || "us-east-1");
-  const [providerRows, setProviderRows] = useState(() => rowsFromRoles(initial.engine_config?.provider_roles as ProviderRoles | undefined));
+  const providerSuggestions = !editing && !draft ? target.provider_apply_role_suggestions ?? {} : {};
+  const [providerRows, setProviderRows] = useState(() => rowsFromRoles(initial.engine_config?.provider_roles as ProviderRoles | undefined)
+    .map(row => row.apply_role_arn || !providerSuggestions[row.key] ? row : { ...row, apply_role_arn: providerSuggestions[row.key].value }));
   const extra = initial as unknown as { state_account_id?: string; state_region?: string };
   const otherAccounts = [
     ...(extra.state_account_id ? [{ account: extra.state_account_id, region: extra.state_region || setupRegion, state: true }] : []),
@@ -67,7 +102,10 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
   const [applyRole, setApplyRole] = useState<string | null>(initial.apply_role_arn ?? (editing ? "" : null));
   const defaults = derivedRoles(setupAccount, target.prefill?.hub_account_id || setupAccount, undefined, rolePrefix);
   const currentPlanRole = planRole ?? (/^[0-9]{12}$/.test(setupAccount) ? defaults.plan : "");
-  const currentApplyRole = applyRole ?? (/^[0-9]{12}$/.test(setupAccount) ? defaults.apply : "");
+  const suggestion = !editing && !draft ? target.apply_role_suggestion : undefined;
+  const currentApplyRole = applyRole ?? (suggestion?.value || (/^[0-9]{12}$/.test(setupAccount) ? defaults.apply : ""));
+  const inferredApply = (!!suggestion?.value && currentApplyRole === suggestion.value)
+    || providerRows.some(row => !!row.apply_role_arn && providerSuggestions[row.key]?.value === row.apply_role_arn);
   const sessionAccount = currentPlanRole.split(":")[4] || setupAccount;
   const [stateAccount, setStateAccount] = useState(initial.state_account_id ?? "");
   const [stateConfirmed, setStateConfirmed] = useState(editing || !target.provenance?.state_account_id?.needs_input);
@@ -104,6 +142,7 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
       state_role_arn: value("state_role_arn"),
       plan_role_arn: value("plan_role_arn"),
       apply_role_arn: value("apply_role_arn"),
+      apply_role_confirmed: data.get("apply_role_confirmed") === "on",
       terraform_version: value("terraform_version"),
       workspace_key_prefix: prefix.trim() || "env:",
       variable_files: value("variable_files").split(/\r?\n/).map(path => path.trim()).filter(Boolean),
@@ -215,6 +254,7 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
         <Field name="apply_role_arn" label="The role your repository's own pipeline uses to apply (needed only for Restore AWS)" error={errors.apply_role_arn}>
           {props => <input {...props} value={currentApplyRole} onChange={event => { setApplyRole(event.target.value); setRoleEdits(edits => ({ ...edits, apply: true })); }} />}
         </Field>
+        <InferredApplyRoles suggestion={suggestion} providerSuggestions={providerSuggestions} inferred={inferredApply} />
         <Field name="terraform_version" label={`${engine} version`} error={errors.terraform_version} provenance={provenance?.terraform_version}>
           {props => <input {...props} defaultValue={initial.terraform_version} placeholder="Worker default" />}
         </Field>
@@ -240,7 +280,11 @@ export function BindingForm({ target, region, busy, errors, draft, editing, canR
             {props => <input {...props} defaultValue={String(initial.engine_config?.encryption_kms_key_arn ?? "")} />}
           </Field>
           <Field name="encryption_passphrase_secret_ref" label="State encryption secret reference (optional)" error={errors.encryption_passphrase_secret_ref}>
-            {props => <input {...props} defaultValue={String(initial.engine_config?.encryption_passphrase_secret_ref ?? "")} />}
+            {props => <>
+              <input {...props} defaultValue={String(initial.engine_config?.encryption_passphrase_secret_ref ?? "")}
+                placeholder={target.passphrase_path_prefix ? `${target.passphrase_path_prefix}<name>` : undefined} />
+              <PassphrasePath prefix={target.passphrase_path_prefix} />
+            </>}
           </Field>
         </>}
       </fieldset>
@@ -266,6 +310,8 @@ export function GenericBindingForm({ target, busy, errors, draft, canRebind, onS
 }) {
   const initial = draft ?? target;
   const [config, setConfig] = useState(JSON.stringify(initial.engine_config ?? {}, null, 2));
+  const suggestion = !draft && target.status === "needs_input" ? target.apply_role_suggestion : undefined;
+  const [applyRole, setApplyRole] = useState(String(initial.apply_role_arn ?? suggestion?.value ?? ""));
   const [localError, setLocalError] = useState("");
   const specs = target.binding_fields ?? [];
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -293,6 +339,7 @@ export function GenericBindingForm({ target, busy, errors, draft, canRebind, onS
       pr_group: data.get("pr_group") === "on" ? "root" : "repo",
       environment: value("environment"), account_id: value("account_id"), region: value("region"),
       plan_role_arn: value("plan_role_arn"), apply_role_arn: value("apply_role_arn"),
+      apply_role_confirmed: data.get("apply_role_confirmed") === "on",
       runner: "central", workspace: "default", state_locator: "", variable_files: [], engine_config: engineConfig,
     };
     if ((event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "rebind") onRebind(binding);
@@ -309,10 +356,14 @@ export function GenericBindingForm({ target, busy, errors, draft, canRebind, onS
 
         {[
           ["environment", "Environment"], ["account_id", "AWS account ID"], ["region", "AWS region"],
-          ["plan_role_arn", "Read-only plan role ARN"], ["apply_role_arn", "The role your repository's own pipeline uses to apply (needed only for Restore AWS)"],
+          ["plan_role_arn", "Read-only plan role ARN"],
         ].map(([name, label]) => <Field key={name} name={name} label={label} error={errors[name]} provenance={target.provenance?.[name]}>
-          {props => <input {...props} required={name !== "apply_role_arn"} defaultValue={String(initial[name as keyof typeof initial] ?? "")} />}
+          {props => <input {...props} required defaultValue={String(initial[name as keyof typeof initial] ?? "")} />}
         </Field>)}
+        <Field name="apply_role_arn" label="The role your repository's own pipeline uses to apply (needed only for Restore AWS)" error={errors.apply_role_arn}>
+          {props => <input {...props} value={applyRole} onChange={event => setApplyRole(event.target.value)} />}
+        </Field>
+        <InferredApplyRoles suggestion={suggestion} providerSuggestions={{}} inferred={!!suggestion?.value && applyRole === suggestion.value} />
         {target.prefill?.ci_role_arn && <p className="console-secondary break-all text-xs">
           CI role <code>{target.prefill.ci_role_arn}</code> from {target.provenance?.ci_role_arn?.source}
         </p>}
@@ -330,6 +381,7 @@ export function GenericBindingForm({ target, busy, errors, draft, canRebind, onS
                 <option value="">Select a value</option>{spec.enum.map(option => <option key={option}>{option}</option>)}
               </select> : <input {...props} required={spec.required} defaultValue={value} />}
               {spec.help && <p className="console-secondary">{spec.help}</p>}
+              {spec.name.endsWith("passphrase_secret_ref") && <PassphrasePath prefix={target.passphrase_path_prefix} />}
             </div>}
           </Field>;
         }) : <Field name="engine_config" label="Engine configuration (JSON object)" error={localError || errors.engine_config || errors._form}>

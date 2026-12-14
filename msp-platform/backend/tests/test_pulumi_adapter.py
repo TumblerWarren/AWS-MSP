@@ -324,12 +324,12 @@ def test_passphrase_with_secret_ref_is_accepted():
 def test_passphrase_ssm_session_policy_includes_ssm_kms_decrypt(monkeypatch):
     monkeypatch.setenv("MSP_APPROVED_SECRET_PREFIXES", "ssm:/msp/iac-secrets/")
     unit = bound(secrets_provider="passphrase", kms_key_arn=None,
-                 passphrase_secret_ref="/msp/iac-secrets/app-passphrase")
+                 passphrase_secret_ref="/msp/iac-secrets/acme/infra/app-passphrase")
     policy = get_adapter("pulumi").passphrase_session_policy(unit)
     assert policy["Statement"][0] == {
         "Effect": "Allow",
         "Action": "ssm:GetParameter",
-        "Resource": "arn:aws:ssm:us-east-1:123456789012:parameter/msp/iac-secrets/app-passphrase",
+        "Resource": "arn:aws:ssm:us-east-1:123456789012:parameter/msp/iac-secrets/acme/infra/app-passphrase",
     }
     assert policy["Statement"][1] == {
         "Effect": "Allow",

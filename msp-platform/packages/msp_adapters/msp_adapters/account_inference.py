@@ -95,6 +95,7 @@ def infer_accounts(tree: RepoTree, root: str, fields: dict[str, Hint]) -> dict[s
         if name in {"account_id", "aws_account_id", "target_account_id", "deployment_account_id"}:
             target.extend(hint for value in hints if (hint := account(value.value, value.source)))
     providers = {}
+    assumed: dict[str, Hint] = {}
     inherited = set()
     for path, doc in docs:
         for name, config in _providers(doc):
@@ -104,6 +105,10 @@ def infer_accounts(tree: RepoTree, root: str, fields: dict[str, Hint]) -> dict[s
             key = name + ("." + alias if alias else "")
             hints = []
             for role in _blocks(config.get("assume_role")):
+                if "role_arn" in role:
+                    found = resolve(role["role_arn"], f"provider assume_role ARN ({path})")
+                    if found.value and AWS_ROLE.fullmatch(found.value):
+                        assumed.setdefault(key, found)
                 if "role_arn" in role and (hint := account(role["role_arn"], f"provider assume_role ARN ({path})")):
                     hints.append(hint)
             allowed = config.get("allowed_account_ids", [])
@@ -117,6 +122,10 @@ def infer_accounts(tree: RepoTree, root: str, fields: dict[str, Hint]) -> dict[s
             if hint and not alias:
                 target.append(hint)
     result = {}
+    if assumed:
+        # Roles the repository's own providers assume. They are suggestions for the apply roles, never bindings.
+        result["provider_apply_roles"] = Hint({key: hint.value for key, hint in sorted(assumed.items())},
+                                              ", ".join(dict.fromkeys(hint.source for hint in assumed.values())))
     provider_values = {key: merge_hints(hints) for key, hints in providers.items()}
     if not target:
         target = [hint for key, hint in provider_values.items() if key not in inherited]

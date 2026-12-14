@@ -23,7 +23,6 @@ env:
   TF_VAR_terraform_repositories: ${{ vars.MSP_TERRAFORM_REPOSITORIES || '{}' }}
   TF_VAR_ci_github_repository: ${{ github.repository }}
   TF_VAR_central_runner_repo: ${{ github.repository }}
-  TF_VAR_workflows_ref: ${{ github.sha }}
   TF_VAR_role_prefix: ${{ vars.MSP_ROLE_PREFIX || 'msp-' }}
   TF_VAR_organization_id: ${{ vars.MSP_ORGANIZATION_ID || '' }}
   TF_VAR_state_bucket_name: ${{ vars.TF_STATE_BUCKET }}
@@ -79,6 +78,17 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The pin below is the last commit that changed the reusable workflows, which needs history.
+          fetch-depth: 0
+
+      # Callers in IaC repositories pin the reusable workflows to this commit, not to the commit being deployed.
+      # A deploy that changes no workflow therefore needs no install PR in any repository.
+      - name: Resolve the commit callers pin the MSP workflows to
+        run: |
+          sha=$(python3 msp-platform/scripts/workflows_pin.py)
+          echo "TF_VAR_workflows_ref=$sha" >> "$GITHUB_ENV"
+          echo "MSP workflows pin: $sha (deploying $GITHUB_SHA)"
 
       - name: Configure AWS credentials (Apply Role or Fallback)
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4

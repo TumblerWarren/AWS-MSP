@@ -154,7 +154,7 @@ The existing `MSP_DRIFT_REPORT_BUCKET` privately hosts the CloudFormation templa
 
 ## Workflows in IaC repositories
 
-Publish MSP's reusable workflows and set `MSP_WORKFLOWS_REF` to their full 40-character commit SHA.
+Publish MSP's reusable workflows and set `MSP_WORKFLOWS_REF` to the full 40-character SHA of the last commit that changed them. Platform deploy does this itself with `msp-platform/scripts/workflows_pin.py`.
 Add IaC repository names to bootstrap `onboarded_github_repositories`, deploy the hub and organization roles,
 and keep infra `member_investigator_enabled=true`. Deploy the organization-root StackSet from `bootstrap/org` to every member account, including the hub. Install the same template manually in the management account if needed: StackSets skip it. Investigation always uses member-investigator.
 Create `msp-onboarding` and `sandbox` environments in each IaC repository. Configure runner variables,

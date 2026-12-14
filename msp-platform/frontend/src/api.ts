@@ -13,6 +13,8 @@ import type {
   OnboardingBinding,
   OnboardingPrerequisites,
   OnboardingTarget,
+  RepoVariableResult,
+  RepositoryChecklist,
 } from "./types";
 
 export interface SessionStatus {
@@ -122,8 +124,11 @@ export const api = {
   restoreTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/unarchive`, { method: "POST" }),
   editTargetBinding: (id: string, binding: OnboardingBinding, revision: string) =>
     req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/binding`, {
-      method: "PUT", body: JSON.stringify({ ...binding, revision }),
+      // The apply-role confirmation applies to approval only.
+      method: "PUT", body: JSON.stringify({ ...binding, apply_role_confirmed: undefined, revision }),
     }),
+  onboardingChecklist: (repo: string) => req<RepositoryChecklist>(`/api/onboarding/checklist?repo=${encodeURIComponent(repo)}`),
+  setRepositoryVariables: (repo: string) => req<RepoVariableResult[]>("/api/onboarding/variables", { method: "POST", body: JSON.stringify({ repo }) }),
   verifyAllTargets: (repo: string) => req<OnboardingTarget[]>("/api/onboarding/targets/verify-all", { method: "POST", body: JSON.stringify({ repo }) }),
   verifyTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/verify`, { method: "POST" }),
   refreshTarget: (id: string) => req<OnboardingTarget>(`/api/onboarding/targets/${encodeURIComponent(id)}/refresh`, { method: "POST" }),

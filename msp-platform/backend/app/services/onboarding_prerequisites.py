@@ -76,7 +76,7 @@ async def _roles_check(client: httpx.AsyncClient, repo: str) -> dict[str, str]:
     results = await asyncio.gather(*(configured(*route) for route in routes), return_exceptions=True)
     if True in results:
         return _check("plan_role_allowlist", title, "pass", f"Plan role configuration found in {repo}.")
-    fix = "Set MSP_APPROVED_PLAN_ROLES or MSP_APPROVED_ROLES in the worker repository's GitHub Actions variables."
+    fix = "Approve a binding: MSP then sets AWS_CI_PLAN_ROLE_ARN and MSP_APPROVED_PLAN_ROLES in the repository's Actions variables itself."
     if any(isinstance(result, (httpx.HTTPError, ValueError)) for result in results):
         return _check("plan_role_allowlist", title, "warn", f"Could not confirm the plan role allow-list in {repo}.", fix)
     return _check("plan_role_allowlist", title, "fail", f"No approved plan roles are configured in {repo}.", fix)
@@ -125,7 +125,7 @@ async def _worker_variable(client: httpx.AsyncClient, repo: str, name: str) -> s
 async def _restore_worker_checks(client: httpx.AsyncClient, repo: str) -> list[dict[str, str]]:
     async def plan_role() -> dict[str, str]:
         title = "Dedicated restore plan role"
-        fix = "Set the dedicated AWS_CI_PLAN_ROLE_ARN Actions variable in this IaC repository."
+        fix = "Approve a binding, or retry from the onboarding checklist: MSP sets AWS_CI_PLAN_ROLE_ARN in this IaC repository."
         try:
             role = await _worker_variable(client, repo, "AWS_CI_PLAN_ROLE_ARN")
             if role and re.fullmatch(r"arn:aws:iam::\d{12}:role/.+", role):
@@ -304,7 +304,7 @@ def router(settings: Settings, store: Store) -> APIRouter:
                        "Workflow check is pending." if repo or not auth else "No MSP worker repository is configured.",
                        "Set MSP_CENTRAL_RUNNER_REPO and enable authenticated GitHub access."),
                 _check("plan_role_allowlist", "Plan role allow-list", "warn", "Plan role check is pending.",
-                       "Set MSP_APPROVED_PLAN_ROLES or MSP_APPROVED_ROLES in the worker repository's GitHub Actions variables."),
+                       "MSP sets the plan role variables in each repository when you approve a binding."),
             ])
         # The first response stays minimal. Restore capabilities appear only for an authenticated caller.
         store_check = await asyncio.to_thread(check_authorization_store, settings) if auth else (False, "")

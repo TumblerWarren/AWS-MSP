@@ -29,19 +29,48 @@ def validate_caller(content: str | bytes | None, expected: str) -> bool:
             return False
     return content is not None and content.replace("\r\n", "\n") == expected.replace("\r\n", "\n")
 
+_PINNED = re.compile(r"/\.github/workflows/msp-[a-z-]+\.yml@([0-9a-f]{40})")
+
+
+def _installed_pin(content: str) -> str | None:
+    found = _PINNED.search(content.replace("\r\n", "\n"))
+    return found[1] if found else None
+
+
 async def caller_status(settings, target: dict, gh: GitHubClient) -> dict:
+    """Missing callers block. Changed callers warn, whether stale (an older pin) or edited by the repository.
+
+    The pin only moves when the reusable workflows change (see scripts/workflows_pin.py), so a platform deploy
+    that leaves them alone never makes an installed caller stale.
+    """
     expected = render_callers(settings.resolved_central_runner_repo, settings.workflows_ref)
-    missing, changed = [], []
+    missing, changed, stale = [], [], []
+    installed_ref = ""
     for path, text in expected.items():
         content = await gh.read_file(path, target.get("branch") or gh.default_branch)
         if content is None:
             missing.append(path)
         elif not validate_caller(content, text):
             changed.append(path)
+            pin = _installed_pin(content)
+            if pin and pin != settings.workflows_ref:
+                installed_ref = installed_ref or pin
+                # Unchanged apart from the pin: the workflows moved on, the repository did not edit the caller.
+                if validate_caller(content, render_callers(settings.resolved_central_runner_repo, pin)[path]):
+                    stale.append(path)
     url = target.get("workflow_install_url") or f"https://github.com/{target['repo']}/pulls"
+    if missing:
+        message = f"Install MSP workflows: merge PR {url}"
+    elif changed and len(stale) == len(changed):
+        message = (f"The MSP reusable workflows changed since these callers were installed ({installed_ref[:12]} to "
+                   f"{settings.workflows_ref[:12]}); update from PR {url}")
+    elif changed:
+        message = f"MSP workflow files differ from the expected version; update from PR {url}"
+    else:
+        message = "MSP workflows installed."
     return {"status": "missing" if missing else "changed" if changed else "installed", "missing": missing,
-            "changed": changed, "workflow_install_url": target.get("workflow_install_url", ""), "message": f"Install MSP workflows: merge PR {url}" if missing else
-            f"MSP workflow files differ from the expected version; update from PR {url}" if changed else "MSP workflows installed."}
+            "changed": changed, "stale": stale, "installed_ref": installed_ref,
+            "workflow_install_url": target.get("workflow_install_url", ""), "message": message}
 
 async def install_callers(settings, target: dict) -> dict:
     gh = GitHubClient(target["repo"], settings.github_token, target.get("branch") or "main")
@@ -61,5 +90,5 @@ async def install_callers(settings, target: dict) -> dict:
     if existing:
         return {"workflow_install_status": status["status"], "workflow_install_url": existing["html_url"], "workflows_ref": settings.workflows_ref}
     await gh.commit_workflow_files(branch, files)
-    pr = await gh.open_pull_request(title="Install MSP repository workflows", body="Install or update MSP callers pinned to " + settings.workflows_ref + ". Review and merge before Verify. Configure the environments and variables described in MSP setup documentation.", head=branch)
+    pr = await gh.open_pull_request(title="Install MSP repository workflows", body="Install or update MSP callers pinned to " + settings.workflows_ref + ", the last commit that changed the MSP reusable workflows. A platform deploy that changes none of them does not need another PR. Review and merge before Verify. MSP sets the repository Actions variables itself after you approve the binding.", head=branch)
     return {"workflow_install_status": status["status"], "workflow_install_url": pr["html_url"], "workflows_ref": settings.workflows_ref}

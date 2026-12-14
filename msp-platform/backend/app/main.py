@@ -329,7 +329,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not hmac.compare_digest(supplied.encode(), expected.encode()):
             raise HTTPException(401, "A valid MSP_AGENT_TOKEN bearer credential is required.")
 
-    from .services import onboarding, onboarding_prerequisites, onboarding_verification
+    from .services import onboarding, onboarding_checklist, onboarding_prerequisites, onboarding_verification
 
     def require_onboarding_auth(request: Request, _: None = Depends(require_api_token)) -> None:
         if not cfg.api_token.strip():
@@ -343,7 +343,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         onboarding_prerequisites.router(cfg, store), dependencies=[Depends(require_prerequisites_auth)],
     )
 
-    for registry_router in (onboarding.router, onboarding_verification.router):
+    for registry_router in (onboarding.router, onboarding_verification.router, onboarding_checklist.router):
         app.include_router(registry_router(cfg, store), dependencies=[Depends(require_onboarding_auth)])
 
     @app.get("/api/auth/session")

@@ -2,7 +2,7 @@
 
 MSP never changes AWS directly. It creates branches and PRs and dispatches workflows in the IaC repository. AWS changes run only inside GitHub Actions using the role the repository pipeline already uses. MSP owns no customer write roles.
 
-MSP publishes four reusable workflows: `msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, `msp-restore.yml`. Onboarding opens an installation PR with thin callers pinned to `MSP_WORKFLOWS_REF`, a published 40-character MSP commit SHA. Merge those callers on the target branch and default branch before Verify. Missing callers prevent Verify; edited callers produce guidance. Repository maintainers are trusted with their own CI.
+MSP publishes four reusable workflows: `msp-verify.yml`, `msp-drift.yml`, `msp-pr-check.yml`, `msp-restore.yml`. Onboarding opens an installation PR with thin callers pinned to `MSP_WORKFLOWS_REF`, a published 40-character MSP commit SHA. The pin is the last commit that changed the reusable workflows or what they check out (`scripts/workflows_pin.py`), not the deployed commit, so a deploy that leaves them alone needs no new install PR. Merge those callers on the target branch and default branch before Verify. Missing callers prevent Verify; edited callers produce guidance. Repository maintainers are trusted with their own CI.
 
 Fargate hosting requires the `MSP_API_TOKEN`, distinct `MSP_AGENT_TOKEN`, and `MSP_GITHUB_PAT` repository secrets. The deploy workflow passes them through Secrets Manager to ECS.
 
@@ -20,4 +20,4 @@ MSP's platform deploy/destroy workflows are separate from customer reconciliatio
 
 Read-only standard member-plan sessions first sign in with the configured hub `AWS_CI_PLAN_ROLE_ARN` Actions variable, then use STS role chaining into the member role with the existing scoped session policy. Custom repository plan identities continue to sign in directly. Apply always signs in directly with the repository apply role.
 
-Platform deploy creates the hub plan role in `infra/ci_plan_role.tf`, trusting the MSP repo plus `MSP_TERRAFORM_REPOSITORIES` in both forms. Deploy sets `MSP_WORKFLOWS_REF` to its commit and `MSP_CENTRAL_RUNNER_REPO` to the MSP repo. See [setup](../MVP.md#setup-from-zero).
+Platform deploy creates the hub plan role in `infra/ci_plan_role.tf`, trusting the MSP repo plus `MSP_TERRAFORM_REPOSITORIES` in both forms. Deploy sets `MSP_WORKFLOWS_REF` to the last commit that changed the reusable workflows (see `scripts/workflows_pin.py`) and `MSP_CENTRAL_RUNNER_REPO` to the MSP repo. See [setup](../MVP.md#setup-from-zero).
