@@ -173,3 +173,18 @@ def test_runner_and_backend_compute_the_same_binding(tmp_path, engine_config, re
     raw["engine"] = runner._resolve_engine(raw)
     in_runner = runner.target_to_bound_unit(runner.parse_target(raw, engine=raw["engine"]), engine=raw["engine"])
     assert binding_identity(in_runner) == binding_identity(bound_unit_from_payload(payload))
+
+
+def test_opentofu_plan_without_complete_key_authorizes_when_not_errored(tmp_path):
+    """Live case: OpenTofu show -json omits 'complete' when errored=false; it must authorize actions while complete=False still blocks."""
+    _, store, orch, target = _setup(tmp_path)
+    plan_missing_complete = ec2_tag_drift_plan()
+    plan_missing_complete.pop("complete", None)
+    [finding] = _ingest(orch, orch._target_payload(target), 17, plan=plan_missing_complete)
+    assert not store.get_target("target").get("scan_review_error")
+    assert orch._review_error(finding, store.get_target("target")) == ""
+
+    plan_incomplete = {**ec2_tag_drift_plan(), "complete": False}
+    _ingest(orch, orch._target_payload(target), 18, plan=plan_incomplete)
+    assert "incomplete or errored" in store.get_target("target")["scan_review_error"]["reason"]
+

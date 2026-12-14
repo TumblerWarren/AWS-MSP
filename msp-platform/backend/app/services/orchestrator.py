@@ -948,7 +948,7 @@ class Orchestrator:
         expected_commit = meta.get("commit_sha") if is_central else run.get("head_sha")
         reviewed = report_meta.pop("reviewed_identity", None)
         complete = (
-            plan.get("msp_redacted") is True and plan.get("complete") is True and plan.get("errored") is False
+            plan.get("msp_redacted") is True and plan.get("complete") is not False and plan.get("errored") is False
         ) or (
             plan.get("redacted") is True and isinstance(plan.get("completeness"), dict)
             and plan["completeness"].get("complete") is True and plan["completeness"].get("errored") is False
@@ -1042,7 +1042,7 @@ class Orchestrator:
             and workflow_name in ("drift-check", "central-drift-check") and run.get("id")
             and str(meta.get("run_id")) == str(run["id"]) and expected_commit
             and meta.get("commit_sha") == expected_commit and plan.get("msp_redacted") is True
-            and plan.get("complete") is True and plan.get("errored") is False
+            and plan.get("complete") is not False and plan.get("errored") is False
             and isinstance(plan.get("resource_drift", []), list) and meta.get("state_lineage")
             and type(meta.get("state_serial")) is int
         ):
