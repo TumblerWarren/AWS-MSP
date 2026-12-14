@@ -247,7 +247,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         if image:
             _ensure_image(image, "MSP_PULUMI_IMAGE")
             raw_target = _find_pulumi_target()
-            unit = get_adapter("pulumi").validate_binding({k: v for k, v in raw_target.items() if k != "terraform_version"})
+            unit = get_adapter("pulumi").validate_binding({k: v for k, v in raw_target.items() if k not in ("terraform_version", "reviewed_identity")})
             if args.needs_plugins and not os.environ.get("MSP_PULUMI_PLUGIN_DIR", "").strip():
                 outputs["pulumi_plugin_dir"] = _install_pulumi_aws_plugin(image, unit.engine_config["project_path"])
             if args.needs_registry and not offline and not os.environ.get("MSP_PULUMI_REGISTRY_NETWORK", "").strip():
