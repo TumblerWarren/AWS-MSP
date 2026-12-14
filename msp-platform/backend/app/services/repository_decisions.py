@@ -262,7 +262,7 @@ class RepositoryDecisions:
         groups = {}
         for item in items:
             f = self.store.get_finding(item["finding_id"])
-            key = (f.root_dir, f.workspace, f.target_id, f.state_lineage, f.account_id, f.region)
+            key = self.o._restore_workspace_identity(f)
             groups.setdefault(key, {})[f.id] = f
         runs = []
         for group in groups.values():

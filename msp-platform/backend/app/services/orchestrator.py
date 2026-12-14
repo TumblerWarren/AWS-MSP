@@ -222,6 +222,16 @@ class Orchestrator:
         target = self._verified_target_for(finding)
         return (target or {}).get("branch")
 
+    def _restore_workspace_identity(self, finding: Finding) -> tuple:
+        """A state workspace owns the restore; provider accounts own its resources."""
+        target = self._verified_target_for(finding)
+        return (
+            finding.repo.strip().lower(),
+            finding.root_dir,
+            finding.workspace or "default",
+            target["id"] if target else finding.target_id or (finding.account_id, finding.region),
+        )
+
     def _target_payload(self, target: dict[str, Any]) -> dict[str, Any]:
         return serialize_target(target, self.settings.default_terraform_version)
 
@@ -1550,10 +1560,7 @@ class Orchestrator:
 
         def workspace(f: Finding) -> tuple:
             return (
-                f.repo,
-                f.root_dir,
-                getattr(f, "workspace", "default") or "default",
-                f.target_id or (f.account_id, f.region),
+                *self._restore_workspace_identity(f),
                 f.state_lineage,
                 f.state_serial,
                 f.commit_sha,
