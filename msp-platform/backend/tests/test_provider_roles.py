@@ -170,7 +170,8 @@ def test_ingestion_and_restore_ownership_use_each_resource_account(tmp_path):
         asyncio.run(orch._prepare_workspace_restore(selections, "", "engineer"))
 
 
-def test_typed_multi_account_scan_resolves_adopted_resource(tmp_path):
+@pytest.mark.parametrize("found,scanned", [(1, 1), ("2026-12-14T10:21:15.178000+00:00", "2026-12-14T13:00:00+00:00")])
+def test_typed_multi_account_scan_resolves_adopted_resource(tmp_path, found, scanned):
     from datetime import datetime, timezone
     from dataclasses import replace
     from app.config import Settings
@@ -193,11 +194,11 @@ def test_typed_multi_account_scan_resolves_adopted_resource(tmp_path):
     raw = ec2_tag_drift_plan()
     address = raw["resource_drift"][0]["address"]
     raw["configuration"] = {"root_module": {"resources": [{"address": address, "provider_config_key": "aws.shared"}]}}
-    cs = redact_changeset(terraform_plan_to_changeset(raw, unit=unit.identity, state=StateSnapshot(lineage="lin", serial=1), provider_roles=ROLES))
+    cs = redact_changeset(terraform_plan_to_changeset(raw, unit=unit.identity, state=StateSnapshot(lineage="lin", serial=found), provider_roles=ROLES))
     meta = {"provider_roles_bound": True, "target_id": target["id"], "repo": target["repo"], "root_dir": ".",
             "workspace": "default", "account_id": target["account_id"], "region": target["region"],
-            "state_lineage": "lin", "state_serial": 1, "commit_sha": REVIEWED, "workflow": "central-drift-check",
-            "run_id": "17", "ref": "refs/heads/main", "reviewed_identity": reviewed_identity(payload, "lin", 1, None)}
+            "state_lineage": "lin", "state_serial": found, "commit_sha": REVIEWED, "workflow": "central-drift-check",
+            "run_id": "17", "ref": "refs/heads/main", "reviewed_identity": reviewed_identity(payload, "lin", found, None)}
     run = {"head_branch": "main", "id": 17, "status": "completed", "conclusion": "success"}
     finding = orch._ingest_workflow_report(cs.to_dict(), meta, target["repo"], run)[0]
     assert finding.account_id == ACCOUNT
@@ -206,5 +207,6 @@ def test_typed_multi_account_scan_resolves_adopted_resource(tmp_path):
     store.save_finding(finding)
     clean = replace(cs, timestamp=datetime.now(timezone.utc).isoformat(), drift_entries=(), resource_changes=tuple(
         replace(row, actions=("no-op",), before=row.after, attr_diffs=()) for row in cs.resource_changes))
+    meta = {**meta, "state_serial": scanned, "reviewed_identity": reviewed_identity(payload, "lin", scanned, None)}
     assert orch._ingest_workflow_report(clean.to_dict(), meta, target["repo"], run) == []
     assert store.get_finding(finding.id).status == "resolved"

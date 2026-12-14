@@ -225,6 +225,22 @@ def _read_local_tf_context(infra_root: Path, root_dir: str = "infra") -> str:
     return "\n\n".join(chunks)
 
 
+def _serial_not_after(found, scanned) -> bool:
+    """True when a finding's state serial is not newer than the scan's.
+
+    Terraform serials are ints; CloudFormation serials are ISO timestamps (stack LastUpdatedTime).
+    """
+    if type(found) is int and type(scanned) is int:
+        return found <= scanned
+    if isinstance(found, str) and isinstance(scanned, str):
+        try:
+            a, b = (datetime.fromisoformat(v.replace("Z", "+00:00")) for v in (found, scanned))
+        except ValueError:
+            return False
+        return a.tzinfo is not None and b.tzinfo is not None and a <= b
+    return False
+
+
 class Orchestrator:
     def __init__(self, store: Store, settings: Settings) -> None:
         self.store = store
@@ -1060,8 +1076,8 @@ class Orchestrator:
                     if (row and finding.target_id == meta.get("target_id") and finding.repo.lower() == repo.lower()
                             and finding.root_dir == meta.get("root_dir") and finding.workspace == meta.get("workspace", "default")
                             and json.loads(finding.reviewed_identity_json or "{}").get("binding_hash") == report_meta["reviewed_identity"].get("binding_hash")
-                            and finding.state_lineage == meta.get("state_lineage") and type(finding.state_serial) is int
-                            and finding.state_serial <= meta["state_serial"] and finding.resource_id == row.provider_native_id
+                            and finding.state_lineage == meta.get("state_lineage")
+                            and _serial_not_after(finding.state_serial, meta.get("state_serial")) and finding.resource_id == row.provider_native_id
                             and finding.status != "resolved" and finding.updated_at.replace(tzinfo=timezone.utc) < observed):
                         self.store.resolve_from_report(finding, meta)
                         self.operations.observe(self.store.get_finding(finding.id), timestamp=cs.timestamp,
