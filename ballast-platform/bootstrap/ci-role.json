@@ -1,0 +1,402 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Ballast CI Terraform role using the existing GitHub OIDC provider.",
+  "Parameters": {
+    "PlatformRepository": {
+      "Type": "String",
+      "Default": "TumblerWarren/AWS-MSP",
+      "AllowedPattern": "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+    },
+    "IacRepositoryPattern": {
+      "Type": "String",
+      "Default": "msp-iac-*",
+      "AllowedPattern": "[A-Za-z0-9_.*-]+"
+    },
+    "StateBucketName": {
+      "Type": "String",
+      "MinLength": 3,
+      "Description": "Existing Terraform state bucket; never replaced by this stack."
+    },
+    "Region": {
+      "Type": "String",
+      "Default": "ap-south-1"
+    }
+  },
+  "Resources": {
+    "CiTerraformRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "ballast-ci-terraform",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Principal": {
+                "Federated": {
+                  "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+                }
+              },
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+                },
+                "StringLike": {
+                  "token.actions.githubusercontent.com:sub": [
+                    {
+                      "Fn::Sub": "repo:${PlatformRepository}:*"
+                    },
+                    {
+                      "Fn::Sub": [
+                        "repo:${Owner}@*/${Repository}@*:*",
+                        {
+                          "Owner": {
+                            "Fn::Select": [
+                              0,
+                              {
+                                "Fn::Split": [
+                                  "/",
+                                  {
+                                    "Ref": "PlatformRepository"
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          "Repository": {
+                            "Fn::Select": [
+                              1,
+                              {
+                                "Fn::Split": [
+                                  "/",
+                                  {
+                                    "Ref": "PlatformRepository"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "Fn::Sub": [
+                        "repo:${Owner}/${IacRepositoryPattern}:ref:refs/heads/main",
+                        {
+                          "Owner": {
+                            "Fn::Select": [
+                              0,
+                              {
+                                "Fn::Split": [
+                                  "/",
+                                  {
+                                    "Ref": "PlatformRepository"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "Fn::Sub": [
+                        "repo:${Owner}@*/${IacRepositoryPattern}@*:ref:refs/heads/main",
+                        {
+                          "Owner": {
+                            "Fn::Select": [
+                              0,
+                              {
+                                "Fn::Split": [
+                                  "/",
+                                  {
+                                    "Ref": "PlatformRepository"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "ballast-ci-terraform-policy",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ManagePatchOperationRegistry",
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:CreateTable",
+                    "dynamodb:DeleteTable",
+                    "dynamodb:DescribeTable",
+                    "dynamodb:UpdateTable",
+                    "dynamodb:DescribeContinuousBackups",
+                    "dynamodb:UpdateContinuousBackups",
+                    "dynamodb:DescribeTimeToLive",
+                    "dynamodb:ListTagsOfResource",
+                    "dynamodb:TagResource",
+                    "dynamodb:UntagResource"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:dynamodb:${Region}:${AWS::AccountId}:table/ballast-platform-operations"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "TerraformStateBucket",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:ListBucket",
+                    "s3:GetObject",
+                    "s3:PutObject",
+                    "s3:DeleteObject"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::${StateBucketName}"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::${StateBucketName}/*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "SandboxAndPlatformInfraResources",
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:*",
+                    "rds:*",
+                    "ecr:*",
+                    "ecs:*",
+                    "logs:*",
+                    "iam:GetRole",
+                    "iam:CreateRole",
+                    "iam:DeleteRole",
+                    "iam:UpdateAssumeRolePolicy",
+                    "iam:AttachRolePolicy",
+                    "iam:DetachRolePolicy",
+                    "iam:PutRolePolicy",
+                    "iam:DeleteRolePolicy",
+                    "iam:GetRolePolicy",
+                    "iam:ListRolePolicies",
+                    "iam:ListAttachedRolePolicies",
+                    "iam:PassRole",
+                    "iam:CreateInstanceProfile",
+                    "iam:GetInstanceProfile",
+                    "iam:DeleteInstanceProfile",
+                    "iam:AddRoleToInstanceProfile",
+                    "iam:RemoveRoleFromInstanceProfile",
+                    "iam:TagInstanceProfile",
+                    "iam:TagRole",
+                    "iam:CreateServiceLinkedRole",
+                    "secretsmanager:CreateSecret",
+                    "secretsmanager:DeleteSecret",
+                    "secretsmanager:DescribeSecret",
+                    "secretsmanager:GetResourcePolicy",
+                    "secretsmanager:ListSecretVersionIds",
+                    "secretsmanager:PutSecretValue",
+                    "secretsmanager:TagResource",
+                    "secretsmanager:UpdateSecret",
+                    "kms:CreateGrant",
+                    "kms:DescribeKey"
+                  ],
+                  "Resource": [
+                    "*"
+                  ]
+                },
+                {
+                  "Sid": "ResolveAmazonLinuxWorkerImage",
+                  "Effect": "Allow",
+                  "Action": [
+                    "ssm:GetParameter"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:ssm:${Region}::parameter/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "RestorePendingPlatformSecretsForDestroy",
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:RestoreSecret"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:secretsmanager:${Region}:${AWS::AccountId}:secret:ballast-platform/github-token-??????"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:secretsmanager:${Region}:${AWS::AccountId}:secret:ballast-platform/api-token-??????"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "ManageDriftReportBucket",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:CreateBucket",
+                    "s3:DeleteBucket",
+                    "s3:ListBucket",
+                    "s3:GetBucket*",
+                    "s3:ListBucketVersions",
+                    "s3:GetAccelerateConfiguration",
+                    "s3:GetEncryptionConfiguration",
+                    "s3:GetLifecycleConfiguration",
+                    "s3:GetReplicationConfiguration",
+                    "s3:PutBucketPolicy",
+                    "s3:DeleteBucketPolicy",
+                    "s3:PutBucketTagging",
+                    "s3:PutBucketPublicAccessBlock",
+                    "s3:PutEncryptionConfiguration",
+                    "s3:PutLifecycleConfiguration"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "EmptyDriftReportBucketOnDestroy",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:DeleteObject",
+                    "s3:DeleteObjectVersion"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/drift-reports/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/restore-plans/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/deploy-plans/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/operations/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/approvals/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/restore-authorizations/*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "PublishDriftReports",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:PutObject"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/drift-reports/*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "TransferPlansAndReadApprovals",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:PutObject"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/restore-plans/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/deploy-plans/*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "ReadPatchOperationRegistry",
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:GetItem"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:dynamodb:${Region}:${AWS::AccountId}:table/ballast-platform-operations"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "ScanPatchOperationsForMaintenance",
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:Scan"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:dynamodb:${Region}:${AWS::AccountId}:table/ballast-platform-operations"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "RecordCompletedArtifactCleanup",
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:PutItem"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:dynamodb:${Region}:${AWS::AccountId}:table/ballast-platform-operations"
+                    }
+                  ],
+                  "Condition": {
+                    "ForAllValues:StringLike": {
+                      "dynamodb:LeadingKeys": [
+                        "cleanup:*"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "Sid": "ReadApprovalRecordsAndRestoreAuthorizations",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/approvals/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ballast-drift-reports-${AWS::AccountId}-${Region}/restore-authorizations/*"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "CiRoleArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "CiTerraformRole",
+          "Arn"
+        ]
+      }
+    }
+  }
+}

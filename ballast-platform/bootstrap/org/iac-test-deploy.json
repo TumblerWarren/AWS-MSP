@@ -1,6 +1,6 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "Test-only deploy identity for the msp-iac-test-* repositories: the role each test repo's own GitHub Actions pipeline uses to deploy, plus the GitHub OIDC provider and a Terraform/Pulumi state bucket in member accounts. Ballast itself never uses this role. Delete the StackSet when testing is finished.",
+  "Description": "Test-only deploy identity for the msp-iac-test-* repositories' own GitHub Actions pipelines, with a shared GitHub OIDC provider and Terraform/Pulumi state bucket. Not part of a Ballast install; Ballast never uses this role. Keep the existing StackSet and pipeline role unchanged during Ballast migration.",
   "Parameters": {
     "HubAccountId": {
       "Type": "String",

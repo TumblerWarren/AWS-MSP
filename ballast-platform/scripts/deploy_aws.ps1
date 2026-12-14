@@ -8,7 +8,7 @@
 param(
     [string]$GitHubRepo = "TumblerWarren/AWS-MSP",
     [string]$Region = "ap-south-1",
-    [string[]]$AdditionalGitHubRepositories = @()
+    [string]$IacRepositoryPattern = "msp-iac-*"
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,22 +45,20 @@ if (-not $Caller.Account) {
 }
 Write-Host "   Authenticated as $($Caller.Arn) in account $($Caller.Account)" -ForegroundColor Green
 
-$TfApplyArgs = @(
-    "apply", "-auto-approve",
-    "-var=aws_region=$Region",
-    "-var=github_repo=$GitHubRepo"
-)
-if ($AdditionalGitHubRepositories.Count -gt 0) {
-    $FormattedRepos = ($AdditionalGitHubRepositories | ForEach-Object { "`"$_`"" }) -join ","
-    $TfApplyArgs += "-var=additional_github_repositories=[$FormattedRepos]"
-}
+$TfApplyArgs = @("apply", "-auto-approve", "-var=aws_region=$Region")
 
-Write-Host "2. Bootstrapping S3 state bucket + GitHub Actions OIDC roles..." -ForegroundColor Cyan
+Write-Host "2. Bootstrapping S3 state bucket + GitHub Actions OIDC provider..." -ForegroundColor Cyan
 Invoke-Terraform -WorkDir $BootstrapDir -TfArgs @("init", "-input=false")
 Invoke-Terraform -WorkDir $BootstrapDir -TfArgs $TfApplyArgs
 
 $StateBucket = (Invoke-Terraform -WorkDir $BootstrapDir -TfArgs @("output", "-raw", "state_bucket_name") | Select-Object -Last 1).Trim()
-$CiRoleArn = (Invoke-Terraform -WorkDir $BootstrapDir -TfArgs @("output", "-raw", "ci_role_arn") | Select-Object -Last 1).Trim()
+# New installs use the same CloudFormation role template as the migration workflow.
+aws cloudformation deploy --template-file (Join-Path $BootstrapDir "ci-role.json") `
+    --stack-name ballast-ci-role --region $Region --capabilities CAPABILITY_NAMED_IAM `
+    --no-fail-on-empty-changeset --parameter-overrides "StateBucketName=$StateBucket" `
+    "PlatformRepository=$GitHubRepo" "IacRepositoryPattern=$IacRepositoryPattern" "Region=$Region"
+if ($LASTEXITCODE -ne 0) { throw "CI role CloudFormation deployment failed" }
+$CiRoleArn = "arn:aws:iam::$($Caller.Account):role/ballast-ci-terraform"
 $CiPlanRoleArn = "arn:aws:iam::$($Caller.Account):role/ballast-ci-plan-readonly"
 
 Write-Host ""

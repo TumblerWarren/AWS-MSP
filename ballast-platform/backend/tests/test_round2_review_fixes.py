@@ -76,7 +76,18 @@ def test_ci_roles_read_but_never_write_the_approval_prefixes_and_the_bucket_poli
                     if "aws_iam_policy_document" in doc and name in doc["aws_iam_policy_document"])
 
     for name in ("ci_plan_s3_and_lock", "ci_terraform_permissions"):  # the plan role, and the legacy and apply roles
-        granted = statements("ballast-platform/infra/ci_plan_role.tf" if name == "ci_plan_s3_and_lock" else "ballast-platform/bootstrap/main.tf", name)
+        if name == "ci_plan_s3_and_lock":
+            granted = statements("ballast-platform/infra/ci_plan_role.tf", name)
+        else:
+            template = json.loads((REPO_ROOT / "ballast-platform/bootstrap/ci-role.json").read_text())
+            policy = template["Resources"]["CiTerraformRole"]["Properties"]["Policies"][0]["PolicyDocument"]
+            granted = [
+                {"effect": s["Effect"], "actions": s["Action"], "resources": [
+                    (r["Fn::Sub"] if isinstance(r, dict) else r)
+                    .replace("${AWS::AccountId}", "123456789012").replace("${Region}", "us-east-1")
+                    for r in s["Resource"]
+                ]} for s in policy["Statement"]
+            ]
         for arn in protected:
             reads = _allowed_resources(granted, "s3:GetObject", bucket)
             assert any(fnmatch.fnmatchcase(arn, pattern) for pattern in reads), (name, arn)

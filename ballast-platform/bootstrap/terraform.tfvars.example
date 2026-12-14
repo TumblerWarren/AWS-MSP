@@ -1,8 +1,4 @@
-# Reproduces the reported live ballast-ci-terraform trust; copy to terraform.tfvars.
-# Platform gets both subject forms with :*; IaC repositories get both with main only.
-github_repo = "TumblerWarren/AWS-MSP"
-onboarded_github_repositories = [
-  "TumblerWarren/msp-iac-compute-security",
-  "TumblerWarren/msp-iac-edge-platform",
-  "TumblerWarren/msp-iac-microservices-monorepo",
-]
+# Keep the existing live state bucket when managing bootstrap resources.
+state_bucket_name = "msp-tfstate-135443845882"
+aws_region = "ap-south-1"
+# CI role trust and permissions are managed separately by ci-role.json.

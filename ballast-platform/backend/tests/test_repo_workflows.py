@@ -190,15 +190,25 @@ def test_missing_investigator_role_fails_with_setup_guidance(monkeypatch):
 
 
 def test_iam_repository_and_environment_trust_preserves_approval_denies():
-    hub = (ROOT / "ballast-platform/bootstrap/main.tf").read_text()
-    assert "var.onboarded_github_repositories" in hub
-    assert 'for repo in local.platform_repositories' in hub
-    assert 'for repo in local.iac_repositories' in hub
-    assert '"repo:${repo}:ref:refs/heads/main"' in hub
-    assert '"repo:${split("/", repo)[0]}@*/${split("/", repo)[1]}@*:ref:refs/heads/main"' in hub
-    assert 'repo_parts' not in hub
-    assert "ballast-ci-apply" not in hub
-    assert "token.actions.githubusercontent.com:job_workflow_ref" not in hub
+    hub = json.loads((ROOT / "ballast-platform/bootstrap/ci-role.json").read_text())
+    role = hub["Resources"]["CiTerraformRole"]["Properties"]
+    trust = role["AssumeRolePolicyDocument"]["Statement"][0]
+    assert role["RoleName"] == "ballast-ci-terraform"
+    assert hub["Parameters"]["IacRepositoryPattern"]["Default"] == "msp-iac-*"
+    assert trust["Condition"]["StringEquals"] == {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"}
+    subjects = trust["Condition"]["StringLike"]["token.actions.githubusercontent.com:sub"]
+    assert subjects == [
+        {"Fn::Sub": "repo:${PlatformRepository}:*"},
+        {"Fn::Sub": ["repo:${Owner}@*/${Repository}@*:*", {
+            "Owner": {"Fn::Select": [0, {"Fn::Split": ["/", {"Ref": "PlatformRepository"}]}]},
+            "Repository": {"Fn::Select": [1, {"Fn::Split": ["/", {"Ref": "PlatformRepository"}]}]},
+        }]},
+        *[{"Fn::Sub": [subject, {"Owner": {"Fn::Select": [0, {"Fn::Split": ["/", {"Ref": "PlatformRepository"}]}]}}]}
+          for subject in ("repo:${Owner}/${IacRepositoryPattern}:ref:refs/heads/main",
+                          "repo:${Owner}@*/${IacRepositoryPattern}@*:ref:refs/heads/main")],
+    ]
+    assert "ballast-ci-apply" not in json.dumps(hub)
+    assert "token.actions.githubusercontent.com:job_workflow_ref" not in json.dumps(hub)
     assert "DenyApprovalPrefixDeletesExceptTeardown" in (ROOT / "ballast-platform/infra/drift-reports.tf").read_text()
     member = json.loads((ROOT / "ballast-platform/bootstrap/org/roles.json").read_text())
     assert "MemberInvestigator" in member["Resources"]
