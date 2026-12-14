@@ -5,7 +5,7 @@ import re
 from dataclasses import replace
 from typing import Any
 
-from msp_policy import ChangeSet, redact_changeset, redact_plan, terraform_plan_to_changeset
+from msp_policy import ChangeSet, redact_changeset, redact_plan
 from msp_policy.redact import REDACTED
 
 _CHANGE_KEYS = {
@@ -128,6 +128,4 @@ def _relative_paths(prefix: tuple[str, ...], paths: tuple[tuple[str, ...], ...])
 
 def persisted_restore_evidence(finding) -> ChangeSet:
     raw = json.loads(finding.redacted_plan_json or "{}")
-    if "unit" in raw and "completeness" in raw:
-        return normalize_typed_evidence(raw, trusted_runner=True)
-    return terraform_plan_to_changeset(normalize_legacy_evidence(raw, trusted_runner=True), mode="restore_plan")
+    return normalize_typed_evidence(raw, trusted_runner=True)

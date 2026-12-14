@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import HTTPException
+from msp_policy import terraform_plan_to_changeset
 from msp_policy.operation import validate_operation
 
 from app.agents.patcher import build_patch_prompt
@@ -201,7 +202,8 @@ async def test_initial_workflow_rejects_scan_changed_during_generation(registry,
     settings = settings.model_copy(update={"github_repo": "", "github_token": ""})
     plan = redact_plan({"resource_drift": [{"address": finding.address, "type": finding.resource_type,
         "change": {"before": {"backup_retention_period": 1}, "after": {"backup_retention_period": 7}}}]})
-    finding.redacted_plan_json = json.dumps(plan)
+    plan = terraform_plan_to_changeset(plan)
+    finding.redacted_plan_json = json.dumps(plan.to_dict())
     finding.changes_json = json.dumps([{"path": "backup_retention_period", "before": 1, "after": 7}])
     finding.drift_hash = drift_hash(plan, [finding.address])
     store.save_finding(finding)
@@ -373,7 +375,8 @@ def test_large_optional_context_is_bounded_and_required_targets_are_not_cut():
     plan = {"resource_changes": [{"address": approval["address"], "change": {
         "before": {"description": "x" * 500000}, "after": {"description": "x" * 500000}}}]}
     finding = Finding(address=approval["address"], resource_type="aws_db_instance", root_dir="infra",
-                      redacted_plan_json=json.dumps(plan), fingerprint="fp", drift_hash="hash")
+                      redacted_plan_json=json.dumps(terraform_plan_to_changeset(plan).to_dict()),
+                      fingerprint="fp", drift_hash="hash")
     prompt = build_patch_prompt(finding, approved_adoptions=[approval])
     assert len(prompt.encode()) < MAX_PROMPT_BYTES and "entries omitted for size: 1" in prompt
     assert '"approved_target_value": 7' in prompt

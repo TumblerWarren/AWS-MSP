@@ -11,7 +11,7 @@ from typing import Any
 
 import hcl2
 from lark.exceptions import LarkError
-from msp_policy import redact_plan
+from msp_policy import ChangeSet, redact_changeset
 from msp_policy.adoption import MISSING, at, evidence_equivalent, path_label
 from .prompt_budget import bounded_context
 from .terraform_inputs import InputResolver
@@ -47,17 +47,17 @@ def adoption_plan_context(approvals: list[dict[str, Any]], plan_json: str) -> st
             fromfile=f"{label}: Terraform baseline", tofile=f"{label}: approved target",
         )
         lines.append("```diff\n" + "".join(diff).rstrip() + "\n```")
-    plan = redact_plan(json.loads(plan_json or "{}"))
+    plan = redact_changeset(ChangeSet.from_dict(json.loads(plan_json or "{}"))).to_dict()
     addresses = {item["address"] for item in approvals}
     context = {
         name: [entry for entry in plan.get(name, []) if entry.get("address") in addresses]
-        for name in ("resource_drift", "resource_changes")
+        for name in ("drift_entries", "resource_changes")
     }
     context, omitted = bounded_context(context)
     if any(context.values()) or omitted:
         lines.extend([
             "## Reviewed scan plan context (evidence only; not additional permission)",
-            "resource_drift: before = saved state, after = refreshed live AWS. "
+            "drift_entries.changes: before = saved state, after = refreshed live AWS. "
             "resource_changes: before = live AWS, after = what the reviewed baseline Terraform configuration "
             "would apply BEFORE this patch. This is the approved scan snapshot, not a fresh plan "
             "from the current PR checkout. That baseline plan can revert the changes you were asked "

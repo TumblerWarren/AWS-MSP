@@ -4,7 +4,7 @@ import copy
 import json
 
 import pytest
-from msp_policy import evaluate
+from msp_policy import evaluate, terraform_plan_to_changeset
 
 from app.agents.patcher import build_patch_prompt
 from app.agents.patcher_targets import literal_adoption_errors
@@ -47,7 +47,7 @@ def test_plan_context_labels_direction_and_redacts_secrets_without_adding_approv
         {"address": APPROVAL["address"], "type": "aws_db_instance", "change": change},
         {"address": "aws_instance.unselected", "change": {"actions": ["delete"]}},
     ]}
-    finding = Finding(address=APPROVAL["address"], root_dir="infra", redacted_plan_json=json.dumps(plan))
+    finding = Finding(address=APPROVAL["address"], root_dir="infra", redacted_plan_json=json.dumps(terraform_plan_to_changeset(plan).to_dict()))
     prompt = build_patch_prompt(finding, approved_adoptions=[APPROVAL])
     assert "private-fixture" not in prompt and "aws_instance.unselected" not in prompt
     assert "before = live AWS" in prompt and "BEFORE this patch" in prompt
@@ -189,7 +189,7 @@ def test_nested_sensitive_plan_context_does_not_expose_credentials():
         "actions": ["update"], "before": data, "after": data,
         "before_sensitive": {"settings": True}, "after_sensitive": {"settings": True},
     }}]}
-    finding = Finding(address=APPROVAL["address"], root_dir="infra", redacted_plan_json=json.dumps(plan))
+    finding = Finding(address=APPROVAL["address"], root_dir="infra", redacted_plan_json=json.dumps(terraform_plan_to_changeset(plan).to_dict()))
     prompt = build_patch_prompt(finding, approved_adoptions=[APPROVAL])
     assert "nested-secret-fixture" not in prompt and "masked-secret-fixture" not in prompt
 

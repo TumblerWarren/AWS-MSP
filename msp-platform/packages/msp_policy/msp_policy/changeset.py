@@ -522,6 +522,8 @@ class DriftEntry:
     before_sensitive_paths: tuple[tuple[str, ...], ...] = ()
     after_sensitive_paths: tuple[tuple[str, ...], ...] = ()
 
+    instance_disambiguator: str = ""
+    after_unknown_paths: tuple[tuple[str, ...], ...] = ()
     account_id: str | None = None
     region: str | None = None
     provider_config_key: str | None = None
@@ -541,6 +543,8 @@ class DriftEntry:
     def to_dict(self) -> dict[str, Any]:
         return {
             "address": self.address,
+            "instance_disambiguator": self.instance_disambiguator,
+            "after_unknown_paths": [list(p) for p in self.after_unknown_paths],
             "account_id": self.account_id,
             "region": self.region,
             "provider_config_key": self.provider_config_key,
@@ -567,6 +571,8 @@ class DriftEntry:
         ra = data.get("restore_actions")
         return cls(
             address=str(data["address"]),
+            instance_disambiguator=str(data.get("instance_disambiguator") or ""),
+            after_unknown_paths=tuple(tuple(str(s) for s in p) for p in (data.get("after_unknown_paths") or ())),
             account_id=data.get("account_id"),
             region=data.get("region"),
             provider_config_key=data.get("provider_config_key"),
@@ -1166,6 +1172,8 @@ def terraform_plan_to_changeset(
         drift_list.append(
             DriftEntry(
                 address=address,
+                instance_disambiguator=str(entry.get("deposed") or ""),
+                after_unknown_paths=tuple(tuple(p) for p in _marked_paths(change.get("after_unknown"))),
                 resource_type=rtype,
                 canonical_type=ctype,
                 name=str(entry.get("name") or ""),

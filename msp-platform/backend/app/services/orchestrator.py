@@ -42,7 +42,7 @@ from msp_policy import (
     terraform_plan_to_changeset,
     verification_unresolved,
 )
-from msp_policy.adoption import evidence_value, json_collection, known, leaves, unknown_at
+from msp_policy.adoption import evidence_value, json_collection, known, leaves
 from msp_policy.stacks import CANONICAL_ROOTS, validate_root_dir
 from msp_policy.static_check import agent_file_diff
 from starlette.concurrency import run_in_threadpool
@@ -93,25 +93,51 @@ def _utcnow() -> datetime:
 
 def _approved_adoptions(finding: Finding, selected_paths: list[str] | None) -> list[dict[str, Any]]:
     """Bind authorized display paths to literal keys and values in the observed plan."""
-    plan = json.loads(finding.redacted_plan_json)
-    matches = [
-        entry for entry in plan.get("resource_drift", [])
-        if entry.get("address") == finding.address and entry.get("mode", "managed") == "managed"
-    ]
+    try:
+        raw = json.loads(finding.redacted_plan_json)
+        if "unit" not in raw or "completeness" not in raw:
+            raise ValueError("Expected typed scan evidence")
+        plan = ChangeSet.from_dict(raw)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(409, "Sync a fresh drift scan before approving Terraform adoption.") from exc
+    matches = [entry for entry in plan.drift_entries if entry.address == finding.address]
+    resources = [entry for entry in plan.resource_changes if entry.address == finding.address]
     if (
-        finding.drift_kind != "modified" or len(matches) != 1 or matches[0].get("deposed")
-        or matches[0].get("type") != finding.resource_type or not plan.get("msp_redacted")
-        or plan.get("errored") or plan.get("complete") is False
+        finding.drift_kind != "modified" or len(matches) != 1 or matches[0].kind != "modified"
+        or matches[0].resource_type != finding.resource_type or not plan.redacted
+        or plan.completeness.errored or not plan.completeness.complete
+        or matches[0].instance_disambiguator or any(row.instance_disambiguator for row in resources)
         or drift_hash(plan, [finding.address]) != finding.drift_hash
     ):
         raise HTTPException(status_code=409, detail="Sync a fresh drift scan before approving Terraform adoption.")
 
-    change = matches[0].get("change", {})
+    entry = matches[0]
+    # Drift diffs retain literal paths and saved-state -> live values.
+    # resource_changes describe live -> configuration, the opposite direction.
+    values = {}
+    for diff in entry.changes:
+        for tail in leaves(diff.before, diff.after):
+            path = (*diff.path_segments, *tail)
+            values.setdefault(path, []).append((diff, tail))
+    # Typed diffs deduplicate tags_all. Recover a matching provider-computed twin
+    # only when the restore row confirms both exact reviewed values.
+    for path, candidates in list(values.items()):
+        if len(path) != 2 or path[0] not in ("tags", "tags_all") or len(candidates) != 1:
+            continue
+        twin = ("tags_all" if path[0] == "tags" else "tags", path[1])
+        diff, tail = candidates[0]
+        if twin not in values and any(
+            evidence_value(row.after, twin) == evidence_value(diff.before, tail)
+            and evidence_value(row.before, twin) == evidence_value(diff.after, tail)
+            for row in resources
+        ):
+            values[twin] = candidates
+
     reviewed = {item["path"] for item in json.loads(finding.changes_json)}
     requested = selected_paths if selected_paths is not None else sorted(reviewed)
     if not requested or len(set(requested)) != len(requested) or not set(requested) <= reviewed:
         raise HTTPException(status_code=422, detail="Select at least one distinct attribute from the reviewed drift.")
-    all_paths = list(leaves(change.get("before"), change.get("after")))
+    all_paths = list(values)
     approved: dict[tuple[str, ...], dict[str, Any]] = {}
 
     for label in requested:
@@ -125,13 +151,19 @@ def _approved_adoptions(finding: Finding, selected_paths: list[str] | None) -> l
             if twin in all_paths:
                 authorized_paths.append(twin)
         for authorized_path in authorized_paths:
-            if any(unknown_at(change.get(mask), authorized_path) for mask in (
-                "before_sensitive", "after_sensitive", "after_unknown",
-            )):
-                raise HTTPException(status_code=422, detail=f"Cannot adopt an unknown or sensitive value for {label}.")
-            old = evidence_value(change.get("before"), authorized_path)
-            new = evidence_value(change.get("after"), authorized_path)
-            if not known(old) or not known(new):
+            candidates = values[authorized_path]
+            if len(candidates) != 1:
+                raise HTTPException(422, f"Cannot identify a unique Terraform attribute for {label}.")
+            diff, tail = candidates[0]
+            masks = entry.before_sensitive_paths + entry.after_sensitive_paths + entry.after_unknown_paths + tuple(
+                mask for row in resources
+                for mask in row.before_sensitive_paths + row.after_sensitive_paths + row.after_unknown_paths
+            )
+            masked = any(authorized_path[:len(mask)] == mask or mask[:len(authorized_path)] == authorized_path
+                         for mask in masks)
+            old = evidence_value(diff.before, tail)
+            new = evidence_value(diff.after, tail)
+            if diff.sensitive or diff.unknown_after or masked or not known(old) or not known(new):
                 raise HTTPException(status_code=422, detail=f"Cannot adopt an unknown or sensitive value for {label}.")
             approved[authorized_path] = {
                 "address": finding.address,
@@ -368,7 +400,8 @@ class Orchestrator:
             ]
             if notices:
                 cs_redacted.engine_metadata["configuration_warnings"] = notices
-        changeset_json_str = json.dumps(cs_redacted.to_dict(), default=str)
+        plan = cs_redacted.to_dict()
+        changeset_json_str = json.dumps(plan, default=str)
 
         saved: list[Finding] = []
         for entry in entries:
@@ -377,7 +410,7 @@ class Orchestrator:
             resource_account = entry.account_id or account_id
             resource_region = entry.region or region
             changes_list = [c.to_dict() for c in entry.changes]
-            d_hash = drift_hash(cs_redacted if typed else plan, [entry.address])
+            d_hash = drift_hash(cs_redacted, [entry.address])
             fp = fingerprint(
                 commit_sha=commit_sha,
                 state_serial=state_serial,
@@ -1456,11 +1489,10 @@ class Orchestrator:
 
         # Deterministic pre-flight policy check on the finding's own redacted plan
         # (authoritative gate ALSO runs inside GitHub Actions on the live plan).
-        plan = json.loads(finding.redacted_plan_json or "{}")
-        single_resource_plan = dict(plan)
-        single_resource_plan["resource_changes"] = [
-            rc for rc in plan.get("resource_changes", []) if rc.get("address") == finding.address
-        ]
+        plan = persisted_restore_evidence(finding)
+        single_resource_plan = replace(plan, resource_changes=tuple(
+            rc for rc in plan.resource_changes if rc.address == finding.address
+        ))
         policy = evaluate(
             single_resource_plan,
             mode="restore",
@@ -3705,7 +3737,7 @@ class Orchestrator:
             plan_non_noop = {
                 rc.get("address")
                 for rc in plan.get("resource_changes", [])
-                if set((rc.get("change") or {}).get("actions") or ["no-op"]) - {"no-op", "read"} and rc.get("address")
+                if set(rc.get("actions") or ["no-op"]) - {"no-op", "read"} and rc.get("address")
             }
             targeted = bool(plan_non_noop - set(immediate_addrs))
             notes = "; ".join(f"{it['title']}: {sel.note.strip()}" for it, _, sel, _ in immediate_restore_items if sel.note.strip())

@@ -43,7 +43,7 @@ from .models import RepositoryDecisionRequest
 from .services.a2ui_compiler import compile_decision_surface
 from .services.aws_session import aws_credential_mode, has_aws_credentials
 from .services.orchestrator import Orchestrator
-from .services.scan_evidence import normalize_legacy_evidence, normalize_typed_evidence
+from .services.scan_evidence import normalize_typed_evidence
 from .store import Store
 
 
@@ -180,10 +180,7 @@ def _serialize_finding(
         report_payload = latest_report["report"] if latest_report else None
         plan = json.loads(f.redacted_plan_json or "{}")
         typed = json.loads(f.changeset_json or "{}")
-        base["redacted_plan"] = (
-            normalize_typed_evidence(plan, trusted_runner=True).to_dict()
-            if "unit" in plan and "completeness" in plan else normalize_legacy_evidence(plan, trusted_runner=True)
-        )
+        base["redacted_plan"] = normalize_typed_evidence(plan, trusted_runner=True).to_dict()
         base["changeset"] = normalize_typed_evidence(typed, trusted_runner=True).to_dict() if typed else {}
         base["investigations"] = [_serialize_investigation(i) for i in invs]
         base["remediations"] = [_serialize_remediation(r) for r in rems]

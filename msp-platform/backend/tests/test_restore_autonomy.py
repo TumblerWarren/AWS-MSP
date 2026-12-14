@@ -352,7 +352,7 @@ def test_a_state_serial_that_changed_since_the_selection_is_refused_at_both_chec
     fake_aws(monkeypatch, {f"restore-authorizations/{CORRELATION}.json": doc})
     with pytest.raises(ValueError, match="expected_serial"):
         central_runner._verify_restore_authorization(reviewed_plan=False, fetch=True)
-    runner_env(monkeypatch, tmp_path, REVIEWED_SERIAL="5")  # the live state moved before the plan
+    doc = runner_env(monkeypatch, tmp_path, REVIEWED_SERIAL="5")  # the live state moved before the plan
     fake_aws(monkeypatch, {f"restore-authorizations/{CORRELATION}.json": doc})
     with pytest.raises(ValueError, match="state lineage or serial"):
         central_runner._verify_restore_authorization(reviewed_plan=True, fetch=True)
