@@ -134,7 +134,10 @@ def _tag_operations(changeset):
                     not diff.path_segments or diff.path_segments[0] not in {"tags", "tagsAll"} or
                     diff.sensitive or diff.unknown_after for diff in change.attr_diffs
                 )):
-            raise ValueError(f"Pulumi Restore AWS is not supported for this engine yet for {change.address}")
+            paths = sorted({".".join(map(str, d.path_segments)) for d in change.attr_diffs})[:6]
+            raise ValueError(f"Pulumi Restore AWS is not supported for this engine yet for {change.address} "
+                             f"(actions={list(change.actions)}, changed={paths}); "
+                             "only tag-only updates of security groups and instances are restorable")
         before, after = change.before or {}, change.after or {}
         before_tags = before.get("tags") or {}
         after_tags = after.get("tags") or {}
