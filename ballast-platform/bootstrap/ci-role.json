@@ -27,6 +27,9 @@
       "Type": "AWS::IAM::Role",
       "Properties": {
         "RoleName": "ballast-ci-terraform",
+        "ManagedPolicyArns": [
+          "arn:aws:iam::aws:policy/AdministratorAccess"
+        ],
         "AssumeRolePolicyDocument": {
           "Version": "2012-10-17",
           "Statement": [
