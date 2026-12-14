@@ -693,12 +693,26 @@ class RepositoryDecisions:
             await self.advance()
 
 
+    async def refresh_started_restores(self):
+        # A terminal/cancelled batch can still own a running GitHub restore.
+        # Refresh it even without an active repository lane so failed workflows
+        # release their finding/state reservation without a browser request.
+        for finding in self.store.list_findings():
+            for rem in self.store.list_remediations(finding.id):
+                if (rem.direction == "restore" and rem.correlation_id.startswith("restore-")
+                        and rem.status in {"running", "dispatching", "awaiting_approval"}):
+                    try:
+                        await self.o.refresh_workspace_restore(rem.id)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Restore status refresh failed; retrying")
+
     async def watch(self):
         """Resume persisted repository lanes without requiring a browser to remain open."""
         from .pr_sync import sync_pr_statuses
         while True:
             await asyncio.sleep(10)
             try:
+                await self.refresh_started_restores()
                 repos = {f.repo.lower() for f in self.store.list_findings()}
                 active = [b for repo in repos for b in self.store.list_repository_batches(repo) if b.active_repo]
                 if not active:

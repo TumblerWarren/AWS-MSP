@@ -581,3 +581,27 @@ def test_refresh_checks_remaining_changes(tmp_path, monkeypatch, changed):
         assert store.list_repository_batches("acme/infra")[0].status == "needs_decisions"
     else:
         dispatch.assert_awaited_once()
+
+
+def test_watcher_refreshes_failed_restore_after_batch_becomes_inactive(tmp_path, monkeypatch):
+    from app.models import Remediation
+    store, orch, service = setup(tmp_path)
+    rem = store.save_remediation(Remediation(
+        finding_id="f0", direction="restore", status="running", correlation_id="restore-orphan",
+        bound_fingerprint="fp0", bound_drift_hash="drift0",
+    ))
+    store.save_repository_batch(RepositoryDecisionBatch(
+        repo="acme/infra", request_id="inactive", status="waiting_restore", active_repo=None,
+        lanes_json=json.dumps({"restore_runs": [{"remediation_id": rem.id}]}),
+    ))
+    async def refresh(remediation_id):
+        row = store.get_remediation(remediation_id)
+        row.status = "blocked"
+        store.save_remediation(row)
+    refresh_mock = AsyncMock(side_effect=refresh)
+    monkeypatch.setattr(orch, "refresh_workspace_restore", refresh_mock)
+    asyncio.run(service.refresh_started_restores())
+    refresh_mock.assert_awaited_once_with(rem.id)
+    assert store.get_remediation(rem.id).status == "blocked"
+    asyncio.run(service.refresh_started_restores())
+    assert refresh_mock.await_count == 1

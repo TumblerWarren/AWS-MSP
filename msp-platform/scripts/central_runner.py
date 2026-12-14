@@ -963,8 +963,8 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         encoding="utf-8",
     )
 
-    eval_target: Any = raw_head if isinstance(raw_head, dict) else preview_res.changeset
-    eval_base: Any = ctx.metadata.get("last_raw_baseline") if isinstance(ctx.metadata.get("last_raw_baseline"), dict) else preview_res.baseline_changeset
+    eval_target: Any = raw_head if engine == "terraform" and isinstance(raw_head, dict) else preview_res.changeset
+    eval_base: Any = ctx.metadata.get("last_raw_baseline") if engine == "terraform" and isinstance(ctx.metadata.get("last_raw_baseline"), dict) else preview_res.baseline_changeset
     if role == ROLE_TARGET:
         approved_adoptions = resolve_approved_adoptions(intent, mode="update") if engine not in _NON_HCL_GATED else None
         result = evaluate(
@@ -1439,7 +1439,8 @@ def cmd_restore_plan(target: dict[str, Any]) -> None:
         json.dumps(redact_changeset(preview_res.changeset).to_dict(), indent=2),
         encoding="utf-8",
     )
-    gate_target: Any = plan_raw if isinstance(plan_raw, dict) else preview_res.changeset
+    # Preserve engine-aware evidence hashes rather than re-reading as Terraform.
+    gate_target: Any = plan_raw if engine == "terraform" and isinstance(plan_raw, dict) else preview_res.changeset
     # The adapter marks a targeted ChangeSet. The raw plan dictionary carries no such mark, so pass the trusted flag.
     targeted = bool(target_addrs) or bool(preview_res.changeset.completeness.targeted)
     gate_res = evaluate(

@@ -155,7 +155,7 @@ def _restore_plan(*, complete: bool) -> dict:
     }
 
 
-def _run_restore_plan(monkeypatch, tmp_path, *, complete: bool, targeted: bool, allowed: list[str]):
+def _run_restore_plan(monkeypatch, tmp_path, *, complete: bool, targeted: bool, allowed: list[str], engine="terraform"):
     runner = central_runner
     commit = "a" * 40
     target = runner.parse_target({
@@ -163,6 +163,7 @@ def _run_restore_plan(monkeypatch, tmp_path, *, complete: bool, targeted: bool, 
         "region": "us-east-1", "state_bucket": "acme-tfstate", "state_key": "app.tfstate",
         "plan_role_arn": "arn:aws:iam::123456789012:role/msp-plan",
     }, require_revision=True)
+    target["engine"] = engine
     plan = _restore_plan(complete=complete)
     work = tmp_path / "work"
     work.mkdir()
@@ -174,7 +175,7 @@ def _run_restore_plan(monkeypatch, tmp_path, *, complete: bool, targeted: bool, 
     for key, value in {
         "RUNNER_TEMP": str(temp), "EXPECTED_COMMIT": commit, "EXPECTED_LINEAGE": "lin-1", "EXPECTED_SERIAL": "1",
         "ALLOWED_ADDRESSES": json.dumps(allowed), "TARGETED_RESTORE": "true" if targeted else "false",
-        "EXPECTED_DRIFT_HASH": drift_hash(redact_plan(plan), allowed), "GITHUB_OUTPUT": str(temp / "out.txt"),
+        "EXPECTED_DRIFT_HASH": drift_hash(terraform_plan_to_changeset(plan, unit=runner.target_to_bound_unit(target, engine=engine).identity), allowed), "GITHUB_OUTPUT": str(temp / "out.txt"),
         "MSP_TARGET": json.dumps({**target, "reviewed_identity": reviewed_identity(target)}),
     }.items():
         monkeypatch.setenv(key, value)
@@ -184,7 +185,7 @@ def _run_restore_plan(monkeypatch, tmp_path, *, complete: bool, targeted: bool, 
 
     def preview(unit, revision, ctx):
         ctx.metadata["last_raw_plan"] = plan
-        changeset = terraform_plan_to_changeset(plan, state=state, mode="restore_plan", targeted=bool(revision.target_addresses))
+        changeset = terraform_plan_to_changeset(plan, unit=unit.identity, state=state, mode="restore_plan", targeted=bool(revision.target_addresses))
         artifact = SimpleNamespace(local_path=saved, artifact_digest="b" * 64, metadata={})
         return PreviewResult(changeset=changeset, artifact=artifact)
 
@@ -1100,3 +1101,8 @@ def test_every_workflow_job_that_runs_adapter_credentials_can_mint_the_oidc_toke
     assert "Record the gated review manifest" not in names
     for name in ("REVIEWED_ADDRESSES", "REVIEWED_DRIFT_HASH", "REVIEWED_LINEAGE", "REVIEWED_SERIAL"):
         assert name in apply_job["env"]
+
+
+def test_opentofu_restore_preserves_engine_evidence_hash(monkeypatch, tmp_path):
+    policy = _run_restore_plan(monkeypatch, tmp_path, complete=True, targeted=True, allowed=[WEB], engine="opentofu")
+    assert policy["decision"] == "allow" and not _failed(policy)
