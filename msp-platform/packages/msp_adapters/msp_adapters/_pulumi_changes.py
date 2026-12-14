@@ -315,8 +315,14 @@ def preview_changeset(doc: dict[str, Any], *, unit: UnitIdentity, state: StateSn
         before = properties(old, prefer="outputs")
         after = properties(new, prefer="inputs")
         detail = next((s for _, s in reversed(group) if s.get("detailedDiff")), group[-1][1])
+        # A preview update step lists only planned properties in newState. Output-only values of the
+        # refreshed oldState (id, arn, ownerId, provider defaults) are not changes, so compare like for like.
+        compared = before
+        if actions == ("update",) and isinstance(before, dict) and isinstance(after, dict):
+            detailed_roots = {str(p).split(".")[0].split("[")[0] for p in (detail.get("detailedDiff") or {})}
+            compared = {k: v for k, v in before.items() if k in after or k in detailed_roots}
         diffs, before_secret, after_secret, unknown = _diff_attrs(
-            rtype, ctype, before, after, detail, replace_paths=replace_paths)
+            rtype, ctype, compared, after, detail, replace_paths=replace_paths)
         provider_id = (old or new or {}).get("id")
         change = ResourceChange(
             urn, rtype, ctype, name, actions, scope_path=(new or old or {}).get("parent"),

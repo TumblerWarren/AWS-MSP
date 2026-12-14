@@ -1120,3 +1120,18 @@ def test_bot_pr_cannot_add_dynamic_provider(adapter, tmp_path):
     result = _check(adapter, tmp_path, lambda p: (p / "index.ts").write_text(
         "new pulumi.dynamic.Resource(provider, 'resource', {});\n"))
     assert any("adds a dynamic provider" in error for error in result.errors)
+
+
+def test_update_preview_ignores_output_only_refreshed_values():
+    old = {"urn": SG, "type": "aws:ec2/securityGroup:SecurityGroup", "id": "sg-1",
+           "inputs": {"name": "sg", "tags": {"Environment": "dev"}},
+           "outputs": {"name": "sg", "id": "sg-1", "arn": "arn:aws:ec2:r:1:security-group/sg-1", "ownerId": "1",
+                       "revokeRulesOnDelete": False, "tags": {"Environment": "manual"}}}
+    new = {"urn": SG, "type": "aws:ec2/securityGroup:SecurityGroup", "id": "sg-1",
+           "inputs": {"name": "sg", "tags": {"Environment": "dev"}},
+           "outputs": {"name": "sg", "tags": {"Environment": "dev"}}}
+    step = {"op": "update", "urn": SG, "oldState": old, "newState": new,
+            "detailedDiff": {"tags.Environment": {"kind": "update"}}}
+    cs = preview_changeset({"steps": [step]}, unit=bound().identity, state=StateSnapshot(), mode="preview")
+    paths = {".".join(map(str, d.path_segments)) for d in cs.resource_changes[0].attr_diffs}
+    assert paths == {"tags.Environment"} or paths == {"tags"}
