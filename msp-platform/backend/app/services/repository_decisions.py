@@ -22,7 +22,13 @@ from .a2ui_compiler import compile_decision_surface
 from msp_policy.adoption import json_collection
 
 
+class BatchCancelled(Exception):
+    """A concurrent cancel must never be overwritten by an in-flight lane."""
+
+
 class RepositoryDecisions:
+    MAX_LANE_ATTEMPTS = 3
+
     def __init__(self, orchestrator):
         self.o = orchestrator
         self.store = orchestrator.store
@@ -73,6 +79,9 @@ class RepositoryDecisions:
                 "lanes": lanes, "audit": json.loads(batch.audit_json)}
 
     def save(self, batch, status=None, **lanes):
+        persisted = next((b for b in self.store.list_repository_batches(batch.repo) if b.id == batch.id), None)
+        if persisted and persisted.status == "cancelled" and status != "cancelled":
+            raise BatchCancelled()
         if status:
             batch.status = status
         state = json.loads(batch.lanes_json)
@@ -82,9 +91,44 @@ class RepositoryDecisions:
         audit.append({"status": batch.status, "lanes": list(lanes),
                       "at": datetime.now(timezone.utc).isoformat()})
         batch.audit_json = json.dumps(audit)
-        if batch.status in {"completed", "needs_decisions", "failed"}:
+        if batch.status in {"completed", "needs_decisions", "failed", "cancelled"}:
             batch.active_repo = None
         return self.store.save_repository_batch(batch)
+
+    def cancel(self, repo, batch_id, actor):
+        batch = next((b for b in self.store.list_repository_batches(repo) if b.id == batch_id), None)
+        if not batch:
+            raise HTTPException(404, "Repository batch not found")
+        if not batch.active_repo:
+            return self.result(batch)
+        lanes = json.loads(batch.lanes_json)
+        audit = json.loads(batch.audit_json)
+        audit.append({"event": "batch_cancelled", "actor": actor,
+                      "at": datetime.now(timezone.utc).isoformat(),
+                      "started_work": {k: lanes.get(k) for k in ("prs", "pr", "restore_runs", "update_operations")}})
+        batch.audit_json = json.dumps(audit)
+        self.save(batch, "cancelled", publication_lease=0,
+                  message="Batch cancelled. Already-started PRs and GitHub runs are unchanged.")
+        return self.result(batch)
+
+    async def lane_error(self, batch, exc):
+        if isinstance(exc, BatchCancelled):
+            return
+        lanes = json.loads(batch.lanes_json)
+        attempts = lanes.get("lane_attempts", 0) + 1
+        message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        self.save(batch, "waiting_error", lane_attempts=attempts, error=message, publication_lease=0)
+        stale = any(s in message.lower() for s in ("sync a fresh", "evidence changed", "stale evidence"))
+        if stale:
+            data = json.loads(batch.request_json)
+            selected = {e["finding_id"] for e in data["request"]["findings"]}
+            # Discard prepared patches: fresh evidence must compile a new plan.
+            try:
+                await self.refresh(batch, [f for f in self.findings(batch.repo) if f.id in selected])
+            except Exception as refresh_exc:
+                self.save(batch, "failed", error=str(refresh_exc), publication_lease=0)
+        elif attempts >= self.MAX_LANE_ATTEMPTS:
+            self.save(batch, "failed", message="Repository lane failed after bounded retries")
 
     async def submit(self, repo, req, actor, authorized_by):
         repo = repo.lower()
@@ -134,6 +178,7 @@ class RepositoryDecisions:
                 return self.result(prior)
             active = next((b for b in batches if b.active_repo), prior)
             raise HTTPException(409, {"message": "A repository fix is already running or waiting", "batch_id": active.id}) from None
+        self.save(batch, reviewed_changes={f.id: json.loads(f.changes_json) for f in findings})
         stale = [f for f in findings if f.id in by_id and (
             f.fingerprint != by_id[f.id].expected_fingerprint or
             self.surface(f)["decisionVersion"] != by_id[f.id].decision_version or
@@ -155,8 +200,7 @@ class RepositoryDecisions:
             else:
                 await self.dispatch(batch, req, actor, authorized_by)
         except Exception as exc:
-            self.save(batch, "waiting_error" if json.loads(batch.lanes_json).get("plan") else "failed", error=str(exc))
-            raise
+            await self.lane_error(batch, exc)
         return self.result(batch)
 
     async def refresh(self, batch, findings, *, held=False):
@@ -196,16 +240,30 @@ class RepositoryDecisions:
                     continue
                 evidence = json.loads(batch.evidence_json)
                 current = {f.id: f.drift_hash for f in self.findings(repo)}
-                if current != evidence:
+                reviewed = lanes.get("reviewed_changes", {})
+                def unchanged(fid, value):
+                    if evidence.get(fid) == value:
+                        return True
+                    # A subset of the exact reviewed changes may remain after refresh.
+                    f = self.store.get_finding(fid)
+                    changes = json.loads(f.changes_json)
+                    return bool(changes and fid in reviewed and all(c in reviewed[fid] for c in changes))
+                if any(fid not in evidence or not unchanged(fid, value) for fid, value in current.items()):
                     self.save(batch, "needs_decisions", message="New or changed drift needs an engineer decision")
                     continue
                 data = json.loads(batch.request_json)
                 req = RepositoryDecisionRequest.model_validate(data["request"])
+                req.findings = [entry for entry in req.findings if entry.finding_id in current]
                 for entry in req.findings:
                     f = self.store.get_finding(entry.finding_id)
+                    items = {it["item_id"] for it in self.surface(f)["compiledItems"]}
+                    entry.decision.selections = [sel for sel in entry.decision.selections if sel.item_id in items]
                     entry.decision.expected_fingerprint = f.fingerprint
                     entry.decision.decision_version = self.surface(f)["decisionVersion"]
-                await self.dispatch(batch, req, data["actor"], data["authorized_by"])
+                try:
+                    await self.dispatch(batch, req, data["actor"], data["authorized_by"])
+                except Exception as exc:
+                    await self.lane_error(batch, exc)
 
     async def dispatch(self, batch, req, actor, authorized_by):
         plan = {}
@@ -215,11 +273,20 @@ class RepositoryDecisions:
                 entry.decision.model_copy(update={"decided_by": actor}),
                 authorized_by=authorized_by, repository_plan=plan)
         self.save(batch, "running", plan=plan)
-        updates = plan.get("updates", [])
+        previous = json.loads(batch.lanes_json)
+        published = {u["finding_id"] for g in (previous.get("pr_groups") or [])
+                     if any(pr.get("group", "repo") == g["group"] for pr in previous.get("prs", []))
+                     for u in g["updates"]}
+        all_updates = plan.get("updates", [])
+        updates = [u for u in all_updates if u["finding_id"] not in published]
+        plan["updates"] = updates
+        completed_groups = [g for g in (previous.get("pr_groups") or [])
+                            if any(pr.get("group", "repo") == g["group"] for pr in previous.get("prs", []))]
+        self.save(batch, plan=plan, pr_groups=None if updates else completed_groups, completed_groups=completed_groups)
         def resource_key(f, address):
             return (f.root_dir, f.workspace, f.target_id, f.state_lineage, f.account_id, f.region, address)
         update_resources = {resource_key(self.store.get_finding(u["finding_id"]), address): group
-                            for group, selected in self.update_groups(updates).items()
+                            for group, selected in self.update_groups(all_updates).items()
                             for u in selected for address in u["scoped_addresses"]}
         held, immediate = [], []
         for restore in plan.get("restores", []):
@@ -235,7 +302,9 @@ class RepositoryDecisions:
                 immediate.append(restore)
         self.save(batch, held_restores=held)
         # Different-resource restores do not wait for patch generation or PR merge.
-        runs = await self.restore(immediate, actor, authorized_by)
+        runs = list(previous.get("restore_runs", []))
+        started = {fid for run in runs for fid in run["finding_ids"]}
+        runs += await self.restore([it for it in immediate if it["finding_id"] not in started], actor, authorized_by)
         self.save(batch, restore_runs=runs)
         if updates:
             await self.publish_groups(batch, updates, actor)
@@ -256,7 +325,7 @@ class RepositoryDecisions:
                 f.status = "deferred"
                 self.store.save_finding(f)
         if not updates:
-            self.save(batch, "waiting_restore" if runs else "completed")
+            self.save(batch, "waiting_pr" if previous.get("prs") else "waiting_restore" if runs else "completed")
 
     async def restore(self, items, actor, authorized_by):
         groups = {}
@@ -413,6 +482,7 @@ class RepositoryDecisions:
             self.save(batch, pr_groups=groups)
         prs = list(json.loads(batch.lanes_json).get("prs", []))
         for group in groups:
+            self.save(batch)
             if any(pr.get("group") == group["group"] for pr in prs):
                 continue
             if group["group"] == "repo" and len(groups) == 1:
@@ -421,7 +491,8 @@ class RepositoryDecisions:
                 pr = await self.publish(batch, group["updates"], actor, group=group["group"], prepared=group)
             prs.append({**pr, "group": group["group"]})
             self.save(batch, prs=prs, pr=prs[0])
-        self.save(batch, "waiting_pr", prs=prs, pr=prs[0])
+        completed = json.loads(batch.lanes_json).get("completed_groups", [])
+        self.save(batch, "waiting_pr", prs=prs, pr=prs[0], pr_groups=completed + groups)
 
     async def publish(self, batch, updates, actor, *, group="repo", prepared=None):
         first = self.store.get_finding(updates[0]["finding_id"])
@@ -494,13 +565,13 @@ class RepositoryDecisions:
         for repo in sorted(repos):
             for batch in self.store.list_repository_batches(repo):
                 try:
-                    await self._advance_batch(batch)
-                except Exception:
-                    logging.getLogger(__name__).exception(
-                        "Repository decision batch %s failed to advance for %s; continuing", batch.id, repo
-                    )
+                    await self.advance_batch(batch)
+                except Exception as exc:
+                    await self.lane_error(batch, exc)
 
-    async def _advance_batch(self, batch):
+    async def advance_batch(self, batch):
+        if not batch.active_repo:
+            return
         lanes = json.loads(batch.lanes_json)
         if batch.status in {"running", "waiting_error"}:
             if lanes.get("publication_lease", 0) > time.time():
@@ -534,7 +605,7 @@ class RepositoryDecisions:
                 elif operation.get("phase") in {"failed", "stale"}:
                     self.save(batch, final_status="needs_decisions",
                               message="Patch preparation ended; review the current drift and choose again")
-                    return
+                    continue
                 else:
                     busy = busy or operation.get("lease", 0) > time.time()
                     continue
@@ -553,6 +624,8 @@ class RepositoryDecisions:
                 self.save(batch, "waiting_restore" if lanes.get("restore_runs") else "needs_decisions")
             elif prs:  # legacy single-operation batches
                 self.save(batch, "waiting_pr")
+            else:
+                self.save(batch, "failed", message="No resumable repository plan")
         lanes = json.loads(batch.lanes_json)
         if batch.status == "waiting_pr":
             prs = lanes.get("prs") or ([lanes["pr"]] if lanes.get("pr") else [])

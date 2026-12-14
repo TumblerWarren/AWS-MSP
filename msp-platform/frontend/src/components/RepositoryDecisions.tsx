@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { errorMessage, repositoryDecisions, submitRepositoryDecisions } from "../api";
+import { cancelRepositoryDecisions, errorMessage, repositoryDecisions, submitRepositoryDecisions } from "../api";
 import type { RepositoryDecisionResult, RepositoryDecisionView, SelectedItemDecision } from "../types";
 
 type Lane = "restore_aws" | "terraform_pr" | "defer";
@@ -17,12 +17,12 @@ export function RepositoryDecisions({ repo, onBack }: { repo: string; onBack: ()
     let active = true;
     repositoryDecisions(repo).then(data => { if (active) {
       setView(data);
-      setResult(data.batches.find(b => !["completed", "needs_decisions", "failed"].includes(b.status)) ?? null);
+      setResult(data.batches.find(b => !["completed", "needs_decisions", "failed", "cancelled"].includes(b.status)) ?? null);
     } }).catch(e => { if (active) setError(errorMessage(e)); });
     return () => { active = false; };
   }, [repo]);
   useEffect(() => {
-    if (!result || ["completed", "needs_decisions", "failed"].includes(result.status)) return;
+    if (!result || ["completed", "needs_decisions", "failed", "cancelled"].includes(result.status)) return;
     const timer = window.setInterval(() => {
       repositoryDecisions(repo).then(data => {
         const current = data.batches.find(b => b.id === result.id);
@@ -73,13 +73,18 @@ export function RepositoryDecisions({ repo, onBack }: { repo: string; onBack: ()
     {error && <p role="alert">{error}</p>}
     {!view && !error && <p>Loading repository drift…</p>}
     {result ? <div role="status" className="console-review space-y-3">
+      {!["completed", "needs_decisions", "failed", "cancelled"].includes(result.status) && <button type="button" className="console-btn" disabled={busy} onClick={async () => {
+        setBusy(true); setError("");
+        try { setResult(await cancelRepositoryDecisions(repo, result.id)); }
+        catch (e) { setError(errorMessage(e)); } finally { setBusy(false); }
+      }}>Cancel batch</button>}
       <h3>Batch {result.id}: {result.status}</h3>
       {(result.lanes.prs ?? (result.lanes.pr ? [{ ...result.lanes.pr, group: "repo" }] : [])).map(pr => <p key={pr.number}><a href={pr.url} target="_blank" rel="noreferrer">Review {pr.group} PR #{pr.number}</a></p>)}
       {result.lanes.restore_runs?.map(run => <p key={run.remediation_id}>Restore run {run.remediation_id} · {run.finding_ids.length} resources · {run.status ?? "dispatched"} {run.url && <a href={run.url} target="_blank" rel="noreferrer">View run</a>}</p>)}
       {!!result.lanes.held_restores?.length && <p>{result.lanes.held_restores.length} restore items held until PR merge, then MSP rescans and runs them automatically if the selected drift still matches.</p>}
       {result.status === "refreshing" && <p>MSP is refreshing evidence. Unchanged choices continue automatically; new or changed drift needs a decision.</p>}
       <p>{result.lanes.message ?? result.lanes.error}</p>
-      {["needs_decisions", "completed", "failed"].includes(result.status) && <button type="button" className="console-btn" onClick={() => {
+      {["needs_decisions", "completed", "failed", "cancelled"].includes(result.status) && <button type="button" className="console-btn" onClick={() => {
         repositoryDecisions(repo).then(data => { setView(data); setResult(null); setChoices({}); setApprovedFields({}); setRequestId(crypto.randomUUID()); }).catch(e => setError(errorMessage(e)));
       }}>Review current repository drift</button>}
     </div> : <>

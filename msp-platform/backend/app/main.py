@@ -739,6 +739,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await RepositoryDecisions(o).submit(f"{owner}/{repo}", body,
             auth_actor or "local-engineer", engineer_session_actor(request))
 
+    @app.post("/api/repositories/{owner}/{repo}/decisions/{batch_id}/cancel")
+    async def cancel_repository_decisions(owner: str, repo: str, batch_id: str,
+        auth_actor: str | None = Depends(require_api_token), o: Orchestrator = Depends(get_orch)):
+        from .services.repository_decisions import RepositoryDecisions
+        return RepositoryDecisions(o).cancel(f"{owner}/{repo}", batch_id, auth_actor or "local-engineer")
+
     @app.post("/api/findings/{finding_id}/reconcile")
     async def reconcile_finding(
         finding_id: str,

@@ -249,3 +249,7 @@ export function submitRepositoryDecisions(repo: string, body: unknown) {
   return req<import("./types").RepositoryDecisionResult>(`/api/repositories/${repo.split("/").map(encodeURIComponent).join("/")}/decisions`,
     { method: "POST", body: JSON.stringify(body) });
 }
+
+export function cancelRepositoryDecisions(repo: string, batchId: string) {
+  return req<import("./types").RepositoryDecisionResult>(`/api/repositories/${repo.split("/").map(encodeURIComponent).join("/")}/decisions/${encodeURIComponent(batchId)}/cancel`, { method: "POST" });
+}

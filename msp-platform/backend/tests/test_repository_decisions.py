@@ -488,3 +488,96 @@ def test_advance_isolates_errors_across_repositories(tmp_path, monkeypatch):
     healthy = store.list_repository_batches("acme/other")[0]
     assert healthy.status == "needs_decisions"
     assert healthy.active_repo is None
+
+
+def test_cancel_releases_repository_and_preserves_started_work(tmp_path):
+    store, _, service = setup(tmp_path)
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra",
+        request_id="old", status="waiting_error", lanes_json=json.dumps({"prs": [{"number": 7}]})))
+    result = service.cancel("acme/infra", batch.id, "engineer")
+    assert result["status"] == "cancelled"
+    assert result["lanes"]["prs"] == [{"number": 7}]
+    assert any(a.get("event") == "batch_cancelled" for a in result["audit"])
+    asyncio.run(service.advance())
+    assert not store.list_repository_batches("acme/infra")[0].active_repo
+    assert asyncio.run(service.submit("acme/infra", request(service), "engineer", None))["status"] == "completed"
+
+
+def test_restart_stale_lane_refreshes_then_resumes_unchanged_choices(tmp_path, monkeypatch):
+    store, orch, service = setup(tmp_path)
+    req = request(service)
+    for f in service.findings("acme/infra"):
+        f.target_id = "target"
+        store.save_finding(f)
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra",
+        request_id="old", status="waiting_error",
+        request_json=json.dumps({"request": req.model_dump(mode="json"), "actor": "engineer", "authorized_by": None}),
+        evidence_json=json.dumps({f.id: f.drift_hash for f in service.findings("acme/infra")}),
+        lanes_json=json.dumps({"plan": {"updates": [{"finding_id": "f0"}]}})))
+    # A new service instance loads the persisted waiting_error batch after restart.
+    service = RepositoryDecisions(orch)
+    monkeypatch.setattr(service, "publish_groups", AsyncMock(side_effect=HTTPException(409, "Sync a fresh drift scan before approving Terraform adoption.")))
+    monkeypatch.setattr(orch, "_verified_target_for", lambda f: {"id": "target"})
+    monkeypatch.setattr(orch, "_dispatch_target_scan", AsyncMock())
+    monkeypatch.setattr(orch, "_watch_refresh_scan", AsyncMock())
+    monkeypatch.setattr(orch, "_background", lambda coro: coro.close())
+    monkeypatch.setattr(orch, "_review_error", lambda *args: None)
+    asyncio.run(service.advance())
+    assert store.list_repository_batches("acme/infra")[0].status == "refreshing"
+    f = store.get_finding("f1")
+    f.status = "resolved"
+    store.save_finding(f)
+    dispatch = AsyncMock()
+    monkeypatch.setattr(service, "dispatch", dispatch)
+    asyncio.run(service.resume("target"))
+    assert [e.finding_id for e in dispatch.call_args.args[1].findings] == ["f0"]
+
+
+def test_repeated_lane_errors_are_bounded_and_release_repository(tmp_path, monkeypatch):
+    store, _, service = setup(tmp_path)
+    store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra",
+        request_id="old", status="waiting_error", request_json=json.dumps({"actor": "engineer"}),
+        lanes_json=json.dumps({"plan": {"updates": [{"finding_id": "f0"}]}})))
+    monkeypatch.setattr(service, "publish_groups", AsyncMock(side_effect=RuntimeError("patch failed")))
+    for _ in range(5):
+        asyncio.run(service.advance())
+    batch = store.list_repository_batches("acme/infra")[0]
+    assert batch.status == "failed" and batch.active_repo is None
+    assert json.loads(batch.lanes_json)["lane_attempts"] == 3
+
+
+def test_cancel_cannot_be_overwritten_by_inflight_worker(tmp_path):
+    from app.services.repository_decisions import BatchCancelled
+    store, _, service = setup(tmp_path)
+    batch = store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra", request_id="old"))
+    service.cancel("acme/infra", batch.id, "engineer")
+    with pytest.raises(BatchCancelled):
+        service.save(batch, "running")
+    assert store.list_repository_batches("acme/infra")[0].status == "cancelled"
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_refresh_checks_remaining_changes(tmp_path, monkeypatch, changed):
+    store, orch, service = setup(tmp_path)
+    req = request(service)
+    reviewed = {f.id: json.loads(f.changes_json) for f in service.findings("acme/infra")}
+    evidence = {f.id: f.drift_hash for f in service.findings("acme/infra")}
+    f = store.get_finding("f0")
+    f.target_id = "target"
+    f.drift_hash = "new-hash"
+    if changed:
+        f.changes_json = json.dumps([{"path": "instance_type", "before": "t3.micro", "after": "t3.large"}])
+    store.save_finding(f)
+    store.save_repository_batch(RepositoryDecisionBatch(repo="acme/infra", active_repo="acme/infra",
+        request_id="old", status="refreshing", evidence_json=json.dumps(evidence),
+        request_json=json.dumps({"request": req.model_dump(mode="json"), "actor": "engineer", "authorized_by": None}),
+        lanes_json=json.dumps({"pending_targets": ["target"], "reviewed_changes": reviewed})))
+    monkeypatch.setattr(orch, "_review_error", lambda *args: None)
+    dispatch = AsyncMock()
+    monkeypatch.setattr(service, "dispatch", dispatch)
+    asyncio.run(service.resume("target"))
+    if changed:
+        dispatch.assert_not_awaited()
+        assert store.list_repository_batches("acme/infra")[0].status == "needs_decisions"
+    else:
+        dispatch.assert_awaited_once()
