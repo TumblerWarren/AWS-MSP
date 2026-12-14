@@ -1,6 +1,6 @@
 # Single-repository member-account live validation
 
-14 December 2026. In progress; not a complete A-F pass yet.
+14 December 2026. Partial acceptance; A-C, member-root Restore and member-account investigation passed. Update IaC and grouped cross-account Restore remain blocked.
 
 Repository: `TumblerWarren/msp-iac-test-member`, roots `stacks/member` and `stacks/two-accounts`, region `ap-south-1`.
 Member account `334741109785`; hub `135443845882`.
@@ -33,3 +33,15 @@ E, F, grouped restore regression and final clean scans remain outstanding. Priva
 - E blocked reproducibly: fresh member and two-account scans [49258511603](https://github.com/TumblerWarren/msp-iac-test-member/actions/runs/49258511603) / [49258517988](https://github.com/TumblerWarren/msp-iac-test-member/actions/runs/49258517988) were ingested, then repository Update IaC returned 409 `Sync a fresh drift scan before approving Terraform adoption`. Stored evidence is typed ChangeSet (`unit`, `drift_entries`, `redacted`); `_approved_adoptions` still inspects legacy `resource_drift` / `msp_redacted`. Reported to lead for fix.
 - Restore grouping fix `f1e7013` shipped by lead's agent. Dispatched [49259095543](https://github.com/TumblerWarren/AWS-MSP/actions/runs/49259095543) when previous deployment completed; live regression pending.
 - Documentation-only validation: `pytest -q -p no:cacheprovider -k doc`: 18 passed, 1308 deselected.
+
+## Clean checkpoint and blockers (10:07 UTC)
+
+- Refreshed workflow installation [PR 5](https://github.com/TumblerWarren/msp-iac-test-member/pull/5) merged at `f00b032`, caller ref `816f7ba` includes restore grouping fix `f1e7013`.
+- Original grouped regression re-created both two-account log changes and scanned them, but repository submit and targeted `/api/remediations/restore-workspace` both refused HTTP 409 due to active Update IaC batch `8c61a3d8bd6f4162818aecbb9901e742` (`waiting_error`). No guard bypass attempted. There is no exposed cancellation route for this stuck batch: product gap recorded for lead decision. Lead owns adoption fix and batch recovery; grouped live pass is not claimed.
+- Platform deploy [49259095543](https://github.com/TumblerWarren/AWS-MSP/actions/runs/49259095543) failed at coding-sandbox verification, although the new app image and caller ref became active. Lead identified an orphan sandbox slot after ECS replacement; recovery code `535378e` is on master. Per lead instruction, no further deploy until typed-plan adoption fix lands, then deploy both together.
+- Cleanup through repository own deploy workflow: member [49260688900](https://github.com/TumblerWarren/msp-iac-test-member/actions/runs/49260688900), two-account [49260692742](https://github.com/TumblerWarren/msp-iac-test-member/actions/runs/49260692742), both success. No stack destroyed.
+- Profile-member readback: member log 14 days, two-account member log 14 days, both queues VisibilityTimeout 60, SNS display `MSP Test Member Alerts`; hub readback two-account hub log 14 days. Matches committed prod.tfvars.
+- Clean final checkpoint `scan-ace48ab8` / [49261121556](https://github.com/TumblerWarren/msp-iac-test-member/actions/runs/49261121556): completed, zero findings.
+- Clean final checkpoint `scan-de400e78` / [49261127613](https://github.com/TumblerWarren/msp-iac-test-member/actions/runs/49261127613): completed, zero findings.
+
+Remaining: deploy sandbox recovery plus typed-plan adoption fix, recover waiting batch, re-inject and prove grouped cross-account restore, complete E on both roots and rescan clean. F persistence through fresh scans/new findings passed; persistence through a successful Update IaC action is not yet proven. Documentation checks after rebase: 18 passed, 1314 deselected.
