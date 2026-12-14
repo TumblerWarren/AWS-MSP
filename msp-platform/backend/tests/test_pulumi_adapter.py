@@ -616,6 +616,9 @@ def test_program_command_isolation(tmp_path):
     assert "--network=msp-egress" in command and "HTTPS_PROXY=http://proxy:3128" in command
     assert any(c.startswith("type=bind") and c.endswith("dst=/source,readonly") for c in command)
     assert any(c.endswith("dst=/out,readonly") for c in command)
+    assert "--entrypoint=/bin/sh" in command
+    assert "/tmp/work" in command
+    assert any('cp -a /source/. /tmp/work/' in c and 'exec pulumi "$@"' in c for c in command)
     assert any(c.startswith("/tmp/pulumi-home:rw,nosuid,nodev") for c in command)
     assert any(c.endswith("dst=/tmp/pulumi-home/plugins,readonly") for c in command)
     assert "--cap-drop=ALL" in command and "--read-only" in command and "AWS_EC2_METADATA_DISABLED=true" in command

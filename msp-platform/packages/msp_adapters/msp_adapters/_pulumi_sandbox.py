@@ -131,7 +131,11 @@ def pulumi_command(
     if hasattr(os, "getuid") and hasattr(os, "getgid"):
         home_opts += f",uid={os.getuid()},gid={os.getgid()}"
     command.extend(["--tmpfs", f"/tmp/pulumi-home:{home_opts}"])
-    command.extend(["--entrypoint=pulumi", "--workdir", cwd])
+    if cwd != "/source" and not cwd.startswith("/source/"):
+        raise ValueError("Pulumi working directory must be inside /source")
+    # The CLI saves stack configuration even for read-only refresh previews.
+    # Keep the reviewed host projection immutable; writes live only in container tmpfs.
+    command.extend(["--entrypoint=/bin/sh", "--workdir", "/tmp"])
     command.extend(_bind(source, "/source", readonly=True))
     command.extend(_bind(plugins, PLUGIN_MOUNT, readonly=True))
     if out_dir is not None:
@@ -155,7 +159,8 @@ def pulumi_command(
         if not _ENV_NAME.fullmatch(key) or key.startswith("AWS_"):
             raise ValueError(f"Refusing to pass secret variable {key}")
         command.extend(["-e", key])
-    command.extend([img, *args])
+    command.extend([img, "-ec", 'mkdir -p /tmp/work; cp -a /source/. /tmp/work/; cd "$1"; shift; exec pulumi "$@"',
+                    "msp-pulumi", "/tmp/work" + cwd[len("/source"):], *args])
     return command
 
 
