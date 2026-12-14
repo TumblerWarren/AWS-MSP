@@ -16,8 +16,8 @@ MSP's approved plan/apply role configuration.
 The plan role needs, on the bound stack ARN:
 
 - `cloudformation:DescribeStacks`, `GetTemplate`, `ListStackResources`,
-  `DetectStackDrift`, `DescribeStackResourceDrifts`, `CreateChangeSet`,
-  `DescribeChangeSet`, and `DeleteChangeSet`.
+  `DetectStackDrift`, `DetectStackResourceDrift`, `DescribeStackResourceDrifts`,
+  `CreateChangeSet`, `DescribeChangeSet`, and `DeleteChangeSet`.
 - `cloudformation:DescribeStackDriftDetectionStatus` on `*` (this polling API
   has no resource-level permission).
 - Read-only service actions for the stack's resource types. The adapter's

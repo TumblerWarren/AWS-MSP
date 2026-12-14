@@ -212,9 +212,12 @@ resource "aws_iam_role_policy" "ci_plan_spoke_assume" {
 
 data "aws_iam_policy_document" "ci_plan_cloudformation" {
   statement {
-    sid       = "CloudFormationDriftDetection"
-    effect    = "Allow"
-    actions   = ["cloudformation:DetectStackDrift"]
+    sid    = "CloudFormationDriftDetection"
+    effect = "Allow"
+    actions = [
+      "cloudformation:DetectStackDrift",
+      "cloudformation:DetectStackResourceDrift",
+    ]
     resources = ["arn:aws:cloudformation:*:${data.aws_caller_identity.current.account_id}:stack/*/*"]
   }
 

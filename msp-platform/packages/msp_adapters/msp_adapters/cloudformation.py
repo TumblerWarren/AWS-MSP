@@ -184,7 +184,8 @@ class CloudFormationAdapter(StackInputs):
         stmts = [
             {"Effect": "Allow", "Action": [
                 "cloudformation:DescribeStacks", "cloudformation:GetTemplate", "cloudformation:ListStackResources",
-                "cloudformation:DetectStackDrift", "cloudformation:DescribeStackResourceDrifts",
+                "cloudformation:DetectStackDrift", "cloudformation:DetectStackResourceDrift",
+                "cloudformation:DescribeStackResourceDrifts",
             ], "Resource": stack},
             # The polling API does not support resource-level IAM permissions.
             {"Effect": "Allow", "Action": "cloudformation:DescribeStackDriftDetectionStatus", "Resource": "*"},

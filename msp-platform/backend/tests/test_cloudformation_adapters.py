@@ -496,7 +496,17 @@ def test_drift_inventory_mismatch_fails_closed(tmp_path, monkeypatch):
 
 def test_apply_policy_limits_execution_to_bound_stack():
     unit = _bound("cloudformation")
-    policy = get_adapter("cloudformation").session_policy(unit, "apply")
+    adapter = get_adapter("cloudformation")
+    for phase in ("verify", "drift", "preview", "apply"):
+        pol = adapter.session_policy(unit, phase)
+        allowed = {
+            act
+            for stmt in pol["Statement"]
+            if stmt["Effect"] == "Allow"
+            for act in (stmt["Action"] if isinstance(stmt["Action"], list) else [stmt["Action"]])
+        }
+        assert {"cloudformation:DetectStackDrift", "cloudformation:DetectStackResourceDrift"} <= allowed
+    policy = adapter.session_policy(unit, "apply")
     execution, = [s for s in policy["Statement"] if s["Effect"] == "Allow" and
                   "cloudformation:ExecuteChangeSet" in s["Action"]]
     assert execution["Resource"] == STACK
