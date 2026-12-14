@@ -191,12 +191,13 @@ class CloudFormationAdapter(StackInputs):
             {"Effect": "Allow", "Action": "cloudformation:DescribeStackDriftDetectionStatus", "Resource": "*"},
         ]
         if phase in {"preview", "apply"}:
+            stmts.append({"Effect": "Allow", "Action": ["cloudformation:DescribeChangeSet"], "Resource": stack})
             change_prefix = "msp-restore-*" if phase == "apply" else "msp-*"
-            actions = ["cloudformation:DescribeChangeSet"]
-            if phase == "preview":
-                actions.extend(["cloudformation:CreateChangeSet", "cloudformation:DeleteChangeSet"])
-            else:
-                actions.append("cloudformation:ExecuteChangeSet")
+            actions = (
+                ["cloudformation:CreateChangeSet", "cloudformation:DeleteChangeSet"]
+                if phase == "preview"
+                else ["cloudformation:ExecuteChangeSet"]
+            )
             stmts.append({"Effect": "Allow", "Action": actions, "Resource": stack, "Condition": {
                 # Callers use the immutable ARN after CreateChangeSet. IAM can
                 # receive either the name or ARN in this request condition.
@@ -311,13 +312,16 @@ class CloudFormationAdapter(StackInputs):
         }
         return inventory
 
+    def _templates_match(self, expected, deployed):
+        return expected == deployed
+
     def drift(self, unit, ctx):
         client = self._client(unit, ctx)
         stack, template, snapshot = self._snapshot(client, unit, ctx.metadata.get("commit_sha", unit.revision))
         prepared = self._prepared(ctx)
         cs = self._detect_drift(client, unit, stack, snapshot, self._deadline(ctx), template)
         self._assert_state(client, unit, snapshot)
-        return replace(cs, engine_metadata={"git_template_diverged": prepared["template"] != template})
+        return replace(cs, engine_metadata={"git_template_diverged": not self._templates_match(prepared["template"], template)})
 
     def _detect_drift(self, client, unit, stack, snapshot, deadline, template):
         stack_id = stack["StackId"]
@@ -535,8 +539,8 @@ class CloudFormationAdapter(StackInputs):
                 params.append({"ParameterKey": key, "ParameterValue": overrides[key]})
             elif key in previous:
                 params.append({"ParameterKey": key, "UsePreviousValue": True})
-        if restore and (template != deployed or any(previous.get(k, {}).get("ParameterValue") != v
-                                                     for k, v in overrides.items())):
+        if restore and (not self._templates_match(template, deployed) or any(
+                previous.get(k, {}).get("ParameterValue") != v for k, v in overrides.items())):
             raise ValueError("Restore requires the exact deployed CloudFormation template and parameters")
         body = json.dumps(template, allow_nan=False, separators=(",", ":"))
         if not restore and len(body.encode()) > 51_200:
@@ -553,6 +557,7 @@ class CloudFormationAdapter(StackInputs):
             kwargs["TemplateBody"] = body
         change_id = client.create_change_set(**kwargs)["Id"]
         retain = False
+        failed = False
         try:
             descriptions = self._description(client, stack_id, change_id, deadline)
             cs = self._normalize(unit, snapshot, descriptions, evidence, restore=restore,
@@ -567,9 +572,16 @@ class CloudFormationAdapter(StackInputs):
                 )
                 retain = True
             return cs, artifact
+        except Exception:
+            failed = True
+            raise
         finally:
             if not retain:
-                client.delete_change_set(StackName=stack_id, ChangeSetName=change_id)
+                try:
+                    client.delete_change_set(StackName=stack_id, ChangeSetName=change_id)
+                except Exception:
+                    if not failed:
+                        raise
 
     def discard_review(self, unit, artifact, ctx):
         self._client(unit, ctx).delete_change_set(StackName=artifact.state.lineage, ChangeSetName=artifact.remote_ref)

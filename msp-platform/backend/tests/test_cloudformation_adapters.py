@@ -506,12 +506,38 @@ def test_apply_policy_limits_execution_to_bound_stack():
             for act in (stmt["Action"] if isinstance(stmt["Action"], list) else [stmt["Action"]])
         }
         assert {"cloudformation:DetectStackDrift", "cloudformation:DetectStackResourceDrift"} <= allowed
+    for phase in ("preview", "apply"):
+        pol = adapter.session_policy(unit, phase)
+        describe_stmts = [
+            s for s in pol["Statement"]
+            if s["Effect"] == "Allow" and "cloudformation:DescribeChangeSet" in s["Action"]
+        ]
+        assert len(describe_stmts) == 1
+        assert describe_stmts[0]["Resource"] == STACK
+        assert "Condition" not in describe_stmts[0]
     policy = adapter.session_policy(unit, "apply")
     execution, = [s for s in policy["Statement"] if s["Effect"] == "Allow" and
                   "cloudformation:ExecuteChangeSet" in s["Action"]]
     assert execution["Resource"] == STACK
     names = execution["Condition"]["StringLike"]["cloudformation:ChangeSetName"]
     assert names == ["msp-restore-*", STACK.split(":stack/")[0] + ":changeSet/msp-restore-*/*"]
+
+
+def test_sam_restore_tolerates_sam_resource_id_metadata(tmp_path, monkeypatch):
+    adapter, unit, ctx, fake = _prepare(tmp_path, "sam", monkeypatch)
+    for logical_id, resource in fake.template["Resources"].items():
+        resource["Metadata"] = {"SamResourceId": logical_id}
+    fake.drift_status = "MODIFIED"
+    scanned = adapter.drift(unit, ctx)
+    assert scanned.engine_metadata["git_template_diverged"] is False
+    res = adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
+    assert res.artifact is not None
+
+    # Real template divergence (other Metadata keys) still fails closed.
+    first_id = next(iter(fake.template["Resources"]))
+    fake.template["Resources"][first_id]["Metadata"]["Extra"] = "drift"
+    with pytest.raises(ValueError, match="exact deployed CloudFormation template"):
+        adapter.preview(unit, RevisionSpec(REV, "restore", ("Database",)), ctx)
 
 
 def test_cdk_lockfile_allows_nested_bundled_dependencies():

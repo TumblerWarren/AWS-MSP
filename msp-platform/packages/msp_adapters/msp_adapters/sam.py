@@ -1,6 +1,7 @@
 ﻿"""AWS SAM templates use CloudFormation's Serverless transform without SAM build/deploy."""
 from __future__ import annotations
 
+import copy
 import re
 import shlex
 import tomllib
@@ -113,6 +114,21 @@ class SamAdapter(CloudFormationAdapter):
         if not self._detect_template(template):
             notices.append("The bound SAM template does not declare the AWS Serverless transform.")
         return notices
+
+    def _normalize_sam_template(self, template):
+        normalized = copy.deepcopy(template)
+        for logical_id, resource in (normalized.get("Resources") or {}).items():
+            if not isinstance(resource, dict):
+                continue
+            metadata = resource.get("Metadata")
+            if isinstance(metadata, dict) and "SamResourceId" in metadata and metadata["SamResourceId"] == logical_id:
+                metadata.pop("SamResourceId")
+                if not metadata:
+                    resource.pop("Metadata", None)
+        return normalized
+
+    def _templates_match(self, expected, deployed):
+        return self._normalize_sam_template(expected) == self._normalize_sam_template(deployed)
 
     def _parameters(self, unit, ctx):
         overrides = super()._parameters(unit, ctx)
