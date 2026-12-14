@@ -210,3 +210,51 @@ def test_typed_multi_account_scan_resolves_adopted_resource(tmp_path, found, sca
     meta = {**meta, "state_serial": scanned, "reviewed_identity": reviewed_identity(payload, "lin", scanned, None)}
     assert orch._ingest_workflow_report(clean.to_dict(), meta, target["repo"], run) == []
     assert store.get_finding(finding.id).status == "resolved"
+
+
+@pytest.mark.parametrize("scan,expected", [("clean", "resolved"), ("unchecked", "open"), ("still_drifted", "open")])
+def test_complete_cloudformation_drift_scan_resolves_in_sync_finding(tmp_path, scan, expected):
+    from datetime import datetime, timezone
+    from dataclasses import replace
+    from app.config import Settings
+    from app.services.orchestrator import Orchestrator
+    from app.store import Store
+    from test_restore_autonomy import TF_TARGET, REVIEWED
+    from test_central_runner import reviewed_identity
+    from msp_adapters import get_adapter
+    from msp_policy.changeset import Completeness, StateSnapshot
+
+    cfg = Settings(_env_file=None, database_url=f"sqlite:///{tmp_path / 'cfn.db'}",
+                   github_repo="acme/worker", github_default_branch="main", github_token="test")
+    store = Store(cfg.database_url)
+    store.init_db()
+    target = {**TF_TARGET, "engine_config": {"provider_roles": ROLES}}
+    store.insert_targets([target])
+    orch = Orchestrator(store, cfg)
+    payload = orch._target_payload(target)
+    unit = get_adapter().validate_binding(payload)
+    raw = ec2_tag_drift_plan()
+    address = raw["resource_drift"][0]["address"]
+    raw["configuration"] = {"root_module": {"resources": [{"address": address, "provider_config_key": "aws.shared"}]}}
+    old_serial = "2026-12-14T10:21:15.178000+00:00"
+    cs = redact_changeset(terraform_plan_to_changeset(raw, unit=unit.identity, state=StateSnapshot(lineage="lin", serial=old_serial), provider_roles=ROLES))
+    meta = {"provider_roles_bound": True, "target_id": target["id"], "repo": target["repo"], "root_dir": ".",
+            "workspace": "default", "account_id": target["account_id"], "region": target["region"],
+            "state_lineage": "lin", "state_serial": old_serial, "commit_sha": REVIEWED, "workflow": "central-drift-check",
+            "run_id": "17", "ref": "refs/heads/main", "reviewed_identity": reviewed_identity(payload, "lin", old_serial, None)}
+    run = {"head_branch": "main", "id": 17, "status": "completed", "conclusion": "success"}
+    finding = orch._ingest_workflow_report(cs.to_dict(), meta, target["repo"], run)[0]
+    finding.updated_at = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    finding.engine = "cloudformation"
+    store.save_finding(finding)
+    # A clean CloudFormation drift scan has no entry for an in-sync resource and no no-op rows.
+    entries = cs.drift_entries if scan == "still_drifted" else ()
+    completeness = Completeness(scan != "unchecked", False, False,
+                                unchecked_resources=(address,) if scan == "unchecked" else ())
+    clean = replace(cs, unit=replace(cs.unit, engine="cloudformation"), mode="drift", completeness=completeness,
+                    timestamp=datetime.now(timezone.utc).isoformat(), drift_entries=entries, resource_changes=())
+    new_serial = "2026-12-14T13:30:00+00:00"
+    meta = {**meta, "state_serial": new_serial, "reviewed_identity": reviewed_identity(payload, "lin", new_serial, None)}
+    orch._ingest_workflow_report(clean.to_dict(), meta, target["repo"], run)
+    assert store.get_finding(finding.id).status == expected
+

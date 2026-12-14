@@ -1070,14 +1070,24 @@ class Orchestrator:
                 observed = datetime.fromisoformat(str(cs.timestamp).replace("Z", "+00:00"))
             except (ValueError, TypeError):
                 observed = None
+            # CloudFormation drift detection reports only drifted resources, so an in-sync resource has no
+            # no-op row. A complete drift scan that lists no entry for the address is the clean evidence.
+            stack_scan_complete = (
+                str(cs.unit.engine) in ("cloudformation", "sam") and cs.mode == "drift"
+                and cs.completeness.complete and not cs.completeness.errored
+                and not cs.completeness.unchecked_resources
+            )
+            drifted_addresses = {entry.address for entry in cs.drift_entries}
             if observed and observed.tzinfo and observed <= _utcnow():
-                for finding in self.store.list_findings() if clean else ():
+                for finding in self.store.list_findings() if (clean or stack_scan_complete) else ():
                     row = clean.get(finding.address)
-                    if (row and finding.target_id == meta.get("target_id") and finding.repo.lower() == repo.lower()
+                    stack_clean = (stack_scan_complete and finding.address not in drifted_addresses
+                                   and finding.engine == str(cs.unit.engine))
+                    if ((row or stack_clean) and finding.target_id == meta.get("target_id") and finding.repo.lower() == repo.lower()
                             and finding.root_dir == meta.get("root_dir") and finding.workspace == meta.get("workspace", "default")
                             and json.loads(finding.reviewed_identity_json or "{}").get("binding_hash") == report_meta["reviewed_identity"].get("binding_hash")
                             and finding.state_lineage == meta.get("state_lineage")
-                            and _serial_not_after(finding.state_serial, meta.get("state_serial")) and finding.resource_id == row.provider_native_id
+                            and _serial_not_after(finding.state_serial, meta.get("state_serial")) and (stack_clean or finding.resource_id == row.provider_native_id)
                             and finding.status != "resolved" and finding.updated_at.replace(tzinfo=timezone.utc) < observed):
                         self.store.resolve_from_report(finding, meta)
                         self.operations.observe(self.store.get_finding(finding.id), timestamp=cs.timestamp,
