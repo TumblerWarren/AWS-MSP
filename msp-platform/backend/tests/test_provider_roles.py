@@ -238,7 +238,7 @@ def test_complete_cloudformation_drift_scan_resolves_in_sync_finding(tmp_path, s
     raw["configuration"] = {"root_module": {"resources": [{"address": address, "provider_config_key": "aws.shared"}]}}
     old_serial = "2026-12-14T10:21:15.178000+00:00"
     cs = redact_changeset(terraform_plan_to_changeset(raw, unit=unit.identity, state=StateSnapshot(lineage="lin", serial=old_serial), provider_roles=ROLES))
-    meta = {"provider_roles_bound": True, "target_id": target["id"], "repo": target["repo"], "root_dir": ".",
+    meta = {"engine": "cloudformation", "target_id": target["id"], "repo": target["repo"], "root_dir": ".",
             "workspace": "default", "account_id": target["account_id"], "region": target["region"],
             "state_lineage": "lin", "state_serial": old_serial, "commit_sha": REVIEWED, "workflow": "central-drift-check",
             "run_id": "17", "ref": "refs/heads/main", "reviewed_identity": reviewed_identity(payload, "lin", old_serial, None)}

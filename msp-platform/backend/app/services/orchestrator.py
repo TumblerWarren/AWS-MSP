@@ -1054,7 +1054,8 @@ class Orchestrator:
                 self.store.transition_target(verified_target["id"], verified_target, {
                     "scan_review_error": {"run_id": str(run.get("id")), "reason": review_error, "at": _utcnow().isoformat()},
                 })
-        if meta.get("provider_roles_bound") and "unit" in plan and "reviewed_identity" in report_meta:
+        if ((meta.get("provider_roles_bound") or meta.get("engine") in ("cloudformation", "sam"))
+                and "unit" in plan and "reviewed_identity" in report_meta):
             # A multi-account scan keeps the typed evidence: the legacy redactor drops provider keys.
             # A target and address identify the resource even when its account differs from the hub.
             cs = normalize_typed_evidence(plan, trusted_runner=True)
