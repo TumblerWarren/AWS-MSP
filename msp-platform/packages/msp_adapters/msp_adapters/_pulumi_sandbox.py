@@ -147,6 +147,7 @@ def pulumi_command(
             command.extend(["-e", key])
     fixed = {
         "AWS_EC2_METADATA_DISABLED": "true", "HOME": "/tmp", "PULUMI_HOME": "/tmp/pulumi-home",
+        "USER": "pulumi", "LOGNAME": "pulumi",  # pulumi up records the user, and the container uid has no passwd entry
         "PULUMI_SKIP_UPDATE_CHECK": "true", "PULUMI_DISABLE_CI_DETECTION": "true",
         "HTTPS_PROXY": proxy, "HTTP_PROXY": proxy, "NO_PROXY": "", **env,
     }
