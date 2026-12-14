@@ -28,8 +28,11 @@ Passed A-F earlier and is clean. Evidence from the repo's Actions history: deplo
 ## MSP fixes behind these results
 
 - b8af6fa fix(engines): OpenTofu minimal TLS and detection, Terragrunt render, egress and patching.
-- 113ffe3, 3b42075, a486ab7: later engine and sandbox fixes used in these runs (see `git log` for their subjects).
+- 113ffe3 accept OpenTofu drift plans that omit `complete` when `errored` is false.
+- 3b42075 pass proxy env vars after `env -i` in sandbox setup.
+- a486ab7 engine-aware policy evidence and refresh of orphaned restore runs.
 
 ## Left
 
 Nothing open. Stacks are deployed, with no injected drift.
+
