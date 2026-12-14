@@ -194,12 +194,15 @@ def _apply_policy(unit, plan: bytes, operations: dict):
     if not isinstance(resource_plans, dict) or not isinstance(operations, dict):
         raise ValueError("Malformed reviewed Pulumi resource plans")
     updated = set()
+    refreshed_types = set()
     prefix = f"urn:pulumi:{stack}::{project}::"
     for urn, resource_plan in resource_plans.items():
         steps = resource_plan.get("steps") if isinstance(resource_plan, dict) else None
         if not urn.startswith(prefix) or not isinstance(steps, list):
             raise ValueError("Malformed reviewed Pulumi plan step")
         if all(step in ("same", "read") for step in steps):
+            # ``up --refresh`` still reads every resource in the stack, so the session needs their read actions.
+            refreshed_types.add(urn.split("::")[2].rsplit("$", 1)[-1])
             continue
         if steps != ["update"]:
             raise ValueError(f"Pulumi Restore AWS is not supported for this engine yet for planned steps on {urn}")
@@ -250,7 +253,7 @@ def _apply_policy(unit, plan: bytes, operations: dict):
         updated.add(urn)
     if updated != operations.keys():
         raise ValueError("Reviewed Pulumi operations do not match the saved plan steps")
-    reads = inputs.read_actions({operation["type"] for operation in operations.values()})
+    reads = inputs.read_actions({operation["type"] for operation in operations.values()} | refreshed_types)
     if reads:
         statements.append({"Effect": "Allow", "Action": reads, "Resource": "*",
                            "Condition": {"StringEquals": {"aws:RequestedRegion": unit.identity.region}}})

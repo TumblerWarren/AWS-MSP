@@ -511,7 +511,10 @@ def test_apply_policy_ignores_unchanged_resources_and_the_stack_component(adapte
     extra = {DB: {"steps": ["same"]},
              STACK: {"steps": ["update"], "goal": {"type": "pulumi:pulumi:Stack", "custom": False}}}
     policy = pulumi_mod._apply_policy(unit, _plan_with(env[0], extra=extra), result.artifact.metadata["apply_operations"])
-    assert not any("rds:" in json.dumps(s) for s in policy["Statement"] if s["Effect"] == "Allow")
+    allowed = [s for s in policy["Statement"] if s["Effect"] == "Allow"]
+    # Refresh inside ``up`` reads unchanged resources, but only with read actions and never a write.
+    assert any("rds:Describe" in json.dumps(s) for s in allowed)
+    assert not any("rds:Create" in json.dumps(s) or "rds:Modify" in json.dumps(s) for s in allowed)
 
 
 def test_apply_policy_is_derived_from_the_receipt_and_rejects_a_tampered_one(adapter, env, restore_on):
