@@ -68,6 +68,4 @@ my-opentofu-repo/
 
 ## Live Verification Status
 
-**Verified live** on **2026-12-14** in [live-opentofu-terragrunt.md](../../validation/live-opentofu-terragrunt.md). A to F passed on `msp-iac-test-opentofu`: deploy (apply run 49298704730), onboarding and Verify, clean scan `scan-17c5ccf0` (run 49279525128), Restore AWS (central restore run 49278688960), Update IaC (PR #8, policy gate run 49295907341, clean rescan `scan-e355c219`) and Defer (finding stayed `deferred` through `scan-5d6682ea`).
-
-The report records two side effects. A batch can show `failed` with repeated `publication_lease` audit entries right after the PR is created and then moves to `waiting_pr`. Scan polling returned 404 for two scans (`scan-8cf2714a`, `scan-5be3aae9`) because scans were kept only in memory and an app restart dropped them. Scans are now stored in the database, so polling survives a restart.
+**Verified live** on **2026-12-15** on the fresh Ballast install ([ballast-opentofu-terragrunt.md](../../validation/ballast-opentofu-terragrunt.md): `msp-iac-test-opentofu`, root `infra`; checks A–D and F passed, Update IaC PR #11 with policy gate `49486089509` merged, clean rescan `scan-ab7c556f`, deferred log finding preserved, and final zero-finding scan `scan-7f4f7aee`). Earlier 2026-12-14 results are recorded in [live-opentofu-terragrunt.md](../../validation/live-opentofu-terragrunt.md).

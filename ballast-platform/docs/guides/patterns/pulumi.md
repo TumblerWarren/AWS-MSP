@@ -1,4 +1,6 @@
-# Pattern: Pulumi
+# Pattern: Pulumi (Partial / Dropped by Decision)
+
+> **Status notice (15 December 2026):** Pulumi support was **dropped by decision** prior to final acceptance and stays **partial (not verified end-to-end)** on the fresh Ballast install. See [STATUS-AND-RESUME.md](../../STATUS-AND-RESUME.md) and [live-pulumi-cdk.md](../../validation/live-pulumi-cdk.md).
 
 ## When to Use
 
@@ -64,9 +66,9 @@ my-pulumi-repo/
 ## Worked Example (`msp-iac-test-pulumi`)
 
 - **Repository:** `TumblerWarren/msp-iac-test-pulumi` (`main` branch).
-- **Stack:** `dev` (`Pulumi.yaml`, `Pulumi.dev.yaml`), S3 backend `s3://ballast-tfstate-135443845882/msp-iac-test-pulumi?region=ap-south-1`, passphrase stored in SSM. The test repository predates the per-repository rule and used `/ballast/iac-secrets/msp-iac-test-pulumi-passphrase`. On current master use `/ballast/iac-secrets/tumblerwarren/msp-iac-test-pulumi/<name>`.
-- **Resources (`index.ts`):** CloudWatch log group `/ballast/test-pulumi/app`, SQS queue `ballast-test-pulumi-queue`, and tagged EC2 security group `ballast-test-pulumi-sg` (supporting `--scenario tag-only` for Restore AWS tag tests and `--scenario non-tag` for refusal testing).
+- **Stack:** `dev` (`Pulumi.yaml`, `Pulumi.dev.yaml`), S3 backend `s3://msp-sandbox-tfstate-135443845882/msp-iac-test-pulumi?region=ap-south-1`. The test repository predated the per-repository passphrase rule and used `/msp/iac-secrets/msp-iac-test-pulumi-passphrase`. On current master, passphrases must live at `/ballast/iac-secrets/<owner>/<repo>/<name>` (for example `/ballast/iac-secrets/tumblerwarren/msp-iac-test-pulumi/<name>`).
+- **Resources (`index.ts`):** CloudWatch log group `/msp/test-pulumi/app`, SQS queue `msp-test-pulumi-queue`, and tagged EC2 security group `msp-test-pulumi-sg` (`--scenario tag-only` / `--scenario non-tag`).
 
 ## Live Verification Status
 
-**Partly verified live** ([report](../../validation/live-pulumi-cdk.md)). Proven: Verify passed (run 49278466179) after fixes `ff3d724`, `97970cf` and `4e3a818`, and the default Restore refusal is confirmed (the plan job refuses Pulumi Restore while `BALLAST_ENABLE_PULUMI_RESTORE` is unset). **Not proven:** the opt-in tag-only Restore AWS and the Update IaC refusal. Testing stopped by decision with `BALLAST_ENABLE_PULUMI_RESTORE` unset. Restore apply failures found live were fixed on master (the last, `31adf37`), but no restore ran after it. The test repository's binding also still uses the old passphrase path, which master now refuses, so it must be rebound before another scan. Treat scans and Verify as live-tested and the opt-in Restore AWS as unproven.
+**Partial / Dropped by decision — not verified end-to-end** ([STATUS-AND-RESUME.md](../../STATUS-AND-RESUME.md), [live-pulumi-cdk.md](../../validation/live-pulumi-cdk.md)). Proven earlier on 2026-12-14: Verify passed (`49278466179`, prior to `9df68f2` per-repository passphrase path enforcement) and the default Restore refusal is confirmed (`49300545508` refused while `BALLAST_ENABLE_PULUMI_RESTORE` was unset). **Not proven:** opt-in tag-only Restore AWS (`BALLAST_ENABLE_PULUMI_RESTORE=true`), Update IaC `HTTP 409` refusal live, and fresh-install A–F acceptance. Testing stopped by decision with `BALLAST_ENABLE_PULUMI_RESTORE` unset.

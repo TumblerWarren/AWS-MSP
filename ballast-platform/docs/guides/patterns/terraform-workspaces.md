@@ -19,7 +19,7 @@ my-workspace-repo/
 ├── main.tf
 ├── prod.tfvars
 ├── staging.tfvars
-└── versions.tf                # backend "s3" { key = "..." workspace_key_prefix = "ballast-edge-env" }
+└── versions.tf                # backend "s3" { key = "..." workspace_key_prefix = "msp-edge-env" }
 ```
 
 ## Required Variables and Pinned Images
@@ -44,9 +44,9 @@ Onboard one target per workspace. Both targets share `root = .` and the same bas
 | `environment` | `prod` | `staging` |
 | `pr_group` | `repo` | `repo` |
 | `workspace` | `prod` | `staging` |
-| `workspace_key_prefix` | `ballast-edge-env` (defaults to `env:` if omitted) | `ballast-edge-env` |
+| `workspace_key_prefix` | `msp-edge-env` (defaults to `env:` if omitted) | `msp-edge-env` |
 | `state_locator` (base) | `s3://<bucket>/msp-iac-edge-platform/terraform.tfstate` | `s3://<bucket>/msp-iac-edge-platform/terraform.tfstate` |
-| Effective S3 state key | `ballast-edge-env/prod/msp-iac-edge-platform/terraform.tfstate` | `ballast-edge-env/staging/msp-iac-edge-platform/terraform.tfstate` |
+| Effective S3 state key | `msp-edge-env/prod/msp-iac-edge-platform/terraform.tfstate` | `msp-edge-env/staging/msp-iac-edge-platform/terraform.tfstate` |
 | `variable_files` | `prod.tfvars` | `staging.tfvars` |
 | `plan_role_arn` | `arn:aws:iam::<hub>:role/ballast-ci-plan-readonly` | `arn:aws:iam::<hub>:role/ballast-ci-plan-readonly` |
 | `apply_role_arn` | Repository apply role ARN | Repository apply role ARN |
@@ -70,4 +70,4 @@ Onboard one target per workspace. Both targets share `root = .` and the same bas
 
 ## Live Verification Status
 
-**Verified live** on **2026-12-14** in [live-terraform-workspaces.md](../../validation/live-terraform-workspaces.md) (`msp-iac-edge-platform`, prod and staging). Passed: repository deploy, clean apply with zero findings in both workspaces, Restore AWS (run 49162829313, clean rescan 49163209383), Update IaC (PR 10, gate 49164326314, clean scans 49164789083 and 49164793144), Defer (deferred log survived a scan and an independent queue restore 49165493439), staging/prod isolation, and one repository batch restoring both workspaces (prod 49164118243, staging 49164121394). The [acceptance report](../../validation/live-acceptance-2026-12-13.md) covers checks 4, 5 and 7 on 2026-12-13.
+**Verified live** on **2026-12-15** on the fresh Ballast install ([ballast-original-repos.md](../../validation/ballast-original-repos.md): `msp-iac-edge-platform` `prod` & `staging`, own applies `49464985009` / `49464988075`, clean baselines `49473011384` / `49473015695`, combined workspace Restore AWS `49475126905` / `49475131744`, Update IaC PR #20 with gate `49484842652` and clean rescans `49485348330` / `49485352563`). Earlier 2026-12-13 and 2026-12-14 runs are recorded in [live-terraform-workspaces.md](../../validation/live-terraform-workspaces.md) and [live-acceptance-2026-12-13.md](../../validation/live-acceptance-2026-12-13.md).

@@ -1,106 +1,158 @@
 # Troubleshooting Live Errors
 
-This guide catalogs errors encountered during live deployment, onboarding, and acceptance testing, along with their causes and fixes.
+This guide catalogs errors encountered during deployment, onboarding, and live operations, along with their exact causes and fixes.
 
-## 1. GitHub OIDC `sub` Claim Forms (`AccessDenied` assuming IAM role)
+---
 
-- **Symptom:** GitHub Actions fails `sts:AssumeRoleWithWebIdentity` on `ballast-ci-terraform`, `ballast-ci-plan-readonly`, or the repository's own deploy/apply role even though `owner/repo` looks correct.
-- **Cause:** GitHub Enterprise / repository-ID OIDC tokens send `repo:<owner>@<id>/<repo>@<id>:ref:refs/heads/main` instead of `repo:<owner>/<repo>:ref:refs/heads/main`.
-- **Fix:**
-  - Ensure `ballast-platform/bootstrap/org/roles.json` trust both plain and repository-ID subject forms.
-  - On your IaC repository's own deploy role, include both subject patterns in the trust policy:
+## 1. GitHub OIDC `AccessDenied` Assuming Platform CI, Plan, or Repo Deploy Roles
+
+- **Symptom A:** `deploy-platform-infra.yml` or `destroy-platform-infra.yml` fails `sts:AssumeRoleWithWebIdentity` on `ballast-ci-terraform`.
+  - **Cause:** The workflow ran from a branch other than `PlatformBranch` (default `master`), or `PlatformRepository` in `ballast-organization-roles` does not match `<owner>/<repo>`.
+  - **Fix:** Run platform workflows only from `PlatformBranch`, and confirm `PlatformRepository` and `PlatformBranch` in the StackSet parameters match your repo and branch.
+- **Symptom B:** `ballast-verify.yml`, `ballast-drift.yml`, or `ballast-pr-check.yml` fails `sts:AssumeRoleWithWebIdentity` on `ballast-ci-plan-readonly`.
+  - **Cause 1:** The IaC repository is missing from the StackSet parameter `PlanRoleRepositories` (empty trusts nobody). Note that `BALLAST_TERRAFORM_REPOSITORIES` in GitHub does *not* grant AWS IAM trust.
+  - **Fix 1:** Have your org admin add `owner/repo` (or a covering wildcard) to `PlanRoleRepositories` on `ballast-organization-roles` and wait for stack instances to succeed. No platform redeploy is needed.
+  - **Cause 2:** GitHub Enterprise / repository-ID OIDC tokens send `repo:<owner>@<id>/<repo>@<id>:...` instead of `repo:<owner>/<repo>:...`.
+  - **Fix 2:** `ballast-platform/bootstrap/org/roles.json` already trusts both subject forms on `HubPlanRole` and `CiTerraformRole`. On your IaC repository's own deploy/apply role, include both subject patterns in the trust policy:
     ```json
-    "token.actions.githubusercontent.com:sub": [
-      "repo:your-org/your-repo:ref:refs/heads/main",
-      "repo:your-org@*/your-repo@*:ref:refs/heads/main"
-    ]
+    "StringLike": {
+      "token.actions.githubusercontent.com:sub": [
+        "repo:your-org/your-repo:ref:refs/heads/main",
+        "repo:your-org@*/your-repo@*:ref:refs/heads/main"
+      ]
+    }
     ```
 
-## 2. `working-directory` Set Before `actions/checkout` in Repo Deploy Workflows
+---
 
-- **Symptom:** A repository's own deploy workflow fails in the first step (`No such file or directory` for `envs/prod` or `stacks/<stack>`).
-- **Cause:** `defaults.run.working-directory` was set to the stack directory, and the pre-checkout validation step ran before `actions/checkout` created that directory.
-- **Fix:** Add `working-directory: .` to any `run` step that executes before `actions/checkout` (as fixed in `msp-iac-compute-security` commit `1dbec8f`).
+## 2. Deploy Preflight Fails (`This release needs new permissions`)
 
-## 3. Missing `AWS_ROLE_ARN` or Restore Apply Role Refused
+- **Symptom:** `deploy-platform-infra.yml` fails at `Check release CI permissions and configure runtime boundary` with:
+  `This release needs new permissions: update the ballast-organization-roles StackSet to template <version>`
+- **Cause:** The release bumped `template_version` in `ci-permissions.yaml`, and `ci_permissions_preflight.py` (`iam:SimulatePrincipalPolicy` on `ballast-ci-terraform`) detected missing grants in the installed StackSet.
+- **Fix:** Update the `ballast-organization-roles` StackSet in CloudFormation with the new `ballast-platform/bootstrap/org/roles.json` (preserving all existing parameter values and creation flags), wait for all stack instances to reach `SUCCEEDED`, then re-run `deploy-platform-infra.yml`.
 
-- **Symptom:** Repository deploy workflow fails with `Set the repository variable AWS_ROLE_ARN`, or `ballast-restore.yml` fails role validation (`Target must use the approved apply role`).
-- **Cause:** `AWS_ROLE_ARN` was not set as a GitHub Actions variable in the IaC repository, or `apply_role_arn` in the Ballast binding did not match an approved apply role variable.
-- **Fix:**
-  1. Set the repository Actions variable `AWS_ROLE_ARN` to your repository pipeline's deploy/apply role ARN.
-  2. Enter that same ARN in Ballast's **Apply role ARN** binding field, or accept Ballast's suggestion and tick the confirmation. (`ballast-restore.yml` reads `AWS_CI_APPLY_ROLE_ARN`, `secrets.AWS_CI_APPLY_ROLE_ARN`, or `vars.AWS_ROLE_ARN`, plus `BALLAST_APPROVED_APPLY_ROLES` / `BALLAST_APPROVED_ROLES`.)
-  3. Do not edit `BALLAST_APPROVED_APPLY_ROLES` by hand. Ballast writes it after approval. If the variables step of the onboarding checklist shows a conflict, the repository already holds a different value: compare both values, fix the repository variable yourself (or keep it if it already lists every role), then press the step's retry.
+---
 
-## 4. Missing Plan Role Trust, Session Tagging Error, or Apply Environment Mismatch
+## 3. `Validate security prerequisites` Fails in `deploy-platform-infra.yml`
+
+- **Symptom:** The deploy workflow exits immediately complaining about missing `BALLAST_API_TOKEN`, `BALLAST_AGENT_TOKEN`, `BALLAST_GITHUB_PAT`, or invalid `BALLAST_ALLOWED_UI_CIDRS`.
+- **Cause 1:** Secrets or variables were saved only inside a GitHub **Environment** (e.g. `sandbox`) instead of **Repository secrets / Repository variables**. `deploy-platform-infra.yml` has no `environment:` key on its job.
+- **Fix 1:** Move `AWS_CI_ROLE_ARN`, `BALLAST_API_TOKEN`, `BALLAST_AGENT_TOKEN`, `BALLAST_GITHUB_PAT`, `TF_STATE_BUCKET`, `AWS_REGION`, `BALLAST_ALLOWED_UI_CIDRS`, etc. to **Settings -> Secrets and variables -> Actions -> Repository secrets / Repository variables**.
+- **Cause 2:** `BALLAST_AGENT_TOKEN` equals `BALLAST_API_TOKEN`, or `BALLAST_ALLOWED_UI_CIDRS` is not a JSON list of restricted IPv4 CIDRs (e.g. `0.0.0.0/0` is rejected).
+- **Fix 2:** Use distinct random values for `BALLAST_API_TOKEN` and `BALLAST_AGENT_TOKEN`, and set `BALLAST_ALLOWED_UI_CIDRS` to e.g. `["203.0.113.42/32"]`.
+
+---
+
+## 4. `rerun-gate` Returns `HTTP 409` or Gate Rerun Fails as Stale
+
+- **Symptom:** After `ballast-pr-check.yml` fails due to a transient AWS/IAM error (fixed outside the PR), calling `POST /api/remediations/{id}/rerun-gate` returns:
+  `HTTP 409: Immutable approval record already exists with different terms.`
+  or rerunning the GitHub gate workflow fails with:
+  `ValueError: Operation is stale, superseded or does not match the approved PR revision.`
+- **Cause:** Known gap — `rerun-gate` mutates operation metadata for an unchanged `(head_sha, base_sha)` without a matching reapproval artifact, and leaves DynamoDB phase at `revision_review_required`.
+- **Fix:** Recover via batch cancellation:
+  1. Click **Cancel batch** on **Repository decisions** (or `POST /api/repositories/<owner>/<repo>/decisions/<batch_id>/cancel`).
+  2. Close the PR in GitHub.
+  3. Click **Scan now** on the target.
+  4. Resubmit the decision on **Repository decisions**.
+
+---
+
+## 5. Missing Plan Role Trust, Session Tagging, or Restore Apply Environment Mismatch
 
 - **Symptom A (`AssumeRole` fails for `ballast-member-plan`):** Chained `sts:AssumeRole` into `ballast-member-plan` fails with `AccessDenied`.
-  - **Cause 1:** `aws-actions/configure-aws-credentials` sends session tags by default, but `bootstrap/org/roles.json` only grants `sts:AssumeRole` (not `sts:TagSession`).
+  - **Cause 1:** `aws-actions/configure-aws-credentials` sends session tags by default, but `roles.json` grants `sts:AssumeRole` without `sts:TagSession`.
   - **Fix 1:** Keep `role-skip-session-tagging: true` and `role-chaining: true` in `ballast-*.yml`, and ensure `AWS_CI_PLAN_ROLE_ARN` points to `ballast-ci-plan-readonly`.
-  - **Cause 2:** The IaC repository is not covered by the StackSet parameter `PlanRoleRepositories`, so the hub plan role does not trust it.
-  - **Fix 2:** Ask the administrator to add `owner/repo` to the StackSet parameter `PlanRoleRepositories`, unless a wildcard already covers it. Empty trusts nobody. Application registration does not grant AWS trust; no platform redeploy is needed for this change.
-  - **Cause 3:** Member-account `ballast-member-plan` role does not exist (Check 10 live blocker: StackSet `ballast-organization-roles` was not deployed or the caller lacked org-admin access).
-  - **Fix 3:** Deploy `bootstrap/org/roles.json` from the AWS Organizations management account (or delegated StackSets admin) to the org root.
-- **Symptom B (`ballast-restore` apply failed OIDC assumption):** Plan and gate passed, but the `apply` job failed assuming `AWS_ROLE_ARN`.
-  - **Cause:** Earlier `ballast-restore.yml` declared `environment: sandbox`, which changed the OIDC `sub` claim to `repo:owner/repo:environment:sandbox`, whereas the repo deploy role only trusted `:ref:refs/heads/main`.
-  - **Fix:** `ballast-restore.yml` `apply` now declares no GitHub environment, reusing the `:ref:refs/heads/main` subject. Merge the refreshed workflow installation PR so callers point to the current `BALLAST_WORKFLOWS_REF`.
+  - **Cause 2:** Member-account `ballast-member-plan` does not exist or `OrganizationId` / `BALLAST_ORGANIZATION_ID` mismatches.
+  - **Fix 2:** Deploy `ballast-platform/bootstrap/org/roles.json` as a service-managed StackSet targeting the org root from the management account (or delegated admin).
+- **Symptom B (`ballast-restore` apply failed OIDC assumption):** Plan and gate passed, but `apply` failed assuming `AWS_ROLE_ARN`.
+  - **Cause:** Outdated `ballast-restore.yml` callers pointed to an older ref that declared `environment: sandbox` on `apply`, changing `sub` to `:environment:sandbox` while the deploy role only trusted `:ref:refs/heads/main`.
+  - **Fix:** Current `ballast-restore.yml` declares no environment on `apply`. Click **Install or update workflows** and merge the refreshed PR so callers pin the current `BALLAST_WORKFLOWS_REF`.
 
-## 5. `BALLAST_WORKFLOWS_REF` Mismatch and Install PR Refresh After Workflow Changes
+---
 
-- **Symptom:** After deploying a new commit to the Ballast repository, Verify or Prerequisite checks warn `Ballast workflow files differ from the expected version`, or runs fail because callers invoke an older workflow SHA.
-- **Cause:** `deploy-platform-infra.yml` sets `BALLAST_WORKFLOWS_REF` to the last commit that changed `.github/workflows/ballast-*.yml`, `ballast-platform/scripts`, `ballast-platform/packages` or `workflow_contracts.json`. It is not the deployed commit, so a deploy that changes none of those leaves callers valid. You see this warning only when a deploy did change a reusable workflow, and already-onboarded IaC repositories still pin the previous SHA.
-- **Fix:** Open **Repositories** -> **Onboarding prerequisites**, click **Install or update workflows** for each affected target, and merge the generated pull request into the target/default branch. (Also check that `BALLAST_GITHUB_PAT` has **Workflows: Read and write** and **Variables: Read**; an outdated PAT returned `HTTP 403` for Actions variables in live testing.)
+## 6. `kms:Decrypt` Failures (Passphrases, DynamoDB, or Encrypted State)
 
-## 6. Shallow Checkout Breaks Drift/Restore Ancestry Check
+- **Symptom A (Verify/Drift fails reading encrypted-state passphrase, or approval refuses `passphrase_secret_ref`):**
+  - **Cause:** The parameter is not at `/ballast/iac-secrets/<owner>/<repo>/<name>` (all lowercase, one segment below `<repo>`), or does not exist yet. Each run's session policy denies `ssm:GetParameter` outside its own repository path, and `HubPlanRole` only allows `kms:Decrypt` via `ssm.<region>.amazonaws.com` and `dynamodb.<region>.amazonaws.com`.
+  - **Fix:** Create a `SecureString` SSM parameter at `/ballast/iac-secrets/<owner>/<repo>/<name>` in the hub account before Verify and enter that exact path in the binding.
+- **Symptom B (`state-reader` fails reading `.tfstate` with `AccessDenied` on KMS):**
+  - **Cause:** The state bucket uses a customer-managed KMS key not listed in StackSet `StateKmsKeyArns`, or the KMS key policy does not allow `arn:aws:iam::<account>:role/<prefix>state-reader` (`kms:Decrypt`, `kms:DescribeKey` via `s3.*.amazonaws.com`).
+  - **Fix:** Add the key ARN to `StateKmsKeyArns`, update the StackSet, and update the KMS key policy.
 
-- **Symptom:** Clean `ballast-drift.yml` or `ballast-restore.yml` runs fail after merging the workflow installation PR because git cannot verify commit ancestry.
-- **Cause:** `actions/checkout` defaulted to shallow depth (`fetch-depth: 1`), preventing `_is_git_ancestor` from proving the new commit descends from the approved revision.
-- **Fix:** `ballast-drift.yml`, `ballast-pr-check.yml`, and `ballast-restore.yml` now set `fetch-depth: 0` on candidate checkouts. Merge the refreshed workflow install PR.
+---
 
-## 7. Stale Scans, `workspace_key_prefix` Mismatch, and Moved Branches
+## 7. Missing `AWS_ROLE_ARN`, Variable Conflicts, or Refused Apply Role
 
-- **Symptom A:** Selecting Restore AWS or Update IaC fails with `Reviewed binding or state changed` (`engine_config.workspace_key_prefix`) even after rescanning.
-  - **Cause:** Default `workspace_key_prefix = "env:"` was hashed differently by the runner vs the backend, or the branch moved after discovery.
-  - **Fix:** Current `origin/master` aligns default prefix hashing and automatically dispatches a refresh scan / refreshes moved branch evidence before patch publication. If a finding still reports stale evidence, run **Scan now** and re-select the decision.
+- **Symptom:** Repository deploy fails with `Set the repository variable AWS_ROLE_ARN`, or `ballast-restore.yml` fails role validation (`Target must use the approved apply role`).
+- **Cause:** `AWS_ROLE_ARN` is unset, or `apply_role_arn` was not confirmed/matched in `BALLAST_APPROVED_APPLY_ROLES`.
+- **Fix:**
+  1. Set `AWS_ROLE_ARN` in the IaC repository's Actions variables.
+  2. Enter or confirm that exact ARN in Ballast's **Apply role ARN** field (tick the confirmation checkbox).
+  3. If the Onboarding Checklist shows a variable conflict on `BALLAST_APPROVED_PLAN_ROLES` / `BALLAST_APPROVED_APPLY_ROLES`, compare both values in GitHub Variables, update GitHub if needed, and click **Retry** on the checklist step (never rely on manual edits without updating bindings).
+
+---
+
+## 8. `BALLAST_WORKFLOWS_REF` Mismatch and `BALLAST_GITHUB_PAT` 403 Errors
+
+- **Symptom:** Verify or Prerequisite checks warn `Ballast workflow files differ from the expected version`, or onboarding fails with `HTTP 403` writing repository variables or opening install PRs.
+- **Cause:** A platform deploy updated reusable workflows (`BALLAST_WORKFLOWS_REF`), leaving existing repo callers pinned to an older SHA; or `BALLAST_GITHUB_PAT` lacks **Variables: Read and write** / **Workflows: Read and write**.
+- **Fix:**
+  1. Verify `BALLAST_GITHUB_PAT` has all permissions listed in [install-platform.md](install-platform.md#prerequisites).
+  2. On **Repositories -> Onboarding prerequisites**, click **Install or update workflows** and merge the PR into the target/default branch.
+
+---
+
+## 9. Shallow Checkout, Moved Branches, and Stale Evidence
+
+- **Symptom A:** `ballast-drift.yml` or `ballast-restore.yml` fails ancestry check (`_is_git_ancestor`) after merging an install PR.
+  - **Fix:** Current `ballast-*.yml` workflows use `fetch-depth: 0` on candidate checkouts. Merge the refreshed workflow install PR.
 - **Symptom B:** `Verify` or `Approve` returns `Branch moved` (`branch_revision_changed`).
-  - **Cause:** New commits (such as merging the workflow install PR) advanced the branch head after initial discovery.
   - **Fix:** Click **Rebind to current revision** on the target, then **Verify**.
+- **Symptom C:** Selecting Restore AWS or Update IaC fails with `Reviewed binding or state changed`.
+  - **Fix:** Run **Scan now** and re-submit the decision.
 
-## 8. Shared Coding Sandbox Busy (`HTTP 500`)
+---
 
-- **Symptom:** Triggering **Update IaC** fails with `HTTP 500`: `A Terraform coding sandbox is already running. Try again after it completes.`
-- **Cause:** The managed EC2 coding worker (`t3.small`) enforces a single active container (`ballast-terraform-sandbox-active`). Dispatching Update IaC across multiple repositories concurrently hits the single-slot lock.
-- **Fix:** Wait for the in-progress Update IaC patcher run to finish (or check CloudWatch `/ecs/ballast-platform`), then retry serially.
+## 10. Coding Sandbox Busy (`HTTP 500`) and Bedrock `429` Throttling
 
-## 9. Amazon Bedrock `429 Too many requests`
+- **Symptom A (`HTTP 500: A Terraform coding sandbox is already running. Try again after it completes.`):**
+  - **Cause:** The managed EC2 coding worker (`t3.small`) allows only one active container (`ballast-terraform-sandbox-active`) at a time.
+  - **Fix:** Wait for the active Update IaC patcher run to finish (or check CloudWatch `/ecs/ballast-platform`), then retry serially.
+- **Symptom B (`429 Too many requests` from Amazon Bedrock):**
+  - **Cause:** Model throughput quota exceeded on the configured patcher model (observed on `in.moonshotai.kimi-k3.1`).
+  - **Fix:** Switch **IaC patch model** to `minimax.minimax-m2.5` in **Settings -> AI models** or via `PUT /api/config/models`:
+    ```bash
+    curl -X PUT "http://<PublicIP>:8080/api/config/models" \
+      -H "Authorization: Bearer $BALLAST_API_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"patcher": "minimax.minimax-m2.5"}'
+    ```
 
-- **Symptom:** Update IaC patch generation fails in Bedrock with `429 Too many requests` (observed on `in.moonshotai.kimi-k3.1` during live monorepo testing).
-- **Cause:** Model throughput quota on the selected Bedrock model was exceeded.
-- **Fix:** Switch the **IaC patch model** in the Ballast console (**Settings -> AI model settings**) or call `PUT /api/config/models`:
-  ```sh
-  curl -X PUT http://<app-ip>:8080/api/config/models \
-    -H "Authorization: Bearer $BALLAST_API_TOKEN" \
-    -H "Content-Type: application/json" \
-    -d '{"patcher": "minimax.minimax-m2.5"}'
-  ```
-  Then retry the Update IaC decision.
+---
 
-## 10. Expired Sessions, Authorizations, and Local AWS Tokens
+## 11. Expired Sessions, Authorizations, and Unreachable App URL
 
-- **Symptom A (`Sign in to Ballast to continue` or Restore stops after plan):**
-  - **Cause:** The UI `ballast_session` cookie expires after **12 hours**, and S3 restore authorization documents (`restore-authorizations/<correlation_id>.json`) expire after **2 hours**. Also, using only a static bearer token without signing in via the UI produces no restore authorization.
-  - **Fix:** Sign in again in the browser (`LoginPage`), then re-select **Restore AWS**.
-- **Symptom B (`ExpiredTokenException` during local CLI/script steps):**
-  - **Cause:** Temporary local AWS SSO credentials expired during long test runs.
-  - **Fix:** Refresh your local AWS SSO/STS credentials before running `bootstrap/`, `bootstrap/org/`, or `scripts/inject_drift.py`.
+- **Symptom A (`Sign in to Ballast to continue`, or Restore AWS stops at `plan_ready` without applying):**
+  - **Cause:** `ballast_session` cookie expired (12h), S3 restore authorization expired (2h), or Restore was submitted using only a static `Bearer` token without signing in via the browser / `/api/auth/login`.
+  - **Fix:** Sign in via the UI (or `/api/auth/login`) and re-select **Restore AWS**.
+- **Symptom B (App URL `http://<PublicIP>:8080` stops responding after deploy or power cycle):**
+  - **Cause:** `ballast-platform-service` uses `FARGATE_SPOT` with a public IP on the task ENI; restarts assign a new IP. Also verify your current client IP is in `BALLAST_ALLOWED_UI_CIDRS`.
+  - **Fix:** Look up the new public IP in ECS or run `platform-power.yml` (`state=on`).
+- **Symptom C (`ExpiredTokenException` during local CLI/script steps):**
+  - **Fix:** Refresh your local AWS SSO credentials (`aws sso login`) or raise the permission set session duration.
 
-## 11. Other Live Fixes Recorded in Testing
+---
+
+## 12. Additional Recorded Fixes & Quick Reference
 
 | Error | Cause | Fix |
 |---|---|---|
-| Verify fails reading an encrypted-state passphrase, or approval refuses `passphrase_secret_ref` | The parameter is not at `/ballast/iac-secrets/<owner>/<repo>/<name>` (lowercase), or it does not exist yet. Each run's session policy denies `ssm:GetParameter` outside its own repository path. | Create a `SecureString` at the per-repository path before Verify and enter that exact path in the binding. |
-| `ParamValidation` on `assume-role-with-web-identity` (`file:///dev/stdin`) | AWS CLI v2 cannot reliably read `--cli-input-json file:///dev/stdin` from subprocess pipes. | `runner_credentials.py` now writes a `0600` temp file in a `0700` temp dir (`e838ec7`). |
-| Targeted restore `verify` fails on `data.aws_ami` or `complete=false` | `terraform plan -target=...` sets `complete=false`, and unrelated `data.aws_ami` (`most_recent = true`) changed unrelated outputs. | Runner scopes verification to selected instances and allows `complete=false` when selected instances have positive no-op evidence (`68e3037`, `a409077`). |
-| OpenTofu `-minimal` fails TLS / certificate checks | `ghcr.io/opentofu/opentofu:*-minimal` is `FROM scratch` and omits `/etc/ssl/certs`. | `docker_exec.py` mounts `/etc/ssl/certs/ca-certificates.crt` and sets `SSL_CERT_FILE` (`b8af6fa`). |
-| Extensionless `tfplan` discovery duplicates | CI inference only checked `.tfplan`/`.plan`, missing `out=tfplan`. | `ci_inference.py` now matches extensionless `tfplan` (`fd88439`). |
-| PowerShell StackSet error: `Parameter 'HubAccountId' must match pattern [0-9]{12}` | Unquoted commas in `--parameters ParameterKey=...,ParameterValue=...` split arguments in PowerShell. | Quote each `ParameterKey=...,ParameterValue=...` string in PowerShell (`ab274ee`). |
-| EC2 `terraform destroy` fails with `OperationNotPermitted` | Test repos like `msp-iac-compute-security` enable `disable_api_termination = true` on `aws_instance.app`. | Disable termination protection via AWS CLI or set `disable_api_termination = false` before destroying. |
+| `working-directory` error before `actions/checkout` in repo deploy workflow | `defaults.run.working-directory` pointed to a directory not yet checked out | Add `working-directory: .` to any `run` step before `actions/checkout` |
+| PowerShell StackSet error: `Parameter 'HubAccountId' must match pattern [0-9]{12}` | Unquoted commas in `--parameters` split arguments in PowerShell | Quote every `'ParameterKey=...,ParameterValue=...'` string in PowerShell |
+| `ParamValidation` on `assume-role-with-web-identity` (`file:///dev/stdin`) | AWS CLI v2 pipe limitation on `file:///dev/stdin` | Fixed in `runner_credentials.py` (`0600` temp file in `0700` dir, `e838ec7`) |
+| Targeted restore `verify` fails on `data.aws_ami` or `complete=false` | `terraform plan -target=...` sets `complete=false` | Fixed in runner (`68e3037`, `a409077`): scopes verification to selected instances |
+| OpenTofu `-minimal` fails TLS / certificate checks | `-minimal` image is `FROM scratch` without `/etc/ssl/certs` | Fixed in `docker_exec.py` (`b8af6fa`): mounts host CA certs |
+| Extensionless `tfplan` discovery duplicates | CI inference missed `out=tfplan` | Fixed in `ci_inference.py` (`fd88439`) |
+| EC2 `terraform destroy` fails with `OperationNotPermitted` | Instance has `disable_api_termination = true` | Disable termination protection via AWS CLI or IaC before destroying |

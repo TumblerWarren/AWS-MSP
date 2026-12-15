@@ -83,4 +83,4 @@ my-terragrunt-repo/
 
 ## Live Verification Status
 
-**Verified live** on **2026-12-14** in [live-opentofu-terragrunt.md](../../validation/live-opentofu-terragrunt.md). A to F passed on `msp-iac-test-terragrunt` (`live/network` and `live/app`): deploy run 49274430775, clean baseline scans, Update IaC finding `fnd_69437c7d78` through PR #5 (policy gate run 49273058426, verify run 49273847012), clean rescans (for example 49277066172 and 49277071130), and Defer on `live/app`.
+**Verified live** on **2026-12-15** on the fresh Ballast install ([ballast-opentofu-terragrunt.md](../../validation/ballast-opentofu-terragrunt.md): `msp-iac-test-terragrunt`, `live/network` & `live/app`; checks A–D and F passed, Update IaC PR #10 with policy gate `49487106083` merged, clean rescan `scan-3c9adb06`, and final zero-finding scans `scan-b23bd6ef` and `scan-1287776b`). Earlier 2026-12-14 results are recorded in [live-opentofu-terragrunt.md](../../validation/live-opentofu-terragrunt.md).

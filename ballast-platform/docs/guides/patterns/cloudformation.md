@@ -64,6 +64,4 @@ my-cfn-repo/
 
 ## Live Verification Status
 
-**Verified live** on **2026-12-14** in [live-cloudformation-sam.md](../../validation/live-cloudformation-sam.md) (stack `msp-iac-test-cfn`). Passed: deploy from main (apply run 49278300038), clean baseline, Restore AWS (plan, apply and verify), independent deferrals, and a final clean scan `scan-30d521b7` with zero findings. Update IaC is refused with a clear message because the engine does not support it, which matches the limits in this guide.
-
-The report names the Ballast fixes this depends on, including `bff4fcd` (typed multi-account scan resolution with string serials) and a regression test for resolving an in-sync finding after a complete CloudFormation drift scan.
+**Verified live** on **2026-12-15** on the fresh Ballast install ([ballast-cfn-sam-cdk.md](../../validation/ballast-cfn-sam-cdk.md): `msp-iac-test-cloudformation` `cloudformation/` unit; Restore AWS run `49475801475` with clean rescan `scan-20935703`, Update IaC refused cleanly with `HTTP 409`, Defer `fnd_a3db727e12` persisted across rescans, and final clean scan `scan-1f13539c` reported 0 findings). Earlier 2026-12-14 results are recorded in [live-cloudformation-sam.md](../../validation/live-cloudformation-sam.md).

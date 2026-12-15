@@ -41,7 +41,7 @@ my-multi-account-monorepo/
   - **Set by Ballast after approval, not by hand:**
     - `AWS_CI_PLAN_ROLE_ARN` = `arn:aws:iam::<hub_account_id>:role/ballast-ci-plan-readonly`
     - `BALLAST_APPROVED_PLAN_ROLES` = JSON list of the hub role, every target `plan_role_arn` and every provider alias `plan_role_arn`.
-    - `BALLAST_APPROVED_APPLY_ROLES` = JSON list of the apply roles you entered, including every provider alias apply role (for example both `arn:aws:iam::135443845882:role/ballast-iac-test-deploy` and `arn:aws:iam::334741109785:role/ballast-iac-test-deploy`), since `AWS_ROLE_ARN` only holds one ARN.
+    - `BALLAST_APPROVED_APPLY_ROLES` = JSON list of the apply roles you entered, including every provider alias apply role (for example both `arn:aws:iam::135443845882:role/msp-iac-test-deploy` and `arn:aws:iam::334741109785:role/msp-iac-test-deploy` in the test fixtures), since `AWS_ROLE_ARN` only holds one ARN.
     - If the repository already holds a different value, Ballast shows a conflict and leaves it. It keeps an existing value that already allows every role (a longer list or `*`), and updates a value it wrote itself when a later binding needs more roles.
 - **IAM trust for provider-alias roots (`stacks/shared` / `stacks/two-accounts`):**
   - The member apply role (`arn:aws:iam::<member>:role/<deploy-role>`) must allow `sts:AssumeRole` from the root's primary session role (e.g. `arn:aws:iam::<hub>:role/<deploy-role>`), because `apply` runs under the primary apply role and Terraform assumes the alias role.
@@ -59,14 +59,14 @@ Set **`pr_group=root`** when each root deploys separately.
 | `root` | `stacks/shared` |
 | `pr_group` | `root` |
 | `account_id` | `135443845882` (hub) |
-| `state_locator` | `s3://ballast-tfstate-135443845882/msp-iac-test-multi/shared/terraform.tfstate` |
+| `state_locator` | `s3://msp-sandbox-tfstate-135443845882/msp-iac-test-multi/shared/terraform.tfstate` |
 | `plan_role_arn` | `arn:aws:iam::135443845882:role/ballast-ci-plan-readonly` |
-| `apply_role_arn` | `arn:aws:iam::135443845882:role/ballast-iac-test-deploy` |
-| **Provider accounts (`provider_roles`)** | `aws` -> account `135443845882`, plan `ballast-ci-plan-readonly`, apply `ballast-iac-test-deploy`<br>`aws.member` -> account `334741109785`, plan `ballast-member-plan`, apply `arn:aws:iam::334741109785:role/ballast-iac-test-deploy` |
+| `apply_role_arn` | `arn:aws:iam::135443845882:role/msp-iac-test-deploy` |
+| **Provider accounts (`provider_roles`)** | `aws` -> account `135443845882`, plan `ballast-ci-plan-readonly`, apply `msp-iac-test-deploy`<br>`aws.member` -> account `334741109785`, plan `ballast-member-plan`, apply `arn:aws:iam::334741109785:role/msp-iac-test-deploy` |
 
 ### Example 2: `stacks/two-accounts` (`msp-iac-test-member` — two aliased providers `aws.hub` and `aws.member`)
 
-Bind `aws.hub` to hub `ballast-ci-plan-readonly` / `arn:aws:iam::135443845882:role/ballast-iac-test-deploy` and `aws.member` to `arn:aws:iam::334741109785:role/ballast-member-plan` / `arn:aws:iam::334741109785:role/ballast-iac-test-deploy`.
+Bind `aws.hub` to hub `ballast-ci-plan-readonly` / `arn:aws:iam::135443845882:role/msp-iac-test-deploy` and `aws.member` to `arn:aws:iam::334741109785:role/ballast-member-plan` / `arn:aws:iam::334741109785:role/msp-iac-test-deploy`.
 
 ## How `provider_roles` Works Safely
 
@@ -86,13 +86,11 @@ Ballast generates ephemeral `variable "ballast_role_*"` declarations and a tempo
 
 ## Worked Examples (`msp-iac-test-multi` and `msp-iac-test-member`)
 
-- **`msp-iac-test-multi`:** Three roots: `stacks/hub-app` (`135443845882`), `stacks/member-app` (`334741109785`, state in `s3://ballast-tfstate-334741109785`), and `stacks/shared` (deploys CloudWatch log groups and SQS queues into both accounts via `aws` and `aws.member`, state in hub bucket). `.github/workflows/deploy.yml` selects the deployment role per `root`.
+- **`msp-iac-test-multi`:** Three roots: `stacks/hub-app` (`135443845882`), `stacks/member-app` (`334741109785`, state in `s3://msp-tfstate-334741109785`), and `stacks/shared` (deploys CloudWatch log groups and SQS queues into both accounts via `aws` and `aws.member`, state in hub bucket). `.github/workflows/deploy.yml` selects the deployment role per `root`.
 - **`msp-iac-test-member` (`stacks/two-accounts`):** Uses `aws.hub` and `aws.member` aliases with `prod.tfvars` and `ballast-platform/bootstrap/org/iac-test-deploy.json` (commit `4e94f98`) for assume-role chaining across accounts.
 
 ## Live Verification Status
 
-**Verified live on 2026-12-14, except Update IaC.** Reports: [live-multi-account-monorepo.md](../../validation/live-multi-account-monorepo.md) (`msp-iac-test-multi`: `stacks/hub-app`, `stacks/member-app`, `stacks/shared`) and [live-multi-account.md](../../validation/live-multi-account.md) (`msp-iac-test-member`: `stacks/member`, `stacks/two-accounts`).
-
-Passed: own deploy, Verify (hub-app 49254632215, member-app 49254622797, shared 49254613754), clean baselines, a mixed repository batch with hub Restore AWS (run 49255780192) and Defer, a shared provider-alias restore into the member account (run 49257333431, CloudTrail attributes the change to the member deploy role), and final scans with zero findings in all three roots. A grouped cross-account Restore on `stacks/two-accounts` ran as one restore run (49272258076).
-
-Not proven: Update IaC for the `msp-iac-test-multi` roots. The shared coding sandbox was busy, so no member adoption PR was opened, and the report says to repeat it when the sandbox is free. Update IaC on the single-repository member root did pass (see [terraform-multi-account.md](terraform-multi-account.md)).
+**Verified live (full A–F) on 2026-12-15** on the fresh Ballast install ([ballast-multi-account.md](../../validation/ballast-multi-account.md)):
+- **`msp-iac-test-multi` (`stacks/hub-app`, `stacks/member-app`, `stacks/shared`):** Passed own deploys (`49464937563`, `49464940669`, `49464943619`), Verify, clean baselines, Restore AWS (`49475237915`, `49475242755`, `49475247769`), Defer, and **Update IaC (`pr_group=root`)** — PR #7 (`stacks/shared`, gate `49497532776`), PR #8 (`stacks/member-app`, gate `49497551017`), and PR #9 (`stacks/hub-app`, gate `49497569942`) merged serially with clean rescans (`scan-06ec32cf`, `scan-e292fe2b`, `scan-c2ab7ab0`), deferred SQS findings preserved, and final zero-finding scans (`scan-8bcca9fa`, `scan-b6a02f0b`, `scan-b4f8392f`).
+- **`msp-iac-test-member` (`stacks/member`, `stacks/two-accounts`):** Passed full A–F including Update IaC PR #10 and PR #11 (`49495029343`, `49495049650`) and grouped cross-account Restore AWS (`49480751814`). Earlier 2026-12-14 runs are recorded in [live-multi-account-monorepo.md](../../validation/live-multi-account-monorepo.md) and [live-multi-account.md](../../validation/live-multi-account.md).

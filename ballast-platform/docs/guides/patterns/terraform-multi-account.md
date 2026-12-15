@@ -49,7 +49,7 @@ my-member-repo/
 | `workspace` | `default` |
 | `account_id` | `<member_account_id>` (e.g. `334741109785`) |
 | `region` | `ap-south-1` |
-| `state_locator` | `s3://ballast-tfstate-334741109785/msp-iac-test-member/member/terraform.tfstate` |
+| `state_locator` | `s3://msp-tfstate-334741109785/msp-iac-test-member/member/terraform.tfstate` |
 | `state_account_id` | `334741109785` (optional when equal to `account_id`; required when state lives in a separate account) |
 | `state_role_arn` | `arn:aws:iam::334741109785:role/ballast-state-reader` (needed when state account differs from plan session account) |
 | `plan_role_arn` | `arn:aws:iam::334741109785:role/ballast-member-plan` |
@@ -71,12 +71,10 @@ my-member-repo/
 ## Worked Example (`msp-iac-test-member` -> `stacks/member`)
 
 - **Repository:** `TumblerWarren/msp-iac-test-member` (`main` branch).
-- **Layout:** `stacks/member` defines CloudWatch Log Group, SQS Queue, and SNS Topic in member account `334741109785`, with state in `s3://ballast-tfstate-334741109785/msp-iac-test-member/member/terraform.tfstate`.
+- **Layout:** `stacks/member` defines CloudWatch Log Group, SQS Queue, and SNS Topic in member account `334741109785`, with state in `s3://msp-tfstate-334741109785/msp-iac-test-member/member/terraform.tfstate`.
 - **Deploy workflow:** `.github/workflows/deploy.yml` (`stack = member`) assumes `vars.AWS_ROLE_ARN` via OIDC and runs `terraform init -backend-config=backend.hcl`.
-- **Test StackSet:** `ballast-platform/bootstrap/org/iac-test-deploy.json` provides the test GitHub OIDC provider, `ballast-iac-test-deploy` role, and `ballast-tfstate-334741109785` bucket in member accounts.
+- **Test StackSet:** `ballast-platform/bootstrap/org/iac-test-deploy.json` provides the test GitHub OIDC provider, `msp-iac-test-deploy` role, and `msp-tfstate-334741109785` bucket in member accounts (test fixture only; real installs use their own deploy role).
 
 ## Live Verification Status
 
-**Verified live** on **2026-12-14** in [live-multi-account.md](../../validation/live-multi-account.md) (`msp-iac-test-member`, member account `334741109785`). Passed: own deploy, onboarding and Verify with chained `member-plan`, clean baselines, drift scans that attribute each finding to the correct account, Restore AWS on the member root (run 49256389168), member-account investigation through `ballast-member-investigator` (CloudTrail event `482b9e56-a00f-30c9-b30f-ab83060ffb45`), Defer, grouped cross-account Restore in one run (49272258076, both logs back to 14 days, clean rescan `scan-9b300158`), and Update IaC on the member root (PR 8, gate 49274491365, merged, final scans with zero findings).
-
-During the run, hub restore first failed because the repository lacked `BALLAST_APPROVED_PLAN_ROLES` and `BALLAST_APPROVED_APPLY_ROLES`. Ballast now sets both after approval, so that setup step is gone. The report does not claim a separate Update IaC loop on the `stacks/two-accounts` root.
+**Verified live** on **2026-12-15** on the fresh Ballast install ([ballast-multi-account.md](../../validation/ballast-multi-account.md): `msp-iac-test-member`, `stacks/member` and `stacks/two-accounts`, member account `334741109785`). Passed: own deploys (`49464931147`, `49464934234`), Verify (`49467419984`, `49467425742`), clean baselines, Restore AWS (`49477181841`, grouped cross-account `49480751814`), member investigation `inv_81ee78bbe1`, Defer, Update IaC PR #10 (`49495029343`, `stacks/member`) and PR #11 (`49495049650`, `stacks/two-accounts`) with clean rescans (`scan-30199e3a`, `scan-decc55b7`). Earlier 2026-12-14 results are in [live-multi-account.md](../../validation/live-multi-account.md).

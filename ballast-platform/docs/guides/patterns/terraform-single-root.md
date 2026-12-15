@@ -65,9 +65,9 @@ my-terraform-repo/
 - **Repository:** `TumblerWarren/msp-iac-compute-security` (`main` branch), root `envs/prod`, `prod.tfvars`, state key `msp-iac-compute-security/prod/terraform.tfstate`.
 - **Workflows:** `.github/workflows/terraform-deploy.yml` sets `working-directory: envs/prod`, validates request on `.` before checkout, runs `terraform init -input=false -backend-config=backend.hcl`, and deploys on `main`.
 - **Live acceptance scenario:**
-  1. Injected CloudWatch Log Group retention drift (`90 -> 14` on `/ballast/ballast-sec-app/prod/app`, `fnd_573626c1c8`) and chose **Restore AWS** -> `ballast-restore.yml` passed Plan, Apply, and Verify, and rescan `scan-ac58509b` reported 0 findings.
+  1. Injected CloudWatch Log Group retention drift (`90 -> 14` on `/msp/msp-sec-app/prod/app`, `fnd_573626c1c8`) and chose **Restore AWS** -> `ballast-restore.yml` passed Plan, Apply, and Verify, and rescan `scan-ac58509b` reported 0 findings.
   2. Injected drift (`fnd_5f3f3f363a`) and chose **Update IaC** -> Ballast opened PR #9 (`ee6ff05c`), `Ballast Policy Gate` passed, and post-merge rescan `scan-30b2bbde` reported 0 findings.
 
 ## Live Verification Status
 
-**Verified live** on **2026-12-13** in [live-acceptance-2026-12-13.md](../../validation/live-acceptance-2026-12-13.md) (checks 4 to 9 on `msp-iac-compute-security`, `envs/prod`, commit `68e30378134d4953d6d49f85bed33ac569083a59`), and again on **2026-12-14** in [live-regression-original-repos.md](../../validation/live-regression-original-repos.md) on a recreated database (own apply 49253565004, Verify 49254800525, clean baseline, Restore AWS, Update IaC and clean rescans).
+**Verified live** on **2026-12-15** on the fresh Ballast install ([ballast-original-repos.md](../../validation/ballast-original-repos.md): own apply `49464981902`, Verify `49472661143`, clean baseline `49473007336`, Restore AWS `49474877366`, Defer `fnd_37d3b558af`, Update IaC PR #19 with gate `49483311937` and clean rescan `scan-d3467650`, and final clean rescan `49485808636`). Earlier 2026-12-13 and 2026-12-14 runs are recorded in [live-acceptance-2026-12-13.md](../../validation/live-acceptance-2026-12-13.md) and [live-regression-original-repos.md](../../validation/live-regression-original-repos.md).

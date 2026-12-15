@@ -64,10 +64,10 @@ my-cdk-repo/
 ## Worked Example (`msp-iac-test-cdk`)
 
 - **Repository:** `TumblerWarren/msp-iac-test-cdk` (`main` branch).
-- **App:** `bin/app.ts` instantiates `TestCdkStack(app, 'msp-iac-test-cdk', { env: { account: '135443845882', region: 'ap-south-1' } })` creating SQS queue `ballast-test-cdk-queue` and CloudWatch log group `/ballast/test-cdk/app`.
+- **App:** `bin/app.ts` instantiates `TestCdkStack(app, 'msp-iac-test-cdk', { env: { account: '135443845882', region: 'ap-south-1' } })` creating SQS queue `msp-test-cdk-queue` and CloudWatch log group `/msp/test-cdk/app`.
 - **Dependencies:** `package.json` pins `aws-cdk` `2.1149.0` and `aws-cdk-lib` `2.278.0` with no lifecycle scripts and a v3 `package-lock.json`.
 - **Deploy workflow:** `.github/workflows/deploy.yml` supports `bootstrap`, `plan` (`cdk synth --no-lookups`), `apply` (`cdk deploy`), and `destroy` using `node:20.20.2-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0`.
 
 ## Live Verification Status
 
-**Verified live on 13 and 14 December 2026** ([report](../../validation/live-pulumi-cdk.md)): onboarding and Verify, scans, Restore AWS through the CloudFormation path (Central Restore 49263913532: plan, apply and verify passed), Update IaC refused with HTTP 409, Defer persisting, and cleanup. Update IaC stays unavailable by design. The Update IaC refusal, Defer and cleanup rest on the earlier test agent's notes, since they leave no Actions run.
+**Verified live** on **2026-12-15** on the fresh Ballast install ([ballast-cfn-sam-cdk.md](../../validation/ballast-cfn-sam-cdk.md): `msp-iac-test-cdk`; Restore AWS run `49476643925` with clean rescan `scan-488667a2`, Update IaC refused cleanly with `HTTP 409`, Defer `fnd_ba7eadfeb4` persisted across rescans, and final clean scan `scan-bcb074a1` reported 0 findings). Earlier 2026-12-13 and 2026-12-14 results (including Restore `49263913532`) are recorded in [live-pulumi-cdk.md](../../validation/live-pulumi-cdk.md).
