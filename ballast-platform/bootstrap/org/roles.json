@@ -1706,6 +1706,37 @@
 }
 },
 {
+"Sid": "ecsRunPlatformProbe",
+"Effect": "Allow",
+"Action": [
+"ecs:RunTask"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:task-definition/ballast-platform:*"
+}
+],
+"Condition": {
+"ArnEquals": {
+"ecs:cluster": {
+"Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:cluster/ballast-platform-cluster"
+}
+}
+}
+},
+{
+"Sid": "ecsStopPlatformTasks",
+"Effect": "Allow",
+"Action": [
+"ecs:StopTask"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:task/ballast-platform-cluster/*"
+}
+]
+},
+{
 "Sid": "ecsServiceTags",
 "Effect": "Allow",
 "Action": [
@@ -1892,7 +1923,19 @@
 ]
 }
 }
+}
+]
+}
+}
 },
+"CiPermissions3": {
+"Type": "AWS::IAM::ManagedPolicy",
+"Condition": "IsHub",
+"Properties": {
+"ManagedPolicyName": "ballast-ci-permissions-3",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
 {
 "Sid": "MaintainPlatformRoles",
 "Effect": "Allow",
@@ -1928,19 +1971,7 @@
 }
 }
 }
-}
-]
-}
-}
 },
-"CiPermissions3": {
-"Type": "AWS::IAM::ManagedPolicy",
-"Condition": "IsHub",
-"Properties": {
-"ManagedPolicyName": "ballast-ci-permissions-3",
-"PolicyDocument": {
-"Version": "2012-10-17",
-"Statement": [
 {
 "Sid": "PlatformInstanceProfiles",
 "Effect": "Allow",
@@ -2252,7 +2283,7 @@
 }
 },
 "TemplateVersion": {
-"Value": "2026-12-14.3"
+"Value": "2026-12-14.4"
 },
 "PermissionsBoundaryArn": {
 "Condition": "IsHub",

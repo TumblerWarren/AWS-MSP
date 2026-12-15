@@ -1,5 +1,5 @@
 {
-  "template_version": "2026-12-14.3",
+  "template_version": "2026-12-14.4",
   "resource_types": {
     "aws_ecr_repository": [
       "ManagePlatformImages"
@@ -817,6 +817,37 @@
           "aws:ResourceTag/Project": "ballast-platform"
         }
       }
+    },
+    {
+      "Sid": "ecsRunPlatformProbe",
+      "Effect": "Allow",
+      "Action": [
+        "ecs:RunTask"
+      ],
+      "Resource": [
+        {
+          "Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:task-definition/ballast-platform:*"
+        }
+      ],
+      "Condition": {
+        "ArnEquals": {
+          "ecs:cluster": {
+            "Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:cluster/ballast-platform-cluster"
+          }
+        }
+      }
+    },
+    {
+      "Sid": "ecsStopPlatformTasks",
+      "Effect": "Allow",
+      "Action": [
+        "ecs:StopTask"
+      ],
+      "Resource": [
+        {
+          "Fn::Sub": "arn:aws:ecs:${Region}:${AWS::AccountId}:task/ballast-platform-cluster/*"
+        }
+      ]
     },
     {
       "Sid": "ecsServiceTags",
