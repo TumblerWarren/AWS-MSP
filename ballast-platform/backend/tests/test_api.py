@@ -2077,3 +2077,52 @@ def test_sync_drift_report_resolves_clean_resource_when_unrelated_resource_drive
         with patch("app.services.github_client.GitHubClient.download_artifact_files", return_value={"plan.redacted.json": sync_plan, "meta.json": sync_meta}):
             assert client.post("/api/scans/sync").status_code == 200
         assert client.get(f"/api/findings/{f['id']}").json()["status"] == expected_status
+
+
+def test_ai_investigation_preserves_restore_and_keep_options_on_managed_items(tmp_path: Path):
+    report = InvestigationReport(
+        headline="Retention policy changed",
+        severity="medium",
+        summary="Retention changed from 14 to 30.",
+        root_cause="Manual PutRetentionPolicy call.",
+        blast_radius_summary="Single log group.",
+        recommended_action="update_terraform",
+        recommendation_rationale="Looks intentional.",
+        confidence=0.9,
+        decision_items=[
+            DecisionItem(
+                item_id="retention_policy_change",
+                title="Retention Policy Change",
+                scope_kind="managed_resource",
+                category="Managed Drift",
+                attribute_path="retention_in_days",
+                aws_resource_id="/msp/app",
+                aws_resource_type="aws_cloudwatch_log_group",
+                summary="Retention changed from 14 to 30.",
+                before_preview="14",
+                after_preview="30",
+                risk="medium",
+                options=[
+                    DecisionOption(
+                        option_id="update_terraform",
+                        label="Update Terraform",
+                        description="Adopt live value.",
+                        execution_kind="terraform_pr",
+                        recommended=True,
+                    )
+                ],
+            )
+        ],
+    )
+    with _make_client(tmp_path) as client:
+        ing = client.post("/api/scans/ingest", json={"plan": rds_retention_drift_plan(), "meta": {}})
+        rds = ing.json()["findings"][0]
+        with patch(
+            "app.services.orchestrator.investigate_finding",
+            new=AsyncMock(return_value=(report, "strands-bedrock-mcp", ["aws-api"])),
+        ):
+            inv = client.post(f"/api/findings/{rds['id']}/investigate").json()
+        kinds = {o["execution_kind"] for o in inv["decision_surface"]["compiledItems"][0]["options"]}
+        assert {"no_action", "restore_aws", "terraform_pr", "defer"} <= kinds
+        assert inv["decision_surface"]["compiledItems"][0]["options"][1]["option_id"] == "restore_aws"
+

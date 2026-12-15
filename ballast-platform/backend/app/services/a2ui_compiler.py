@@ -638,6 +638,48 @@ def compile_decision_surface(finding: Finding, report: dict[str, Any] | None = N
 
         raw_opts = list(raw.get("options") or []) if isinstance(raw.get("options"), list) else []
         attr_path = raw.get("attribute_path")
+        target_label = f"{tf_addr or finding.address}.{attr_path}" if attr_path else (tf_addr or finding.address)
+        if scope_kind in ("managed_resource", "sub_attribute") and finding.drift_kind != "unmanaged":
+            if not any(isinstance(o, dict) and o.get("execution_kind") == "restore_aws" for o in raw_opts):
+                raw_opts.insert(
+                    0,
+                    {
+                        "option_id": "restore_aws",
+                        "label": "Restore AWS to the Terraform value",
+                        "description": f"Restore {target_label} back to {finding.root_dir}/ configuration after plan approval.",
+                        "execution_kind": "restore_aws",
+                        "risk": "low",
+                        "recommended": False,
+                        "patch_guidance": None,
+                        "manual_steps": [],
+                        "creates": [],
+                        "inputs": [],
+                    },
+                )
+            if (
+                finding.engine not in {"cloudformation", "sam", "cdk", "pulumi"}
+                and not any(
+                    isinstance(o, dict)
+                    and o.get("execution_kind") == "terraform_pr"
+                    and not (o.get("inputs") or [])
+                    and not (o.get("creates") or [])
+                    for o in raw_opts
+                )
+            ):
+                raw_opts.append(
+                    {
+                        "option_id": "keep_in_terraform",
+                        "label": "Keep live AWS value and update Terraform",
+                        "description": f"Open a Terraform PR to adopt {target_label} in {finding.root_dir}/.",
+                        "execution_kind": "terraform_pr",
+                        "risk": "low",
+                        "recommended": False,
+                        "patch_guidance": f"Adopt live value for {target_label} cleanly in {finding.root_dir}/ while preserving sibling resources.",
+                        "manual_steps": [],
+                        "creates": [],
+                        "inputs": [],
+                    },
+                )
         has_custom_opt = any(
             isinstance(o, dict)
             and (
