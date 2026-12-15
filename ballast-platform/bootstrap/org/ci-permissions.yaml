@@ -1,5 +1,5 @@
 {
-  "template_version": "2026-12-14.4",
+  "template_version": "2026-12-15.1",
   "resource_types": {
     "aws_ecr_repository": [
       "ManagePlatformImages"
@@ -1031,7 +1031,6 @@
             "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:policy/ballast-platform-boundary"
           },
           "iam:PolicyARN": [
-            "arn:aws:iam::aws:policy/ReadOnlyAccess",
             "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
           ]
         }
@@ -1173,6 +1172,12 @@
         },
         {
           "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:policy/ballast-platform-boundary"
+        },
+        {
+          "Fn::GetAtt": [
+            "HubPlanRole",
+            "Arn"
+          ]
         }
       ]
     },

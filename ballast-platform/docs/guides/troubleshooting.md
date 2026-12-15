@@ -7,7 +7,7 @@ This guide catalogs errors encountered during live deployment, onboarding, and a
 - **Symptom:** GitHub Actions fails `sts:AssumeRoleWithWebIdentity` on `ballast-ci-terraform`, `ballast-ci-plan-readonly`, or the repository's own deploy/apply role even though `owner/repo` looks correct.
 - **Cause:** GitHub Enterprise / repository-ID OIDC tokens send `repo:<owner>@<id>/<repo>@<id>:ref:refs/heads/main` instead of `repo:<owner>/<repo>:ref:refs/heads/main`.
 - **Fix:**
-  - Ensure `ballast-platform/bootstrap/org/roles.json` and `ballast-platform/infra/ci_plan_role.tf` trust both plain and repository-ID subject forms.
+  - Ensure `ballast-platform/bootstrap/org/roles.json` trust both plain and repository-ID subject forms.
   - On your IaC repository's own deploy role, include both subject patterns in the trust policy:
     ```json
     "token.actions.githubusercontent.com:sub": [
@@ -36,8 +36,8 @@ This guide catalogs errors encountered during live deployment, onboarding, and a
 - **Symptom A (`AssumeRole` fails for `ballast-member-plan`):** Chained `sts:AssumeRole` into `ballast-member-plan` fails with `AccessDenied`.
   - **Cause 1:** `aws-actions/configure-aws-credentials` sends session tags by default, but `bootstrap/org/roles.json` only grants `sts:AssumeRole` (not `sts:TagSession`).
   - **Fix 1:** Keep `role-skip-session-tagging: true` and `role-chaining: true` in `ballast-*.yml`, and ensure `AWS_CI_PLAN_ROLE_ARN` points to `ballast-ci-plan-readonly`.
-  - **Cause 2:** The IaC repository is missing from `BALLAST_TERRAFORM_REPOSITORIES` in the Ballast repo's `sandbox` environment, so `ballast-ci-plan-readonly` does not trust it.
-  - **Fix 2:** Add `"owner/repo": "<branch>"` to `BALLAST_TERRAFORM_REPOSITORIES` and re-run **Deploy Platform AWS Infrastructure**.
+  - **Cause 2:** The IaC repository is not covered by the StackSet parameter `PlanRoleRepositories`, so the hub plan role does not trust it.
+  - **Fix 2:** Ask the administrator to add `owner/repo` to the StackSet parameter `PlanRoleRepositories`, unless a wildcard already covers it. Empty trusts nobody. Application registration does not grant AWS trust; no platform redeploy is needed for this change.
   - **Cause 3:** Member-account `ballast-member-plan` role does not exist (Check 10 live blocker: StackSet `ballast-organization-roles` was not deployed or the caller lacked org-admin access).
   - **Fix 3:** Deploy `bootstrap/org/roles.json` from the AWS Organizations management account (or delegated StackSets admin) to the org root.
 - **Symptom B (`ballast-restore` apply failed OIDC assumption):** Plan and gate passed, but the `apply` job failed assuming `AWS_ROLE_ARN`.

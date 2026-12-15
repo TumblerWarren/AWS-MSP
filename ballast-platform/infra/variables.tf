@@ -90,7 +90,7 @@ variable "github_repo" {
 variable "terraform_repositories" {
   type        = map(string)
   default     = {}
-  description = "Additional registered Terraform GitHub repositories mapped to their deployment branches."
+  description = "Additional application-registered repositories mapped to deployment branches. OIDC trust is admin-owned in StackSet PlanRoleRepositories."
 }
 
 variable "terraform_roots" {

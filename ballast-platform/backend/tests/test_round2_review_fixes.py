@@ -32,14 +32,8 @@ def _allowed_resources(statements, action: str, bucket_arn: str) -> list[str]:
 
 
 def test_bootstrap_plan_role_reads_the_reviewed_plan_within_the_session_policy():
-    hcl2 = pytest.importorskip("hcl2")
-    with (REPO_ROOT / "ballast-platform/infra/ci_plan_role.tf").open(encoding="utf-8") as stream:
-        document = hcl2.load(stream)
-    identity = next(
-        doc["aws_iam_policy_document"]["ci_plan_s3_and_lock"]["statement"]
-        for doc in document["data"] if "aws_iam_policy_document" in doc
-        and "ci_plan_s3_and_lock" in doc["aws_iam_policy_document"]
-    )
+    from stackset_helpers import plan_statements
+    identity = plan_statements()
     bucket = "arn:aws:s3:::ballast-drift-reports-123456789012-us-east-1"
     granted = _allowed_resources(identity, "s3:GetObject", bucket)
 
@@ -77,7 +71,8 @@ def test_ci_roles_read_but_never_write_the_approval_prefixes_and_the_bucket_poli
 
     for name in ("ci_plan_s3_and_lock", "ci_terraform_permissions"):  # the plan role, and the legacy and apply roles
         if name == "ci_plan_s3_and_lock":
-            granted = statements("ballast-platform/infra/ci_plan_role.tf", name)
+            from stackset_helpers import plan_statements
+            granted = plan_statements()
         else:
             template = json.loads((REPO_ROOT / "ballast-platform/bootstrap/org/roles.json").read_text())
             role = template["Resources"]["CiTerraformRole"]["Properties"]

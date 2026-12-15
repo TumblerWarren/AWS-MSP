@@ -51,7 +51,7 @@ def test_every_terraform_resource_type_has_a_permission_mapping_and_roles_have_b
                         roles.append(name)
                         assert body["permissions_boundary"] == "${var.platform_permissions_boundary_arn}"
     assert set(source["resource_types"]) == seen
-    assert set(roles) == {"ecs_execution", "platform_task", "worker", "ci_plan_readonly"}
+    assert set(roles) == {"ecs_execution", "platform_task", "worker"}
     workflow = (ROOT / ".github/workflows/deploy-platform-infra.yml").read_text()
     assert workflow.index("ci_permissions_preflight.py") < workflow.index("Resume managed worker")
     assert "TF_VAR_platform_permissions_boundary_arn=" in workflow
@@ -70,7 +70,7 @@ def test_iam_privilege_escalation_controls():
     protected = statements["ProtectBootstrapIdentities"]
     assert protected["Effect"] == "Deny"
     assert {tuple(r["Fn::GetAtt"]) for r in protected["Resource"] if "Fn::GetAtt" in r} == {
-        (r, "Arn") for r in ["MemberPlan", "MemberInvestigator", "StateReader"]}
+        (r, "Arn") for r in ["MemberPlan", "MemberInvestigator", "StateReader", "HubPlanRole"]}
     assert statements["SimulateOwnPermissions"]["Resource"] == [
         {"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/ballast-ci-terraform"}]
     for s in source["boundary_statements"]:
@@ -80,7 +80,7 @@ def test_iam_privilege_escalation_controls():
 @pytest.mark.parametrize("decision", ["allowed", "implicitDeny", "explicitDeny"])
 def test_preflight_fails_closed_and_identifies_required_template(monkeypatch, decision):
     script = load_script("ci_permissions_preflight")
-    monkeypatch.setenv("TF_VAR_state_bucket_name", "msp-sandbox-tfstate-135443845882")
+    monkeypatch.setenv("TF_STATE_BUCKET", "msp-sandbox-tfstate-135443845882")
     calls = []
     def aws(*args):
         calls.append(args)

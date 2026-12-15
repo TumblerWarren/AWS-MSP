@@ -139,7 +139,9 @@ def test_pulumi_secrets_manager_passphrases_get_no_ssm_deny():
 
 
 def test_the_plan_role_keeps_its_prefix_and_documents_the_per_repository_narrowing():
-    from pathlib import Path
-    text = (Path(__file__).resolve().parents[2] / "infra" / "ci_plan_role.tf").read_text()
+    from stackset_helpers import template
+    text = json.dumps(template()["Resources"]["HubPlanRole"])
     assert text.count("parameter/ballast/iac-secrets/*") == 2
     assert "own_repository_ssm_deny" in text and "/ballast/iac-secrets/<owner>/<repo>/" in text
+    from ballast_adapters.session_policy import own_repository_ssm_deny
+    assert own_repository_ssm_deny({"repo": "acme/app", "region": "us-east-1", "account_id": ACCOUNT})["NotResource"] == f"arn:aws:ssm:us-east-1:{ACCOUNT}:parameter/ballast/iac-secrets/acme/app/*"

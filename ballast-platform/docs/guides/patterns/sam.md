@@ -26,7 +26,7 @@ my-sam-repo/
 
 - **No SAM build container required:** SAM templates are parsed directly by Python and submitted to CloudFormation with `CAPABILITY_AUTO_EXPAND` (`sam build` / `sam package` are not executed by Ballast).
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` (set by Ballast after approval) = `arn:aws:iam::<hub_account_id>:role/ballast-ci-plan-readonly` (grants `cloudformation:CreateChangeSet` on `arn:aws:cloudformation:*:aws:transform/Serverless-2016-10-31` in `infra/ci_plan_role.tf`)
+  - `AWS_CI_PLAN_ROLE_ARN` (set by Ballast after approval) = `arn:aws:iam::<hub_account_id>:role/ballast-ci-plan-readonly` (grants `cloudformation:CreateChangeSet` on `arn:aws:cloudformation:*:aws:transform/Serverless-2016-10-31` in `bootstrap/org/roles.json`)
   - `AWS_ROLE_ARN` = repository deploy/apply role ARN
   - `AWS_REGION` = `ap-south-1`
 - **CloudFormation service role (`stack_role_arn`):** Must trust `cloudformation.amazonaws.com` and hold permissions to manage the SAM resources (for example `iam:CreateRole`/`PassRole` for the Lambda execution role).

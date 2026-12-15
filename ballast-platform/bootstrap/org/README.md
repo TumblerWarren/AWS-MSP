@@ -28,6 +28,6 @@ SSE-S3 and default AWS-managed S3 encryption need no KMS setting. For a customer
 
 ## Hub prerequisite
 
-The StackSet optionally creates OIDC and creates `ballast-ci-terraform`; platform deploy creates `ballast-ci-plan-readonly` in `infra/ci_plan_role.tf`, trusting the Ballast repo and every key in `BALLAST_TERRAFORM_REPOSITORIES` in plain and ID forms. IaC repos set Actions variables `AWS_CI_PLAN_ROLE_ARN` to this role and `AWS_ROLE_ARN` to their apply role. See [Setup from zero](../../docs/MVP.md#setup-from-zero).
+The StackSet optionally creates OIDC and creates `ballast-ci-terraform`; the StackSet creates `ballast-ci-plan-readonly` in `bootstrap/org/roles.json`, trusting only repositories covered by the StackSet parameter `PlanRoleRepositories` (empty trusts nobody) in plain and ID forms. IaC repos set Actions variables `AWS_CI_PLAN_ROLE_ARN` to this role and `AWS_ROLE_ARN` to their apply role. See [Setup from zero](../../docs/MVP.md#setup-from-zero).
 
 The hub CI policy and runtime boundary are generated from `ci-permissions.yaml`; see [permissions and release updates](../../docs/permissions.md). Use the template version required by the release before running Deploy Platform.

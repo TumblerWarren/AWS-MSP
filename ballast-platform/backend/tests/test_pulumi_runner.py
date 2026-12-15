@@ -371,14 +371,8 @@ def test_sandbox_setup_builds_and_cleans_up_proxies(tmp_path, monkeypatch):
 
 
 def test_ci_plan_role_allows_only_iac_secrets_ssm_parameters():
-    hcl2 = pytest.importorskip("hcl2")
-    with (REPO_ROOT / "ballast-platform/infra/ci_plan_role.tf").open(encoding="utf-8") as stream:
-        doc = hcl2.load(stream)
-    stmts = next(
-        d["aws_iam_policy_document"]["ci_plan_s3_and_lock"]["statement"]
-        for d in doc["data"]
-        if "aws_iam_policy_document" in d and "ci_plan_s3_and_lock" in d["aws_iam_policy_document"]
-    )
+    from stackset_helpers import plan_statements
+    stmts = plan_statements()
     by_sid = {s.get("sid"): s for s in stmts}
     assert by_sid["DenySsmParameterOutsideIacSecrets"]["effect"] == "Deny"
     assert by_sid["DenySsmParameterOutsideIacSecrets"]["actions"] == ["ssm:GetParameter"]

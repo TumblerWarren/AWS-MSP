@@ -1,6 +1,8 @@
 # Status and resume guide
 
-Current installation: deploy the single `bootstrap/org/roles.json` StackSet, take hub outputs `CiRoleArn` and `StateBucketName` into `AWS_CI_ROLE_ARN` and `TF_STATE_BUCKET`, then run Deploy Platform. The StackSet creates `ballast-ci-terraform`; hub Terraform bootstrap and the separate CI-role workflow are removed. For hub 135443845882 reuse the existing OIDC provider and msp-sandbox-tfstate-135443845882 bucket (both creation flags false). See [installation](guides/install-platform.md). The hub CI role uses generated scoped grants (no AdministratorAccess); all infra roles require the StackSet runtime boundary. The deploy preflight checks release permissions; see [permission maintenance](permissions.md).
+Current installation (15 December 2026): the StackSet now owns the hub plan role. Set PlanRoleRepositories to explicit repositories or reviewed wildcards (this install: TumblerWarren/msp-iac-*,TumblerWarren/AWS-MSP); empty trusts nobody. Existing Terraform-owned roles require the [ordered ownership transfer](MIGRATION-TO-BALLAST.md#hub-plan-role-ownership-transfer-2026-12-15): deploy deletion first, then update the StackSet. The runtime boundary remains unchanged. Application registration does not control IAM trust.
+
+Deploy the single `bootstrap/org/roles.json` StackSet, take hub outputs `CiRoleArn` and `StateBucketName` into `AWS_CI_ROLE_ARN` and `TF_STATE_BUCKET`, then run Deploy Platform. The StackSet creates `ballast-ci-terraform`; hub Terraform bootstrap and the separate CI-role workflow are removed. For hub 135443845882 reuse the existing OIDC provider and msp-sandbox-tfstate-135443845882 bucket (both creation flags false). See [installation](guides/install-platform.md). The hub CI role uses generated scoped grants (no AdministratorAccess); all infra roles require the StackSet runtime boundary. The deploy preflight checks release permissions; see [permission maintenance](permissions.md).
 
 StackSet consolidation local validation (2026-12-14): `uv sync`; full backend suite **1538 passed, 2 skipped** (443.48s), including supply-chain pins; final permission-contract suite **6 passed**. Terraform `infra` and optional `bootstrap/org` wrapper: fmt-check and validate passed in the digest-pinned 1.10.5 container. Both StackSet templates passed cfn-lint in python:3.12-slim. All eight workflow YAML files parsed. The original member-role resources and test-only iac-test-deploy.json remain unchanged. No AWS/GitHub API calls, push or deployment performed.
 
@@ -106,7 +108,7 @@ above succeeded. This update did not inspect AWS, so the current account invento
 Kept by instruction: all IAM other than the Terraform-managed `ballast-ci-plan-readonly`, StackSet stacks and their
 resources (including member state bucket `ballast-tfstate-334741109785`), hub state bucket `ballast-tfstate-135443845882`
 and its contents, anything containing `kiro`, AWS defaults, GitHub repositories, variables and secrets, and the AWS-MSP
-repository settings. Platform deployment recreates `ballast-ci-plan-readonly`.
+repository settings. That historical deployment recreated `ballast-ci-plan-readonly`; current releases create it through the StackSet instead.
 
 ## Resume in this order
 

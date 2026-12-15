@@ -6,8 +6,8 @@ This guide covers repository-side prerequisites and the end-to-end onboarding wo
 
 Prepare the IaC repository before onboarding it in Ballast:
 
-1. **Register the repository in the platform deploy config.**
-   Add `"owner/repo": "<target-branch>"` to `BALLAST_TERRAFORM_REPOSITORIES` in the Ballast repository's `sandbox` environment and re-run **Deploy Platform AWS Infrastructure**. This adds the repo (in both `repo:owner/repo:*` and `repo:owner@*/repo@*:*` OIDC subject forms) to `ballast-ci-plan-readonly`.
+1. **Authorize the repository in the organization StackSet.**
+   Ask the administrator to add `owner/repo` to the StackSet parameter `PlanRoleRepositories`, unless an existing wildcard already covers it. The hub plan role trusts both `repo:owner/repo:*` and `repo:owner@*/repo@*:*` subject forms at any ref. Empty trusts nobody. `BALLAST_TERRAFORM_REPOSITORIES` registers repositories and branches with the application; it does not grant AWS trust. No platform redeploy is required when only the StackSet allow-list changes.
 2. **Use a branch (default branch) for Ballast runs.**
    All four Ballast workflows (`ballast-verify.yml`, `ballast-drift.yml`, `ballast-pr-check.yml`, `ballast-restore.yml`) require `$GITHUB_REF_TYPE = "branch"` and are dispatched on your configured target/default branch.
 3. **Create the `ballast-onboarding` GitHub environment.**

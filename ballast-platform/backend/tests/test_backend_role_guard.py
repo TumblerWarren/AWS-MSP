@@ -57,7 +57,7 @@ def test_org_template_has_exactly_three_read_only_roles():
     doc = json.loads((Path(__file__).resolve().parents[2] / "bootstrap/org/roles.json").read_text())
     roles = {k: v for k, v in doc["Resources"].items() if "Condition" not in v}
     assert set(roles) == {"MemberPlan", "StateReader", "MemberInvestigator"}
-    assert set(doc["Parameters"]) == {"HubAccountId", "OrganizationId", "RolePrefix", "HubBackendRoleName", "StateKmsKeyArns", "StateBucketPrefix", "PlatformRepository", "PlatformBranch", "Region", "CreateGitHubOidcProvider", "CreatePlatformStateBucket", "PlatformStateBucketName"}
+    assert set(doc["Parameters"]) == {"HubAccountId", "OrganizationId", "RolePrefix", "HubBackendRoleName", "StateKmsKeyArns", "StateBucketPrefix", "PlatformRepository", "PlatformBranch", "Region", "CreateGitHubOidcProvider", "CreatePlatformStateBucket", "PlatformStateBucketName", "PlanRoleRepositories"}
     for name, role in roles.items():
         props = role["Properties"]
         assert all(p["Fn::Sub"].rsplit("/", 1)[-1] in {"ReadOnlyAccess", "AWSCloudTrail_ReadOnlyAccess"} for p in props.get("ManagedPolicyArns", []))

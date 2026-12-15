@@ -55,6 +55,7 @@ resource "aws_cloudformation_stack_set" "roles" {
   parameters = {
     PlatformRepository        = var.platform_repository
     PlatformBranch            = var.platform_branch
+    PlanRoleRepositories      = join(",", var.plan_role_repositories)
     Region                    = var.region
     CreateGitHubOidcProvider  = var.create_github_oidc_provider
     CreatePlatformStateBucket = var.create_platform_state_bucket
@@ -85,6 +86,11 @@ variable "platform_repository" {
 variable "platform_branch" {
   type    = string
   default = "master"
+}
+variable "plan_role_repositories" {
+  type        = list(string)
+  default     = []
+  description = "GitHub owner/repo OIDC allow-list for the hub plan role; wildcards allowed, empty trusts nobody."
 }
 variable "create_github_oidc_provider" {
   type    = string

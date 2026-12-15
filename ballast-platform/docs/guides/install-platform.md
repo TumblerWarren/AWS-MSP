@@ -4,7 +4,7 @@
 
 Use organization management or delegated administrator credentials in ap-south-1. Enable trusted access for service-managed StackSets. In CloudFormation > StackSets create `ballast-organization-roles`, upload `ballast-platform/bootstrap/org/roles.json`, select service-managed permissions and acknowledge CAPABILITY_NAMED_IAM. Target the organization root (including the hub member account), in one region only, ap-south-1; enable automatic deployment. StackSets never deploy to the management account: the hub must be a member account.
 
-Every target gets member-plan, state-reader and member-investigator read-only roles. Only the hub gets ballast-ci-terraform with generated, scoped platform deployment permissions and a runtime permissions boundary. Its GitHub trust accepts platform repository subjects at any ref and IaC repositories on main, in plain and ID subject forms, with sts.amazonaws.com audience. Only the hub can create the optional OIDC provider and retained, versioned, AES256 encrypted, public-access-blocked state bucket.
+Every target gets member-plan, state-reader and member-investigator read-only roles. Only the hub gets ballast-ci-terraform with generated, scoped platform deployment permissions, the runtime permissions boundary, and the admin-owned hub plan role. CI trust is limited to PlatformRepository on PlatformBranch. Hub plan trust uses PlanRoleRepositories at any ref, in plain and ID forms with sts.amazonaws.com audience; it has ReadOnlyAccess and scoped inline permissions without the platform runtime boundary. CI cannot modify it. Only the hub can create the optional OIDC provider and retained, versioned, AES256 encrypted, public-access-blocked state bucket.
 
 | Parameter | Default | Value for this install |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ Every target gets member-plan, state-reader and member-investigator read-only ro
 | HubBackendRoleName | ballast-platform-task-role | ballast-platform-task-role |
 | PlatformRepository | TumblerWarren/AWS-MSP | TumblerWarren/AWS-MSP |
 | PlatformBranch | master | master (only this branch of PlatformRepository can use the CI role) |
+| PlanRoleRepositories | empty (trust nobody) | TumblerWarren/msp-iac-*,TumblerWarren/AWS-MSP |
 | Region | ap-south-1 | ap-south-1 |
 | CreateGitHubOidcProvider | true | false (provider already exists) |
 | CreatePlatformStateBucket | true | false (keep existing bucket) |
@@ -25,7 +26,7 @@ For a fresh install leave both creation flags true. For existing resources set t
 
 ## 2. Configure GitHub and run Deploy Platform
 
-Set secret AWS_CI_ROLE_ARN to CiRoleArn and variable TF_STATE_BUCKET to StateBucketName in the Ballast repository's sandbox environment. Set AWS_REGION=ap-south-1 and the remaining application settings below. Run Deploy Platform AWS Infrastructure (`deploy-platform-infra.yml`). The workflow creates ballast-ci-plan-readonly and deploys the platform; no separate CI-role workflow or hub Terraform bootstrap is needed.
+Set secret AWS_CI_ROLE_ARN to CiRoleArn and variable TF_STATE_BUCKET to StateBucketName in the Ballast repository's sandbox environment. Set AWS_REGION=ap-south-1 and the remaining application settings below. Run Deploy Platform AWS Infrastructure (`deploy-platform-infra.yml`). The StackSet already created the hub plan role (HubPlanRoleArn output); the workflow deploys the platform runtime. Existing installations with a Terraform-owned plan role must first follow the [ownership transfer](../MIGRATION-TO-BALLAST.md#hub-plan-role-ownership-transfer-2026-12-15).
 
 ## Configure Ballast Repository Environment (`sandbox`)
 
@@ -64,7 +65,7 @@ Scope the fine-grained PAT to the Ballast repository and all onboarded IaC repos
 | `TF_STATE_BUCKET` | Yes | — | `StateBucketName` output from the hub StackSet instance |
 | `AWS_REGION` | Yes | `ap-south-1` | Deployment region |
 | `BALLAST_ORGANIZATION_ID` | Yes (for orgs) | `""` | AWS Organization ID (`o-...`). Restricts `member-investigator` and `member-plan` assumptions to this org. |
-| `BALLAST_TERRAFORM_REPOSITORIES` | Yes | `{}` | JSON map of onboarded repositories to branches, e.g. `{"your-org/repo":"main"}`. Grants OIDC trust on `ballast-ci-plan-readonly`. |
+| `BALLAST_TERRAFORM_REPOSITORIES` | Optional | `{}` | JSON map of onboarded repositories to branches, e.g. `{"your-org/repo":"main"}`. Application registration only; AWS trust is controlled by the StackSet parameter PlanRoleRepositories. |
 | `BALLAST_ALLOWED_UI_CIDRS` | Yes (when Fargate=true) | — | Non-empty JSON array of IPv4 CIDRs allowed on port 8080, e.g. `["203.0.113.10/32"]`. `0.0.0.0/0` is rejected. |
 | `BALLAST_ROLE_PREFIX` | No | `ballast-` | Prefix for organization roles; must match the StackSet `RolePrefix`. |
 | `BALLAST_PATCHER_MODEL_ID` | No | `in.moonshotai.kimi-k3.1` | Default Bedrock model for the IaC patcher |
@@ -84,7 +85,7 @@ Scope the fine-grained PAT to the Ballast repository and all onboarded IaC repos
 3. The workflow performs these actions:
    - Validates `BALLAST_API_TOKEN`, distinct `BALLAST_AGENT_TOKEN`, `BALLAST_GITHUB_PAT`, and restricted `BALLAST_ALLOWED_UI_CIDRS`.
    - Sets `BALLAST_WORKFLOWS_REF` to the last commit that changed the reusable workflows (`ballast-platform/scripts/workflows_pin.py`), which can be older than the commit being deployed, and `BALLAST_CENTRAL_RUNNER_REPO` to the Ballast repository. The checkout uses `fetch-depth: 0` for this. A deploy that changes no workflow leaves the pin unchanged, so onboarded repositories need no install PR.
-   - Creates `ballast-ci-plan-readonly` (`ballast-platform/infra/ci_plan_role.tf`), trusting the Ballast repo and every key in `BALLAST_TERRAFORM_REPOSITORIES` in both plain and ID subject forms (`repo:owner/repo:*` and `repo:owner@*/repo@*:*`).
+   - Uses the hub plan role already installed by the StackSet. Add repositories to PlanRoleRepositories unless a wildcard covers them; application registration does not change IAM trust.
    - Provisions ECR repositories (`ballast-platform`, `ballast-terraform-sandbox`), DynamoDB table `ballast-platform-operations` (with deletion protection), private S3 bucket `ballast-drift-reports-<account_id>-<region>`, encrypted EFS (`ballast-platform-data`) for persistent SQLite storage (`/data/ballast.db`), Secrets Manager secrets, ECS Fargate cluster/service (`ballast-platform-service`), and the managed EC2 coding worker (`ballast-platform-coding-worker`, `t3.small`).
    - Builds and pushes the platform and sandbox Docker images by digest, configures mutual TLS on the worker, and runs `python -m app.agents.worker_probe` on ECS to verify the coding sandbox.
 

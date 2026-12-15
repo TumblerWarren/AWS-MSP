@@ -208,14 +208,14 @@ Page purposes below come from file names only. The files were not read.
 
 The platform SQLite database persists on encrypted EFS (`infra/data.tf`), preserving onboarding, findings and decisions across redeploys. Supply-chain pins are documented in [supply-chain-pins.md](supply-chain-pins.md). IaC repositories set `AWS_ROLE_ARN` and `AWS_CI_PLAN_ROLE_ARN` as Actions variables. StackSets skip the management account; install the same role template separately there when needed.
 
-The hub bootstrap resources are defined in `ballast-platform/bootstrap/org/roles.json`, `ballast-platform/infra/ci_plan_role.tf` and `ballast-platform/infra/main.tf`. The member roles are
+The hub bootstrap resources are defined in `ballast-platform/bootstrap/org/roles.json`, `ballast-platform/bootstrap/org/roles.json` and `ballast-platform/infra/main.tf`. The member roles are
 a StackSet in `ballast-platform/bootstrap/org/roles.json`. The role prefix defaults to `ballast-` and can be changed with
 `BALLAST_ROLE_PREFIX`.
 
 | Role | Where | What it can do (from the docs and code) |
 |---|---|---|
 | `ballast-ci-terraform` | Hub | Ballast's own platform role for deploy and teardown. The validation record keeps it for "Ballast platform deployment/teardown". Its inline permissions are defined in `bootstrap/org/roles.json`; it has generated, scoped deployment permissions; no AdministratorAccess. |
-| `ballast-ci-plan-readonly` | Hub | `ReadOnlyAccess`, read and list on the state bucket, and may assume `ballast-member-plan` and `ballast-state-reader`. Used as the read-only plan role. Created by platform deploy (`infra/ci_plan_role.tf`), trusting the Ballast repo plus every repo in `BALLAST_TERRAFORM_REPOSITORIES` in both `repo:owner/repo:*` and `repo:owner@*/repo@*:*` subject forms. Also handles state lockfiles and report/plan prefixes. |
+| `ballast-ci-plan-readonly` | Hub | `ReadOnlyAccess`, read and list on the state bucket, and may assume `ballast-member-plan` and `ballast-state-reader`. Used as the read-only plan role. Created by the StackSet (`bootstrap/org/roles.json`), trusting only repositories covered by `PlanRoleRepositories` (empty trusts nobody) in both `repo:owner/repo:*` and `repo:owner@*/repo@*:*` subject forms. Also handles state lockfiles and report/plan prefixes. |
 | `ballast-platform-task-role` | Hub (ECS task) | The backend's runtime role. Per the validation record, it may use only Ballast's own storage, Bedrock, logs and `member-investigator` assumptions. The docs do not name it; the name is from `infra/main.tf`. |
 | `ballast-member-plan` | Every account | `ReadOnlyAccess`. May assume only `ballast-state-reader`. Trusts the hub `ballast-ci-plan-readonly` role. |
 | `ballast-state-reader` | Every account | Reads `*.tfstate` objects and lists buckets in its own account. Optional bucket-name prefix and customer KMS key list. No writes, lock files or DynamoDB. |

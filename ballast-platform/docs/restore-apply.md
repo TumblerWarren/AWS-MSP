@@ -19,7 +19,7 @@ If the engineer's authorization is missing, tampered with, expired or bound to s
 | Principal | `approvals/*` and `restore-authorizations/*` |
 | --- | --- |
 | Ballast backend role (`platform_task`, plus any role in `approval_writer_principal_arns`) | `s3:PutObject` with `If-None-Match: *` (write-once). No delete. |
-| Hub plan role (`infra/ci_plan_role.tf`) | `s3:GetObject` only. |
+| Hub plan role (`bootstrap/org/roles.json`) | `s3:GetObject` only. |
 | Everyone else | Denied by the bucket policy. |
 
 The drift report bucket policy (`infra/drift-reports.tf`) denies `s3:PutObject`, `s3:PutObjectAcl` and `s3:PutObjectVersionAcl` on both prefixes to every principal whose `aws:PrincipalArn` is not in the writer allow-list: the platform task role plus the `approval_writer_principal_arns` variable of the `infra/` stack. A second statement denies `s3:DeleteObject` and `s3:DeleteObjectVersion` on both prefixes to everyone except the platform role that runs the destroy workflow (`ballast-ci-terraform`). Deleting a record cannot authorize anything; it only makes the gate or the restore stop. The backend role can never delete records. Records also expire through a 14 day lifecycle rule. Whoever can change the bucket policy (`s3:PutBucketPolicy`, held by the infrastructure deploy role) can change these rules, so protect that role like the backend role.

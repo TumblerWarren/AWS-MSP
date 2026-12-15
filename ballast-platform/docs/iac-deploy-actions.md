@@ -22,7 +22,7 @@ Set Actions variables `AWS_ROLE_ARN` (repo apply role), `TF_STATE_BUCKET` and op
 
 Deploy the single organization StackSet in `bootstrap/org/roles.json`; it creates `ballast-ci-terraform` only in the hub. Reuse existing OIDC/state resources with creation flags false. See [installation guide](guides/install-platform.md). Preserve old Terraform state and never apply or destroy the retired hub bootstrap root.
 
-The hub plan role separately trusts the Ballast repo and every key in `BALLAST_TERRAFORM_REPOSITORIES` with both forms and any suffix for PR/environment runs. Restore apply uses no environment and the same default-branch subject as the repository deploy workflow, reusing its existing apply-role trust.
+The StackSet-owned hub plan role trusts only the repositories allowed by its administrator in `PlanRoleRepositories` (empty trusts nobody) with both forms and any suffix for PR/environment runs. Restore apply uses no environment and the same default-branch subject as the repository deploy workflow, reusing its existing apply-role trust.
 
 ## Run and connect
 

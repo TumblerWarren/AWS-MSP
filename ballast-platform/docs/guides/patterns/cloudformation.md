@@ -25,7 +25,7 @@ my-cfn-repo/
 
 - **No engine container image required:** CloudFormation parsing runs in trusted Python (`awscli` / `boto3` + pinned `cloudformation-ci-requirements.txt` in `ubuntu-latest`).
 - **Repository GitHub Actions variables:**
-  - `AWS_CI_PLAN_ROLE_ARN` (set by Ballast after approval) = `arn:aws:iam::<hub_account_id>:role/ballast-ci-plan-readonly` (with `cloudformation:DetectStackDrift`, `CreateChangeSet`, `DeleteChangeSet`, and `ReadOnlyAccess` from `infra/ci_plan_role.tf` / `roles.json`)
+  - `AWS_CI_PLAN_ROLE_ARN` (set by Ballast after approval) = `arn:aws:iam::<hub_account_id>:role/ballast-ci-plan-readonly` (with `cloudformation:DetectStackDrift`, `CreateChangeSet`, `DeleteChangeSet`, and `ReadOnlyAccess` from `bootstrap/org/roles.json` / `roles.json`)
   - `AWS_ROLE_ARN` = repository deploy/apply role ARN
   - `AWS_REGION` = `ap-south-1`
 - **CloudFormation service role (`stack_role_arn`):** The deployed stack must have a dedicated CloudFormation service role trusting `cloudformation.amazonaws.com` (for example `arn:aws:iam::<account_id>:role/msp-iac-test-cfn-service`), distinct from the Ballast plan/apply roles.

@@ -21,11 +21,10 @@ env:
   TF_WORKING_DIR: ballast-platform/infra
   AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
   TF_VAR_terraform_repositories: ${{ vars.BALLAST_TERRAFORM_REPOSITORIES || '{}' }}
-  TF_VAR_ci_github_repository: ${{ github.repository }}
   TF_VAR_central_runner_repo: ${{ github.repository }}
   TF_VAR_role_prefix: ${{ vars.BALLAST_ROLE_PREFIX || 'ballast-' }}
   TF_VAR_organization_id: ${{ vars.BALLAST_ORGANIZATION_ID || '' }}
-  TF_VAR_state_bucket_name: ${{ vars.TF_STATE_BUCKET }}
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
   TF_VAR_patcher_model_id: ${{ vars.BALLAST_PATCHER_MODEL_ID || 'in.moonshotai.kimi-k3.1' }}
   TF_VAR_patcher_bedrock_region: ${{ vars.BALLAST_PATCHER_BEDROCK_REGION || '' }}
   TF_VAR_patcher_docker_host: ${{ vars.BALLAST_PATCHER_DOCKER_HOST || '' }}
@@ -156,11 +155,6 @@ jobs:
               -target=aws_iam_role.platform_task \
               -target=aws_iam_role_policy.platform_task_permissions \
               -target=aws_s3_bucket_policy.drift_reports \
-              -target=aws_iam_role.ci_plan_readonly \
-              -target=aws_iam_role_policy_attachment.ci_plan_readonly \
-              -target=aws_iam_role_policy.ci_plan_s3_and_lock \
-              -target=aws_iam_role_policy.ci_plan_spoke_assume \
-              -target=aws_iam_role_policy.ci_plan_cloudformation \
               -var="deploy_ecs_service=true" \
               -var="aws_region=${{ env.AWS_REGION }}"
           else

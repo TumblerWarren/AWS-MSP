@@ -9,7 +9,7 @@ Execution and IAM update (2026-12-11): [repo-owned-workflows.md](repo-owned-work
 
 Current implementation (2026-12-13): the detailed architecture, sketches and migration phases below are retained as design history; proposed capabilities are not a claim of current support. The implementation limits in this note and the per-engine notes take precedence.
 
-- Platform deploy creates `ballast-ci-plan-readonly` in `infra/ci_plan_role.tf`. It trusts the Ballast repository plus every repository in `BALLAST_TERRAFORM_REPOSITORIES`, with OIDC subjects `repo:owner/repo:*` and `repo:owner@*/repo@*:*`. Member-plan/state-reader provide cross-account reads; investigation uses the finding account's member-investigator. Restore directly assumes the repository's own apply role; Ballast owns no customer write identity.
+- The administrator-owned StackSet creates `ballast-ci-plan-readonly` in `bootstrap/org/roles.json`. It trusts only the StackSet parameter `PlanRoleRepositories` (empty trusts nobody), with OIDC subjects `repo:owner/repo:*` and `repo:owner@*/repo@*:*`. Member-plan/state-reader provide cross-account reads; investigation uses the finding account's member-investigator. Restore directly assumes the repository's own apply role; Ballast owns no customer write identity.
 - The platform SQLite database persists on encrypted EFS (`infra/data.tf`). Current supply-chain pins are recorded in [supply-chain-pins.md](../supply-chain-pins.md).
 - IaC repositories configure `AWS_ROLE_ARN` and `AWS_CI_PLAN_ROLE_ARN` as Actions variables. SHA-pinned callers execute the four reusable `ballast-*` workflows in those repositories.
 

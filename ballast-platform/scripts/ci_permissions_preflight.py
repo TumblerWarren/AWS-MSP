@@ -74,7 +74,7 @@ def main():
         account = aws("sts", "get-caller-identity")["Account"]
         role = f"arn:aws:iam::{account}:role/ballast-ci-terraform"
         parameters = {"AWS::AccountId": account, "Region": os.environ.get("AWS_REGION", "ap-south-1"),
-                      "PlatformStateBucketName": os.environ["TF_VAR_state_bucket_name"]}
+                      "PlatformStateBucketName": os.environ["TF_STATE_BUCKET"]}
         denied = []
         for sid, actions, resources, context in simulations(source, parameters):
             args = ["iam", "simulate-principal-policy", "--policy-source-arn", role,

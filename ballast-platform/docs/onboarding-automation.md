@@ -2,6 +2,10 @@
 
 What Ballast does for a repository after the engineer approves a binding, and what stays with the engineer. The trust model does not change: two human checkpoints (the Restore/Update/Defer choice and the PR merge), Ballast read-only in AWS, AWS changes only in the IaC repository's own GitHub Actions, no credentials or state for agents.
 
+## Administrator-owned AWS trust
+
+Add each repository to the StackSet parameter `PlanRoleRepositories` unless an existing wildcard covers it. Empty trusts no repositories. The StackSet creates the hub-only plan role with `ReadOnlyAccess` and scoped inline permissions, without the platform runtime boundary. `BALLAST_TERRAFORM_REPOSITORIES` remains application registration only.
+
 ## Repository Actions variables
 
 After approval (and after every binding edit) Ballast writes Actions variables in the IaC repository through the GitHub API. It only writes variables, never secrets. Values come from the approved binding or from the pinned image table, nothing else.
