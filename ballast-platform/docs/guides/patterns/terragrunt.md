@@ -1,4 +1,4 @@
-# Pattern: Terragrunt
+﻿# Pattern: Terragrunt
 
 ## When to Use
 
@@ -14,8 +14,8 @@ my-terragrunt-repo/
 │   ├── ballast-pr-check.yml
 │   ├── ballast-restore.yml
 │   └── ballast-verify.yml
-├── .terraform-version         # e.g. 1.10.5 (or .opentofu-version)
-├── .terragrunt-version        # e.g. 1.15.9 (>= 0.88.0)
+├── .terraform-version         # e.g. 1.15.9 (or .opentofu-version)
+├── .terragrunt-version        # e.g. 1.1.3 (>= 0.88.0)
 ├── live/
 │   ├── root.hcl               # remote_state { backend = "s3" generate = { path = "backend.tf" ... } }
 │   ├── network/
@@ -37,7 +37,7 @@ my-terragrunt-repo/
 
 - **Repository GitHub Actions variables:**
   - `AWS_ROLE_ARN` = repository deploy/apply role ARN (yours; Ballast suggests it as the apply role)
-  - **Set by Ballast after approval:** `AWS_CI_PLAN_ROLE_ARN` (`arn:aws:iam::<hub_account_id>:role/ballast-ci-plan-readonly`) and `BALLAST_TERRAGRUNT_IMAGE`, a digest-pinned image containing both `terragrunt` (`>= 0.88.0`) and the bound `terraform` or `tofu` binary. For Terragrunt 1.15.9 with Terraform 1.10.5 Ballast sets
+  - **Set by Ballast after approval:** `AWS_CI_PLAN_ROLE_ARN` (`arn:aws:iam::<hub_account_id>:role/ballast-ci-plan-readonly`) and `BALLAST_TERRAGRUNT_IMAGE`, a digest-pinned image containing both `terragrunt` (`>= 0.88.0`) and the bound `terraform` or `tofu` binary. For Terragrunt 1.1.3 with Terraform 1.15.9 Ballast sets
     `alpine/terragrunt:1.15.9@sha256:215e7aa339c5ea619cd6cd742907587faf02acbd9187dd09b4c9cc4b18317f53`.
     `BALLAST_OPENTOFU_IMAGE` is set the same way when `underlying_engine = opentofu` and a pinned OpenTofu version matches. For any other combination Ballast sets nothing and the checklist asks you to pin an image yourself. An existing different value is shown as a conflict and never overwritten.
   - OpenTofu underneath with an encrypted-state passphrase: store it as an SSM `SecureString` at `/ballast/iac-secrets/<owner>/<repo>/<name>` and reference that path.
@@ -54,8 +54,8 @@ my-terragrunt-repo/
 | `engine` | `terragrunt` | `terragrunt` |
 | `path` (`unit path`) | `live/network` | `live/app` |
 | `underlying_engine` | `terraform` (or `opentofu`) | `terraform` |
-| `underlying_version` | `1.10.5` | `1.10.5` |
-| `terragrunt_version` | `1.15.9` | `1.15.9` |
+| `underlying_version` | `1.15.9` | `1.15.9` |
+| `terragrunt_version` | `1.1.3` | `1.1.3` |
 | `state_bucket` | `<state-bucket>` | `<state-bucket>` |
 | `state_key` | `msp-iac-test-terragrunt/network/terraform.tfstate` | `msp-iac-test-terragrunt/app/terraform.tfstate` |
 | `dependency_state_keys` | `[]` | `["s3://<state-bucket>/msp-iac-test-terragrunt/network/terraform.tfstate"]` |

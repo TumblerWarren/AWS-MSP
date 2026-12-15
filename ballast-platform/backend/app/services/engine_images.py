@@ -1,4 +1,4 @@
-"""Pinned runner images that onboarding proposes as repository Actions variables.
+﻿"""Pinned runner images that onboarding proposes as repository Actions variables.
 
 Every entry is pinned by digest and was published before 25 November 2026 (docs/supply-chain-pins.md).
 A binding that has no matching entry gets no default: Ballast never proposes an image it has not pinned.
@@ -40,9 +40,9 @@ PINNED_IMAGES: dict[str, dict[Any, PinnedImage]] = {
             None, "OpenTofu 1.11.14 minimal image"),
     },
     TERRAGRUNT_IMAGE: {
-        ("1.15.9", "1.10.5"): PinnedImage(
+        ("1.1.3", "1.15.9"): PinnedImage(
             "alpine/terragrunt:1.15.9@sha256:215e7aa339c5ea619cd6cd742907587faf02acbd9187dd09b4c9cc4b18317f53",
-            date(2026, 8, 23), "Terragrunt 1.15.9 with Terraform 1.10.5"),
+            date(2026, 8, 23), "Terragrunt 1.1.3 with Terraform 1.15.9 (verified by running the image)"),
     },
     PULUMI_IMAGE: {
         "3.277.0": PinnedImage(

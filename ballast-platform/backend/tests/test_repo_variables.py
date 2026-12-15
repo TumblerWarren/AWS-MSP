@@ -1,4 +1,4 @@
-"""Ballast sets the repository Actions variables from the approved binding, and never overwrites a different value."""
+﻿"""Ballast sets the repository Actions variables from the approved binding, and never overwrites a different value."""
 import itertools
 import json
 import re
@@ -281,9 +281,9 @@ def test_each_engine_asks_for_its_own_image():
     assert required_images(target("cdk")) == [("BALLAST_CDK_NODE20_IMAGE", "*")]
     assert required_images(target("pulumi", pulumi_version="3.277.0")) == [("BALLAST_PULUMI_IMAGE", "3.277.0")]
     assert required_images(target("terraform")) == []
-    assert required_images(target("terragrunt", terragrunt_version="1.15.9", underlying_version="1.10.5",
-                                  underlying_engine="terraform")) == [("BALLAST_TERRAGRUNT_IMAGE", ("1.15.9", "1.10.5"))]
-    assert required_images(target("terragrunt", terragrunt_version="1.15.9", underlying_version="1.11.14",
+    assert required_images(target("terragrunt", terragrunt_version="1.1.3", underlying_version="1.15.9",
+                                  underlying_engine="terraform")) == [("BALLAST_TERRAGRUNT_IMAGE", ("1.1.3", "1.15.9"))]
+    assert required_images(target("terragrunt", terragrunt_version="1.1.3", underlying_version="1.11.14",
                                   underlying_engine="opentofu"))[1] == ("BALLAST_OPENTOFU_IMAGE", "1.11.14")
 
 

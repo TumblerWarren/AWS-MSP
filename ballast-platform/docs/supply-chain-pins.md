@@ -1,4 +1,4 @@
-# Supply-chain pins
+﻿# Supply-chain pins
 
 HashiCorp found malicious activity in its CI on 5 December 2026 (bulletin HCSEC-2026-64) and advised pinning
 Terraform, providers and HashiCorp GitHub Actions to releases from before the incident. Ballast and the three IaC repos
@@ -18,7 +18,7 @@ Runner images that onboarding sets as repository variables (table in `backend/ap
 | Variable | Pin | Published |
 |---|---|---|
 | `BALLAST_OPENTOFU_IMAGE` | `ghcr.io/opentofu/opentofu:1.11.14-minimal@sha256:11d0bbe4…` | not checked (see below) |
-| `BALLAST_TERRAGRUNT_IMAGE` | `alpine/terragrunt:1.15.9@sha256:215e7aa3…` (Terraform 1.10.5) | 23 Aug 2026 |
+| `BALLAST_TERRAGRUNT_IMAGE` | `alpine/terragrunt:1.15.9@sha256:215e7aa3…` (Terragrunt 1.1.3, Terraform 1.15.9) | 23 Aug 2026 |
 | `BALLAST_PULUMI_IMAGE` | `pulumi/pulumi-nodejs:3.277.0@sha256:51e19c51…` | 18 Nov 2026 |
 | `BALLAST_CDK_NODE20_IMAGE` | `node:20.20.2-bookworm-slim@sha256:2cf067cf…` | 22 Apr 2026 |
 
