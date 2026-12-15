@@ -379,5 +379,14 @@ def test_ci_plan_role_allows_only_iac_secrets_ssm_parameters():
     assert by_sid["AllowReadIacSecretPassphrases"]["effect"] == "Allow"
     assert by_sid["AllowReadIacSecretPassphrases"]["actions"] == ["ssm:GetParameter"]
     assert any("/ballast/iac-secrets/*" in r for r in by_sid["AllowReadIacSecretPassphrases"]["resources"])
-    assert by_sid["AllowDecryptIacSecretPassphrasesViaSsm"]["effect"] == "Allow"
-    assert by_sid["AllowDecryptIacSecretPassphrasesViaSsm"]["actions"] == ["kms:Decrypt"]
+    # kms:Decrypt is allowed only through SSM (passphrases) and DynamoDB (the encrypted operations table),
+    # and denied for every other service.
+    allow = by_sid["AllowDecryptPassphrasesAndOperationsTable"]
+    assert allow["effect"] == "Allow" and allow["actions"] == ["kms:Decrypt"]
+    deny = by_sid["DenyDecryptOutsideSsmAndDynamodb"]
+    assert deny["effect"] == "Deny" and deny["actions"] == ["kms:Decrypt"]
+    for statement in (allow, deny):
+        services = str(statement["condition"])
+        assert "ssm." in services and "dynamodb." in services
+        assert "s3." not in services and "secretsmanager." not in services
+    assert by_sid["AllowDecryptPassphrasesAndOperationsTable"]["actions"] == ["kms:Decrypt"]

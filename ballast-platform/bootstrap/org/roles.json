@@ -1531,7 +1531,7 @@
 "Action": [
 "kms:Decrypt"
 ],
-"Sid": "AllowDecryptIacSecretPassphrasesViaSsm",
+"Sid": "AllowDecryptPassphrasesAndOperationsTable",
 "Resource": [
 {
 "Fn::Sub": "arn:${AWS::Partition}:kms:${Region}:${AWS::AccountId}:key/*"
@@ -1542,6 +1542,9 @@
 "kms:ViaService": [
 {
 "Fn::Sub": "ssm.${Region}.amazonaws.com"
+},
+{
+"Fn::Sub": "dynamodb.${Region}.amazonaws.com"
 }
 ]
 }
@@ -1674,7 +1677,7 @@
 ]
 },
 {
-"Sid": "DenyDecryptOutsideSsm",
+"Sid": "DenyDecryptOutsideSsmAndDynamodb",
 "Effect": "Deny",
 "Action": [
 "kms:Decrypt"
@@ -1684,9 +1687,14 @@
 ],
 "Condition": {
 "StringNotEquals": {
-"kms:ViaService": {
+"kms:ViaService": [
+{
 "Fn::Sub": "ssm.${Region}.amazonaws.com"
+},
+{
+"Fn::Sub": "dynamodb.${Region}.amazonaws.com"
 }
+]
 }
 }
 }
@@ -2803,7 +2811,7 @@
 }
 },
 "TemplateVersion": {
-"Value": "2026-12-15.1"
+"Value": "2026-12-15.2"
 },
 "PermissionsBoundaryArn": {
 "Condition": "IsHub",

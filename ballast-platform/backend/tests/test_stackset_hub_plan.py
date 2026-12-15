@@ -69,9 +69,12 @@ def test_plan_secret_and_object_scopes_survive_removal_of_runtime_boundary():
                          ("arn:aws:s3:::customer-data/secret", False),
                          ("arn:aws:s3:::ballast-drift-reports-123456789012-us-east-1/unrelated/secret", False)]:
         assert any(fnmatch.fnmatchcase(arn, p) for p in objects["not_resources"]) == allowed
-    kms = statements["AllowDecryptIacSecretPassphrasesViaSsm"]
-    assert kms["condition"]["StringEquals"]["kms:ViaService"] == ["ssm.us-east-1.amazonaws.com"]
-    assert statements["DenyDecryptOutsideSsm"]["effect"] == "Deny"
+    # kms:Decrypt only through SSM (passphrases) and DynamoDB (the encrypted operations table); denied otherwise.
+    kms = statements["AllowDecryptPassphrasesAndOperationsTable"]
+    assert kms["condition"]["StringEquals"]["kms:ViaService"] == ["ssm.us-east-1.amazonaws.com", "dynamodb.us-east-1.amazonaws.com"]
+    deny = statements["DenyDecryptOutsideSsmAndDynamodb"]
+    assert deny["effect"] == "Deny" and deny["actions"] == ["kms:Decrypt"]
+    assert deny["condition"]["StringNotEquals"]["kms:ViaService"] == ["ssm.us-east-1.amazonaws.com", "dynamodb.us-east-1.amazonaws.com"]
     lock = statements["TerraformStateLockfileOnly"]
     assert set(lock["actions"]) == {"s3:PutObject", "s3:DeleteObject"}
     assert lock["resources"] == ["arn:aws:s3:::state.example/*.tflock"]
