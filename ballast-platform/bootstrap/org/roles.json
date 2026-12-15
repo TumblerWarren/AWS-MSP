@@ -1591,8 +1591,7 @@
 "Sid": "ecsCreate",
 "Effect": "Allow",
 "Action": [
-"ecs:CreateCluster",
-"ecs:RegisterTaskDefinition"
+"ecs:CreateCluster"
 ],
 "Resource": [
 {
@@ -1610,8 +1609,7 @@
 "Effect": "Allow",
 "Action": [
 "ecs:DeleteCluster",
-"ecs:PutClusterCapacityProviders",
-"ecs:DeregisterTaskDefinition"
+"ecs:PutClusterCapacityProviders"
 ],
 "Resource": [
 {
@@ -1623,6 +1621,31 @@
 "aws:ResourceTag/Project": "ballast-platform"
 }
 }
+},
+{
+"Sid": "ecsRegisterTaskDefinition",
+"Effect": "Allow",
+"Action": [
+"ecs:RegisterTaskDefinition"
+],
+"Resource": [
+"*"
+],
+"Condition": {
+"StringEquals": {
+"aws:RequestTag/Project": "ballast-platform"
+}
+}
+},
+{
+"Sid": "ecsDeregisterTaskDefinition",
+"Effect": "Allow",
+"Action": [
+"ecs:DeregisterTaskDefinition"
+],
+"Resource": [
+"*"
+]
 },
 {
 "Sid": "ecsTags",
@@ -1905,7 +1928,19 @@
 }
 }
 }
+}
+]
+}
+}
 },
+"CiPermissions3": {
+"Type": "AWS::IAM::ManagedPolicy",
+"Condition": "IsHub",
+"Properties": {
+"ManagedPolicyName": "ballast-ci-permissions-3",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
 {
 "Sid": "PlatformInstanceProfiles",
 "Effect": "Allow",
@@ -1922,19 +1957,7 @@
 "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:instance-profile/ballast-*"
 }
 ]
-}
-]
-}
-}
 },
-"CiPermissions3": {
-"Type": "AWS::IAM::ManagedPolicy",
-"Condition": "IsHub",
-"Properties": {
-"ManagedPolicyName": "ballast-ci-permissions-3",
-"PolicyDocument": {
-"Version": "2012-10-17",
-"Statement": [
 {
 "Sid": "PassRuntimeRoles",
 "Effect": "Allow",
@@ -2229,7 +2252,7 @@
 }
 },
 "TemplateVersion": {
-"Value": "2026-12-14.2"
+"Value": "2026-12-14.3"
 },
 "PermissionsBoundaryArn": {
 "Condition": "IsHub",

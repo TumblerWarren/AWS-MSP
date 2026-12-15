@@ -55,8 +55,10 @@ def simulations(source, parameters):
         for operator, entries in statement.get("Condition", {}).items():
             for name, value in entries.items():
                 values = value if isinstance(value, list) else [value]
-                # One valid context is enough to establish the conditional grant.
-                context.append({"ContextKeyName": name, "ContextKeyValues": [resolve(values[0], parameters)],
+                # One valid context is enough to establish the conditional grant. Negated
+                # operators (StringNotEquals, ArnNotEquals, ...) need a value outside the list.
+                sample = "preflight-value" if "Not" in operator else resolve(values[0], parameters)
+                context.append({"ContextKeyName": name, "ContextKeyValues": [sample],
                                 "ContextKeyType": "boolean" if operator == "Bool" else "string"})
         resources = [resolve(r, parameters) for r in statement["Resource"]]
         # Simulate concrete hypothetical resources, not ARN patterns (which can overlap protected roles).
