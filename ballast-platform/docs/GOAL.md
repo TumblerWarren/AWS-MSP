@@ -36,6 +36,10 @@ of `master`, with no manual fix-ups between steps. Until then, the work is not f
 
 Record each check as it passes, with the commit and the run or evidence link.
 
+### Status on 15 December 2026 (final acceptance, master `6846d67`)
+
+All 12 checks pass on a fresh Ballast install. The last open item, multi-account Update IaC, passed: one PR per root in `msp-iac-test-multi` (#7, #8, #9) and both roots of `msp-iac-test-member` (#10, #11), serial merges, clean rescans, deferred findings kept, and a clean end state with zero open findings ([report](validation/ballast-multi-account.md)). Pulumi was dropped by decision and stays partial. Backend suite: 1558 passed, 2 skipped. Follow-ups are listed in [STATUS-AND-RESUME.md](STATUS-AND-RESUME.md).
+
 ### Status on 14 December 2026 (latest first; older entries below are history)
 
 Every check has passed on live AWS and GitHub except where a report says otherwise. Reports are in

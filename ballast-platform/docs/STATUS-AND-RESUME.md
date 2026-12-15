@@ -1,5 +1,18 @@
 # Status and resume guide
 
+## Final acceptance (15 December 2026, fresh Ballast install, master `6846d67`)
+
+All areas passed A to F on the fresh install: the three original Terraform repositories, OpenTofu, Terragrunt, CloudFormation, SAM, CDK (Update IaC refused cleanly for CFN/SAM/CDK) and multi-account. The last open test, multi-account Update IaC, passed: `msp-iac-test-multi` PRs #7, #8 and #9 (one per root, gate runs 49497532776, 49497551017, 49497569942) merged serially, each rescan resolved its finding while deferred findings stayed deferred, and `msp-iac-test-member` PRs #10 and #11 cover both roots. Final `deploy.yml` apply on all five roots, AWS readback matched IaC, and final scans show zero open findings ([report](validation/ballast-multi-account.md)). Pulumi was dropped by decision and stays partial (not verified). Full backend suite on master: **1558 passed, 2 skipped**.
+
+Follow-ups:
+- Re-running the gate after an infrastructure-caused policy-gate failure returns HTTP 409 "Immutable approval record already exists with different terms". Recovery today is cancel the batch and resubmit.
+- Raise the SSO PowerUserAccess session duration (sessions last about 2 hours, long tests need refreshes).
+- A new IaC repository needs its pattern added to the StackSet parameter `PlanRoleRepositories` before the hub plan role trusts it. Each new CI permission needs a template_version bump and a StackSet update.
+- Open decisions: keep explicit repository list versus owner wildcard for the plan role; keep the restore `AWS_ROLE_ARN` fallback (`e64faae`).
+- Housekeeping: delete branch `pre-ballast`, remove old `msp-*` StackSet instances and the `msp-ci-terraform` trust, rotate the OpenCode provider API key, revoke the temporary GitHub token and AWS sessions.
+
+The older sections below are history from before the final run. Where they list Update IaC for the multi-account monorepo, CDK, or the rename as open, this section supersedes them.
+
 Current installation (15 December 2026): the StackSet now owns the hub plan role. Set PlanRoleRepositories to explicit repositories or reviewed wildcards (this install: TumblerWarren/msp-iac-*,TumblerWarren/AWS-MSP); empty trusts nobody. Existing Terraform-owned roles require the [ordered ownership transfer](MIGRATION-TO-BALLAST.md#hub-plan-role-ownership-transfer-2026-12-15): deploy deletion first, then update the StackSet. The runtime boundary remains unchanged. Application registration does not control IAM trust.
 
 Deploy the single `bootstrap/org/roles.json` StackSet, take hub outputs `CiRoleArn` and `StateBucketName` into `AWS_CI_ROLE_ARN` and `TF_STATE_BUCKET`, then run Deploy Platform. The StackSet creates `ballast-ci-terraform`; hub Terraform bootstrap and the separate CI-role workflow are removed. For hub 135443845882 reuse the existing OIDC provider and msp-sandbox-tfstate-135443845882 bucket (both creation flags false). See [installation](guides/install-platform.md). The hub CI role uses generated scoped grants (no AdministratorAccess); all infra roles require the StackSet runtime boundary. The deploy preflight checks release permissions; see [permission maintenance](permissions.md).
