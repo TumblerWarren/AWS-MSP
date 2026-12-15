@@ -38,7 +38,6 @@ jobs:
   deploy:
     name: Deploy Platform AWS Infrastructure
     runs-on: ubuntu-latest
-    environment: sandbox
     steps:
       - name: Validate security prerequisites for public Fargate hosting
         if: ${{ inputs.host_on_aws_fargate == true }}

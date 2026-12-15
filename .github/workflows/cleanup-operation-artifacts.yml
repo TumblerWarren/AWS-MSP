@@ -17,7 +17,6 @@ concurrency:
 jobs:
   cleanup:
     runs-on: ubuntu-latest
-    environment: sandbox
     timeout-minutes: 30
     env:
       AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}

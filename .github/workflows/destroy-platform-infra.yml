@@ -24,7 +24,6 @@ jobs:
   destroy:
     name: Destroy All Platform AWS Infrastructure
     runs-on: ubuntu-latest
-    environment: sandbox
     steps:
       - name: Verify confirmation
         env:
