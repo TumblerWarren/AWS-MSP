@@ -205,6 +205,7 @@ async def patch_terraform_workspace(
     extra_instructions: str = "",
     approved_adoptions: list[dict] | None = None,
     prepared_adoption: PreparedAdoption | None = None,
+    allow_dirty: bool = False,
 ) -> PatchResult:
     """Run native SDK tools in Docker, then return verified Terraform changes."""
     root = finding.root_dir
@@ -291,7 +292,8 @@ async def patch_terraform_workspace(
                         "The mandatory CI plan will still verify expressions, scope and live evidence."}]
 
     diff, modified_files = await asyncio.to_thread(
-        apply_workspace_changes, repo_dir, root, before, after, allowed_files=allowed_files,
+        apply_workspace_changes, repo_dir, root, before, after,
+        allowed_files=allowed_files, allow_dirty=allow_dirty,
     )
     trace_events.append({"stage": "sandbox", "detail": f"Verified {len(modified_files)} changed Terraform file(s) from the sandbox."})
     if approved_adoptions:

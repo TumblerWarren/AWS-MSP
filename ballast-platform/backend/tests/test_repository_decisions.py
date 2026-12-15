@@ -74,9 +74,11 @@ def test_prepare_adoption_reads_verified_target_dictionary(tmp_path, monkeypatch
         prepare.assert_called_once()
         assert prepare.call_args.args[2] == ("prod.tfvars",)
         assert patch.call_args.kwargs["prepared_adoption"] == "prepared"
+        assert patch.call_args.kwargs["allow_dirty"] is True
     else:
         prepare.assert_not_called()
         assert "prepared_adoption" not in patch.call_args.kwargs
+        assert patch.call_args.kwargs["allow_dirty"] is True
 
 
 def test_defer_persists_and_replays_exact_request(tmp_path):

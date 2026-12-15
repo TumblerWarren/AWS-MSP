@@ -386,7 +386,7 @@ class RepositoryDecisions:
                 instructions += "\nEngineer implementation request within the approved scope:\n" + update["engineer_prompt"].strip()
             patch = await patch_terraform_workspace(repo_dir=work, finding=f,
                 settings=patcher_settings, extra_instructions=instructions,
-                approved_adoptions=adoptions, **prepared)
+                approved_adoptions=adoptions, allow_dirty=True, **prepared)
             if not patch.modified_files or not patch.diff.strip():
                 raise RuntimeError("Patcher saved no changes for a selected finding")
             scope.update(update["scoped_addresses"])

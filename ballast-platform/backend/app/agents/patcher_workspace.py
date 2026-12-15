@@ -320,14 +320,14 @@ def validate_edit_paths(changed, root: str, *, allowed_files: set[str] | None = 
 
 
 def _verified_changes(repo: Path, before: dict[str, _File], after: dict[str, _File],
-                      allowed_files: set[str] | None = None) -> list[str]:
+                      allowed_files: set[str] | None = None, *, allow_dirty: bool = False) -> list[str]:
     all_names = before.keys() | after.keys()
     case_entries: dict[str, str] = {}
     for name in all_names:
         _check_case(name, case_entries)
     changed = sorted(name for name in all_names if before.get(name) != after.get(name))
     diff_args = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z")
-    dirty = {
+    dirty = set() if allow_dirty else {
         name for args in (diff_args, (*diff_args, "--cached"))
         for name in _git(repo, *args).stdout.decode("utf-8").split("\0")
     }
@@ -361,9 +361,9 @@ def _verified_changes(repo: Path, before: dict[str, _File], after: dict[str, _Fi
 
 def apply_workspace_changes(
     repo: Path, root: str, before: dict[str, _File], after: dict[str, _File],
-    *, allowed_files: set[str] | None = None,
+    *, allowed_files: set[str] | None = None, allow_dirty: bool = False,
 ) -> tuple[str, list[str]]:
-    changed = _verified_changes(repo, before, after, allowed_files)
+    changed = _verified_changes(repo, before, after, allowed_files, allow_dirty=allow_dirty)
     if not changed:
         return "", []
     # Calculate the diff with trusted Git in a disposable repository. Sandbox Git

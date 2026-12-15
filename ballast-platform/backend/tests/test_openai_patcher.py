@@ -288,6 +288,27 @@ def test_concurrent_target_edits_are_preserved(tmp_path):
     assert target.read_bytes() == b"# engineer edit\n"
 
 
+def test_sequential_patches_on_same_file_succeed_when_allow_dirty_and_still_reject_concurrent_edits(tmp_path):
+    _checkout(tmp_path)
+    first_before = patcher_workspace.snapshot_checkout(tmp_path, "infra")
+    first_after = {**first_before, "infra/main.tf": _File(0o644, b"# patch one\n")}
+    patcher_workspace.apply_workspace_changes(tmp_path, "infra", first_before, first_after, allow_dirty=True)
+    second_before = patcher_workspace.snapshot_checkout(tmp_path, "infra")
+    second_after = {**second_before, "infra/main.tf": _File(0o644, b"# patch one\n# patch two\n")}
+    _, changed = patcher_workspace.apply_workspace_changes(tmp_path, "infra", second_before, second_after, allow_dirty=True)
+    assert changed == ["infra/main.tf"]
+    assert (tmp_path / "infra/main.tf").read_text(encoding="utf-8") == "# patch one\n# patch two\n"
+
+    stale_before = patcher_workspace.snapshot_checkout(tmp_path, "infra")
+    (tmp_path / "infra/main.tf").write_bytes(b"# concurrent edit\n")
+    with pytest.raises(ValueError, match="already changed"):
+        patcher_workspace.apply_workspace_changes(
+            tmp_path, "infra", stale_before, {**stale_before, "infra/main.tf": _File(0o644, b"# overwrite\n")},
+            allow_dirty=True,
+        )
+    assert (tmp_path / "infra/main.tf").read_text(encoding="utf-8") == "# concurrent edit\n"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("correct_retry", "retry_exception"), [(True, False), (False, False), (False, True)])
 async def test_adoption_corrects_wrong_literal_once_before_host_changes(tmp_path, monkeypatch, correct_retry, retry_exception):
