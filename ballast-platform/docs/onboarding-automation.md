@@ -15,6 +15,7 @@ After approval (and after every binding edit) Ballast writes Actions variables i
 | `AWS_CI_PLAN_ROLE_ARN` | The hub plan role `ballast-ci-plan-readonly` in `BALLAST_HUB_ACCOUNT_ID` (or the hub role a binding already uses) | Always |
 | `BALLAST_APPROVED_PLAN_ROLES` | JSON list: the hub role, every target `plan_role_arn`, every provider alias `plan_role_arn` | More than one plan role |
 | `BALLAST_APPROVED_APPLY_ROLES` | JSON list of the apply roles the engineer entered | More than one plan role and at least one apply role |
+| `BALLAST_APPROVED_SECRET_PREFIXES` | `ssm:/ballast/iac-secrets/<owner>/<repo>/`, the repository's own namespace | A binding references a passphrase or secret in that namespace |
 | `BALLAST_OPENTOFU_IMAGE`, `BALLAST_TERRAGRUNT_IMAGE`, `BALLAST_PULUMI_IMAGE`, `BALLAST_CDK_NODE20_IMAGE` | A digest-pinned image from `app/services/engine_images.py` | The repository has a matching engine and version |
 
 A variable that already holds a different value is never overwritten. Ballast shows a conflict with both values and a retry button. Two exceptions, both shown in the checklist:

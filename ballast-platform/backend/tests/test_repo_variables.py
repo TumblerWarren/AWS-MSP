@@ -222,7 +222,9 @@ async def test_a_value_ballast_set_itself_can_follow_a_new_binding_but_an_edited
 
 
 async def test_only_variables_are_ever_written():
-    assert not any(re.search(r"SECRET|TOKEN|PASSPHRASE|KEY", name) for name in repo_variables.MANAGED_VARIABLES)
+    # BALLAST_APPROVED_SECRET_PREFIXES holds SSM namespace prefixes (paths), never a secret value.
+    assert not any(re.search(r"SECRET|TOKEN|PASSPHRASE|KEY", name) for name in repo_variables.MANAGED_VARIABLES
+                   if name != "BALLAST_APPROVED_SECRET_PREFIXES")
     assert not hasattr(GitHubClient, "write_actions_secret")
     github = FakeGitHub()
     wanted = repo_variables.desired_variables(settings(), [multi()])
@@ -346,3 +348,12 @@ def test_a_failure_while_setting_variables_does_not_block_approval(console, monk
     assert result.status_code == 200
     assert result.json()["status"] == "approved"
     assert result.json()["repo_variables"][0]["status"] == "failed"
+
+
+def test_secret_prefix_is_the_repository_namespace_only():
+    from app.services.repo_variables import secret_prefixes
+    base = {'repo': 'TumblerWarren/R', 'engine_config': {'encryption_passphrase_secret_ref': '/ballast/iac-secrets/tumblerwarren/r/p'}}
+    assert secret_prefixes([base]) == {'ssm:/ballast/iac-secrets/tumblerwarren/r/'}
+    assert secret_prefixes([{'repo': 'o/r', 'engine_config': {'encryption_passphrase_secret_ref': '/other/x'}}]) == set()
+    assert secret_prefixes([{'repo': 'o/r', 'engine_config': {}}]) == set()
+

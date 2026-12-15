@@ -27,8 +27,9 @@ logger = logging.getLogger(__name__)
 PLAN_ROLE = "AWS_CI_PLAN_ROLE_ARN"
 PLAN_ROLES = "BALLAST_APPROVED_PLAN_ROLES"
 APPLY_ROLES = "BALLAST_APPROVED_APPLY_ROLES"
+SECRET_PREFIXES = "BALLAST_APPROVED_SECRET_PREFIXES"
 #: The only variables Ballast writes. Secrets are never written.
-MANAGED_VARIABLES = (PLAN_ROLE, PLAN_ROLES, APPLY_ROLES, *IMAGE_VARIABLES)
+MANAGED_VARIABLES = (PLAN_ROLE, PLAN_ROLES, APPLY_ROLES, SECRET_PREFIXES, *IMAGE_VARIABLES)
 
 HUB_PLAN_ROLE = "ballast-ci-plan-readonly"
 _ROLE_ARN = re.compile(r"arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]+")
@@ -83,6 +84,29 @@ def apply_roles(targets: list[dict[str, Any]]) -> set[str]:
                          *(r.get("apply_role_arn") for t in targets for r in provider_roles(t).values())])
 
 
+def secret_prefixes(targets: list[dict[str, Any]]) -> set[str]:
+    """The per-repository SSM namespace for every passphrase or secret reference the bindings use.
+
+    Binding approval already refuses SSM references outside /ballast/iac-secrets/<owner>/<repo>/, so the prefix is
+    that namespace, never anything wider.
+    """
+    prefixes: set[str] = set()
+    for target in targets:
+        config = _config(target)
+        refs: list[Any] = [config.get("passphrase_secret_ref"), config.get("encryption_passphrase_secret_ref")]
+        entries = config.get("secret_vars")
+        if isinstance(entries, list):
+            refs += [entry.get("ref") for entry in entries if isinstance(entry, dict)]
+        var_refs = config.get("secret_var_refs")
+        if isinstance(var_refs, dict):
+            refs += list(var_refs.values())
+        namespace = f"/ballast/iac-secrets/{str(target.get('repo', '')).lower()}/"
+        for ref in refs:
+            if isinstance(ref, str) and ref.removeprefix("ssm:").startswith(namespace):
+                prefixes.add(f"ssm:{namespace}")
+    return prefixes
+
+
 def active_targets(store: Store, repo: str) -> list[dict[str, Any]]:
     return [t for t in store.list_targets() if str(t.get("repo", "")).lower() == repo.lower() and t.get("status") in _ACTIVE]
 
@@ -109,6 +133,10 @@ def desired_variables(settings: Settings, targets: list[dict[str, Any]]) -> list
         if applies:
             wanted.append({"name": APPLY_ROLES, "value": json.dumps(sorted(applies)), "kind": "role_list",
                            "reason": "The apply roles the engineer entered for this repository."})
+    prefixes = secret_prefixes(targets)
+    if prefixes:
+        wanted.append({"name": SECRET_PREFIXES, "value": ",".join(sorted(prefixes)), "kind": "prefix_list",
+                       "reason": "The repository's own SSM namespace for the passphrase and secret references its bindings use."})
     images: dict[str, dict[str, Any]] = {}
     for target in targets:
         for variable, key in required_images(target):
@@ -155,7 +183,7 @@ def _owned_map(history: list[dict[str, Any]]) -> dict[str, str]:
     return owned
 
 def _same(kind: str, existing: str, value: str) -> bool:
-    if kind == "role_list":
+    if kind in {"role_list", "prefix_list"}:
         return _parse_roles(existing) == _parse_roles(value)
     return existing.strip() == value
 
@@ -171,7 +199,7 @@ def _classify(item: dict[str, Any], existing: str | None, owned: str | None) -> 
         return "missing", "Not set yet."
     if _same(kind, existing, value):
         return "unchanged", "Already set to this value."
-    if kind == "role_list":
+    if kind in {"role_list", "prefix_list"}:
         have, need = _parse_roles(existing), _parse_roles(value) or set()
         if have is not None and (have >= need or "*" in have):
             return "kept", "Already allows every role Ballast needs. Ballast left it as it is."
