@@ -2,8 +2,9 @@
 
 Ballast writes repository Actions variables (never secrets) after the engineer approves a binding. Every value comes
 from the approved binding or from the pinned image table in code. An existing variable that holds a different
-value is never overwritten, unless Ballast wrote that exact value earlier and nobody changed it since. A conflict is
-shown to the engineer instead.
+value is never overwritten, unless Ballast wrote that exact value earlier and nobody changed it since, or it is
+the known pre-rename hub plan role. Migration removes MSP_* variables, never secrets or customer apply identities.
+A conflict is shown to the engineer for other existing values.
 """
 from __future__ import annotations
 
@@ -192,6 +193,15 @@ async def _apply_one(gh: GitHubClient, item: dict[str, Any], owned: str | None) 
         return result
     try:
         existing = await gh.get_actions_variable(name)
+        if (name == PLAN_ROLE and isinstance(existing, str)
+                and existing == value.replace(":role/ballast-ci-plan-readonly", ":role/msp-ci-plan-readonly")
+                and existing != value):
+            # Only the known old plan role in the same hub account is migratable.
+            # Customer deploy/apply roles retain their original names.
+            await gh.delete_actions_variable(name)
+            logger.info("Removed legacy Actions variable %s from %s", name, gh.repo)
+            result["legacy_removed"] = True
+            existing = None
         if existing is not None:
             result["existing"] = existing
         status, message = _classify(item, existing, owned)
@@ -235,12 +245,25 @@ async def sync_repo_variables(settings: Settings, store: Store, repo: str, branc
     history = [t for t in store.list_targets() if str(t.get("repo", "")).lower() == repo.lower()]
     owned_before = _owned_map(history)
     wanted = desired_variables(settings, targets)
+    cleanup = []
     if gh is None and (not settings.github_token.strip() or settings.dry_run_github):
         results = [{"name": item["name"], "kind": item["kind"], "value": item.get("value"), "reason": "", "existing": None,
                     "status": "failed", "message": "Configure live GitHub access so Ballast can set repository variables."}
                    for item in wanted]
     else:
         gh = gh or GitHubClient(repo, settings.github_token, branch or targets[0].get("branch") or "main")
+        try:
+            for name, previous in (await gh.list_actions_variables()).items():
+                if name.startswith("MSP_"):
+                    # Re-read immediately before deletion; never remove a value edited since inventory.
+                    if await gh.get_actions_variable(name) != previous:
+                        cleanup.append({"name": name, "status": "kept", "message": "Value changed during migration."})
+                        continue
+                    await gh.delete_actions_variable(name)
+                    cleanup.append({"name": name, "status": "removed"})
+                    logger.info("Removed legacy Actions variable %s from %s", name, repo)
+        except (GitHubError, httpx.HTTPError):
+            cleanup.append({"name": "MSP_*", "status": "failed", "message": "Could not clean up legacy repository variables. Retry."})
         results = [await _apply_one(gh, item, owned_before.get(item["name"])) for item in wanted]
     owned_after = {}
     for result in results:
@@ -255,7 +278,8 @@ async def sync_repo_variables(settings: Settings, store: Store, repo: str, branc
     for target in targets:
         fresh = store.get_target(target["id"]) or target
         store.transition_target(fresh["id"], fresh, {
-            "repo_variables": results, "repo_variables_owned": owned_after, "repo_variables_at": now})
+            "repo_variables": results, "repo_variables_owned": owned_after, "repo_variables_at": now,
+            "repo_variables_legacy_cleanup": cleanup})
     return results
 
 async def sync_after_binding(settings: Settings, store: Store, target: dict[str, Any]) -> dict[str, Any]:

@@ -24,12 +24,23 @@ class FakeGitHub:
     """In-memory repository variables. It has no secret API at all."""
 
     def __init__(self, variables=None, fail=None):
+        self.repo = REPO
         self.variables = dict(variables or {})
         self.writes = []
+        self.deletes = []
         self.fail = fail
 
     async def get_actions_variable(self, name):
         return self.variables.get(name)
+
+    async def list_actions_variables(self):
+        return dict(self.variables)
+
+    async def delete_actions_variable(self, name):
+        if self.fail:
+            raise GitHubError("no", status_code=self.fail)
+        self.deletes.append(name)
+        self.variables.pop(name, None)
 
     async def write_actions_variable(self, name, value, *, exists):
         if self.fail:
@@ -79,6 +90,63 @@ async def test_single_account_repository_gets_only_the_hub_plan_role(tmp_path):
     assert "BALLAST_APPROVED_PLAN_ROLES" not in results and "BALLAST_APPROVED_APPLY_ROLES" not in results
     # The result is stored on the target so the checklist can show what Ballast set.
     assert store.get_target("t0")["repo_variables"][0]["value"] == HUB_PLAN
+
+
+async def test_legacy_variables_migrate_but_customer_apply_roles_and_custom_values_survive(tmp_path, caplog):
+    legacy = f"arn:aws:iam::{HUB}:role/msp-ci-plan-readonly"
+    customer = f"arn:aws:iam::{HUB}:role/msp-ci-terraform"
+    github = FakeGitHub({"AWS_CI_PLAN_ROLE_ARN": legacy, "MSP_APPROVED_PLAN_ROLES": "old",
+                         "AWS_ROLE_ARN": customer, "AWS_CI_APPLY_ROLE_ARN": customer, "CUSTOM": "keep"})
+    import logging
+    with caplog.at_level(logging.INFO):
+        results, store = await sync(tmp_path, github, single())
+    assert github.variables == {"AWS_CI_PLAN_ROLE_ARN": HUB_PLAN, "AWS_ROLE_ARN": customer,
+                                "AWS_CI_APPLY_ROLE_ARN": customer, "CUSTOM": "keep"}
+    assert set(github.deletes) == {"MSP_APPROVED_PLAN_ROLES", "AWS_CI_PLAN_ROLE_ARN"}
+    assert results["AWS_CI_PLAN_ROLE_ARN"]["legacy_removed"]
+    assert store.get_target("t0")["repo_variables_legacy_cleanup"] == [{"name": "MSP_APPROVED_PLAN_ROLES", "status": "removed"}]
+    assert "MSP_APPROVED_PLAN_ROLES" in caplog.text and "AWS_CI_PLAN_ROLE_ARN" in caplog.text
+    await repo_variables.sync_repo_variables(settings(), store, REPO, gh=github)
+    assert len(github.deletes) == 2
+
+
+@pytest.mark.parametrize("value", [f"arn:aws:iam::{MEMBER}:role/msp-ci-plan-readonly",
+                                    f"arn:aws:iam::{HUB}:role/msp-custom-plan", "custom-value"])
+async def test_legacy_migration_never_removes_a_nonlegacy_plan_value(tmp_path, value):
+    github = FakeGitHub({"AWS_CI_PLAN_ROLE_ARN": value})
+    results, _ = await sync(tmp_path, github, single())
+    assert results["AWS_CI_PLAN_ROLE_ARN"]["status"] == "conflict"
+    assert github.variables["AWS_CI_PLAN_ROLE_ARN"] == value and not github.deletes
+
+
+async def test_legacy_cleanup_does_not_delete_a_value_changed_after_inventory(tmp_path):
+    class Changed(FakeGitHub):
+        async def list_actions_variables(self):
+            snapshot = dict(self.variables)
+            self.variables["MSP_CUSTOM"] = "edited"
+            return snapshot
+    github = Changed({"MSP_CUSTOM": "before"})
+    _, store = await sync(tmp_path, github, single())
+    assert github.variables["MSP_CUSTOM"] == "edited" and not github.deletes
+    assert store.get_target("t0")["repo_variables_legacy_cleanup"][0]["status"] == "kept"
+
+
+async def test_legacy_cleanup_failure_is_recorded_and_checklist_requires_retry(tmp_path):
+    from app.services.onboarding_checklist import _variables
+    github = FakeGitHub({"MSP_OLD": "old"}, fail=403)
+    _, store = await sync(tmp_path, github, single())
+    target = store.get_target("t0")
+    assert target["repo_variables_legacy_cleanup"][0]["status"] == "failed"
+    step = _variables([target], [{"name": "AWS_CI_PLAN_ROLE_ARN", "status": "unchanged", "value": HUB_PLAN}])
+    assert step["status"] == "failed" and step["retry"]["id"] == "set_variables"
+    assert github.variables["MSP_OLD"] == "old"
+
+
+async def test_checklist_reads_do_not_migrate_legacy_variables(tmp_path):
+    github = FakeGitHub({"AWS_CI_PLAN_ROLE_ARN": f"arn:aws:iam::{HUB}:role/msp-ci-plan-readonly", "MSP_OLD": "old"})
+    store = make_store(tmp_path, single())
+    results = await repo_variables.evaluate_repo_variables(settings(), store, REPO, github)
+    assert results[0]["status"] == "conflict" and not github.deletes and not github.writes
 
 
 async def test_multi_account_roots_get_plan_and_apply_allow_lists_from_the_binding_only(tmp_path):

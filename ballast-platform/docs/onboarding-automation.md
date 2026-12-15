@@ -28,6 +28,10 @@ If no pinned image exists for the bound engine version, Ballast sets nothing and
 
 ## Workflow callers
 
+When upgrading an MSP installation, the install PR removes the four old `msp-*` callers in the same commit that adds their `ballast-*` replacements. Retrying refreshes an already-open installer PR. Repository deploy workflows are preserved.
+
+Approval and workflow installation also remove legacy repository Actions variables whose names start with `MSP_`, recording the removed names on the target and in the checklist. The exact old `AWS_CI_PLAN_ROLE_ARN` value `arn:aws:iam::<hub>:role/msp-ci-plan-readonly` is replaced with the approved hub Ballast plan role. Other values remain conflicts; customer apply-role variables and secrets are never removed.
+
 Callers pin the reusable workflows to the last commit that changed `.github/workflows/ballast-*.yml`, `ballast-platform/scripts`, `ballast-platform/packages` or `workflow_contracts.json` (`scripts/workflows_pin.py`), not to the deployed commit. A deploy that changes none of them needs no install PR. Missing callers still block Verify. An edited or outdated caller is a warning; the checklist says which.
 
 ## Encrypted-state passphrases

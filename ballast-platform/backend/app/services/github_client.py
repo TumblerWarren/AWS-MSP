@@ -56,6 +56,27 @@ class GitHubClient:
             if response.status_code not in (200, 201, 204):
                 raise GitHubError("Could not write the repository variable.", status_code=response.status_code)
 
+    async def list_actions_variables(self) -> dict[str, str]:
+        variables = {}
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            page = 1
+            while True:
+                response = await client.get(f"{self.base_url}/actions/variables", headers=self._headers(),
+                                            params={"per_page": 100, "page": page})
+                if response.status_code != 200:
+                    raise GitHubError("Could not list repository variables.", status_code=response.status_code)
+                items = response.json().get("variables", [])
+                variables.update({item["name"]: item["value"] for item in items})
+                if len(items) < 100:
+                    return variables
+                page += 1
+
+    async def delete_actions_variable(self, name: str) -> None:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.delete(f"{self.base_url}/actions/variables/{name}", headers=self._headers())
+            if response.status_code not in (204, 404):
+                raise GitHubError("Could not remove the legacy repository variable.", status_code=response.status_code)
+
     async def repository_permissions(self) -> dict[str, Any] | None:
         """The token's permissions on the repository, or None when the repository is not reachable."""
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -76,8 +97,22 @@ class GitHubClient:
                 return response.json()
             head = await self.get_branch_head(self.default_branch)
             commit = await request("GET", f"/git/commits/{head}")
-            tree = await request("POST", "/git/trees", {"base_tree": commit["tree"]["sha"], "tree": [
-                {"path": path, "mode": "100644", "type": "blob", "content": content} for path, content in files.items()]})
+            base_tree = commit["tree"]["sha"]
+            inventory = await request("GET", f"/git/trees/{base_tree}?recursive=1")
+            if inventory.get("truncated"):
+                raise GitHubError("Could not inspect all legacy workflow files; installation was not changed.")
+            existing_paths = {entry["path"] for entry in inventory["tree"]}
+            changes = [{"path": path, "mode": "100644", "type": "blob", "content": content}
+                       for path, content in files.items()]
+            # These four names belonged to the pre-rename installer. Remove them in the same
+            # reviewable commit as their replacements; never remove the repository's own CI.
+            for path in files:
+                if path in {f".github/workflows/ballast-{name}.yml"
+                            for name in ("verify", "drift", "pr-check", "restore")}:
+                    legacy = path.replace("/ballast-", "/msp-")
+                    if legacy in existing_paths:
+                        changes.append({"path": legacy, "mode": "100644", "type": "blob", "sha": None})
+            tree = await request("POST", "/git/trees", {"base_tree": base_tree, "tree": changes})
             new = await request("POST", "/git/commits", {"message": "Install Ballast workflows", "tree": tree["sha"], "parents": [head]})
             if await self.get_branch_head(branch):
                 # A previous attempt may have committed the branch before PR creation failed.

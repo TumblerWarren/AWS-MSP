@@ -81,6 +81,15 @@ def _variables(targets: list[dict[str, Any]], live: list[dict[str, Any]] | None 
     items = [{key: entry.get(key) for key in ("name", "status", "value", "existing", "message")} for entry in results]
     automatic = [f"{entry['name']} = {entry['value']}" + (" (updated)" if entry["status"] == "updated" else "")
                  for entry in results if entry["status"] in {"set", "updated"}]
+    cleanup = next((t["repo_variables_legacy_cleanup"] for t in approved if t.get("repo_variables_legacy_cleanup")), [])
+    removed = [entry["name"] for entry in cleanup if entry["status"] == "removed"]
+    if removed:
+        automatic.append("Removed legacy variables: " + ", ".join(removed))
+    items.extend(cleanup)
+    cleanup_failed = [entry for entry in cleanup if entry["status"] == "failed"]
+    if cleanup_failed:
+        return _step("variables_set", title, "failed", automatic=automatic, items=items, retry=retry,
+                     detail=cleanup_failed[0]["message"], action="Fix the cause, then retry.")
     unchanged = [entry["name"] for entry in results if entry["status"] in {"unchanged", "kept"}]
     if unchanged:
         automatic.append("Already correct: " + ", ".join(unchanged))

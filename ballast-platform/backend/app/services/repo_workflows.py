@@ -88,6 +88,9 @@ async def install_callers(settings, target: dict) -> dict:
         if existing and existing.get("state") == "closed":
             raise ValueError("The workflow installation PR was closed; reopen it or move the target branch before retrying.")
     if existing:
+        # Refresh an installer-owned branch as well: an earlier version may have
+        # opened this PR without removing the pre-rename callers.
+        await gh.commit_workflow_files(branch, files)
         return {"workflow_install_status": status["status"], "workflow_install_url": existing["html_url"], "workflows_ref": settings.workflows_ref}
     await gh.commit_workflow_files(branch, files)
     pr = await gh.open_pull_request(title="Install Ballast repository workflows", body="Install or update Ballast callers pinned to " + settings.workflows_ref + ", the last commit that changed the Ballast reusable workflows. A platform deploy that changes none of them does not need another PR. Review and merge before Verify. Ballast sets the repository Actions variables itself after you approve the binding.", head=branch)

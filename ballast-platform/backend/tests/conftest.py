@@ -2,6 +2,9 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def offline_repository_callers(request, monkeypatch):
+    from app.services.github_client import GitHubClient
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(GitHubClient, "list_actions_variables", AsyncMock(return_value={}))
     if request.node.path.name == "test_repo_workflows.py":
         return
     from app.services import repo_variables, repo_workflows

@@ -278,6 +278,8 @@ async def test_workflow_commit_recovers_branch_left_before_pr_failure(monkeypatc
     calls = []
     def respond(request):
         calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
+        if request.method == "GET" and "/git/trees/" in request.url.path:
+            return httpx.Response(200, json={"tree": []})
         return httpx.Response(200, json={"tree": {"sha": "tree"}, "sha": "commit"})
     original = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
@@ -285,6 +287,47 @@ async def test_workflow_commit_recovers_branch_left_before_pr_failure(monkeypatc
     monkeypatch.setattr(gh, "get_branch_head", AsyncMock(return_value="a" * 40))
     await gh.commit_workflow_files("ballast/install-workflows-test", {".github/workflows/ballast-verify.yml": "test"})
     assert calls[-1] == ("PATCH", f"/repos/{REPO}/git/refs/heads/ballast/install-workflows-test", {"sha": "commit", "force": True})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("truncated", [False, True])
+async def test_workflow_migration_removes_only_replaced_legacy_callers(monkeypatch, truncated):
+    calls = []
+    legacy = [f".github/workflows/msp-{name}.yml" for name in ("verify", "drift", "pr-check", "restore")]
+    own_ci = [".github/workflows/terraform-deploy.yml", ".github/workflows/msp-custom.yml"]
+    def respond(request):
+        payload = json.loads(request.content) if request.content else None
+        calls.append((request.method, request.url.path, payload))
+        if request.method == "GET" and "/git/trees/" in request.url.path:
+            return httpx.Response(200, json={"truncated": truncated, "tree": [{"path": p} for p in legacy + own_ci]})
+        return httpx.Response(200, json={"tree": {"sha": "tree"}, "sha": "commit"})
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
+    gh = GitHubClient(REPO, "fake", "main")
+    monkeypatch.setattr(gh, "get_branch_head", AsyncMock(return_value="a" * 40))
+    callers = repo_workflows.render_callers("example/worker", SHA)
+    if truncated:
+        from app.services.github_client import GitHubError
+        with pytest.raises(GitHubError, match="inspect all legacy"):
+            await gh.commit_workflow_files("ballast/install-workflows-test", callers)
+        assert all(method == "GET" for method, _, _ in calls)
+        return
+    await gh.commit_workflow_files("ballast/install-workflows-test", callers)
+    changes = next(body["tree"] for method, path, body in calls if method == "POST" and path.endswith("/git/trees"))
+    assert {c["path"] for c in changes if c.get("sha", "present") is None} == set(legacy)
+    assert {c["path"] for c in changes if "content" in c} == set(callers)
+    assert not set(own_ci) & {c["path"] for c in changes}
+
+
+@pytest.mark.asyncio
+async def test_existing_install_pr_is_refreshed_for_legacy_migration(monkeypatch):
+    monkeypatch.setattr(GitHubClient, "read_file", AsyncMock(return_value=None))
+    monkeypatch.setattr(GitHubClient, "find_branch_pull_request", AsyncMock(return_value={"state": "open", "html_url": "existing"}))
+    commit = AsyncMock()
+    monkeypatch.setattr(GitHubClient, "commit_workflow_files", commit)
+    result = await repo_workflows.install_callers(Settings(_env_file=None, workflows_ref=SHA), {"repo": REPO})
+    assert result["workflow_install_url"] == "existing"
+    commit.assert_awaited_once()
 
 
 NEW = "e" * 40

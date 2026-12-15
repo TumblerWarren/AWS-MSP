@@ -231,7 +231,9 @@ def router(settings: Settings, store: Store) -> APIRouter:
             fields = await install_callers(settings, target)
         except (GitHubError, httpx.HTTPError, ValueError) as exc:
             raise HTTPException(502, "Could not open workflow install PR; check BALLAST_WORKFLOWS_REF and GitHub permissions.") from exc
-        return store.transition_target(target_id, target, fields) or target
+        saved = store.transition_target(target_id, target, fields) or target
+        from .repo_variables import sync_after_binding
+        return await sync_after_binding(settings, store, saved)
 
     @routes.get("/prerequisites")
     async def prerequisites(target_repo: str | None = None, target_branch: str | None = None) -> dict:
