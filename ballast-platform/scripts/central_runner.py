@@ -370,6 +370,10 @@ def cmd_drift_plan(target: dict[str, Any]) -> None:
             if (temp / "configuration-warnings.json").is_file() else configuration_warnings(projection)
         ),
     }
+    inventory = ctx.metadata.get("managed_inventory")
+    if engine not in _NON_HCL_GATED and isinstance(inventory, dict):
+        # Identifiers from the state the plan ran against. Only HCL engines hold one; the field is absent otherwise.
+        meta["managed_inventory"] = inventory
     drift_list = [e.to_dict() for e in entries]
     (out_dir / "plan.redacted.json").write_text(json.dumps(redacted, separators=(",", ":")), encoding="utf-8")
     (out_dir / "changeset.redacted.json").write_text(json.dumps(cs_redacted.to_dict(), separators=(",", ":")), encoding="utf-8")

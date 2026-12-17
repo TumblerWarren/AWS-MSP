@@ -7,11 +7,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy import event, func, text, update
+from sqlalchemy import delete, event, func, text, update
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from .models import ScanRecord, RepositoryDecisionBatch, OnboardingRecord, AuditEvent, Finding, Investigation, ModelPreferences, ModelTrace, Remediation
+from .models import ScanRecord, RepositoryDecisionBatch, OnboardingRecord, AuditEvent, Finding, Investigation, ModelPreferences, ModelTrace, Remediation, ManagedResource, ManagedInventorySnapshot
 
 
 def _utcnow() -> datetime:
@@ -428,6 +428,56 @@ class Store:
             )
             session.commit()
             return record if result.rowcount == 1 else None
+
+    # --- Managed inventory (identifiers from trusted scans) ---
+    def replace_managed_inventory(
+        self, target_id: str, rows: list[dict[str, Any]], *, scan_run_id: str, observed_at: datetime,
+        complete: bool, truncated: bool,
+    ) -> None:
+        """Replace every ManagedResource row of the target and its snapshot metadata in one transaction.
+
+        Each row has ``account_id``, ``region``, ``address``, ``resource_type`` and optional ``resource_id`` / ``arn``.
+        """
+        with Session(self.engine) as session:
+            session.execute(delete(ManagedResource).where(ManagedResource.target_id == target_id))  # type: ignore[arg-type]
+            session.add_all(ManagedResource(
+                target_id=target_id, account_id=row["account_id"], region=row.get("region") or "", address=row["address"],
+                resource_type=row["resource_type"], resource_id=row.get("resource_id"), arn=row.get("arn"),
+                scan_run_id=scan_run_id, observed_at=observed_at,
+            ) for row in rows)
+            session.merge(ManagedInventorySnapshot(
+                target_id=target_id, scan_run_id=scan_run_id, observed_at=observed_at, complete=complete,
+                truncated=truncated, resource_count=len(rows),
+            ))
+            session.commit()
+
+    def list_managed_resources(self, account_id: str | None = None, target_id: str | None = None) -> list[ManagedResource]:
+        with Session(self.engine) as session:
+            stmt = select(ManagedResource)
+            if account_id is not None:
+                stmt = stmt.where(ManagedResource.account_id == account_id)
+            if target_id is not None:
+                stmt = stmt.where(ManagedResource.target_id == target_id)
+            return list(session.exec(stmt.order_by(ManagedResource.target_id, ManagedResource.address)).all())  # type: ignore[arg-type]
+
+    def get_managed_inventory_snapshot(self, target_id: str) -> dict[str, Any] | None:
+        """``{target_id, scan_run_id, observed_at (aware UTC), complete, truncated, resource_count}`` or None."""
+        with Session(self.engine) as session:
+            row = session.get(ManagedInventorySnapshot, target_id)
+            return self._snapshot_dict(row) if row else None
+
+    def list_managed_inventory_snapshots(self) -> dict[str, dict[str, Any]]:
+        """Latest snapshot metadata keyed by target id; a target with no stored inventory has no entry."""
+        with Session(self.engine) as session:
+            return {row.target_id: self._snapshot_dict(row) for row in session.exec(select(ManagedInventorySnapshot)).all()}
+
+    @staticmethod
+    def _snapshot_dict(row: ManagedInventorySnapshot) -> dict[str, Any]:
+        observed = row.observed_at if row.observed_at.tzinfo else row.observed_at.replace(tzinfo=timezone.utc)
+        return {
+            "target_id": row.target_id, "scan_run_id": row.scan_run_id, "observed_at": observed,
+            "complete": row.complete, "truncated": row.truncated, "resource_count": row.resource_count,
+        }
 
 
 

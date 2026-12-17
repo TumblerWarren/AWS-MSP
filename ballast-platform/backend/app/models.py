@@ -422,6 +422,39 @@ class ScanRecord(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=_utcnow)
 
 
+class ManagedResource(SQLModel, table=True):
+    """One resource a target's Terraform/OpenTofu state claims: identifiers only, no attributes.
+
+    The rows of a target are replaced as a set on every trusted scan ingest (``Store.replace_managed_inventory``).
+    ``account_id`` and ``region`` come from the ARN when it has them, else from the target.
+    """
+
+    id: int | None = Field(default=None, primary_key=True)
+    target_id: str = Field(index=True)
+    account_id: str = Field(index=True)
+    region: str = ""
+    address: str
+    resource_type: str
+    resource_id: str | None = Field(default=None, index=True)
+    arn: str | None = Field(default=None, index=True)
+    scan_run_id: str = ""
+    observed_at: datetime = Field(default_factory=_utcnow)
+
+
+class ManagedInventorySnapshot(SQLModel, table=True):
+    """Metadata of the latest stored inventory per target; written in the same transaction as its ManagedResource rows.
+
+    Discovery's coverage rule reads ``observed_at``, ``complete`` and ``truncated`` from here.
+    """
+
+    target_id: str = Field(primary_key=True)
+    scan_run_id: str = ""
+    observed_at: datetime = Field(default_factory=_utcnow)
+    complete: bool = False
+    truncated: bool = False
+    resource_count: int = 0
+
+
 class RepositoryFindingDecision(BaseModel):
     finding_id: str
     decision: ExecuteDecisionSurfaceRequest

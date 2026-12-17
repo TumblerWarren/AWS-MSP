@@ -147,6 +147,8 @@ The runner already holds the full state in `hcl_base.drift()` (`state_after`). I
 Ballast stores it in a new table `ManagedResource` (`target_id, account_id, region, address, resource_type,
 resource_id, arn, scan_run_id, observed_at`), replaced per target on every trusted ingest.
 
+Implementation notes: the rows are written only when the scan passed the trust, binding and state review and is newer than the target's last reviewed run (same guard as `reviewed_scan_identity`). A small table `ManagedInventorySnapshot` (`target_id` primary key, `scan_run_id, observed_at, complete, truncated, resource_count`) holds the per-target snapshot metadata that the coverage rule reads, written in the same transaction as the rows; it is a table of its own so the rule does not have to parse the target's JSON record. `observed_at` is the scan's `generated_at` (clamped to now). `account_id` and `region` of a row come from its ARN when the ARN has them, else from the target. The runner sets `complete: false` when the state was unreadable or an `id`/`arn` was withheld (sensitive or over 512 characters), and the backend also clears it for any entry that fails re-validation. Store helpers: `list_managed_resources(account_id=None, target_id=None)`, `get_managed_inventory_snapshot(target_id)`, `list_managed_inventory_snapshots()`.
+
 ### Live inventory
 
 New module `backend/app/services/discovery.py`. Accounts and regions come from active targets
