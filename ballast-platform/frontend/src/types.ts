@@ -271,7 +271,10 @@ export interface FindingSummary {
   state_digest?: string | null;
   drift_hash: string;
   fingerprint: string;
+  /** Attribute diff. Always a list here: `normalizeFinding` in api.ts moves an unmanaged finding's evidence to `unmanaged`. */
   changes: AttrChange[];
+  /** Discovery evidence of a finding with `drift_kind` `unmanaged_resource`. */
+  unmanaged?: UnmanagedEvidence | null;
   restore_actions: string[];
   created_at: string;
   updated_at: string;
@@ -287,6 +290,8 @@ export interface FindingDetail extends FindingSummary {
   audit_events: AuditEvent[];
   restore_unavailable_reason?: string;
   decision_surface?: A2uiDecisionSurface;
+  change_attribution?: ChangeAttribution | null;
+  state_notice?: StateNotice | null;
 }
 
 export interface ModelPreferences {
@@ -516,4 +521,192 @@ export interface RepositoryDecisionResult {
     held_restores?: { finding_id: string }[];
     message?: string; error?: string;
   };
+}
+
+/** Who or what made a change, from CloudTrail. See `change_source.classify_event` in the backend. */
+export type ChangeCategory = "repo_pipeline" | "ballast" | "console" | "local_iac" | "sdk_cli" | "aws_service" | "unknown";
+
+export interface ChangeEvent {
+  category: ChangeCategory;
+  tool: string | null;
+  principal_arn: string | null;
+  principal_type?: string | null;
+  role_arn: string | null;
+  session_name: string | null;
+  user_agent: string | null;
+  source_ip: string | null;
+  event_name: string | null;
+  event_time: string | null;
+  event_id?: string | null;
+  event_source?: string | null;
+  region?: string | null;
+  reason: string;
+}
+
+export interface ChangeAttribution {
+  status: "found" | "none" | "unavailable";
+  window_start?: string;
+  window_end?: string;
+  events: ChangeEvent[];
+  latest: ChangeEvent | null;
+  out_of_band: boolean;
+  summary: string;
+  error: string | null;
+  computed_at: string;
+}
+
+export type StateClassification =
+  | "baseline" | "unchanged" | "state_replaced" | "pipeline" | "outside_pipeline" | "unknown";
+
+export interface StateWriterRun {
+  id: number | null;
+  name: string | null;
+  path?: string | null;
+  event?: string | null;
+  actor: string | null;
+  head_branch?: string | null;
+  status?: string | null;
+  conclusion?: string | null;
+  url: string | null;
+}
+
+export interface StateEvidence {
+  previous?: { lineage: string | null; serial: number | null; run_id: string | number | null; observed_at: string | null };
+  serial_delta?: number;
+  serial_decreased?: boolean;
+  window?: { start: string; end: string };
+  runs?: StateWriterRun[];
+  error?: string;
+}
+
+/** `state_notice` on a finding and `notice` of the state-history endpoint. */
+export interface StateNotice {
+  classification: "outside_pipeline" | "state_replaced";
+  observed_at: string;
+  serial: number | null;
+  lineage: string | null;
+  run_id: string | number | null;
+  summary: string;
+  evidence: StateEvidence;
+}
+
+export interface StateObservation {
+  id: string;
+  target_id: string;
+  repo: string;
+  root_dir: string;
+  workspace: string;
+  lineage: string | null;
+  serial: number | null;
+  state_digest: string | null;
+  commit_sha: string | null;
+  run_id: string | number | null;
+  observed_at: string;
+  classification: StateClassification;
+  evidence: StateEvidence;
+  summary: string;
+}
+
+export interface StateHistory {
+  target_id: string;
+  notice: StateNotice | null;
+  history: StateObservation[];
+}
+
+export interface UnmanagedCandidate {
+  target_id: string | null;
+  repo: string | null;
+  root_dir: string | null;
+  workspace: string;
+  engine: string;
+  score: number;
+  reasons: string[];
+}
+
+/** The discovery evidence that the backend stores in `changes` of an unmanaged-resource finding. */
+export interface UnmanagedEvidence {
+  arn: string;
+  cfn_type: string;
+  tags: Record<string, string>;
+  name: string;
+  candidates: UnmanagedCandidate[];
+  source: "resource-explorer" | "cloud-control" | string;
+}
+
+export interface DiscoveryRegionRow {
+  account_id: string;
+  region: string;
+  status: "scanned" | "error" | string;
+  source?: string;
+  listed?: number;
+  managed?: number;
+  excluded?: Record<string, number>;
+  unmanaged?: number;
+  created?: number;
+  updated?: number;
+  resolved?: Record<string, number>;
+  failed_types?: string[];
+  errors?: string[];
+  notes?: string[];
+}
+
+export interface DiscoverySkippedAccount {
+  account_id: string;
+  reason: string;
+  rescan_targets: {
+    target_id: string | null;
+    repo: string | null;
+    root_dir: string | null;
+    workspace: string;
+    engine: string;
+    reason: string;
+  }[];
+}
+
+export interface DiscoverySummary {
+  scope?: { account_id: string | null; region: string | null };
+  regions?: DiscoveryRegionRow[];
+  skipped_accounts?: DiscoverySkippedAccount[];
+  errors?: { account_id: string; region: string; message: string }[];
+  totals?: {
+    accounts_scanned?: number;
+    accounts_skipped?: number;
+    unmanaged?: number;
+    created?: number;
+    updated?: number;
+    resolved?: number;
+  };
+}
+
+export interface DiscoveryRun {
+  id: string;
+  status: "running" | "completed" | "failed" | string;
+  started_at: string;
+  finished_at: string | null;
+  summary: DiscoverySummary;
+  error: string | null;
+}
+
+export interface DiscoveryIgnore {
+  id: string;
+  account_id: string;
+  region: string;
+  arn: string | null;
+  identifier: string;
+  resource_type: string;
+  reason: string;
+  actor: string;
+  created_at: string;
+  expires_at: string | null;
+  active: boolean;
+}
+
+/** Response of the unmanaged decision. Ignore returns `finding` and `ignore`; Adopt returns a remediation summary. */
+export interface UnmanagedDecisionResponse {
+  finding?: FindingDetail;
+  ignore?: DiscoveryIgnore;
+  remediation?: Remediation;
+  summary?: string;
+  message?: string;
+  next_steps?: string[];
 }
