@@ -171,7 +171,7 @@ class Finding(SQLModel, table=True):
     resource_name: str = ""
     resource_id: str | None = Field(default=None, index=True)
     aws_identity_key: str = Field(default="", index=True)  # Phase-2-ready: account:region:resource_id
-    drift_kind: str = "modified"  # modified | deleted | unmanaged_created | state_ahead_of_code
+    drift_kind: str = "modified"  # modified | deleted | unmanaged_created | state_ahead_of_code | unmanaged_resource
     severity: str = "medium"  # low | medium | high | critical
     status: str = Field(default="open", index=True)
     # open | investigating | investigated | remediating | resolved | blocked
@@ -476,6 +476,37 @@ class ManagedInventorySnapshot(SQLModel, table=True):
     resource_count: int = 0
 
 
+class DiscoveryRun(SQLModel, table=True):
+    """One unmanaged-resource discovery run. ``summary_json`` holds the scope, per account/region counts, skips and errors.
+
+    ``active_key`` is ``"discovery"`` while the run is active and NULL afterwards. Its unique constraint is what
+    allows one active run at a time, even across processes.
+    """
+
+    id: str = Field(default_factory=lambda: _uid("dsc"), primary_key=True)
+    status: str = Field(default="running", index=True)  # running | completed | failed
+    started_at: datetime = Field(default_factory=_utcnow, index=True)
+    finished_at: datetime | None = None
+    summary_json: str = "{}"
+    error: str | None = None
+    active_key: str | None = Field(default=None, unique=True)
+
+
+class DiscoveryIgnore(SQLModel, table=True):
+    """An engineer's decision to leave a live resource alone. Discovery skips it until ``expires_at`` (None: no expiry)."""
+
+    id: str = Field(default_factory=lambda: _uid("ign"), primary_key=True)
+    account_id: str = Field(index=True)
+    region: str = ""
+    arn: str | None = Field(default=None, index=True)
+    identifier: str | None = Field(default=None, index=True)
+    resource_type: str = ""
+    reason: str = ""
+    actor: str = "engineer"
+    created_at: datetime = Field(default_factory=_utcnow)
+    expires_at: datetime | None = None
+
+
 class RepositoryFindingDecision(BaseModel):
     finding_id: str
     decision: ExecuteDecisionSurfaceRequest
@@ -484,3 +515,18 @@ class RepositoryFindingDecision(BaseModel):
 class RepositoryDecisionRequest(BaseModel):
     request_id: str = PydanticField(min_length=1, max_length=128)
     findings: list[RepositoryFindingDecision] = PydanticField(default_factory=list, max_length=1000)
+
+class DiscoveryRunRequest(BaseModel):
+    account_id: str | None = PydanticField(default=None, pattern=r"^\d{12}$")
+    region: str | None = PydanticField(default=None, pattern=r"^[a-z]{2}(?:-[a-z]+)+-\d$")
+
+
+class UnmanagedDecisionRequest(BaseModel):
+    """The engineer's choice for an unmanaged-resource finding: ``adopt`` into IaC, or ``ignore`` it."""
+
+    decision: Literal["adopt", "ignore"]
+    request_id: str = PydanticField(min_length=1, max_length=128)
+    target_id: str | None = PydanticField(default=None, max_length=256)
+    address: str | None = PydanticField(default=None, max_length=1024)
+    reason: str = PydanticField(default="", max_length=2000)
+    expires_at: datetime | None = None

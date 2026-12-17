@@ -3,23 +3,32 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy import delete, event, func, text, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from .models import (
     ScanRecord, RepositoryDecisionBatch, OnboardingRecord, AuditEvent, Finding, Investigation, ModelPreferences,
     ModelTrace, Remediation, StateObservation, ManagedResource, ManagedInventorySnapshot,
+    DiscoveryRun, DiscoveryIgnore,
 )
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
+
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def ignore_is_active(ignore: DiscoveryIgnore, now: datetime) -> bool:
+    """A discovery ignore applies until ``expires_at``; no ``expires_at`` means it does not expire."""
+    return ignore.expires_at is None or _as_utc(ignore.expires_at) > _as_utc(now)
 
 def _parse_dt(value: Any) -> datetime | None:
     try:
@@ -518,6 +527,74 @@ class Store:
 
 
 
+    # --- Unmanaged-resource discovery ---
+    DISCOVERY_ACTIVE_KEY = "discovery"
+
+    def start_discovery_run(self, scope: dict[str, Any], *, stale_after: timedelta = timedelta(hours=2)) -> DiscoveryRun | None:
+        """Record a new running discovery run, or return None when another one is active.
+
+        A run that has been "running" longer than ``stale_after`` belongs to a process that died; it is failed first.
+        """
+        now = _utcnow()
+        with Session(self.engine, expire_on_commit=False) as session:
+            session.execute(update(DiscoveryRun).where(
+                DiscoveryRun.active_key == self.DISCOVERY_ACTIVE_KEY, DiscoveryRun.started_at < now - stale_after,
+            ).values(status="failed", finished_at=now, active_key=None,
+                     error="The run did not finish; its process stopped or restarted."))
+            run = DiscoveryRun(started_at=now, active_key=self.DISCOVERY_ACTIVE_KEY, summary_json=json.dumps({"scope": scope}))
+            session.add(run)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                return None
+            session.refresh(run)
+            return run
+
+    def finish_discovery_run(self, run_id: str, status: str, summary: dict[str, Any], error: str | None = None) -> None:
+        with Session(self.engine) as session:
+            session.execute(update(DiscoveryRun).where(DiscoveryRun.id == run_id).values(
+                status=status, finished_at=_utcnow(), active_key=None, error=error,
+                summary_json=json.dumps(summary, default=str),
+            ))
+            session.commit()
+
+    def get_discovery_run(self, run_id: str) -> DiscoveryRun | None:
+        with Session(self.engine) as session:
+            return session.get(DiscoveryRun, run_id)
+
+    def get_active_discovery_run(self) -> DiscoveryRun | None:
+        with Session(self.engine) as session:
+            return session.exec(select(DiscoveryRun).where(DiscoveryRun.active_key == self.DISCOVERY_ACTIVE_KEY)).first()
+
+    def list_discovery_runs(self, limit: int = 50) -> list[DiscoveryRun]:
+        """Most recent first."""
+        with Session(self.engine) as session:
+            return list(session.exec(select(DiscoveryRun).order_by(DiscoveryRun.started_at.desc()).limit(limit)).all())  # type: ignore[attr-defined]
+
+    def add_discovery_ignore(self, ignore: DiscoveryIgnore) -> DiscoveryIgnore:
+        with Session(self.engine, expire_on_commit=False) as session:
+            session.add(ignore)
+            session.commit()
+            session.refresh(ignore)
+            return ignore
+
+    def get_discovery_ignore(self, ignore_id: str) -> DiscoveryIgnore | None:
+        with Session(self.engine) as session:
+            return session.get(DiscoveryIgnore, ignore_id)
+
+    def list_discovery_ignores(self, *, include_expired: bool = False, now: datetime | None = None) -> list[DiscoveryIgnore]:
+        """Newest first. Expired entries (``expires_at`` in the past) are left out unless asked for."""
+        now = now or _utcnow()
+        with Session(self.engine) as session:
+            rows = session.exec(select(DiscoveryIgnore).order_by(DiscoveryIgnore.created_at.desc())).all()  # type: ignore[attr-defined]
+        return [row for row in rows if include_expired or ignore_is_active(row, now)]
+
+    def delete_discovery_ignore(self, ignore_id: str) -> bool:
+        with Session(self.engine) as session:
+            deleted = session.execute(delete(DiscoveryIgnore).where(DiscoveryIgnore.id == ignore_id)).rowcount  # type: ignore[arg-type]
+            session.commit()
+            return bool(deleted)
     def list_repository_batches(self, repo: str) -> list[RepositoryDecisionBatch]:
         with Session(self.engine) as session:
             return list(session.exec(select(RepositoryDecisionBatch).where(

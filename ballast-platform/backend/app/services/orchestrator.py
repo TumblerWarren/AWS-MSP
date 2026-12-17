@@ -189,6 +189,8 @@ def _approved_adoptions(finding: Finding, selected_paths: list[str] | None) -> l
 
 
 def _infer_severity(resource_type: str, changes: list[dict[str, Any]], drift_kind: str) -> str:
+    if drift_kind == "unmanaged_resource":  # its "changes" are a mapping of discovery evidence, not an attribute diff
+        return "high" if resource_type in ("aws_security_group", "aws_iam_role", "aws_s3_bucket") else "medium"
     if drift_kind == "deleted":
         return "critical"
     if resource_type == "aws_security_group":
@@ -1727,6 +1729,12 @@ class Orchestrator:
                 ),
             )
 
+    @staticmethod
+    def _refuse_unmanaged(finding: Finding) -> None:
+        """An unmanaged resource is in no state: there is nothing to restore. Adopt or Ignore decides it."""
+        if finding.drift_kind == "unmanaged_resource":
+            raise HTTPException(409, "This resource is not in any state. Adopt or ignore it with the unmanaged decision.")
+
     async def decide_restore(
         self,
         finding_id: str,
@@ -1739,6 +1747,7 @@ class Orchestrator:
         finding = self.store.get_finding(finding_id)
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found")
+        self._refuse_unmanaged(finding)
         if finding.drift_kind == "state_ahead_of_code":
             raise HTTPException(status_code=409, detail=STATE_AHEAD_NO_RESTORE)
         self._assert_fresh_fingerprint(finding, expected_fingerprint)
@@ -1849,6 +1858,7 @@ class Orchestrator:
             finding = self.store.get_finding(item.finding_id)
             if not finding:
                 raise HTTPException(status_code=404, detail="Finding not found")
+            self._refuse_unmanaged(finding)
             self._assert_fresh_fingerprint(finding, item.fingerprint)
             if finding.drift_kind == "state_ahead_of_code":
                 raise HTTPException(status_code=409, detail=STATE_AHEAD_NO_RESTORE)
@@ -2333,6 +2343,8 @@ class Orchestrator:
             raise HTTPException(status_code=422, detail="Approve adoption of live values separately from dedicated Terraform changes.")
         patch_finding = finding
         if not dedicated_approval:
+            if finding.drift_kind == "unmanaged_resource":  # adopting one carries a dedicated approval
+                raise HTTPException(409, "Adopt an unmanaged resource with the unmanaged decision, not Update IaC.")
             if finding.status == "resolved":
                 raise HTTPException(status_code=409, detail="This finding is resolved. Sync a fresh drift scan.")
             if self.settings.github_configured and (
@@ -3588,6 +3600,7 @@ class Orchestrator:
         finding = self.store.get_finding(finding_id)
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found")
+        self._refuse_unmanaged(finding)
         if repository_plan is None:
             active = next((b for b in self.store.list_repository_batches(finding.repo) if b.active_repo), None)
             if active:
