@@ -1,0 +1,277 @@
+# Design: out-of-band changes, state written outside the pipeline, and unmanaged resources
+
+Status: approved for implementation on branch `feature/out-of-band-discovery`. Supersedes the proposal in
+[auto-discovery.md](auto-discovery.md) where they differ.
+
+## Problem
+
+Ballast detects drift by running a read-only plan per onboarded target. Three cases are weak or invisible today:
+
+1. **Who changed it.** The investigator asks the AI to find the actor in CloudTrail. Nothing deterministic separates the
+   repository pipeline, the console, a local Terraform run under a human role, a local SDK or CLI script, and AWS itself.
+2. **Local `terraform apply` with personal credentials.** It writes the shared state. A resource added from an unmerged
+   branch plans as a delete from the default branch (`action_reason = delete_because_no_resource_config`). Drift mode
+   ignores `resource_changes` deletes, so no finding appears, and the change of state serial goes unnoticed.
+3. **Resources created outside IaC.** A resource that no state claims never appears in any plan.
+
+## Principles (unchanged)
+
+- Ballast owns no write role and never changes AWS. Every AWS change is a PR or a dispatch of the repository's own
+  pipeline.
+- Agents get no credentials and no state. The backend reads AWS only through `<prefix>member-investigator`
+  (`ReadOnlyAccess` + `AWSCloudTrail_ReadOnlyAccess`, denies on secrets, KMS decrypt and `s3:GetObject*`). No new IAM
+  is needed for any feature below.
+- Facts are computed deterministically. The AI explains them and may not override them.
+- Two human checkpoints: the engineer's decision and the PR review.
+
+## Feature 1: change-source attribution
+
+### Classifier
+
+New module `backend/app/services/change_source.py`, pure functions plus one AWS call helper.
+
+`classify_event(event: dict, pipeline_roles: set[str], role_prefix: str) -> dict` takes one parsed CloudTrail event
+(the `CloudTrailEvent` JSON from `LookupEvents`) and returns:
+
+| Field | Meaning |
+|---|---|
+| `category` | `repo_pipeline`, `ballast`, `console`, `local_iac`, `sdk_cli`, `aws_service`, `unknown` |
+| `tool` | Parsed tool name and version from `userAgent` when known (`terraform/1.10.5`, `aws-cli/2.17`, `boto3/1.36`) |
+| `principal_arn`, `principal_type`, `role_arn`, `session_name` | From `userIdentity`; `role_arn` is the issuer role for assumed-role sessions |
+| `user_agent`, `source_ip`, `event_name`, `event_time`, `event_id`, `event_source`, `region`, `read_only` | Copied from the event |
+| `reason` | One sentence naming the rule that matched |
+
+Rules, first match wins:
+
+1. `userIdentity.type == "AWSService"` or `userIdentity.invokedBy` is an AWS service principal, or `sourceIPAddress`
+   ends with `.amazonaws.com`: `aws_service`.
+2. Issuer role ARN is in `pipeline_roles` (the union of `apply_role_arn`, `plan_role_arn` and every
+   `provider_roles[*].apply_role_arn/plan_role_arn` over the repository's active targets, via
+   `repo_variables.apply_roles` / `plan_roles`): `repo_pipeline`.
+3. Role name or session name starts with the role prefix (default `ballast-`): `ballast`.
+4. `sessionContext.sessionCredentialFromConsole == "true"`, or the user agent contains `console.amazonaws.com`,
+   `signin.amazonaws.com` or starts with `AWS Internal`: `console`.
+5. User agent contains `Terraform/`, `terraform-provider-aws`, `HashiCorp`, `OpenTofu`, `pulumi`, `aws-cdk` or
+   `CloudFormation` client strings: `local_iac`.
+6. User agent contains `aws-cli/`, `Boto3/`, `botocore/`, `aws-sdk-`, `AWSPowerShell`, `aws-sdk-java`,
+   `aws-sdk-go`: `sdk_cli`.
+7. Otherwise `unknown`.
+
+`out_of_band` is true for `console`, `local_iac`, `sdk_cli` and `unknown`.
+
+### Lookup
+
+`lookup_write_events(session, identifiers: list[str], start, end, max_events=50) -> list[dict]` calls
+`cloudtrail.lookup_events` with `LookupAttributes=[{"AttributeKey": "ResourceName", "AttributeValue": id}]` for each
+identifier (resource id, then ARN), keeps `readOnly == false`, dedupes by `eventID`, newest first. LookupEvents is
+limited to management events, 90 days, one region, about 2 calls per second: retry with backoff on throttling and stop
+at `max_events`.
+
+`readonly_session(account_id, region, settings) -> boto3.Session` in `services/aws_session.py` assumes
+`member-investigator` (same role and checks as `build_readonly_mcp_env`, session name `ballast-attribution`).
+
+`attribute_finding(finding, targets, settings, now) -> dict` returns:
+
+```json
+{"status": "found|none|unavailable", "window_start": "...", "window_end": "...",
+ "events": [<classified event>, ...], "latest": <classified event or null>,
+ "out_of_band": true, "summary": "Changed by arn:... using terraform/1.10.5 from a workstation, not the repository pipeline",
+ "error": null, "computed_at": "..."}
+```
+
+Window: from `finding.created_at - settings.change_source_lookback_hours` (default 168) to now.
+`status = "unavailable"` when the account is not 12 digits, credentials fail or CloudTrail errors; never raise.
+
+### Wiring
+
+- New `Finding.change_attribution_json` column (add to `expected_cols` in `store.py`).
+- `run_investigation` computes attribution before calling the agent, stores it, and adds it to the prompt as a fact
+  block. The prompt says the agent must not contradict the category.
+- `POST /api/findings/{id}/attribution` recomputes it. Finding detail returns it as `change_attribution`.
+- Audit event `change_attributed` with category and principal.
+
+## Feature 2: state written outside the pipeline, and state ahead of code
+
+### State observations
+
+New table `StateObservation`: `id, target_id, repo, root_dir, workspace, lineage, serial, state_digest, commit_sha,
+run_id, observed_at, classification, evidence_json`.
+
+`_ingest_workflow_report` records one row per trusted report after the binding and state review passes (next to
+`store.transition_target(... reviewed_scan_identity ...)`). Classification against the previous row of the same target:
+
+| Condition | Classification |
+|---|---|
+| No previous row | `baseline` |
+| Same lineage and serial | `unchanged` |
+| Lineage changed | `state_replaced` |
+| Serial increased and at least one GitHub Actions run in the repository that can write state completed in the window | `pipeline` (evidence lists run ids, names, actors) |
+| Serial increased and no such run | `outside_pipeline` |
+| GitHub lookup failed | `unknown` |
+
+A run "can write state" when its workflow is not a Ballast read-only caller (drift, verify, PR check) and it ran on any
+branch of the repository; Ballast restore runs count as writers. Window: previous `observed_at` minus 5 minutes to the
+current report's run start.
+
+Signals are notices, not findings: they do not join repository decision batches. They appear as
+`state_history` on `GET /api/targets/{target_id}/state-history`, as `state_notice` on findings of that target, and as
+audit events `state_written_outside_pipeline` / `state_replaced`.
+
+CloudTrail `LookupEvents` does not return S3 data events, so the state object's writer cannot be named through it. A
+later release can query CloudTrail Lake or a trail's S3 data events when the customer enables them.
+
+### State ahead of code
+
+A drift-mode `resource_changes` row whose actions are exactly `["delete"]`, whose `action_reason` is
+`delete_because_no_resource_config`, and whose address has no `resource_drift` row. Other delete reasons
+(`delete_because_wrong_repetition`, `delete_because_count_index`, `delete_because_each_key`) are code shape changes and
+stay excluded. Such a row becomes a finding with `drift_kind = "state_ahead_of_code"`, severity `high`.
+
+Decision options: **Update IaC** (`terraform_pr` lane: the agent writes the missing resource block, the gate requires a
+`no-op` plan for the address) and **Defer**. Restore AWS is never offered, because it would delete a live resource. The
+finding resolves when a later plan no longer shows the delete.
+
+## Feature 3: unmanaged resource discovery
+
+### Managed inventory from the runner
+
+The runner already holds the full state in `hcl_base.drift()` (`state_after`). It emits identifiers only:
+
+`meta.json.managed_inventory = {"complete": true, "truncated": false, "resources": [{"address", "type", "id", "arn"}]}`
+
+- Managed mode resources only; `id` and `arn` attributes only, skipped when listed in `sensitive_attributes`; strings
+  only, max 512 characters each; at most 20000 entries (`truncated: true` beyond).
+- HCL engines (Terraform, OpenTofu, Terragrunt) only. Other engines omit the field; their resources are excluded by the
+  `aws:cloudformation:stack-id` tag rule instead.
+
+Ballast stores it in a new table `ManagedResource` (`target_id, account_id, region, address, resource_type,
+resource_id, arn, scan_run_id, observed_at`), replaced per target on every trusted ingest.
+
+### Live inventory
+
+New module `backend/app/services/discovery.py`. Accounts and regions come from active targets
+(`account_id/region`, `provider_roles[*]`), the same derivation as `account_setup.account_checks`.
+
+Per account and region, through `readonly_session`:
+
+1. Resource Explorer `search(QueryString="*")` when `list_indexes` shows a local index in that region.
+2. Otherwise Cloud Control `list_resources` for the supported type list (below), plus `tag:get_resources` for tags.
+
+Supported types (MVP): `AWS::EC2::Instance`, `AWS::EC2::SecurityGroup`, `AWS::EC2::VPC`, `AWS::EC2::Subnet`,
+`AWS::EC2::Volume`, `AWS::S3::Bucket`, `AWS::SQS::Queue`, `AWS::SNS::Topic`, `AWS::Lambda::Function`,
+`AWS::DynamoDB::Table`, `AWS::RDS::DBInstance`, `AWS::Logs::LogGroup`, `AWS::IAM::Role` (global, home region only).
+Each has a Terraform type and an id rule in a table in `discovery.py` (for example `AWS::EC2::SecurityGroup` ->
+`aws_security_group`, id `sg-...`; `AWS::S3::Bucket` -> `aws_s3_bucket`, id = bucket name).
+
+### Matching and exclusions
+
+A live resource is managed when its ARN or its identifier matches any `ManagedResource` row in the same account
+(region-agnostic for global types). Excluded, never a finding:
+
+- default VPC and its default security group, subnets, route tables, network ACLs and internet gateway;
+- service-linked and AWS-reserved roles (`/aws-service-role/`, `AWSReservedSSO_`, `OrganizationAccountAccessRole`,
+  `stacksets-exec-*`, `AWSCloudFormationStackSetExecutionRole`);
+- names or role names starting with the Ballast role prefix, or tagged `ballast:managed`;
+- resources tagged `aws:cloudformation:stack-id` (CloudFormation, SAM, CDK and StackSet resources);
+- resources tagged `ballast:ignore`;
+- `DiscoveryIgnore` matches (see below) and `settings.discovery_exclude_patterns` (fnmatch on ARN).
+
+### Coverage rule
+
+An account is scanned only when every active target that deploys into it has a `ManagedResource` snapshot from a
+trusted scan no older than `settings.discovery_max_inventory_age_hours` (default 48), with `complete: true` and
+`truncated: false`. Otherwise the run reports that account as `skipped: inventory incomplete` and lists the targets to
+rescan. This prevents a missing or stale inventory from producing false "unmanaged" findings.
+
+### Findings
+
+`drift_kind = "unmanaged_resource"`, `address = "unmanaged:<cfn type>:<identifier>"`, `resource_type` = Terraform
+type, `resource_id` = identifier, `aws_identity_key = account:region:identifier`, `severity`: `high` for security
+groups, IAM roles and S3 buckets, otherwise `medium`. `changes_json` holds
+`{"arn", "cfn_type", "tags", "name", "candidates": [ranked targets], "source": "resource-explorer|cloud-control"}`.
+`repo`, `root_dir`, `workspace` and `target_id` are set from the top candidate when one scores, else empty.
+
+Candidate ranking (score, highest first): same account and region as the target (required); tag `Project`,
+`Environment`, `Stack` or a tag value equal to the repo or root name (+3); name prefix shared with a managed resource
+of that target (+2); referenced by a managed resource of that target, such as a security group on a managed instance
+(+2).
+
+Change attribution (Feature 1) runs for the creating event (`Create*`, `Run*`, `Put*`) on the newest 25 new findings per
+run.
+
+Unmanaged findings are **not** part of repository decision batches (`RepositoryDecisions.submit` excludes them from the
+"every open finding must be decided" rule and the summary counts). They have their own endpoint.
+
+Resolution on the next discovery run: the resource now matches a managed row (`resolved`, audit `adopted`), or it no
+longer exists (`resolved`, audit `resource_gone`).
+
+### Ignore
+
+Table `DiscoveryIgnore`: `id, account_id, region, arn, identifier, resource_type, reason, actor, created_at,
+expires_at`. Ignoring resolves the finding with audit `unmanaged_ignored`; discovery skips the resource until expiry.
+
+### API
+
+- `POST /api/discovery/run` `{account_id?, region?}` starts a background run; returns `{run_id}`.
+- `GET /api/discovery/runs`, `GET /api/discovery/runs/{run_id}`: status, per account/region counts, skipped accounts
+  with reasons, errors.
+- `POST /api/findings/{id}/unmanaged-decision` `{decision: "adopt"|"ignore", target_id?, address?, reason?,
+  expires_at?, request_id}`.
+- `GET /api/discovery/ignores`, `DELETE /api/discovery/ignores/{id}`.
+
+Runs are stored in a `DiscoveryRun` table (`id, status, started_at, finished_at, summary_json, error`). One active run
+at a time (409 otherwise).
+
+## Feature 4: Adopt into IaC
+
+Only Terraform and OpenTofu targets. Other engines return 409 with the same refusal pattern as Update IaC for
+CloudFormation.
+
+1. The engineer confirms the target and the Terraform address (default `<tf type>.<sanitized name or id>`; address must
+   be a valid root-module resource address not already in the target's managed inventory).
+2. The backend reads the live configuration through `readonly_session` (Cloud Control `get_resource`), drops keys that
+   look secret (`password`, `secret`, `token`, `key_material`, `private_key`) and passes it to the patcher as a snapshot.
+   The sandbox still gets no credentials or state.
+3. The patch uses the existing Update IaC path with a dedicated approval:
+   `allowed_imports = [{import_id, resource_type, address}]` and `task_kind = "adopt"`. `build_patch_prompt` gets an
+   adopt branch: write one `resource` block and one `import { to = <address>, id = "<import_id>" }` block that match the
+   snapshot, follow the repository's file layout, naming, variables and tagging, and write no secret values (use
+   `lifecycle { ignore_changes = [...] }` for them).
+4. Static check after the patch (`_validate_and_scan_patch_files`): exactly one added `import` block whose `to` and `id`
+   equal the approval, exactly one added `resource` block at that address, no other added `resource`, `module` or `data`
+   block. Failure stops the batch before a PR is opened.
+5. Gate: `task_kind == "adopt"` in the approval record sets `exclusive_import=True` in `ballast_policy.gate.evaluate`.
+   With it, the PR plan must contain exactly one change introduced by the PR, a pure import (`("import",)` or `no-op`
+   with `importing`) at the approved address and type. Any other introduced change, including `import+update`, output
+   changes, moves and collateral environments, is a fail (`ADOPT_EXCLUSIVE`).
+6. After merge, the repository's own deploy workflow applies the import. The next scan's managed inventory contains the
+   resource and the next discovery run resolves the finding.
+
+## UI
+
+- Findings list: kind badge (`Unmanaged`, `State ahead of code`), filter by kind, and a **Run discovery** action with
+  the latest run summary.
+- Finding detail: **Change source** card (category, principal, tool, time, event, reason) with a refresh action;
+  **Unmanaged resource** panel with Adopt (target select, address) and Ignore (reason, expiry).
+- Repository page: state history with `outside_pipeline` and `state_replaced` notices.
+
+## Tests (no live AWS)
+
+- Classifier table tests over captured event shapes for every category, including a pipeline role running Terraform
+  (pipeline wins) and a human role running Terraform (local_iac).
+- Attribution with a stubbed CloudTrail client: pagination, throttling retry, unavailable account.
+- State observations: each classification, GitHub failure, notice on findings, no impact on decision batches.
+- State ahead of code: finding created only for `delete_because_no_resource_config`, no Restore option, resolves.
+- Runner managed inventory: sensitive attributes skipped, truncation, non-HCL engines omit it.
+- Discovery: Resource Explorer and Cloud Control paths with stubbed clients, every exclusion, coverage rule skipping an
+  account, candidate ranking, resolution, ignore with expiry, one active run.
+- Adopt: prompt branch, static check accept and reject cases, gate `exclusive_import` accept and each reject case,
+  engine refusal.
+
+## Delivery order
+
+1. Feature 1, Feature 2 and the runner part of Feature 3 in parallel.
+2. Discovery service, ignore and API.
+3. Adopt and gate.
+4. UI.
+5. Full backend suite, frontend type check, lint and build.
