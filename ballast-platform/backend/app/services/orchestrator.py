@@ -243,6 +243,47 @@ def _serial_not_after(found, scanned) -> bool:
     return False
 
 
+_MANAGED_MAX_ENTRIES = 20000
+_MANAGED_MAX_VALUE = 512
+_ARN_ACCOUNT = re.compile(r"\d{12}")
+
+
+def _managed_inventory_rows(inventory: Any, account_id: str, region: str) -> tuple[list[dict[str, Any]], bool, bool] | None:
+    """Validate the runner's ``meta.json.managed_inventory`` into ManagedResource rows.
+
+    Returns ``(rows, complete, truncated)``, or None when the field is not an inventory. Entries are re-checked here
+    rather than trusted: strings only, bounded lengths, at most 20000. Account and region come from the ARN when it
+    names them (a multi-account target's state holds other accounts' resources) and else from the target.
+    """
+    if not isinstance(inventory, dict) or not isinstance(inventory.get("resources"), list):
+        return None
+    complete = inventory.get("complete") is True
+    truncated = inventory.get("truncated") is True
+    rows: list[dict[str, Any]] = []
+    for entry in inventory["resources"]:
+        if not isinstance(entry, dict):
+            complete = False
+            continue
+        address, rtype = entry.get("address"), entry.get("type")
+        values = {key: entry.get(key) for key in ("id", "arn")}
+        if (not isinstance(address, str) or not address or len(address) > 1024 or not isinstance(rtype, str) or not rtype
+                or len(rtype) > 128 or any(v is not None and (not isinstance(v, str) or len(v) > _MANAGED_MAX_VALUE)
+                                           for v in values.values())):
+            complete = False
+            continue
+        if len(rows) >= _MANAGED_MAX_ENTRIES:
+            truncated = True
+            break
+        parts = (values["arn"] or "").split(":", 5)
+        arn_region = parts[3] if len(parts) == 6 and parts[0] == "arn" else ""
+        arn_account = parts[4] if len(parts) == 6 and parts[0] == "arn" and _ARN_ACCOUNT.fullmatch(parts[4]) else ""
+        rows.append({
+            "account_id": arn_account or account_id, "region": arn_region or region, "address": address,
+            "resource_type": rtype, "resource_id": values["id"] or None, "arn": values["arn"] or None,
+        })
+    return rows, complete, truncated
+
+
 class Orchestrator:
     def __init__(self, store: Store, settings: Settings) -> None:
         self.store = store
@@ -1001,8 +1042,32 @@ class Orchestrator:
             files = await gh.download_artifact_files(drift_art["id"])
         return files
 
+    def _store_managed_inventory(self, target: dict, meta: dict, run: dict) -> None:
+        """Replace the target's managed inventory with the one a trusted scan reported (HCL engines only).
+
+        Called after the report passed the trust, binding and state review. A scan that carries no inventory
+        (other engines, an older runner) leaves the stored one alone; the coverage rule ages it out.
+        """
+        parsed = _managed_inventory_rows(meta.get("managed_inventory"), str(target.get("account_id") or ""),
+                                         str(target.get("region") or ""))
+        if parsed is None:
+            return
+        rows, complete, truncated = parsed
+        now = _utcnow()
+        try:
+            observed = datetime.fromisoformat(str(meta.get("generated_at")).replace("Z", "+00:00"))
+            if observed.tzinfo is None or observed > now:
+                observed = now
+        except (TypeError, ValueError):
+            observed = now
+        self.store.replace_managed_inventory(
+            target["id"], rows, scan_run_id=str(run.get("id")), observed_at=observed.astimezone(timezone.utc),
+            complete=complete, truncated=truncated,
+        )
+
     def _ingest_workflow_report(self, plan: dict, meta: dict, repo: str, run: dict) -> list[Finding]:
         report_meta = {**meta, "repo": repo}
+        report_meta.pop("managed_inventory", None)  # identifiers for the inventory table only, never evidence
         workflow_name = meta.get("workflow")
         is_central = workflow_name == "central-drift-check"
         branch = self.settings.registered_repositories.get(repo.lower())
@@ -1067,10 +1132,12 @@ class Orchestrator:
                 # Keep evidence even when this consumer has no findings.
                 run_order = (int(run["id"]), int(run.get("run_attempt") or 1))
                 if run_order > tuple(verified_target.get("reviewed_scan_run") or (0, 0)):
-                    self.store.transition_target(verified_target["id"], verified_target, {
+                    updated_target = self.store.transition_target(verified_target["id"], verified_target, {
                         "reviewed_scan_run": list(run_order), "reviewed_scan_identity": reviewed,
                         "scan_review_error": None,
                     })
+                    if updated_target is not None:
+                        self._store_managed_inventory(verified_target, meta, run)
         if is_central and review_error:
             # Historical scans stay visible but cannot authorize a new operation. Say why.
             logger.warning("Scan run %s for target %s cannot authorize actions: %s",

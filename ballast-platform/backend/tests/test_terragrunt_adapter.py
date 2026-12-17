@@ -558,7 +558,9 @@ class FakeTerragrunt:
 def fake_tf(proj: Path, tgt: dict, *args: str, **kwargs):
     ok = lambda out=b"": SimpleNamespace(returncode=0, stdout=out, stderr=b"")  # noqa: E731
     if args[:2] == ("state", "pull"):
-        return ok(json.dumps({"lineage": "lin-1", "serial": 4}).encode())
+        return ok(json.dumps({"lineage": "lin-1", "serial": 4, "resources": [{
+            "mode": "managed", "type": "aws_security_group", "name": "x",
+            "instances": [{"attributes": {"id": "sg-1", "description": "a"}}]}]}).encode())
     if args[:2] == ("workspace", "show"):
         return ok(b"default\n")
     if args[0] == "plan":
@@ -1036,6 +1038,9 @@ def test_central_runner_drift_flow_for_terragrunt(tmp_path, monkeypatch):
     meta = json.loads((tmp_path / "out" / "meta.json").read_text())
     assert meta["engine"] == "terragrunt" and meta["root_dir"] == "live/prod/app"
     assert meta["state_lineage"] == "lin-1" and len(meta["state_digest"]) == 64
+    # Terragrunt delegates drift to the Terraform adapter, so the state it pulled yields the same inventory.
+    assert meta["managed_inventory"] == {"complete": True, "truncated": False, "resources": [
+        {"address": "aws_security_group.x", "type": "aws_security_group", "id": "sg-1", "arn": None}]}
     changeset = json.loads((tmp_path / "out" / "changeset.redacted.json").read_text())
     assert changeset["unit"]["engine"] == "terragrunt"
 
