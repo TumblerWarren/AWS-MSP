@@ -20,7 +20,7 @@ from .compatibility import (
     RuleLocation,
     build_compatibility_report,
 )
-from .drift import DriftEntry, drift_entries, drift_hash, fingerprint
+from .drift import DriftEntry, drift_entries, drift_hash, fingerprint, state_ahead_entries
 from .gate import (
     IMMUTABLE_REVISION_TYPES,
     MODES,
@@ -89,6 +89,7 @@ __all__ = [
     "build_compatibility_report",
     "canonical_ordered",
     "drift_entries",
+    "state_ahead_entries",
     "drift_hash",
     "evaluate",
     "fingerprint",

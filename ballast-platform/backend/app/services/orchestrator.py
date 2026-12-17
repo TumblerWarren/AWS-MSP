@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 from contextlib import suppress, asynccontextmanager
 from collections.abc import Collection
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -39,6 +40,7 @@ from ballast_policy import (
     evaluate,
     fingerprint,
     redact_changeset,
+    state_ahead_entries,
     terraform_plan_to_changeset,
     verification_unresolved,
 )
@@ -70,11 +72,13 @@ from ..models import (
     Remediation,
     RestoreSelection,
     SelectedItemDecision,
+    StateObservation,
 )
 from ..services.a2ui_compiler import compile_decision_surface
 from ..services.github_client import GitHubClient, GitHubError
 from ..store import Store
 from . import blast_radius as blast
+from . import state_observations as state_obs
 from .operations import Operations, digest, revision, scope
 from .repo_variables import active_targets
 from .pr_sync import STALE_BASE, UNEXPECTED_MERGE, classify_closed_pr
@@ -86,6 +90,14 @@ from .scan_evidence import normalize_legacy_evidence, normalize_typed_evidence, 
 logger = logging.getLogger(__name__)
 
 RESTORE_RUN_LOOKUP_MAX_PAGES = 5
+STATE_AHEAD_NO_RESTORE = (
+    "This resource exists in Terraform state but not in the configuration. Restoring AWS to the configuration "
+    "would delete it, so Restore AWS is not available. Update IaC to declare it, or defer."
+)
+STATE_AHEAD_UPDATE_UNAVAILABLE = (
+    "Update IaC for a resource that state tracks but the configuration omits needs a dedicated approval and a "
+    "no-op gate for the address, which this release does not provide yet. Add the resource block by hand, or defer."
+)
 RESTORE_RUN_LOOKUP_DEADLINE_SECONDS = 900
 
 
@@ -426,7 +438,7 @@ class Orchestrator:
         if typed:
             cs_redacted = normalize_typed_evidence(raw_plan, trusted_runner=trusted_runner)
             plan = cs_redacted.to_dict()
-            entries = drift_entries(cs_redacted)
+            entries = drift_entries(cs_redacted) + state_ahead_entries(cs_redacted)
         else:
             plan = normalize_legacy_evidence(raw_plan, trusted_runner=trusted_runner)
             entries = drift_entries(plan)
@@ -451,7 +463,8 @@ class Orchestrator:
             cs_redacted = redact_changeset(
                 terraform_plan_to_changeset(plan, unit=cs_unit, state=cs_state, mode="drift")
             )
-            entries = drift_entries(cs_redacted)
+            # The normalized plan still has the raw resource_drift rows, so state ahead of code is exact here.
+            entries = drift_entries(cs_redacted) + state_ahead_entries(plan)
         if trusted_runner:
             notices = [
                 {"path": str(item.get("path", ""))[:300], "message": str(item.get("message", ""))[:500]}
@@ -481,7 +494,7 @@ class Orchestrator:
             )
             if reviewed_identity_json:
                 fp = hashlib.sha256(canonical_json([fp, reviewed_identity_json])).hexdigest()
-            severity = _infer_severity(entry.type, changes_list, entry.kind)
+            severity = "high" if entry.kind == "state_ahead_of_code" else _infer_severity(entry.type, changes_list, entry.kind)
 
             candidate = Finding(
                 address=entry.address, resource_type=entry.type, resource_name=entry.name,
@@ -571,7 +584,37 @@ class Orchestrator:
                 )
             saved.append(finding)
             self.operations.observe(finding)
+        if trusted_runner:
+            self._resolve_absent_state_ahead(
+                cs_redacted, still_ahead={e.address for e in entries if e.kind == "state_ahead_of_code"},
+                repo=repo, root_dir=root_dir, workspace=workspace, engine=engine, target_id=target_id,
+                state_lineage=state_lineage, meta=meta,
+            )
         return saved
+
+    def _resolve_absent_state_ahead(
+        self, cs: ChangeSet, *, still_ahead: set[str], repo: str, root_dir: str, workspace: str, engine: str,
+        target_id: str | None, state_lineage: str | None, meta: dict[str, Any],
+    ) -> None:
+        """Resolve state-ahead findings that a later, complete drift plan of the same state no longer shows."""
+        if cs.mode != "drift" or not cs.completeness.complete or cs.completeness.errored or cs.completeness.targeted:
+            return
+        observed = state_obs.parse_time(cs.timestamp)
+        if observed is None or observed > _utcnow():
+            return
+        for finding in self.store.list_findings():
+            if (finding.drift_kind != "state_ahead_of_code" or finding.status == "resolved"
+                    or finding.address in still_ahead or finding.repo.lower() != repo
+                    or (finding.root_dir, finding.workspace, finding.engine, finding.target_id, finding.state_lineage)
+                    != (root_dir, workspace, engine, target_id, state_lineage)
+                    or state_obs.utc(finding.updated_at) >= observed):
+                continue
+            self.store.resolve_state_ahead(
+                finding, f"{finding.address} is no longer planned for deletion; the configuration and state agree.",
+                {k: meta.get(k) for k in ("run_id", "commit_sha", "state_serial", "state_lineage")},
+            )
+            self.operations.observe(self.store.get_finding(finding.id), timestamp=cs.timestamp,
+                                    state_serial=meta.get("state_serial"))
 
     async def _dispatch_scan(
         self, repo: str, ref: str | None, correlation_id: str, root_dir: str | None = None
@@ -1065,6 +1108,60 @@ class Orchestrator:
             complete=complete, truncated=truncated,
         )
 
+    def _correlate_state_writers(self, repo: str, branch: str | None, start: datetime, end: datetime) -> dict[str, Any]:
+        """Repository workflow runs that could have written state in the window. Raises when GitHub cannot say."""
+        if not self.settings.github_token:
+            raise RuntimeError("no GitHub token is configured")
+        gh = GitHubClient(repo, self.settings.github_token, branch or "main")
+        # The scan runs inside the event loop's thread, so the request runs on its own loop in a worker thread.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(lambda: asyncio.run(state_obs.fetch_writer_runs(gh, start, end))).result(timeout=90)
+
+    def _record_state_observation(
+        self, plan: dict, meta: dict, repo: str, run: dict, verified_target: dict | None,
+    ) -> StateObservation | None:
+        """Classify the state a trusted scan saw against the target's previous observation. Never raises."""
+        try:
+            lineage, serial = meta.get("state_lineage"), meta.get("state_serial")
+            if not lineage or type(serial) is not int:
+                return None
+            root_dir = str(meta.get("root_dir") or "")
+            workspace = str(meta.get("workspace") or "default")
+            target_id = ((verified_target or {}).get("id") or meta.get("target_id")
+                         or f"{repo.lower()}:{root_dir}:{workspace}")
+            run_id = str(run.get("id") or meta.get("run_id") or "")
+            history = self.store.list_state_observations(target_id)
+            previous = history[0] if history else None
+            if run_id and any(row.run_id == run_id for row in history):
+                return None  # the same report synced again
+            if (previous and run_id.isdigit() and str(previous.run_id).isdigit()
+                    and int(run_id) < int(previous.run_id)):
+                return None  # an older report arriving late must not rewrite the history
+            started = state_obs.parse_time(run.get("run_started_at") or run.get("created_at"))
+            observed = state_obs.parse_time(plan.get("timestamp")) or started or _utcnow()
+            branch = (verified_target or {}).get("branch") or self.settings.registered_repositories.get(repo.lower())
+            classification, evidence = state_obs.classify(
+                previous, lineage=lineage, serial=serial, window_end=started or observed,
+                lookup=lambda start: self._correlate_state_writers(repo, branch, start, started or observed),
+            )
+            obs = self.store.record_state_observation(StateObservation(
+                target_id=target_id, repo=repo.lower(), root_dir=root_dir, workspace=workspace, lineage=lineage,
+                serial=serial, state_digest=meta.get("state_digest"), commit_sha=meta.get("commit_sha"),
+                run_id=run_id or None, observed_at=observed, classification=classification,
+                evidence_json=json.dumps(evidence, default=str),
+            ))
+            if classification in state_obs.NOTICE_CLASSIFICATIONS:
+                event = "state_written_outside_pipeline" if classification == "outside_pipeline" else "state_replaced"
+                self.store.record_audit(
+                    f"target:{target_id}", event, state_obs.describe(obs),
+                    details={"target_id": target_id, "run_id": run_id, "serial": serial, "lineage": lineage,
+                             "evidence": evidence},
+                )
+            return obs
+        except Exception:
+            logger.warning("Could not record a state observation for %s", repo, exc_info=True)
+            return None
+
     def _ingest_workflow_report(self, plan: dict, meta: dict, repo: str, run: dict) -> list[Finding]:
         report_meta = {**meta, "repo": repo}
         report_meta.pop("managed_inventory", None)  # identifiers for the inventory table only, never evidence
@@ -1138,6 +1235,7 @@ class Orchestrator:
                     })
                     if updated_target is not None:
                         self._store_managed_inventory(verified_target, meta, run)
+                self._record_state_observation(plan, meta, repo, run, verified_target)
         if is_central and review_error:
             # Historical scans stay visible but cannot authorize a new operation. Say why.
             logger.warning("Scan run %s for target %s cannot authorize actions: %s",
@@ -1205,6 +1303,8 @@ class Orchestrator:
             return self.ingest_plan(plan, report_meta, trusted_runner=True)
         if observed.tzinfo is None or observed > _utcnow():
             return self.ingest_plan(plan, report_meta, trusted_runner=True)
+        if not is_central:
+            self._record_state_observation(plan, meta, repo, run, verified_target)
         # resource_drift compares saved state to live AWS. After adoption it can
         # lag until an apply, even though refreshed AWS and configuration agree.
         drift_by_address: dict[str, list[dict]] = {}
@@ -1639,6 +1739,8 @@ class Orchestrator:
         finding = self.store.get_finding(finding_id)
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found")
+        if finding.drift_kind == "state_ahead_of_code":
+            raise HTTPException(status_code=409, detail=STATE_AHEAD_NO_RESTORE)
         self._assert_fresh_fingerprint(finding, expected_fingerprint)
         if self.settings.github_configured:
             if not expected_fingerprint:
@@ -1748,6 +1850,8 @@ class Orchestrator:
             if not finding:
                 raise HTTPException(status_code=404, detail="Finding not found")
             self._assert_fresh_fingerprint(finding, item.fingerprint)
+            if finding.drift_kind == "state_ahead_of_code":
+                raise HTTPException(status_code=409, detail=STATE_AHEAD_NO_RESTORE)
             if not item.fingerprint or finding.status == "resolved":
                 raise HTTPException(status_code=409, detail="Each selected finding must be open with current evidence.")
             findings.append(finding)
@@ -2205,6 +2309,8 @@ class Orchestrator:
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found")
         target = self._verified_target_for(finding) or {}
+        if finding.drift_kind == "state_ahead_of_code":
+            raise HTTPException(409, STATE_AHEAD_UPDATE_UNAVAILABLE)
         if finding.engine in {"cloudformation", "sam", "cdk"} or target.get("engine") in {"cloudformation", "sam", "cdk"}:
             raise HTTPException(409, "Update IaC is unavailable for CloudFormation, SAM and CDK until stack-bound approvals are supported.")
         if finding.engine == "pulumi" or target.get("engine") == "pulumi":

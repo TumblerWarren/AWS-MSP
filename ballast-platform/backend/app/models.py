@@ -171,7 +171,7 @@ class Finding(SQLModel, table=True):
     resource_name: str = ""
     resource_id: str | None = Field(default=None, index=True)
     aws_identity_key: str = Field(default="", index=True)  # Phase-2-ready: account:region:resource_id
-    drift_kind: str = "modified"  # modified | deleted | unmanaged_created
+    drift_kind: str = "modified"  # modified | deleted | unmanaged_created | state_ahead_of_code
     severity: str = "medium"  # low | medium | high | critical
     status: str = Field(default="open", index=True)
     # open | investigating | investigated | remediating | resolved | blocked
@@ -258,6 +258,25 @@ class AuditEvent(SQLModel, table=True):
     summary: str
     details_json: str = "{}"
     created_at: datetime = Field(default_factory=_utcnow)
+
+
+class StateObservation(SQLModel, table=True):
+    """One trusted scan's view of a target's state (lineage and serial), classified against the previous row."""
+
+    id: str = Field(default_factory=lambda: _uid("sto"), primary_key=True)
+    target_id: str = Field(index=True)
+    repo: str = ""
+    root_dir: str = ""
+    workspace: str = "default"
+    lineage: str | None = None
+    serial: int | None = Field(default=None, sa_type=Integer)
+    state_digest: str | None = None
+    commit_sha: str | None = None
+    run_id: str | None = None
+    observed_at: datetime = Field(default_factory=_utcnow, index=True)
+    # baseline | unchanged | state_replaced | pipeline | outside_pipeline | unknown
+    classification: str = "baseline"
+    evidence_json: str = "{}"
 
 
 class ModelPreferences(SQLModel, table=True):

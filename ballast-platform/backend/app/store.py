@@ -11,7 +11,10 @@ from sqlalchemy import delete, event, func, text, update
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from .models import ScanRecord, RepositoryDecisionBatch, OnboardingRecord, AuditEvent, Finding, Investigation, ModelPreferences, ModelTrace, Remediation, ManagedResource, ManagedInventorySnapshot
+from .models import (
+    ScanRecord, RepositoryDecisionBatch, OnboardingRecord, AuditEvent, Finding, Investigation, ModelPreferences,
+    ModelTrace, Remediation, StateObservation, ManagedResource, ManagedInventorySnapshot,
+)
 
 
 def _utcnow() -> datetime:
@@ -158,6 +161,19 @@ class Store:
                 ))
             session.commit()
 
+    def resolve_state_ahead(self, finding: Finding, summary: str, details: dict[str, Any]) -> bool:
+        """Resolve a state-ahead finding and audit it together, unless another writer changed it first."""
+        with Session(self.engine) as session:
+            result = session.execute(update(Finding).where(
+                Finding.id == finding.id, Finding.status == finding.status,
+                Finding.updated_at == finding.updated_at, Finding.fingerprint == finding.fingerprint,
+            ).values(status="resolved", updated_at=_utcnow()))
+            if result.rowcount:
+                session.add(AuditEvent(finding_id=finding.id, event_type="state_ahead_resolved", summary=summary,
+                                       details_json=json.dumps(details, default=str)))
+            session.commit()
+            return bool(result.rowcount)
+
     def save_finding(self, finding: Finding) -> Finding:
         finding.updated_at = _utcnow()
         with Session(self.engine) as s:
@@ -253,6 +269,26 @@ class Store:
             session.commit()
             session.refresh(restored)
             return restored
+
+    # --- State observations ---
+    def record_state_observation(self, obs: StateObservation) -> StateObservation:
+        with Session(self.engine, expire_on_commit=False) as s:
+            s.add(obs)
+            s.commit()
+            return obs
+
+    def list_state_observations(self, target_id: str, limit: int | None = None) -> list[StateObservation]:
+        """Newest first by scan time."""
+        with Session(self.engine) as s:
+            stmt = (select(StateObservation).where(StateObservation.target_id == target_id)
+                    .order_by(StateObservation.observed_at.desc()))  # type: ignore[union-attr]
+            if limit:
+                stmt = stmt.limit(limit)
+            return list(s.exec(stmt).all())
+
+    def latest_state_observation(self, target_id: str) -> StateObservation | None:
+        rows = self.list_state_observations(target_id, limit=1)
+        return rows[0] if rows else None
 
     # --- Audit ---
     def record_audit(

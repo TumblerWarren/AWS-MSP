@@ -417,6 +417,63 @@ def synthesize_fallback_items(finding: Finding, report: dict[str, Any] | None = 
     changes = json.loads(finding.changes_json or "[]")
     items: list[dict[str, Any]] = []
 
+    if finding.drift_kind == "state_ahead_of_code":
+        # The live resource exists and the state tracks it, but the default branch no longer declares it.
+        # Restoring AWS to the configuration would delete it, so only a code change or a deferral is offered.
+        return [
+            {
+                "item_id": _slug(finding.address, "resource"),
+                "title": finding.address,
+                "scope_kind": "managed_resource",
+                "category": "State Ahead of Code",
+                "terraform_address": finding.address,
+                "import_id": None,
+                "attribute_path": None,
+                "aws_resource_id": finding.resource_id,
+                "aws_resource_type": finding.resource_type,
+                "summary": (
+                    "Terraform state tracks this resource, but the configuration on the default branch does not "
+                    "declare it. Someone likely applied it from an unmerged branch."
+                ),
+                "before_preview": None,
+                "after_preview": None,
+                "risk": "high",
+                "warning_banner": (
+                    "Applying the default branch as it is would delete this live resource. "
+                    "Restore AWS is not offered for that reason."
+                ),
+                "options": [
+                    {
+                        "option_id": "update_iac",
+                        "label": "Update IaC to declare this resource",
+                        "description": f"Open a Terraform PR that adds the missing resource block for {finding.address}.",
+                        "execution_kind": "terraform_pr",
+                        "risk": "low",
+                        "recommended": True,
+                        "patch_guidance": (
+                            f"Write the missing resource block for `{finding.address}` in `{finding.root_dir}/` so "
+                            "the plan for that address is a no-op."
+                        ),
+                        "manual_steps": [],
+                        "creates": [],
+                        "inputs": [],
+                    },
+                    {
+                        "option_id": "defer",
+                        "label": "Defer",
+                        "description": f"Record decision to defer {finding.address} without running AWS or GitHub actions.",
+                        "execution_kind": "defer",
+                        "risk": "low",
+                        "recommended": False,
+                        "patch_guidance": None,
+                        "manual_steps": [],
+                        "creates": [],
+                        "inputs": [],
+                    },
+                ],
+            }
+        ]
+
     if finding.drift_kind == "deleted" or not changes:
         items.append(
             {
@@ -567,6 +624,8 @@ def synthesize_fallback_items(finding: Finding, report: dict[str, Any] | None = 
 def compile_decision_surface(finding: Finding, report: dict[str, Any] | None = None) -> dict[str, Any]:
     """Compile AI or deterministic fallback DecisionItems into a schema-compliant A2UI 1.0 surface."""
     ai_items = (report or {}).get("decision_items")
+    if finding.drift_kind == "state_ahead_of_code":
+        ai_items = None  # the options are fixed by policy: an AI report cannot add Restore AWS
     if isinstance(ai_items, list) and ai_items:
         source = "ai_investigation"
         raw_items = [it for it in ai_items if isinstance(it, dict)]
@@ -639,7 +698,7 @@ def compile_decision_surface(finding: Finding, report: dict[str, Any] | None = N
         raw_opts = list(raw.get("options") or []) if isinstance(raw.get("options"), list) else []
         attr_path = raw.get("attribute_path")
         target_label = f"{tf_addr or finding.address}.{attr_path}" if attr_path else (tf_addr or finding.address)
-        if scope_kind in ("managed_resource", "sub_attribute") and finding.drift_kind != "unmanaged":
+        if scope_kind in ("managed_resource", "sub_attribute") and finding.drift_kind not in ("unmanaged", "state_ahead_of_code"):
             if not any(isinstance(o, dict) and o.get("execution_kind") == "restore_aws" for o in raw_opts):
                 raw_opts.insert(
                     0,
@@ -720,6 +779,9 @@ def compile_decision_surface(finding: Finding, report: dict[str, Any] | None = N
 
         if finding.engine in {"cloudformation", "sam", "cdk", "pulumi"}:
             options = [option for option in options if option["execution_kind"] != "terraform_pr"]
+
+        if finding.drift_kind == "state_ahead_of_code":
+            options = [option for option in options if option["execution_kind"] != "restore_aws"]
 
         # Store defaults per option so switching choices never leaks values between options.
         per_opt_inputs: dict[str, dict[str, Any]] = {}

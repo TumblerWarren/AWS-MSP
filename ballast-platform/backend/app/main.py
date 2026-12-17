@@ -43,6 +43,7 @@ from .models import RepositoryDecisionRequest
 from .services.a2ui_compiler import compile_decision_surface
 from .services.aws_session import aws_credential_mode, has_aws_credentials
 from .services.orchestrator import Orchestrator
+from .services import state_observations as state_obs
 from .services.scan_evidence import normalize_typed_evidence
 from .store import Store
 
@@ -191,6 +192,10 @@ def _serialize_finding(
         base["restore_unavailable_reason"] = ("Set the apply role your repository's pipeline uses to enable Restore AWS"
             if target and (not target.get("apply_role_arn") or any(not r.get("apply_role_arn") for r in providers.values())) else "")
         base["decision_surface"] = compile_decision_surface(f, report_payload)
+        # A notice, never a finding: it explains why this target's state moved and has no decision of its own.
+        base["state_notice"] = state_obs.notice_for(
+            store.latest_state_observation(f.target_id or f"{f.repo.lower()}:{f.root_dir}:{f.workspace}")
+        )
     return base
 
 
@@ -783,6 +788,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         f = await o.verify_finding(finding_id, plan=body.plan)
         return _serialize_finding(s, f, full=True, orch=o)
+
+    @app.get("/api/targets/{target_id}/state-history", dependencies=[Depends(require_api_token)])
+    def target_state_history(target_id: str, limit: int = 50, s: Store = Depends(get_store)) -> dict[str, Any]:
+        history = s.list_state_observations(target_id, limit=max(1, min(limit, 500)))
+        if not history and not s.get_target(target_id):
+            raise HTTPException(status_code=404, detail="Target not found")
+        return {
+            "target_id": target_id,
+            "notice": state_obs.notice_for(history[0] if history else None),
+            "history": [state_obs.serialize(row) for row in history],
+        }
 
     @app.get("/api/findings/{finding_id}/audit", dependencies=[Depends(require_api_token)])
     def list_audit(finding_id: str, s: Store = Depends(get_store)) -> list[dict[str, Any]]:

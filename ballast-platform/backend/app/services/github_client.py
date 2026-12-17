@@ -167,6 +167,29 @@ class GitHubClient:
                 raise GitHubError(f"list runs failed (HTTP {resp.status_code})", status_code=resp.status_code)
             return resp.json().get("workflow_runs", [])
 
+    async def list_repository_runs(
+        self,
+        *,
+        created: str | None = None,
+        per_page: int = 100,
+        page: int = 1,
+    ) -> dict[str, Any]:
+        """Workflow runs of every workflow and branch in the repository, optionally filtered by creation time.
+
+        ``created`` uses GitHub's search syntax, for example ``2025-01-01T00:00:00Z..2025-01-02T00:00:00Z``.
+        Returns the response body: ``total_count`` and ``workflow_runs``.
+        """
+        params: dict[str, Any] = {"per_page": per_page}
+        if page > 1:
+            params["page"] = page
+        if created:
+            params["created"] = created
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(f"{self.base_url}/actions/runs", headers=self._headers(), params=params)
+            if resp.status_code != 200:
+                raise GitHubError(f"list repository runs failed (HTTP {resp.status_code})", status_code=resp.status_code)
+            return resp.json()
+
     async def get_workflow_run(self, run_id: int) -> dict[str, Any]:
         url = f"{self.base_url}/actions/runs/{run_id}"
         async with httpx.AsyncClient(timeout=30.0) as client:
