@@ -1,9 +1,15 @@
 import { ConsoleSelect } from "./ConsoleSelect";
 import { useMemo, useState } from "react";
-import { ArrowDown, ArrowUp, Play, RefreshCw, Search } from "lucide-react";
+import { ArrowDown, ArrowUp, Play, Radar, RefreshCw, Search } from "lucide-react";
 import type { FindingSummary, ScanProgress } from "../types";
-import { deploymentKey, filterAndSortFindings, findingAccounts, type InboxFilters } from "../utils/findingsFilter";
+import type { DiscoveryRunState } from "../hooks/useDiscoveryRun";
+import {
+  KIND_FILTERS, deploymentKey, filterAndSortFindings, findingAccounts, hasTarget, type InboxFilters,
+} from "../utils/findingsFilter";
 import { Breadcrumbs, EmptyState, formatTime, PageHeader, Status } from "./ConsoleUI";
+import { DiscoveryRunPanel } from "./discovery/DiscoveryRunPanel";
+import { IgnoresList } from "./discovery/IgnoresList";
+import { KindBadge } from "./finding/KindBadge";
 
 export type { InboxFilters };
 export { filterAndSortFindings };
@@ -19,6 +25,8 @@ export function FindingsPage({
   onScan,
   onSync,
   onRefresh,
+  discovery,
+  onScanTarget,
 }: {
   findings: FindingSummary[];
   loading: boolean;
@@ -30,16 +38,18 @@ export function FindingsPage({
   onScan: (repo?: string) => void;
   onSync: () => void;
   onRefresh: () => void;
+  discovery: DiscoveryRunState;
+  onScanTarget?: (targetId: string) => void;
 }) {
   const [page, setPage] = useState(1);
   const pageSize = 20;
-  const repos = useMemo(() => [...new Set(findings.map(f => f.repo))].sort(), [findings]);
+  const repos = useMemo(() => [...new Set(findings.map(f => f.repo).filter(Boolean))].sort(), [findings]);
   const accounts = useMemo(() => findingAccounts(findings), [findings]);
   // A filter on an account that is no longer listed (or with the select hidden) would silently hide findings.
   const accountFilter = accounts.length > 1 && accounts.includes(filters.account) ? filters.account : "all";
   const roots = useMemo(() => {
     const byKey = new Map<string, { label: string; accounts: Set<string> }>();
-    for (const f of findings.filter(item => filters.repo === "all" || item.repo === filters.repo)) {
+    for (const f of findings.filter(item => hasTarget(item) && (filters.repo === "all" || item.repo === filters.repo))) {
       const key = deploymentKey(f);
       const ws = f.workspace && f.workspace !== "default" ? ` [${f.workspace}]` : "";
       const entry = byKey.get(key) ?? { label: `${f.repo} / ${f.root_dir || "."}${ws}`, accounts: new Set<string>() };
@@ -76,6 +86,16 @@ export function FindingsPage({
             </button>
             <button
               type="button"
+              className="console-button"
+              onClick={() => void discovery.start()}
+              disabled={busy || discovery.active}
+              title="List live AWS resources and report the ones that no Terraform state manages"
+            >
+              <Radar aria-hidden="true" />
+              {discovery.active ? "Discovering…" : "Run discovery"}
+            </button>
+            <button
+              type="button"
               className="console-button console-primary"
               onClick={() => onScan(filters.repo !== "all" ? filters.repo : undefined)}
               disabled={busy || scan?.status === "running"}
@@ -102,7 +122,7 @@ export function FindingsPage({
         <div>
           <dt>Deployment targets</dt>
           <dd>
-            {new Set(findings.map(deploymentKey)).size}
+            {new Set(findings.filter(hasTarget).map(deploymentKey)).size}
           </dd>
         </div>
         <div>
@@ -113,6 +133,13 @@ export function FindingsPage({
           {scan && <small>{formatTime(scan.updated_at || scan.started_at)}</small>}
         </div>
       </dl>
+      <DiscoveryRunPanel
+        run={discovery.run}
+        error={discovery.error}
+        onDismissError={discovery.dismissError}
+        onScanTarget={onScanTarget}
+        scanBusy={busy || scan?.status === "running"}
+      />
       <section className="console-container">
         <div className="console-container-header">
           <div>
@@ -159,6 +186,17 @@ export function FindingsPage({
             {["critical", "high", "medium", "low"].map(s => (
               <option key={s} value={s}>
                 {s[0].toUpperCase() + s.slice(1)}
+              </option>
+            ))}
+          </ConsoleSelect>
+          <ConsoleSelect
+            aria-label="Filter by finding kind"
+            value={filters.kind}
+            onChange={e => patchFilters({ kind: e.target.value })}
+          >
+            {KIND_FILTERS.map(option => (
+              <option key={option.value} value={option.value}>
+                {option.label}
               </option>
             ))}
           </ConsoleSelect>
@@ -216,7 +254,7 @@ export function FindingsPage({
                 <button
                   type="button"
                   className="console-button"
-                  onClick={() => patchFilters({ query: "", repo: "all", severity: "all", status: "all", workspace: "all", account: "all" })}
+                  onClick={() => patchFilters({ query: "", repo: "all", severity: "all", status: "all", workspace: "all", account: "all", kind: "all" })}
                 >
                   Clear filters
                 </button>
@@ -244,9 +282,12 @@ export function FindingsPage({
                 {visible.slice((current - 1) * pageSize, current * pageSize).map(f => (
                   <tr key={f.id}>
                     <td>
-                      <button type="button" className="console-resource-link" onClick={() => onOpen(f.id)}>
-                        <code className="break-all">{f.address}</code>
-                      </button>
+                      <div className="console-kind-cell">
+                        <button type="button" className="console-resource-link" onClick={() => onOpen(f.id)}>
+                          <code className="break-all">{f.address}</code>
+                        </button>
+                        <KindBadge kind={f.drift_kind} />
+                      </div>
                       <span className="console-table-secondary break-all">{f.resource_id || f.resource_type}</span>
                     </td>
                     <td>
@@ -256,11 +297,17 @@ export function FindingsPage({
                       <Status value={f.status} />
                     </td>
                     <td>
-                      <span className="break-all">{f.repo}</span>
-                      <code className="console-table-secondary break-all">
-                        {f.root_dir || "."}
-                        {f.workspace && f.workspace !== "default" ? ` · ws:${f.workspace}` : ""}
-                      </code>
+                      {hasTarget(f) ? (
+                        <>
+                          <span className="break-all">{f.repo}</span>
+                          <code className="console-table-secondary break-all">
+                            {f.root_dir || "."}
+                            {f.workspace && f.workspace !== "default" ? ` · ws:${f.workspace}` : ""}
+                          </code>
+                        </>
+                      ) : (
+                        <span className="console-secondary">No matching target</span>
+                      )}
                     </td>
                     <td>
                       <code>{f.account_id || "Not recorded"}</code>
@@ -289,6 +336,7 @@ export function FindingsPage({
           </div>
         </div>
       </section>
+      <IgnoresList reloadKey={discovery.run?.id ? `${discovery.run.id}:${discovery.run.status}` : undefined} />
     </main>
   );
 }

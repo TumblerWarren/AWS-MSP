@@ -50,6 +50,9 @@ export function RestoreReview({
     finding =>
       workspaceKey(finding) === workspaceKey(detail) &&
       finding.status !== "resolved" &&
+      // Restoring AWS would delete a live resource that only the code lacks, and an unmanaged resource is in no state.
+      finding.drift_kind !== "state_ahead_of_code" &&
+      finding.drift_kind !== "unmanaged_resource" &&
       finding.commit_sha === detail.commit_sha &&
       finding.state_serial === detail.state_serial,
   );

@@ -13,12 +13,18 @@ import type {
   FindingDetail,
   ModelTrace,
   RemediationPrStatus,
+  UnmanagedDecisionResponse,
 } from "../types";
+import { STATE_AHEAD_KIND, UNMANAGED_KIND } from "../utils/findingsFilter";
 import { api } from "../api";
 import { A2uiDecisionSurfaceView, type ReconcileSubmitPayload } from "./A2uiDecisionSurface";
 import { DiffView } from "./DiffView";
 import { ConsoleTabs, CopyButton, CopyableCode, EmptyState, Status, formatDirection } from "./ConsoleUI";
+import { ChangeSourceCard } from "./finding/ChangeSourceCard";
 import { EvidenceTab } from "./finding/EvidenceTab";
+import { KindBadge } from "./finding/KindBadge";
+import { StateNoticeBanner } from "./finding/StateNoticeBanner";
+import { UnmanagedPanel } from "./finding/UnmanagedPanel";
 import { FindingLifecycleStepper, type FindingTab } from "./finding/FindingLifecycleStepper";
 import { LegacyFieldApproval } from "./finding/LegacyFieldApproval";
 import { RemediationCard } from "./finding/RemediationCard";
@@ -36,6 +42,8 @@ interface Props {
   onNavigateFinding?: (id: string) => void;
   onPrStatusChanged?: () => Promise<void> | void;
   onInvestigate: () => void;
+  onRefreshAttribution: () => void;
+  onUnmanagedDecided: (response: UnmanagedDecisionResponse, decision: "adopt" | "ignore") => Promise<void> | void;
   onRestore: (rationale: string) => void;
   onUpdateTerraform: (rationale: string, adoptionPaths: string[], engineerPrompt: string) => void;
   onReconcile: (payload: ReconcileSubmitPayload) => void;
@@ -59,6 +67,8 @@ export function FindingDetailView({
   onNavigateFinding,
   onPrStatusChanged,
   onInvestigate,
+  onRefreshAttribution,
+  onUnmanagedDecided,
   onRestore,
   onUpdateTerraform,
   onReconcile,
@@ -82,6 +92,8 @@ export function FindingDetailView({
     onPrStatusChangedRef.current = onPrStatusChanged;
   }, [onPrStatusChanged]);
 
+  const isUnmanaged = finding.drift_kind === UNMANAGED_KIND;
+  const isStateAhead = finding.drift_kind === STATE_AHEAD_KIND;
   const adoptionFields = finding.drift_kind === "modified" ? [...new Set(finding.changes.map(({ path }) => path))] : [];
   const selectableFields = finding.decision_surface
     ? adoptionFields.filter(path => {
@@ -150,6 +162,7 @@ export function FindingDetailView({
           <div className="flex items-center gap-2.5 flex-wrap">
             <Status value={finding.severity} severity />
             <Status value={finding.status} />
+            <KindBadge kind={finding.drift_kind} />
             <span className="font-mono text-xs text-console-secondary">
               {finding.account_id} · {finding.region}
               {finding.workspace && finding.workspace !== "default" ? ` · ws:${finding.workspace}` : ""}
@@ -222,7 +235,7 @@ export function FindingDetailView({
             )}
             {inv ? "Re-run investigation" : "Investigate with AI"}
           </button>
-          {finding.status !== "resolved" && (!activePr || activePr.status !== "pr_merged") && (githubConfigured || demoMode) && (
+          {!isUnmanaged && finding.status !== "resolved" && (!activePr || activePr.status !== "pr_merged") && (githubConfigured || demoMode) && (
             <button
               type="button"
               onClick={() => onVerify(!githubConfigured)}
@@ -275,6 +288,8 @@ export function FindingDetailView({
         </div>
       )}
 
+      {finding.state_notice && <StateNoticeBanner notice={finding.state_notice} />}
+
       <section className="console-container">
         <div className="console-container-header">
           <h2>Resource overview</h2>
@@ -288,21 +303,27 @@ export function FindingDetailView({
             <dt>Region</dt>
             <dd><code>{finding.region || "Not recorded"}</code></dd>
           </div>
-          <div>
-            <dt>Repository</dt>
-            <dd><CopyableCode value={finding.repo} label="repository" /></dd>
-          </div>
-          <div>
-            <dt>Terraform root / workspace</dt>
-            <dd>
-              <CopyableCode value={finding.root_dir || "."} label="Terraform root path" />{" "}
-              <span className="text-console-secondary">({finding.workspace || "default"})</span>
-            </dd>
-          </div>
+          {(!isUnmanaged || finding.repo) && (
+            <>
+              <div>
+                <dt>Repository</dt>
+                <dd><CopyableCode value={finding.repo} label="repository" /></dd>
+              </div>
+              <div>
+                <dt>Terraform root / workspace</dt>
+                <dd>
+                  <CopyableCode value={finding.root_dir || "."} label="Terraform root path" />{" "}
+                  <span className="text-console-secondary">({finding.workspace || "default"})</span>
+                </dd>
+              </div>
+            </>
+          )}
           <div>
             <dt>Resource ID</dt>
             <dd><CopyableCode value={finding.resource_id} label="resource ID" /></dd>
           </div>
+          {!isUnmanaged && (
+            <>
           <div>
             <dt>Reviewed revision</dt>
             <dd>
@@ -321,8 +342,16 @@ export function FindingDetailView({
             <dt>State serial</dt>
             <dd><code>{finding.state_serial ?? "Not recorded"}</code></dd>
           </div>
+            </>
+          )}
         </dl>
       </section>
+
+      <ChangeSourceCard
+        attribution={finding.change_attribution}
+        busy={busyAction !== null}
+        onRefresh={onRefreshAttribution}
+      />
 
       <ConsoleTabs
         id="finding-details"
@@ -330,9 +359,9 @@ export function FindingDetailView({
         value={tab}
         onChange={setTab}
         tabs={[
-          { value: "changes", label: "Configuration changes" },
+          { value: "changes", label: isUnmanaged ? "Resource & decision" : "Configuration changes" },
           { value: "evidence", label: "Investigation & evidence" },
-          { value: "plan", label: "Terraform plan" },
+          ...(isUnmanaged ? [] : [{ value: "plan" as const, label: "Terraform plan" }]),
           { value: "attempts", label: `Remediation attempts (${finding.remediations.length})` },
         ]}
       />
@@ -340,7 +369,28 @@ export function FindingDetailView({
       <div id="finding-details-panel" role="tabpanel" aria-labelledby={`finding-details-${tab}`} className="console-stack">
         {tab === "changes" && (
           <>
-            <DiffView changes={finding.changes} />
+            {isUnmanaged ? (
+              <UnmanagedPanel
+                finding={finding}
+                disabled={busyAction !== null}
+                adoptPending={Boolean(activePr)}
+                onDecided={onUnmanagedDecided}
+              />
+            ) : (
+              <DiffView changes={finding.changes} />
+            )}
+            {isStateAhead && (
+              <div className="console-alert tight" role="note">
+                <div className="console-alert-body">
+                  <strong>State ahead of code</strong>
+                  <span>
+                    The Terraform state and AWS both have this resource, but the default branch no longer declares it.
+                    A resource added from an unmerged branch looks like this. Restore AWS is not offered because it would delete a live resource.
+                    Choose Update IaC to add the missing block, or Defer.
+                  </span>
+                </div>
+              </div>
+            )}
             {report && (
               <section className="console-ai-callout">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -371,7 +421,7 @@ export function FindingDetailView({
             )}
 
             {/* Dynamic A2UI 1.0 Reconciliation Decision Surface */}
-            {finding.status !== "resolved" && (!activePr || editingDecision === decisionKey) && (
+            {!isUnmanaged && finding.status !== "resolved" && (!activePr || editingDecision === decisionKey) && (
               <section className="console-review">
                 <div hidden={!!finding.decision_surface}>
                   <h3>Detected changes</h3>
@@ -411,7 +461,9 @@ export function FindingDetailView({
                       className="rounded border border-console-border bg-console-inset p-2"
                     >
                       <option value="">Choose an outcome</option>
-                      <option value="restore" disabled={!!finding.restore_unavailable_reason}>Restore AWS</option>
+                      {!isStateAhead && (
+                        <option value="restore" disabled={!!finding.restore_unavailable_reason}>Restore AWS</option>
+                      )}
                       {adoptionFields.length > 0 && <option value="adopt">Update IaC (keep live AWS values)</option>}
                     </ConsoleSelect>
                     {legacyChoice === "adopt" && (
@@ -472,7 +524,7 @@ export function FindingDetailView({
                   </div>
                 )}
                 <div className="flex flex-wrap items-center gap-4 text-sm">
-                  {activePr.status === "pr_merged" && (githubConfigured || demoMode) && (
+                  {!isUnmanaged && activePr.status === "pr_merged" && (githubConfigured || demoMode) && (
                     <button
                       type="button"
                       onClick={() => onVerify(!githubConfigured)}
@@ -504,13 +556,15 @@ export function FindingDetailView({
                       Re-run policy gate ({livePr.head_sha.slice(0, 7)})
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => setEditingDecision(editingDecision === decisionKey ? "" : decisionKey)}
-                    className="text-console-text underline"
-                  >
-                    {editingDecision === decisionKey ? "Hide decision options" : "Change decision"}
-                  </button>
+                  {!isUnmanaged && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingDecision(editingDecision === decisionKey ? "" : decisionKey)}
+                      className="text-console-text underline"
+                    >
+                      {editingDecision === decisionKey ? "Hide decision options" : "Change decision"}
+                    </button>
+                  )}
                 </div>
                 {activePr.status === "pr_open" && (
                   <RevisionReview

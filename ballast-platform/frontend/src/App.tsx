@@ -7,6 +7,7 @@ import { LoginPage } from "./components/LoginPage";
 import { ScanProgressBar } from "./components/ScanProgressBar";
 import type { RestoreReviewState } from "./components/RestoreReview";
 import { useActivityPolling } from "./hooks/useActivityPolling";
+import { useDiscoveryRun } from "./hooks/useDiscoveryRun";
 import { filterAndSortFindings, type InboxFilters } from "./utils/findingsFilter";
 import type {
   FindingDetail,
@@ -134,6 +135,7 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     status: "all",
     workspace: "all",
     account: "all",
+    kind: "all",
     ascending: true,
   });
   const [activeScan, setActiveScan] = useState<ScanProgress | null>(null);
@@ -221,6 +223,12 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
     loadDetail,
     prevSyncedCountRef: prevSyncedCount,
   });
+
+  const discovery = useDiscoveryRun(
+    useCallback(async () => {
+      await refreshList(true);
+    }, [refreshList]),
+  );
 
   useEffect(() => {
     setDecisionError(null);
@@ -422,6 +430,8 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                 })
               }
               onRefresh={() => void runAction("refresh", () => refreshList(true))}
+              discovery={discovery}
+              onScanTarget={targetId => void triggerScan({ target_id: targetId })}
             />
           ) : (
             <main className="console-finding-page">
@@ -539,6 +549,27 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                       }}
                       githubConfigured={config?.github_configured ?? false}
                       demoMode={config?.demo_mode ?? false}
+                      onRefreshAttribution={() =>
+                        void runAction("attribution", async () => {
+                          setDetail(await api.refreshAttribution(detail.id));
+                        })
+                      }
+                      onUnmanagedDecided={async (response, decision) => {
+                        // The decision is saved. A failed reload must not look like a failed decision.
+                        if (response.finding) setDetail(response.finding);
+                        else await loadDetail(detail.id).catch(() => {});
+                        await refreshList(true).catch(() => {});
+                        setBanner({
+                          kind: "info",
+                          text:
+                            decision === "adopt"
+                            ? [response.summary ?? response.message, response.next_steps?.join(" ")].filter(Boolean).join(" ") ||
+                              "Adopt started. Review the pull request in GitHub."
+                            : response.ignore?.expires_at
+                              ? `Resource ignored until ${new Date(response.ignore.expires_at).toLocaleDateString()}.`
+                              : "Resource ignored. Discovery skips it until you remove the ignore.",
+                        });
+                      }}
                       onInvestigate={() =>
                         void runAction("investigate", async () => {
                           const updated = await api.investigate(detail.id);
