@@ -563,8 +563,9 @@ function Dashboard({ onLogout }: { onLogout?: () => Promise<void> }) {
                           kind: "info",
                           text:
                             decision === "adopt"
-                            ? [response.summary ?? response.message, response.next_steps?.join(" ")].filter(Boolean).join(" ") ||
-                              "Adopt started. Review the pull request in GitHub."
+                            ? response.pr_url
+                              ? `Adopt PR #${response.pr_number} opened for ${response.address}. Review it in GitHub.`
+                              : `Adopt started for ${response.address ?? "the resource"}. The pull request opens when the patch passes its checks.`
                             : response.ignore?.expires_at
                               ? `Resource ignored until ${new Date(response.ignore.expires_at).toLocaleDateString()}.`
                               : "Resource ignored. Discovery skips it until you remove the ignore.",

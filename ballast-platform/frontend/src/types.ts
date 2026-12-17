@@ -705,8 +705,15 @@ export interface DiscoveryIgnore {
 export interface UnmanagedDecisionResponse {
   finding?: FindingDetail;
   ignore?: DiscoveryIgnore;
-  remediation?: Remediation;
-  summary?: string;
-  message?: string;
-  next_steps?: string[];
+  // Adopt into IaC
+  task_kind?: string;
+  target_id?: string;
+  address?: string;
+  import_id?: string;
+  remediation_id?: string | null;
+  remediation_status?: string | null;
+  branch?: string | null;
+  pr_number?: number | null;
+  pr_url?: string | null;
+  operation_phase?: string | null;
 }

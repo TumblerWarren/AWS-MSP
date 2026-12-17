@@ -1,7 +1,8 @@
 # Design: out-of-band changes, state written outside the pipeline, and unmanaged resources
 
-Status: approved for implementation on branch `feature/out-of-band-discovery`. Supersedes the proposal in
-[auto-discovery.md](auto-discovery.md) where they differ.
+Status: implemented on branch `feature/out-of-band-discovery`, tested locally only (no live AWS or GitHub run yet).
+Supersedes the proposal in [auto-discovery.md](auto-discovery.md) where they differ. See
+[Implementation notes](#implementation-notes) for where the code differs from this design.
 
 ## Problem
 
@@ -277,3 +278,46 @@ CloudFormation.
 3. Adopt and gate.
 4. UI.
 5. Full backend suite, frontend type check, lint and build.
+
+## Implementation notes
+
+Where the code differs from or goes beyond the sections above.
+
+Feature 1:
+- Attribution reaches the investigator prompt through `finding.change_attribution_json`. CloudTrail fields are reduced
+  to one line, stripped of backticks and capped at 200 characters before they enter the prompt, because any principal
+  can set its own user agent.
+- `change_source_enabled` (default true) turns attribution off. The ARN is looked up only when the drift includes an
+  `arn` attribute; otherwise the resource id alone.
+
+Feature 2:
+- A run counts as a possible state writer when its lifetime overlaps the window, including in-progress runs.
+  Runs are fetched with a 24 hour look-behind; a listing truncated at 500 runs with no writer gives `unknown`.
+- A serial that goes down in the same lineage is `outside_pipeline` with `serial_decreased: true`.
+- Target-level audit events use `target:<target_id>` as their finding id.
+- The notice follows the latest observation only, so the next `unchanged` scan clears it. History stays available.
+
+Feature 3:
+- CloudFormation, SAM and CDK targets need no inventory snapshot (the stack tag excludes their resources). Any other
+  engine without one (Pulumi) makes discovery skip the account.
+- `DiscoveryRun.active_key` (unique) enforces one active run across processes. A run still running after 2 hours is
+  marked failed.
+- A finding also resolves when its resource becomes excluded (`unmanaged_excluded`, `unmanaged_ignored`). Nothing
+  resolves as `resource_gone` for a type whose listing failed or was truncated.
+- Unmanaged evidence is returned as `unmanaged` on findings; `changes` is always a list.
+
+Feature 4 and state ahead of code:
+- Gate rules `ADOPT_EXCLUSIVE`, `CODIFY_STATE_NOOP` and `CODIFY_STATE_EXCLUSIVE` block in update mode, unlike other
+  update-mode checks that become review items.
+- Adopt requires the target to cover the resource's account and region. `approved_addresses` is exactly the approved
+  address. The static check also rejects added `output`, `moved` and `removed` blocks and any change to an existing
+  block.
+- Update IaC for state ahead of code (`task_kind = "codify_state"`) gets its own PR group and supports root-module
+  addresses without an index on Terraform and OpenTofu. Module-nested or indexed addresses and Terragrunt return 409.
+- A revised Adopt or codify PR skips the static check (the blocks already exist); the blocking gate rules still apply.
+
+Not done yet:
+- No live run against AWS or GitHub. The CloudTrail, Resource Explorer, Cloud Control and GitHub run listing calls are
+  covered by stub clients only.
+- No scheduled discovery; runs start from the UI or `POST /api/discovery/run`.
+- The writer of a state object cannot be named (`LookupEvents` has no S3 data events).

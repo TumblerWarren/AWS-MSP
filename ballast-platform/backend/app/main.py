@@ -51,6 +51,17 @@ from .services.scan_evidence import normalize_typed_evidence
 from .store import Store
 
 
+def _serialize_changes(f: Finding) -> dict[str, Any]:
+    """Attribute diffs go in ``changes`` (always a list). Unmanaged-resource evidence goes in ``unmanaged``."""
+    try:
+        raw = json.loads(f.changes_json or "[]")
+    except ValueError:
+        raw = []
+    if isinstance(raw, dict):
+        return {"changes": [], "unmanaged": raw}
+    return {"changes": raw if isinstance(raw, list) else []}
+
+
 def _serialize_investigation(inv: Investigation | None) -> dict[str, Any] | None:
     if inv is None:
         return None
@@ -172,7 +183,7 @@ def _serialize_finding(
         "state_digest": f.state_digest,
         "drift_hash": f.drift_hash,
         "fingerprint": f.fingerprint,
-        "changes": json.loads(f.changes_json or "[]"),
+        **_serialize_changes(f),
         "restore_actions": json.loads(f.restore_actions_json or "[]"),
         "created_at": f.created_at.isoformat(),
         "updated_at": f.updated_at.isoformat(),
@@ -862,7 +873,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "ignore": discovery.serialize_ignore(ignore)}
 
     async def adopt_unmanaged(finding: Finding, body: UnmanagedDecisionRequest, actor: str) -> dict[str, Any]:
-        raise HTTPException(501, "adopt not implemented yet")
+        if not body.target_id or not body.address:
+            raise HTTPException(422, "Adopt needs a target_id and a Terraform address.")
+        result = await orch.adopt_unmanaged(
+            finding.id, target_id=body.target_id, address=body.address, request_id=body.request_id, actor=actor,
+        )
+        latest = store.get_finding(finding.id) or finding
+        return {**result, "finding": _serialize_finding(store, latest, full=True, orch=orch)}
 
     #: One handler per decision, each ``(finding, body, actor) -> response``. Adopt plugs in here.
     unmanaged_decisions = {"ignore": ignore_unmanaged, "adopt": adopt_unmanaged}

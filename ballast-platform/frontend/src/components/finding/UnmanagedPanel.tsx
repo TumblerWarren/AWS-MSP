@@ -286,16 +286,18 @@ export function UnmanagedPanel({
           </>
         )}
 
-        {outcome && (outcome.summary || outcome.message || outcome.remediation?.pr_url) && (
+        {outcome && outcome.task_kind === "adopt" && (
           <div role="status" className="console-alert success tight">
             <div className="console-alert-body">
-              <span>{outcome.summary || outcome.message}</span>
-              {outcome.remediation?.pr_url && (
-                <a className="text-console-accent underline" href={outcome.remediation.pr_url} target="_blank" rel="noreferrer">
-                  Review PR #{outcome.remediation.pr_number}
+              <span>
+                Adopting {outcome.import_id} as <code>{outcome.address}</code>
+                {outcome.remediation_status ? ` (${outcome.remediation_status})` : ""}.
+              </span>
+              {outcome.pr_url && (
+                <a className="text-console-accent underline" href={outcome.pr_url} target="_blank" rel="noreferrer">
+                  Review PR #{outcome.pr_number}
                 </a>
               )}
-              {outcome.next_steps?.length ? <span>{outcome.next_steps.join(" ")}</span> : null}
             </div>
           </div>
         )}

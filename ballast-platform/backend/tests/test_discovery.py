@@ -1041,7 +1041,7 @@ def test_run_endpoint_runs_in_the_background_and_lists_the_run(api):
     assert [r["id"] for r in api.client.get("/api/discovery/runs", headers=AUTH).json()] == [run_id]
     [finding] = api.client.get("/api/findings", headers=AUTH).json()
     assert finding["drift_kind"] == "unmanaged_resource" and finding["address"] == "unmanaged:AWS::S3::Bucket:acme-orphan"
-    assert finding["changes"]["arn"] == "arn:aws:s3:::acme-orphan"
+    assert finding["unmanaged"]["arn"] == "arn:aws:s3:::acme-orphan"
 
 
 def test_run_endpoint_accepts_a_body_and_scopes_the_run(api):
@@ -1137,11 +1137,27 @@ def test_other_findings_are_not_taken_by_the_unmanaged_decision(api):
     assert decide(api, plain.id, decision="adopt").status_code == 409
 
 
-def test_adopt_is_not_implemented_yet(api):
+def test_adopt_requires_target_and_address(api):
     finding = finding_through_api(api)
-    response = decide(api, finding.id, decision="adopt", target_id="t1", address="aws_s3_bucket.orphan")
-    assert response.status_code == 501 and response.json()["detail"] == "adopt not implemented yet"
+    response = decide(api, finding.id, decision="adopt")
+    assert response.status_code == 422
     assert api.store.get_finding(finding.id).status == "open"
+
+
+def test_adopt_calls_the_orchestrator(api, monkeypatch):
+    finding = finding_through_api(api)
+    calls = []
+
+    async def fake_adopt(self, finding_id, *, target_id, address, request_id, actor):
+        calls.append((finding_id, target_id, address, request_id))
+        return {"finding_id": finding_id, "status": "remediating", "task_kind": "adopt", "pr_url": None}
+
+    monkeypatch.setattr(Orchestrator, "adopt_unmanaged", fake_adopt)
+    response = decide(api, finding.id, decision="adopt", target_id="t1", address="aws_s3_bucket.orphan")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["task_kind"] == "adopt" and body["finding"]["id"] == finding.id
+    assert calls and calls[0][:3] == (finding.id, "t1", "aws_s3_bucket.orphan")
 
 
 def test_delete_ignore_makes_discovery_report_the_resource_again(api):
@@ -1167,7 +1183,7 @@ def test_finding_detail_for_an_unmanaged_resource_offers_no_decision_items(api):
     detail = api.client.get(f"/api/findings/{finding.id}", headers=AUTH)
     assert detail.status_code == 200
     body = detail.json()
-    assert body["decision_surface"]["compiledItems"] == [] and body["changes"]["cfn_type"] == "AWS::S3::Bucket"
+    assert body["decision_surface"]["compiledItems"] == [] and body["unmanaged"]["cfn_type"] == "AWS::S3::Bucket"
     assert body["change_attribution"]["status"] in {"none", "unavailable", "found"}
 
 
