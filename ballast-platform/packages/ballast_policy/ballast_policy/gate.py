@@ -28,6 +28,15 @@ from .risk import high_risk_reasons, is_self_tamper_resource
 
 MODES = ("restore", "update", "apply", "verify")
 
+# Approval intent kinds whose approval is not an attribute-level adoption of live values.
+# adopt: one new resource block plus one import block for an unmanaged resource.
+# codify_state: the resource block of a resource that state tracks and the configuration omits.
+TASK_ADOPT = "adopt"
+TASK_CODIFY_STATE = "codify_state"
+TASK_KINDS = (TASK_ADOPT, TASK_CODIFY_STATE)
+# Rules that keep blocking in update mode, where every other failed check is downgraded to a review item.
+BLOCKING_IN_UPDATE = frozenset({"STALE_COMMIT", "ADOPT_EXCLUSIVE", "CODIFY_STATE_NOOP", "CODIFY_STATE_EXCLUSIVE"})
+
 # Never destroy or replace these in automated reconciliation.
 # Exact AWS and AWSCC (Cloud Control API) stateful/critical resource types.
 PROTECTED_TYPES = frozenset(
@@ -406,6 +415,8 @@ def resolve_approved_adoptions(
     allow_create: bool | None = None,
 ) -> list[dict[str, Any]] | None:
     """Resolve approved_adoptions from an approval intent, failing closed on address-only update approvals."""
+    if intent.get("task_kind") in TASK_KINDS and not intent.get("approved_adoptions"):
+        return None  # A dedicated task approval carries its own typed rules, never an attribute adoption.
     if "approved_adoptions" in intent:
         raw = intent["approved_adoptions"]
         return [] if raw is None else (list(raw) if isinstance(raw, list) else raw)
@@ -441,12 +452,19 @@ def evaluate(
     commit_revalidated: bool = False,
     targeted: bool = False,
     collateral: bool = False,
+    exclusive_import: bool = False,
+    codify_state: bool = False,
 ) -> dict[str, Any]:
     """Gate one plan.
 
     Hard-safety violations return ``fail`` and block. Changes that need human judgement return ``review``,
     which never blocks and is listed first in the PR output. ``collateral`` gates an environment the engineer
     did not select: every planned change there is a ``review`` item, except the hard blocks.
+
+    ``exclusive_import`` gates an Adopt PR: the only change the PR introduces is one pure import at the approved
+    address and type (``ADOPT_EXCLUSIVE``). ``codify_state`` gates a PR that writes the missing block of a
+    resource the state already tracks: every approved address plans as a no-op (``CODIFY_STATE_NOOP``) and the
+    PR introduces no change anywhere else (``CODIFY_STATE_EXCLUSIVE``). These rules keep blocking in update mode.
     """
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; expected one of {MODES}")
@@ -511,6 +529,7 @@ def evaluate(
 
     is_scoped_update = mode == "update" and (
         bool(allowed_set) or bool(import_specs) or bool(create_specs) or baseline_cs is not None
+        or exclusive_import or codify_state
     )
 
     # 2. Global protected-resource guard (skipped here in baseline-aware scoped mode so unchanged baseline items are attributed cleanly)
@@ -826,6 +845,67 @@ def evaluate(
                 if c.address not in dirty_scoped:
                     dirty_scoped.append(c.address)
 
+        if exclusive_import:
+            # An Adopt PR adds one resource and imports one live object. Nothing else may change in any environment.
+            approved_one = (
+                len(import_specs) == 1 and bool(import_specs[0]["address"]) and bool(import_specs[0]["resource_type"])
+            )
+            pure_imports: list[str] = []
+            offenders: list[str] = []
+            for c in pr_introduced:
+                if (
+                    approved_one and not collateral and c.is_import and not c.importing_unknown
+                    and not c.is_move and c.actions in (("import",), ("no-op",))
+                    and _match_import_spec(c, import_specs) is not None
+                ):
+                    pure_imports.append(c.address)
+                else:
+                    offenders.append(f"{c.address} ({'+'.join(c.actions)})")
+            offenders += [f"{address} (baseline change cleared)" for address in pr_cleared_baseline]
+            offenders += changed_outputs
+            problems = []
+            if not collateral and not approved_one:
+                problems.append("The approval must name exactly one import with its address and resource type.")
+            if not collateral and len(pure_imports) != 1:
+                problems.append("The PR plan must introduce exactly one pure import at the approved address and type.")
+            if offenders:
+                problems.append("The PR introduces other changes.")
+            checks.append(
+                Check("ADOPT_EXCLUSIVE", "fail", " ".join(problems), sorted(set(offenders or pure_imports)))
+                if problems
+                else Check("ADOPT_EXCLUSIVE", "pass", "The PR introduces exactly one pure import and nothing else.",
+                           pure_imports)
+            )
+
+        if codify_state:
+            # The resource already exists in state. Declaring it must plan no change for it and none elsewhere.
+            not_noop = []
+            for address in sorted(allowed_set):
+                rows = [c for c in all_changes if c.address == address]
+                if not rows or any(c.has_effective_operation for c in rows):
+                    not_noop.append(address)
+            if not allowed_set or not_noop:
+                checks.append(Check(
+                    "CODIFY_STATE_NOOP", "fail",
+                    "Every approved address must plan as a no-op once its block is declared."
+                    if allowed_set else "Codifying state needs the address of the resource to declare.",
+                    not_noop,
+                ))
+            else:
+                checks.append(Check("CODIFY_STATE_NOOP", "pass", "The declared resource plans as a no-op.",
+                                    sorted(allowed_set)))
+            codify_offenders = [
+                f"{c.address} ({'+'.join(c.actions)})" for c in pr_introduced if c.address not in allowed_set
+            ]
+            codify_offenders += [f"{a} (baseline change cleared)" for a in pr_cleared_baseline if a not in allowed_set]
+            codify_offenders += changed_outputs
+            checks.append(
+                Check("CODIFY_STATE_EXCLUSIVE", "fail", "The PR introduces changes beyond declaring the resource.",
+                      sorted(set(codify_offenders)))
+                if codify_offenders
+                else Check("CODIFY_STATE_EXCLUSIVE", "pass", "The PR introduces no change beyond the declared resource.")
+            )
+
         checks.append(
             Check(
                 "PROTECTED_RESOURCES",
@@ -1103,7 +1183,7 @@ def evaluate(
         # Updates end in GitHub review. Only the revision binding is a blocking
         # policy check here; agent-authored additions are checked on the diff.
         for check in checks:
-            if check.status == "fail" and check.id != "STALE_COMMIT":
+            if check.status == "fail" and check.id not in BLOCKING_IN_UPDATE:
                 check.status = "review"
 
     decision = "block" if any(c.status == "fail" for c in checks) else "allow"

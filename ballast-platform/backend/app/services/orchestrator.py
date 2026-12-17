@@ -76,14 +76,17 @@ from ..models import (
 )
 from ..services.a2ui_compiler import compile_decision_surface
 from ..services.github_client import GitHubClient, GitHubError
-from ..store import Store
+from ..store import Store, _target_covers
 from . import blast_radius as blast
 from . import state_observations as state_obs
 from .operations import Operations, digest, revision, scope
 from .repo_variables import active_targets
 from .pr_sync import STALE_BASE, UNEXPECTED_MERGE, classify_closed_pr
 from .approval_storage import approval_storage_error, canonical_json
+from .aws_session import readonly_session
 from .change_source import attribute_finding
+from . import patch_tasks
+from .patch_tasks import TASK_ADOPT, TASK_CODIFY_STATE
 from .restore_authorization import issue_restore_authorization
 from .scan_evidence import normalize_legacy_evidence, normalize_typed_evidence, persisted_restore_evidence
 
@@ -94,9 +97,13 @@ STATE_AHEAD_NO_RESTORE = (
     "This resource exists in Terraform state but not in the configuration. Restoring AWS to the configuration "
     "would delete it, so Restore AWS is not available. Update IaC to declare it, or defer."
 )
-STATE_AHEAD_UPDATE_UNAVAILABLE = (
-    "Update IaC for a resource that state tracks but the configuration omits needs a dedicated approval and a "
-    "no-op gate for the address, which this release does not provide yet. Add the resource block by hand, or defer."
+STATE_AHEAD_CODIFY_UNSUPPORTED = (
+    "Update IaC can declare a state-ahead resource only at a root-module address without an index. "
+    "Add the resource block by hand, or defer."
+)
+TASK_ENGINE_REFUSAL = (
+    "{task} is available for Terraform and OpenTofu targets only. Terragrunt, CloudFormation, SAM, CDK and Pulumi "
+    "targets are not supported yet."
 )
 RESTORE_RUN_LOOKUP_DEADLINE_SECONDS = 900
 
@@ -306,6 +313,8 @@ class Orchestrator:
         self._restore_lock = asyncio.Lock()
         self._scans: dict[str, dict[str, Any]] = {}
         self._latest_scan_id: str | None = None
+        # Tests replace this to read live configuration without AWS.
+        self.readonly_session_factory = readonly_session
 
     @staticmethod
     def _require_restore_role(target: dict[str, Any]) -> None:
@@ -2145,9 +2154,12 @@ class Orchestrator:
 
     def _validate_and_scan_patch_files(
         self, work_dir: Path, root_dir: str, *, protect_adoption: bool = False,
-        allowed_files: set[str] | None = None,
+        allowed_files: set[str] | None = None, task: dict[str, Any] | None = None,
     ) -> tuple[set[str], list[str]]:
-        """Enforce path containment, no symlinks, regular file modes, and static HCL safety rules."""
+        """Enforce path containment, no symlinks, regular file modes, and static HCL safety rules.
+
+        ``task`` is the Adopt or codify-state approval. The patch must then add exactly the blocks it names.
+        """
         raw_out = subprocess.check_output(
             ["git", "-C", str(work_dir), "diff", "--no-renames", "--raw", "-z", "HEAD"], text=True
         )
@@ -2170,6 +2182,8 @@ class Orchestrator:
 
         paths = validate_edit_paths(files, root_dir, allowed_files=allowed_files, work_dir=work_dir)
         warnings.extend([*paths["errors"], *paths["warnings"]])
+        task_base: dict[str, str] = {}
+        task_head: dict[str, str] = {}
         for rel in sorted(files):
             if not rel.endswith((".tf", ".tofu", ".tf.json", ".tofu.json", ".hcl", ".terraform.lock.hcl")):
                 continue
@@ -2184,10 +2198,21 @@ class Orchestrator:
             rejected, review = agent_file_diff(base, head, rel)
             errors.extend(rejected)
             warnings.extend(review)
+            task_base[rel], task_head[rel] = base, head
 
+        if task:
+            errors.extend(patch_tasks.task_patch_errors(task, task_base, task_head))
         if errors:
             raise RuntimeError("Patch rejected by deterministic security checks: " + "; ".join(errors))
         return files, warnings
+
+    @staticmethod
+    def _patch_task(task_kind: str, finding: Finding, meta: dict[str, Any]) -> dict[str, Any]:
+        """What the static check holds the patch to: the approved address, and for Adopt the approved import."""
+        if task_kind == TASK_ADOPT:
+            spec = (meta.get("allowed_imports") or [{}])[0]
+            return {"kind": TASK_ADOPT, "address": spec.get("address"), "import_id": spec.get("import_id")}
+        return {"kind": TASK_CODIFY_STATE, "address": finding.address}
 
     @staticmethod
     def _extract_added_tf_addresses(work_dir: Path, files: set[str]) -> set[str]:
@@ -2279,6 +2304,7 @@ class Orchestrator:
         adoption_paths: list[str] | None = None,
         request_id: str | None = None,
         direction: str = "update_iac",
+        task_context: dict[str, Any] | None = None,
     ) -> Finding:
         return await self.decide_update_terraform(
             finding_id,
@@ -2294,7 +2320,118 @@ class Orchestrator:
             adoption_paths=adoption_paths,
             request_id=request_id,
             direction=direction,
+            task_context=task_context,
         )
+
+    async def adopt_unmanaged(
+        self, finding_id: str, *, target_id: str, address: str, request_id: str, actor: str,
+    ) -> dict[str, Any]:
+        """Open a PR that brings an unmanaged AWS resource under Terraform or OpenTofu.
+
+        The engineer picks the target and the Terraform address. The backend validates both, reads the live
+        configuration through the read-only role, and runs the Update IaC path under a dedicated approval: one
+        approved import and ``task_kind = "adopt"``. The patch must add one resource block and one import block,
+        and the gate requires the PR plan to be that pure import and nothing else.
+
+        Returns the remediation summary: ``{finding_id, status, task_kind, target_id, address, import_id,
+        remediation_id, remediation_status, branch, pr_number, pr_url, operation_phase}``.
+        """
+        finding = self.store.get_finding(finding_id)
+        if not finding:
+            raise HTTPException(status_code=404, detail="Finding not found")
+        if finding.drift_kind != "unmanaged_resource":
+            raise HTTPException(409, "Only an unmanaged resource can be adopted into IaC.")
+        if finding.status == "resolved":
+            raise HTTPException(409, "This finding is resolved. Run discovery again.")
+        try:
+            details = json.loads(finding.changes_json or "{}")
+        except ValueError:
+            details = {}
+        cfn_type = str(details.get("cfn_type") or "") if isinstance(details, dict) else ""
+        identifier, terraform_type = finding.resource_id or "", finding.resource_type
+        if not (cfn_type and identifier and terraform_type):
+            raise HTTPException(409, "The finding lacks the resource type or identifier needed to adopt it.")
+
+        target = self.store.get_target(target_id)
+        if not target or target.get("status") != "verified":
+            raise HTTPException(409, "Choose an active, verified target.")
+        if (target.get("engine") or "terraform") not in patch_tasks.HCL_ENGINES:
+            raise HTTPException(409, TASK_ENGINE_REFUSAL.format(task="Adopt into IaC"))
+        if not _target_covers(target, finding.account_id, finding.region):
+            raise HTTPException(409, "The target does not deploy into this resource's account and region.")
+
+        address = (address or "").strip()
+        parts = patch_tasks.split_root_address(address)
+        if parts is None or parts[0] != terraform_type:
+            raise HTTPException(422, f"The address must be a root-module `{terraform_type}.<name>` resource address.")
+        if address in {row.address for row in self.store.list_managed_resources(target_id=target_id)}:
+            raise HTTPException(409, f"{address} is already managed by this target.")
+
+        reviewed = target.get("reviewed_scan_identity")
+        observation = self.store.latest_state_observation(target_id)
+        if self.settings.github_configured and (not reviewed or not observation or not observation.commit_sha):
+            raise HTTPException(409, REVIEW_CHANGED)
+        state = (reviewed or {}).get("state") or {}
+
+        try:
+            session = await asyncio.to_thread(
+                self.readonly_session_factory, finding.account_id, finding.region, self.settings)
+            snapshot = await asyncio.to_thread(
+                patch_tasks.live_snapshot, session, finding.region, cfn_type, identifier)
+        except HTTPException:
+            raise
+        except (BotoCoreError, ClientError) as exc:
+            code = exc.response.get("Error", {}).get("Code", "") if isinstance(exc, ClientError) else ""
+            raise HTTPException(502, f"Could not read the live configuration from AWS{f' ({code})' if code else ''}.") from exc
+        except (RuntimeError, ValueError, KeyError) as exc:
+            raise HTTPException(409, f"Could not read the live configuration: {exc}") from exc
+
+        finding.repo, finding.root_dir = target.get("repo") or finding.repo, target.get("root_dir") or finding.root_dir
+        finding.workspace = (target.get("workspace") or "default").strip() or "default"
+        finding.target_id, finding.engine = target["id"], target.get("engine") or "terraform"
+        finding.commit_sha = observation.commit_sha if observation else finding.commit_sha
+        finding.state_lineage = state.get("lineage") or (observation.lineage if observation else None)
+        finding.state_serial = state.get("serial") if state else (observation.serial if observation else None)
+        finding.state_digest = state.get("digest") if state else (observation.state_digest if observation else None)
+        finding.reviewed_identity_json = json.dumps(reviewed, sort_keys=True) if reviewed else None
+        finding = self.store.save_finding(finding)
+        self.operations.observe(finding, timestamp=_utcnow().isoformat())
+        self.store.record_audit(
+            finding.id, "adopt_requested",
+            f"{actor} chose to adopt {identifier} into {target.get('repo')}/{target.get('root_dir')} as {address}.",
+            actor=actor, details={"target_id": target_id, "address": address, "import_id": identifier},
+        )
+
+        spec = {"import_id": identifier, "resource_type": terraform_type, "address": address}
+        await self.decide_update_iac(
+            finding.id,
+            decided_by=actor,
+            rationale=f"Adopt {identifier} into Terraform as {address}",
+            expected_fingerprint=finding.fingerprint,
+            extra_instructions=f"Adopt `{identifier}` ({cfn_type}) as `{address}`. Import it; change nothing in AWS.",
+            scoped_addresses=[address],
+            approval_meta={"task_kind": TASK_ADOPT, "allowed_imports": [spec]},
+            request_id=request_id,
+            task_context={"address": address, "import_id": identifier, "cfn_type": cfn_type, "snapshot": snapshot},
+        )
+        finding = self.store.get_finding(finding.id)
+        _, document = self.operations.read(scope(finding))
+        operation = document.get("operation") or {}
+        remediation = self.store.get_remediation(operation.get("id", ""))
+        return {
+            "finding_id": finding.id,
+            "status": finding.status,
+            "task_kind": TASK_ADOPT,
+            "target_id": target_id,
+            "address": address,
+            "import_id": identifier,
+            "remediation_id": remediation.id if remediation else operation.get("id"),
+            "remediation_status": remediation.status if remediation else None,
+            "branch": remediation.branch_name if remediation else None,
+            "pr_number": remediation.pr_number if remediation else None,
+            "pr_url": remediation.pr_url if remediation else None,
+            "operation_phase": operation.get("phase"),
+        }
 
     async def decide_update_terraform(
         self,
@@ -2312,6 +2449,7 @@ class Orchestrator:
         adoption_paths: list[str] | None = None,
         request_id: str | None = None,
         direction: str = "update_terraform",
+        task_context: dict[str, Any] | None = None,
     ) -> Finding:
         if os.environ.get("AWS_EXECUTION_ENV", "").startswith("AWS_ECS") and not self.settings.operation_table:
             raise HTTPException(503, "Configure the shared operation registry before enabling patches on ECS.")
@@ -2319,8 +2457,21 @@ class Orchestrator:
         if not finding:
             raise HTTPException(status_code=404, detail="Finding not found")
         target = self._verified_target_for(finding) or {}
+        task_kind = (approval_meta or {}).get("task_kind")
         if finding.drift_kind == "state_ahead_of_code":
-            raise HTTPException(409, STATE_AHEAD_UPDATE_UNAVAILABLE)
+            task_kind = TASK_CODIFY_STATE
+            if not patch_tasks.split_root_address(finding.address):
+                raise HTTPException(409, STATE_AHEAD_CODIFY_UNSUPPORTED)
+        elif task_kind == TASK_CODIFY_STATE:
+            raise HTTPException(422, "Only a state-ahead finding can be codified.")
+        elif task_kind and task_kind != TASK_ADOPT:
+            raise HTTPException(422, f"Unknown task kind {task_kind!r}.")
+        if task_kind and (
+            (finding.engine or "terraform") not in patch_tasks.HCL_ENGINES
+            or (target.get("engine") or "terraform") not in patch_tasks.HCL_ENGINES
+        ):
+            raise HTTPException(409, TASK_ENGINE_REFUSAL.format(
+                task="Adopt into IaC" if task_kind == TASK_ADOPT else "Update IaC for state ahead of code"))
         if finding.engine in {"cloudformation", "sam", "cdk"} or target.get("engine") in {"cloudformation", "sam", "cdk"}:
             raise HTTPException(409, "Update IaC is unavailable for CloudFormation, SAM and CDK until stack-bound approvals are supported.")
         if finding.engine == "pulumi" or target.get("engine") == "pulumi":
@@ -2336,12 +2487,23 @@ class Orchestrator:
             self.reviewed_identity(finding, target)
 
         meta = dict(approval_meta or {})
-        dedicated_approval = allow_create or any(
+        if task_kind:
+            meta["task_kind"] = task_kind
+            if task_kind == TASK_CODIFY_STATE:
+                scoped_addresses = [finding.address]
+                task_context = {"address": finding.address, **patch_tasks.state_values(finding)}
+            elif not scoped_addresses:
+                scoped_addresses = [spec["address"] for spec in meta.get("allowed_imports") or [] if spec.get("address")]
+            if task_kind == TASK_ADOPT and (len(meta.get("allowed_imports") or []) != 1 or not task_context):
+                raise HTTPException(422, "Adopt needs exactly one approved import and the live configuration snapshot.")
+        dedicated_approval = bool(task_kind) or allow_create or any(
             meta.get(key) for key in ("allowed_imports", "approved_creates", "approved_replaces", "expected_values")
         )
         if dedicated_approval and adoption_paths is not None:
             raise HTTPException(status_code=422, detail="Approve adoption of live values separately from dedicated Terraform changes.")
         patch_finding = finding
+        if task_kind and finding.status == "resolved":
+            raise HTTPException(status_code=409, detail="This finding is resolved. Sync a fresh scan.")
         if not dedicated_approval:
             if finding.drift_kind == "unmanaged_resource":  # adopting one carries a dedicated approval
                 raise HTTPException(409, "Adopt an unmanaged resource with the unmanaged decision, not Update IaC.")
@@ -2456,6 +2618,8 @@ class Orchestrator:
                 adoptions = meta.get("approved_adoptions")
                 patch_kwargs = {}
                 edit_plan = None
+                if task_kind:
+                    patch_kwargs.update(task_kind=task_kind, task_context=task_context)
                 if adoptions and not (target_obj and target_obj.engine == "terragrunt"):
                     target_payload = self._target_payload(target_obj) if target_obj else {}
                     secret_names = frozenset(entry["name"] for entry in (target_payload.get("secret_vars") or []))
@@ -2469,6 +2633,7 @@ class Orchestrator:
                     patch_kwargs["prepared_adoption"] = prepared
                 patch_prompt = build_patch_prompt(
                     patch_finding, extra_instructions, approved_adoptions=adoptions, edit_plan=edit_plan,
+                    **({"task_kind": task_kind, "task_context": task_context} if task_kind else {}),
                 )
                 patch_trace = self.store.save_model_trace(
                     ModelTrace(
@@ -2527,6 +2692,7 @@ class Orchestrator:
                 verified_files, boundary_warnings = self._validate_and_scan_patch_files(
                     work_dir, finding.root_dir, protect_adoption=not dedicated_approval,
                     allowed_files=edit_plan_files(edit_plan) if edit_plan is not None else None,
+                    **({"task": self._patch_task(task_kind, finding, meta)} if task_kind else {}),
                 )
                 warning_note = ("\nWarnings: " + "; ".join(boundary_warnings)) if boundary_warnings else ""
                 self._check_patch_revision(finding, operation_key, operation)
@@ -2754,8 +2920,10 @@ class Orchestrator:
             raise RuntimeError("Base revision moved before commit. Sync a fresh scan.")
 
         meta = approval_meta or {}
+        task_kind = meta.get("task_kind")
         discovered_addrs: set[str] = set()
-        if allow_create or meta.get("allowed_imports") or meta.get("approved_creates"):
+        # A dedicated task is held to its approved address; blocks the agent added elsewhere stay outside the scope.
+        if not task_kind and (allow_create or meta.get("allowed_imports") or meta.get("approved_creates")):
             discovered_addrs = self._extract_added_tf_addresses(work_dir, verified_files)
 
         clean_scope = sorted(set(scoped_addresses or []) | discovered_addrs)
@@ -2791,6 +2959,8 @@ class Orchestrator:
             "allow_create": bool(allow_create),
             "created_at": _utcnow().isoformat(),
         }
+        if task_kind:
+            approval_record["task_kind"] = task_kind
         if "approved_adoptions" in meta:
             approval_record.update(
                 approved_adoptions=meta["approved_adoptions"],
@@ -2863,12 +3033,21 @@ class Orchestrator:
             f"> `pr-plan.yml` validates this PR against trusted `origin` policy and the immutable approval record.\n"
         )
         pr = await gh.open_pull_request(
-            title=f"Reconcile drift on {finding.address} ({finding.id})",
+            title=self._pr_title(finding, approval_record),
             body=body,
             head=branch_name,
         )
         await self._dispatch_central_pr_plan(finding, pr["number"], commit_head_sha, base_sha, branch_name)
         return pr, base_sha, commit_head_sha, approval_record
+
+    @staticmethod
+    def _pr_title(finding: Finding, record: dict[str, Any]) -> str:
+        finding_id = record.get("finding_id") or finding.id
+        if record.get("task_kind") == TASK_ADOPT and (record.get("allowed_imports") or [{}])[0].get("address"):
+            return f"Adopt {record['allowed_imports'][0]['address']} into Terraform ({finding_id})"
+        if record.get("task_kind") == TASK_CODIFY_STATE:
+            return f"Declare {finding.address} in Terraform ({finding_id})"
+        return f"Reconcile drift on {finding.address} ({finding_id})"
 
     async def _dispatch_central_pr_plan(
         self, finding: Finding, pr_number: int, head_sha: str, base_sha: str, branch: str
@@ -2934,7 +3113,7 @@ class Orchestrator:
         self._check_patch_revision(finding, key, op)
         try:
             pr = await gh.open_pull_request(
-                title=f"Reconcile drift on {finding.address} ({record['finding_id']})", head=branch,
+                title=self._pr_title(finding, record), head=branch,
                 body=(f"## Drift Reconciliation PR\n\n- **Finding:** `{record['finding_id']}`\n"
                       f"- **Decision Version:** `{record.get('decision_version') or 'legacy'}`\n"
                       f"- **Base / Head Revision:** `{base[:8]}` → `{head[:8]}`\n"
@@ -3048,7 +3227,7 @@ class Orchestrator:
                     "expected_fingerprint": finding.fingerprint, "expected_drift_hash": finding.drift_hash,
                     "root_dir": finding.root_dir, "head_sha": rem.head_sha, "base_sha": expected_base_sha,
                 }.items()) or rem.bound_fingerprint != finding.fingerprint or
-                not any(record.get(k) for k in ("approved_adoptions", "allowed_imports", "expected_values", "approved_creates", "approved_replaces"))):
+                not any(record.get(k) for k in ("approved_adoptions", "allowed_imports", "expected_values", "approved_creates", "approved_replaces", "task_kind"))):
             raise HTTPException(409, "The original approval no longer matches this target. Review the finding again.")
         if not feedback.strip():
             raise HTTPException(422, "Enter feedback for the coding agent.")
@@ -3242,7 +3421,7 @@ class Orchestrator:
                 raise HTTPException(409, REVIEW_CHANGED)
         if not base_record.get("reviewed_identity") and not any(base_record.get(key) for key in (
             "approved_adoptions", "allowed_imports", "approved_creates", "approved_replaces",
-            "expected_values", "allow_create",
+            "expected_values", "allow_create", "task_kind",
         )):
             raise HTTPException(
                 status_code=409,
@@ -3805,6 +3984,8 @@ class Orchestrator:
             expected_values: list[dict[str, Any]] = []
             custom_scoped_addrs: set[str] = set()
             ordinary_adoptions = 0
+            # A state-ahead finding has one outcome: declare the resource so its plan is a no-op.
+            codify_state = finding.drift_kind == "state_ahead_of_code"
 
             for idx, (it, opt, sel, c_inputs) in enumerate(pr_items, 1):
                 inst_lines.append(f"{idx}. **{it['title']}** (`scope_kind={it['scope_kind']}`, choice=`{opt['label']}`)")
@@ -3881,7 +4062,8 @@ class Orchestrator:
                     or (non_import_inputs and not (creates_for_opt or imp_id or it["scope_kind"] == "unmanaged_component"))
                 ) and not has_custom_value:
                     raise HTTPException(status_code=422, detail="A custom Terraform change needs a specific attribute and value.")
-                if not (creates_for_opt or imp_id or it["scope_kind"] == "unmanaged_component" or has_custom_value):
+                if not (creates_for_opt or imp_id or it["scope_kind"] == "unmanaged_component" or has_custom_value
+                        or codify_state):
                     ordinary_adoptions += 1
                 item_addr = it.get("terraform_address") or finding.address
                 if non_import_inputs or opt["option_id"] in ("customize_value", "narrow_cidr"):
@@ -3924,7 +4106,7 @@ class Orchestrator:
                 pr_addrs
                 | ({finding.address} if any(it["scope_kind"] != "unmanaged_component" for it, _, _, _ in pr_items) else set())
             )
-            dedicated_approval = bool(allowed_imports or approved_creates or expected_values)
+            dedicated_approval = bool(allowed_imports or approved_creates or expected_values or codify_state)
             if dedicated_approval and ordinary_adoptions:
                 raise HTTPException(
                     status_code=422,
@@ -3971,6 +4153,7 @@ class Orchestrator:
                     "allowed_imports": allowed_imports,
                     "approved_creates": approved_creates,
                     "expected_values": expected_values,
+                    **({"task_kind": TASK_CODIFY_STATE} if codify_state else {}),
                 },
             )
             if repository_plan is not None:

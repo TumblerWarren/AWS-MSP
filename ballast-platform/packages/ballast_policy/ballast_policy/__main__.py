@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .drift import drift_entries
-from .gate import MODES, evaluate, resolve_approved_adoptions, to_markdown
+from .gate import MODES, TASK_ADOPT, TASK_CODIFY_STATE, evaluate, resolve_approved_adoptions, to_markdown
 from .plan import load_plan
 from .redact import redact_plan
 from .stacks import CANONICAL_ROOTS
@@ -51,6 +51,7 @@ def _cmd_gate(a: argparse.Namespace) -> int:
     allow_scoped = bool(a.allow_scoped_changes)
     expected_drift_hash = a.expected_drift_hash or ""
     approved_adoptions = None
+    task_kind = a.task_kind or ""
 
     if a.intent_file:
         intent = load_plan(a.intent_file)
@@ -72,6 +73,7 @@ def _cmd_gate(a: argparse.Namespace) -> int:
             expected_drift_hash = str(intent["expected_drift_hash"])
         allow_create = allow_create or (intent.get("allow_create") is True)
         allow_scoped = allow_scoped or (intent.get("allow_scoped_changes") is True)
+        task_kind = task_kind or str(intent.get("task_kind") or "")
         approved_adoptions = resolve_approved_adoptions(
             intent,
             mode=a.mode,
@@ -101,6 +103,8 @@ def _cmd_gate(a: argparse.Namespace) -> int:
         approved_adoptions=approved_adoptions,
         compare_unchanged=a.compare_unchanged,
         targeted=a.targeted,
+        exclusive_import=task_kind == TASK_ADOPT,
+        codify_state=task_kind == TASK_CODIFY_STATE,
     )
     _write(a.out, result)
     md = to_markdown(result)
@@ -183,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--approved-creates", default="")
     g.add_argument("--approved-replaces", default="")
     g.add_argument("--expected-values", default="")
+    g.add_argument("--task-kind", default="", choices=("", "adopt", "codify_state"),
+                   help="Approval intent kind; normally read from --intent-file.")
     g.add_argument("--intent-file", default="")
     g.add_argument("--out")
     g.add_argument("--markdown", help="append markdown summary to this file (e.g. $GITHUB_STEP_SUMMARY)")
