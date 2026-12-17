@@ -190,6 +190,8 @@ class Finding(SQLModel, table=True):
     reviewed_identity_json: str | None = None
     # A Restore/Update choice waiting for Ballast's own refresh scan (JSON).
     pending_decision_json: str | None = None
+    # Who changed the resource, from CloudTrail (JSON, see services/change_source.py).
+    change_attribution_json: str | None = None
 
     drift_hash: str
     fingerprint: str = Field(index=True)

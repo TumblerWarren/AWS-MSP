@@ -182,6 +182,7 @@ def _serialize_finding(
         typed = json.loads(f.changeset_json or "{}")
         base["redacted_plan"] = normalize_typed_evidence(plan, trusted_runner=True).to_dict()
         base["changeset"] = normalize_typed_evidence(typed, trusted_runner=True).to_dict() if typed else {}
+        base["change_attribution"] = json.loads(f.change_attribution_json) if f.change_attribution_json else None
         base["investigations"] = [_serialize_investigation(i) for i in invs]
         base["remediations"] = [_serialize_remediation(r) for r in rems]
         base["audit_events"] = [_serialize_audit(a) for a in store.list_audit(f.id)]
@@ -588,6 +589,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Store = Depends(get_store),
     ) -> dict[str, Any]:
         f = await o.run_investigation(finding_id)
+        return _serialize_finding(s, f, full=True, orch=o)
+
+    @app.post("/api/findings/{finding_id}/attribution", dependencies=[Depends(require_api_token)])
+    async def refresh_attribution(
+        finding_id: str,
+        o: Orchestrator = Depends(get_orch),
+        s: Store = Depends(get_store),
+    ) -> dict[str, Any]:
+        f = await o.refresh_attribution(finding_id)
         return _serialize_finding(s, f, full=True, orch=o)
 
     @app.post("/api/findings/{finding_id}/remediate/restore")

@@ -102,6 +102,9 @@ class Settings(BaseSettings):
     strands_model_id: str = DEFAULT_INVESTIGATION_MODEL_ID
     bedrock_models_json: str = ""
     aws_mcp_enabled: bool = True
+    # Change-source attribution: CloudTrail write events for a finding, looked up from this long before it was created.
+    change_source_enabled: bool = True
+    change_source_lookback_hours: int = 168
     aws_api_mcp_version: str = "1.6.1"
     cloudtrail_mcp_version: str = "0.1.2"
 

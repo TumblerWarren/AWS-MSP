@@ -14,3 +14,14 @@ def offline_repository_callers(request, monkeypatch):
         monkeypatch.setattr(repo_variables, "sync_repo_variables", AsyncMock(return_value=[]))
     monkeypatch.setattr(repo_workflows, "caller_status", AsyncMock(return_value={"status": "installed", "changed": [], "missing": []}))
     monkeypatch.setattr(repo_workflows, "install_callers", AsyncMock(return_value={"workflow_install_status": "installed"}))
+
+
+@pytest.fixture(autouse=True)
+def offline_change_source(monkeypatch):
+    """Change-source attribution reads CloudTrail through an assumed role. No test may reach AWS: it reports unavailable."""
+    from app.services import change_source
+
+    def no_aws(account_id, region, settings):
+        raise RuntimeError("AWS is not reachable from tests.")
+
+    monkeypatch.setattr(change_source, "readonly_session", no_aws)

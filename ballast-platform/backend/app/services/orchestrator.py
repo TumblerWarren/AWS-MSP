@@ -76,8 +76,10 @@ from ..services.github_client import GitHubClient, GitHubError
 from ..store import Store
 from . import blast_radius as blast
 from .operations import Operations, digest, revision, scope
+from .repo_variables import active_targets
 from .pr_sync import STALE_BASE, UNEXPECTED_MERGE, classify_closed_pr
 from .approval_storage import approval_storage_error, canonical_json
+from .change_source import attribute_finding
 from .restore_authorization import issue_restore_authorization
 from .scan_evidence import normalize_legacy_evidence, normalize_typed_evidence, persisted_restore_evidence
 
@@ -1348,6 +1350,47 @@ class Orchestrator:
             return inv if inv.bound_fingerprint == finding.fingerprint else None
         return inv if finding.status == "investigated" else None
 
+    async def compute_attribution(self, finding: Finding) -> dict[str, Any]:
+        """Work out, deterministically, who or what changed the finding's resource. Persists it and audits it. Never raises."""
+        try:
+            targets = active_targets(self.store, finding.repo)
+            attribution = await asyncio.to_thread(attribute_finding, finding, targets, self.settings, _utcnow())
+        except Exception as exc:  # attribute_finding does not raise; this guards the target lookup
+            logger.warning("Change attribution failed for %s: %s", finding.id, exc)
+            now = _utcnow().isoformat()
+            attribution = {
+                "status": "unavailable", "window_start": None, "window_end": now, "events": [], "latest": None,
+                "out_of_band": False, "summary": "Change source could not be determined.", "error": str(exc)[:500],
+                "computed_at": now,
+            }
+        finding.change_attribution_json = json.dumps(attribution, default=str)
+        self.store.save_finding(finding)
+        latest = attribution.get("latest") or {}
+        self.store.record_audit(
+            finding.id,
+            "change_attributed",
+            f"Change source for {finding.address}: {latest.get('category') or attribution['status']}. {attribution.get('summary', '')}".strip(),
+            actor="ballast",
+            details={
+                "status": attribution["status"],
+                "category": latest.get("category"),
+                "principal": latest.get("principal_arn"),
+                "tool": latest.get("tool"),
+                "event_name": latest.get("event_name"),
+                "event_time": latest.get("event_time"),
+                "out_of_band": attribution.get("out_of_band"),
+                "error": attribution.get("error"),
+            },
+        )
+        return attribution
+
+    async def refresh_attribution(self, finding_id: str) -> Finding:
+        finding = self.store.get_finding(finding_id)
+        if not finding:
+            raise HTTPException(status_code=404, detail="Finding not found")
+        await self.compute_attribution(finding)
+        return self.store.get_finding(finding_id) or finding
+
     async def run_investigation(self, finding_id: str) -> Finding:
         finding = self.store.get_finding(finding_id)
         if not finding:
@@ -1389,6 +1432,8 @@ class Orchestrator:
                     "GitHub .tf context fetch failed for %s/%s: %s", finding.repo, finding.root_dir, exc
                 )
                 tf_context_source = f"github_error: {exc}"
+        # Facts first: the investigator prompt carries the computed change source and may not contradict it.
+        await self.compute_attribution(finding)
         user_prompt = build_investigation_prompt(finding, tf_context)
         trace_events: list[dict[str, str]] = [
             {

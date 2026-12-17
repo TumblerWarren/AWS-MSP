@@ -61,6 +61,7 @@ class Store:
                 "state_digest": "TEXT",
                 "reviewed_identity_json": "TEXT",
                 "pending_decision_json": "TEXT",
+                "change_attribution_json": "TEXT",
                 "changeset_json": "TEXT NOT NULL DEFAULT '{}'",
             },
             "investigation": {"bound_fingerprint": "TEXT NOT NULL DEFAULT ''"},
