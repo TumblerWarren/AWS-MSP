@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -26,6 +26,7 @@ from .services.github_client import GitHubError
 from .models import (
     AuditEvent,
     DecisionRequest,
+    DiscoveryRunRequest,
     ExecuteDecisionSurfaceRequest,
     Finding,
     IngestPlanRequest,
@@ -35,6 +36,7 @@ from .models import (
     Remediation,
     RestoreBatchRequest,
     TriggerScanRequest,
+    UnmanagedDecisionRequest,
     UpdateCredentialsRequest,
     UpdateModelsRequest,
     VerifyRequest,
@@ -42,6 +44,7 @@ from .models import (
 from .models import RepositoryDecisionRequest
 from .services.a2ui_compiler import compile_decision_surface
 from .services.aws_session import aws_credential_mode, has_aws_credentials
+from .services import discovery
 from .services.orchestrator import Orchestrator
 from .services.scan_evidence import normalize_typed_evidence
 from .store import Store
@@ -230,6 +233,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     pass
 
     app = FastAPI(title="Ballast Drift Investigation & Reconciliation API", version="0.1.0", lifespan=lifespan)
+    # Opens the read-only AWS session of an account and region for discovery. None: ``readonly_session``. Tests set a stub.
+    app.state.discovery_session_factory = None
 
     @app.exception_handler(GitHubError)
     async def github_error_handler(_request: Request, exc: GitHubError) -> JSONResponse:
@@ -783,6 +788,80 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         f = await o.verify_finding(finding_id, plan=body.plan)
         return _serialize_finding(s, f, full=True, orch=o)
+
+    # --- Unmanaged-resource discovery ---
+    @app.post("/api/discovery/run", dependencies=[Depends(require_api_token)])
+    def start_discovery(
+        background: BackgroundTasks, body: DiscoveryRunRequest | None = None, s: Store = Depends(get_store),
+    ) -> dict[str, Any]:
+        scope = (body or DiscoveryRunRequest()).model_dump()
+        if (scope["account_id"] or scope["region"]) and not discovery.resolve_scopes(
+            cfg, discovery.active_targets(s), scope["account_id"], scope["region"]
+        ):
+            raise HTTPException(422, "No active target deploys into that account and region.")
+        run = discovery.start_run(s, scope)
+        if run is None:
+            active = s.get_active_discovery_run()
+            raise HTTPException(409, {"message": "A discovery run is already active", "run_id": active.id if active else None})
+        background.add_task(
+            discovery.execute_run, s, cfg, run.id, scope, session_factory=app.state.discovery_session_factory,
+        )
+        return {"run_id": run.id}
+
+    @app.get("/api/discovery/runs", dependencies=[Depends(require_api_token)])
+    def list_discovery_runs(s: Store = Depends(get_store)) -> list[dict[str, Any]]:
+        return [discovery.serialize_run(run) for run in s.list_discovery_runs()]
+
+    @app.get("/api/discovery/runs/{run_id}", dependencies=[Depends(require_api_token)])
+    def get_discovery_run(run_id: str, s: Store = Depends(get_store)) -> dict[str, Any]:
+        run = s.get_discovery_run(run_id)
+        if not run:
+            raise HTTPException(404, "Discovery run not found")
+        return discovery.serialize_run(run)
+
+    @app.get("/api/discovery/ignores", dependencies=[Depends(require_api_token)])
+    def list_discovery_ignores(include_expired: bool = False, s: Store = Depends(get_store)) -> list[dict[str, Any]]:
+        return [discovery.serialize_ignore(i) for i in s.list_discovery_ignores(include_expired=include_expired)]
+
+    @app.delete("/api/discovery/ignores/{ignore_id}", dependencies=[Depends(require_api_token)])
+    def delete_discovery_ignore(ignore_id: str, s: Store = Depends(get_store)) -> dict[str, Any]:
+        if not s.delete_discovery_ignore(ignore_id):
+            raise HTTPException(404, "Discovery ignore not found")
+        return {"deleted": ignore_id}
+
+    async def ignore_unmanaged(finding: Finding, body: UnmanagedDecisionRequest, actor: str) -> dict[str, Any]:
+        if finding.status == "resolved":
+            prior = discovery.prior_ignore(store, finding, body.request_id)
+            if not prior:
+                raise HTTPException(409, "This finding is already resolved.")
+            ignore = prior
+        else:
+            try:
+                ignore = discovery.ignore_finding(
+                    store, finding, actor=actor, reason=body.reason, expires_at=body.expires_at, request_id=body.request_id,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+        return {"finding": _serialize_finding(store, store.get_finding(finding.id) or finding, full=True, orch=orch),
+                "ignore": discovery.serialize_ignore(ignore)}
+
+    async def adopt_unmanaged(finding: Finding, body: UnmanagedDecisionRequest, actor: str) -> dict[str, Any]:
+        raise HTTPException(501, "adopt not implemented yet")
+
+    #: One handler per decision, each ``(finding, body, actor) -> response``. Adopt plugs in here.
+    unmanaged_decisions = {"ignore": ignore_unmanaged, "adopt": adopt_unmanaged}
+
+    @app.post("/api/findings/{finding_id}/unmanaged-decision")
+    async def unmanaged_decision(
+        finding_id: str, body: UnmanagedDecisionRequest, auth_actor: str | None = Depends(require_api_token),
+        s: Store = Depends(get_store),
+    ) -> dict[str, Any]:
+        finding = s.get_finding(finding_id)
+        if not finding:
+            raise HTTPException(404, "Finding not found")
+        if finding.drift_kind != discovery.DRIFT_KIND:
+            raise HTTPException(409, "Only findings of unmanaged resources take this decision.")
+        return await unmanaged_decisions[body.decision](finding, body, auth_actor or "local-engineer")
 
     @app.get("/api/findings/{finding_id}/audit", dependencies=[Depends(require_api_token)])
     def list_audit(finding_id: str, s: Store = Depends(get_store)) -> list[dict[str, Any]]:

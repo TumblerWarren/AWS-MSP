@@ -41,8 +41,9 @@ class RepositoryDecisions:
         self.store = orchestrator.store
 
     def findings(self, repo):
+        # Unmanaged-resource findings have their own endpoint (Adopt or Ignore) and are never part of a batch.
         return sorted((f for f in self.store.list_findings() if f.repo.lower() == repo.lower()
-                       and f.status not in {"resolved", "deferred"}),
+                       and f.drift_kind != "unmanaged_resource" and f.status not in {"resolved", "deferred"}),
                       key=lambda f: (f.target_id or "", f.root_dir, f.workspace, f.address))
 
     def surface(self, finding):

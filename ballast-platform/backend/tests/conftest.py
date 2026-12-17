@@ -25,3 +25,6 @@ def offline_change_source(monkeypatch):
         raise RuntimeError("AWS is not reachable from tests.")
 
     monkeypatch.setattr(change_source, "readonly_session", no_aws)
+    from app.services import discovery
+
+    monkeypatch.setattr(discovery, "readonly_session", no_aws)

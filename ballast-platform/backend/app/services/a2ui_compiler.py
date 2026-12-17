@@ -24,6 +24,17 @@ LANE_LABELS: dict[str, str] = {
 }
 
 
+#: Findings of resources that no state manages. A2UI offers neither Restore AWS nor a Terraform PR for them: the
+#: ``unmanaged-decision`` endpoint (Adopt or Ignore) handles them, and they stay out of repository decision batches.
+UNMANAGED_KINDS = frozenset({"unmanaged", "unmanaged_created", "unmanaged_resource"})
+
+
+def _change_list(finding: Finding) -> list[dict[str, Any]]:
+    """The attribute diff of a finding. An unmanaged-resource finding stores a mapping of evidence there instead."""
+    value = json.loads(finding.changes_json or "[]")
+    return [c for c in value if isinstance(c, dict)] if isinstance(value, list) else []
+
+
 def _slug(value: str, fallback: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", (value or "").strip()).strip("_")
     return cleaned or fallback
@@ -414,6 +425,8 @@ def _rule_access_key(rule: Any) -> str | None:
 def synthesize_fallback_items(finding: Finding, report: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Deterministically generate granular DecisionItems from the Terraform diff when AI items are absent."""
     rec_action = (report or {}).get("recommended_action")
+    if finding.drift_kind == "unmanaged_resource":
+        return []
     changes = json.loads(finding.changes_json or "[]")
     items: list[dict[str, Any]] = []
 
@@ -567,7 +580,10 @@ def synthesize_fallback_items(finding: Finding, report: dict[str, Any] | None = 
 def compile_decision_surface(finding: Finding, report: dict[str, Any] | None = None) -> dict[str, Any]:
     """Compile AI or deterministic fallback DecisionItems into a schema-compliant A2UI 1.0 surface."""
     ai_items = (report or {}).get("decision_items")
-    if isinstance(ai_items, list) and ai_items:
+    if finding.drift_kind == "unmanaged_resource":
+        # Offer nothing, whatever an investigation proposed.
+        source, raw_items = "deterministic_fallback", []
+    elif isinstance(ai_items, list) and ai_items:
         source = "ai_investigation"
         raw_items = [it for it in ai_items if isinstance(it, dict)]
     else:
@@ -581,7 +597,7 @@ def compile_decision_surface(finding: Finding, report: dict[str, Any] | None = N
     # An attribute is the smallest independently approvable scope unless the
     # evidence provides a more specific path. AI captions and set positions
     # cannot establish independent ownership of pieces of that attribute.
-    evidence = {c["path"]: c for c in json.loads(finding.changes_json or "[]") if c.get("path")}
+    evidence = {c["path"]: c for c in _change_list(finding) if c.get("path")}
     groups: dict[str, list[dict[str, Any]]] = {}
     for item in raw_items:
         path = item.get("attribute_path")
@@ -639,7 +655,7 @@ def compile_decision_surface(finding: Finding, report: dict[str, Any] | None = N
         raw_opts = list(raw.get("options") or []) if isinstance(raw.get("options"), list) else []
         attr_path = raw.get("attribute_path")
         target_label = f"{tf_addr or finding.address}.{attr_path}" if attr_path else (tf_addr or finding.address)
-        if scope_kind in ("managed_resource", "sub_attribute") and finding.drift_kind != "unmanaged":
+        if scope_kind in ("managed_resource", "sub_attribute") and finding.drift_kind not in UNMANAGED_KINDS:
             if not any(isinstance(o, dict) and o.get("execution_kind") == "restore_aws" for o in raw_opts):
                 raw_opts.insert(
                     0,
