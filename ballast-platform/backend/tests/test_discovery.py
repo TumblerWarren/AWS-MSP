@@ -93,8 +93,9 @@ class FakeSession:
         }[name]
 
 
-def default_ec2(vpcs=None):
+def default_ec2(vpcs=None, volumes=None):
     return SimpleNamespace(
+        describe_volumes=volumes or Pages({"Volumes": []}),
         describe_vpcs=vpcs or Pages({"Vpcs": [{"VpcId": "vpc-default", "IsDefault": True}]}),
         describe_security_groups=Pages({"SecurityGroups": [{"GroupId": "sg-default", "GroupName": "default"}]}),
         describe_subnets=Pages({"Subnets": [{"SubnetId": "subnet-d1", "DefaultForAz": True}]}),
@@ -273,6 +274,85 @@ def test_resource_explorer_path_searches_and_filters(env):
     assert region_row(summary)["source"] == "resource-explorer"
     assert "cloudcontrol" not in session.requested and "resourcegroupstaggingapi" not in session.requested
     assert [c.get("NextToken") for c in search.calls] == [None, "1"] and search.calls[0]["QueryString"] == "*"
+
+
+def test_volumes_attached_to_an_instance_are_not_findings(env):
+    seed(env.store, target())
+    volumes = Pages({"Volumes": [{"VolumeId": "vol-root", "Attachments": [{"InstanceId": "i-1", "Device": "/dev/xvda"}]},
+                                 {"VolumeId": "vol-free", "Attachments": []}]})
+    search = Pages({"Resources": [re_item("arn:aws:ec2:us-east-1:111122223333:volume/vol-root", "ec2:volume"),
+                                  re_item("arn:aws:ec2:us-east-1:111122223333:volume/vol-free", "ec2:volume")]})
+    session = FakeSession(indexes=[{"Region": REGION, "Type": "LOCAL"}], search=search, ec2=default_ec2(volumes=volumes))
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    assert [f.resource_id for f in unmanaged(env.store)] == ["vol-free"]
+    assert region_row(summary)["excluded"] == {"attached_volume": 1}
+
+
+def test_a_failing_volume_lookup_concludes_nothing_about_volumes(env):
+    seed(env.store, target())
+    search = Pages({"Resources": [re_item("arn:aws:ec2:us-east-1:111122223333:volume/vol-x", "ec2:volume"),
+                                  re_item("arn:aws:s3:::bucket-a", "s3:bucket")]})
+    ec2 = default_ec2(volumes=Pages(client_error("UnauthorizedOperation", "DescribeVolumes")))
+    session = FakeSession(indexes=[{"Region": REGION, "Type": "LOCAL"}], search=search, ec2=ec2)
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    assert [f.resource_id for f in unmanaged(env.store)] == ["bucket-a"]
+    assert any("attached volume lookup" in e for e in region_row(summary)["errors"])
+
+
+def test_the_default_security_group_of_any_vpc_is_never_a_finding(env):
+    seed(env.store, target())
+    search = Pages({"Resources": [re_item("arn:aws:ec2:us-east-1:111122223333:security-group/sg-vpcdefault", "ec2:security-group"),
+                                  re_item("arn:aws:ec2:us-east-1:111122223333:security-group/sg-app", "ec2:security-group")]})
+    ec2 = default_ec2()
+    # Only the lookup that is not scoped to the default VPC returns it: it is the default group of some other VPC.
+    ec2.describe_security_groups = lambda **kw: {"SecurityGroups": [] if any(f["Name"] == "vpc-id" for f in kw.get("Filters") or [])
+                                                  else [{"GroupId": "sg-vpcdefault", "GroupName": "default"}]}
+    session = FakeSession(indexes=[{"Region": REGION, "Type": "LOCAL"}], search=search, ec2=ec2)
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    assert [f.resource_id for f in unmanaged(env.store)] == ["sg-app"]
+    assert region_row(summary)["excluded"] == {"default_security_group": 1}
+
+
+def test_a_failing_default_security_group_lookup_concludes_nothing_about_security_groups(env):
+    seed(env.store, target())
+    search = Pages({"Resources": [re_item("arn:aws:ec2:us-east-1:111122223333:security-group/sg-x", "ec2:security-group"),
+                                  re_item("arn:aws:s3:::bucket-a", "s3:bucket")]})
+    calls = []
+
+    def describe(**kwargs):
+        calls.append(kwargs)
+        if {"Name": "vpc-id", "Values": ["vpc-default"]} in (kwargs.get("Filters") or []):
+            return {"SecurityGroups": []}
+        raise client_error("UnauthorizedOperation", "DescribeSecurityGroups")
+
+    ec2 = default_ec2()
+    ec2.describe_security_groups = describe
+    session = FakeSession(indexes=[{"Region": REGION, "Type": "LOCAL"}], search=search, ec2=ec2)
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    assert [f.resource_id for f in unmanaged(env.store)] == ["bucket-a"]
+    assert any("default security group lookup" in e for e in region_row(summary)["errors"])
+
+
+def test_platform_resources_are_recognized_by_project_tag_and_log_group_path(env):
+    seed(env.store, target())
+    search = Pages({"Resources": [
+        re_item("arn:aws:ec2:us-east-1:111122223333:security-group/sg-platform", "ec2:security-group", tags={"Project": "ballast-platform"}),
+        re_item("arn:aws:logs:us-east-1:111122223333:log-group:/ecs/ballast-platform:*", "logs:log-group"),
+        re_item("arn:aws:logs:us-east-1:111122223333:log-group:/ecs/other:*", "logs:log-group"),
+    ]})
+    session = FakeSession(indexes=[{"Region": REGION, "Type": "LOCAL"}], search=search)
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    assert [f.resource_id for f in unmanaged(env.store)] == ["/ecs/other"]
+    assert region_row(summary)["excluded"] == {"ballast": 2}
+
+
+def test_the_state_bucket_of_an_onboarded_target_is_not_a_finding(env):
+    seed(env.store, target(state_locator="s3://acme-tfstate/infra/terraform.tfstate"))
+    search = Pages({"Resources": [re_item("arn:aws:s3:::acme-tfstate", "s3:bucket"), re_item("arn:aws:s3:::acme-orphan", "s3:bucket")]})
+    session = FakeSession(indexes=[{"Region": REGION, "Type": "LOCAL"}], search=search)
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    assert [f.resource_id for f in unmanaged(env.store)] == ["acme-orphan"]
+    assert region_row(summary)["excluded"] == {"state_bucket": 1}
 
 
 def test_resource_explorer_is_used_only_with_a_local_index_in_the_region(env):

@@ -342,6 +342,10 @@ class RegionInventory:
     errors: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     default_vpc_ids: set[str] = field(default_factory=set)
+    #: EBS volumes attached to an instance: they are part of that instance (root or block devices), not resources of their own.
+    attached_volume_ids: set[str] = field(default_factory=set)
+    #: The ``default`` security group AWS creates in every VPC. It is never a resource of its own.
+    default_security_group_ids: set[str] = field(default_factory=set)
 
 
 def _scoped_kinds(home: bool) -> list[ResourceKind]:
@@ -450,6 +454,24 @@ def _default_vpc_ids(session: Any) -> set[str]:
     return ids
 
 
+def _attached_volume_ids(session: Any) -> set[str]:
+    """Ids of the EBS volumes attached to an instance in this region."""
+    client = session.client("ec2", config=_CLIENT_CONFIG)
+    ids: set[str] = set()
+    for page in _pages(client.describe_volumes, Filters=[{"Name": "attachment.status", "Values": ["attached", "attaching"]}]):
+        ids |= {v["VolumeId"] for v in page.get("Volumes") or [] if v.get("VolumeId") and v.get("Attachments")}
+    return ids
+
+
+def _default_security_group_ids(session: Any) -> set[str]:
+    """Ids of the ``default`` security group of every VPC in this region."""
+    client = session.client("ec2", config=_CLIENT_CONFIG)
+    ids: set[str] = set()
+    for page in _pages(client.describe_security_groups, Filters=[{"Name": "group-name", "Values": ["default"]}]):
+        ids |= {g["GroupId"] for g in page.get("SecurityGroups") or [] if g.get("GroupId") and g.get("GroupName", "default") == "default"}
+    return ids
+
+
 def scan_region(session: Any, account: str, region: str, home: bool) -> RegionInventory:
     """Live inventory of one account and region: Resource Explorer when it has a local index here, else Cloud Control.
 
@@ -478,6 +500,16 @@ def scan_region(session: Any, account: str, region: str, home: bool) -> RegionIn
         # Without the default VPC's ids its resources would look unmanaged: conclude nothing about those types.
         inventory.failed_types |= _DEFAULT_VPC_KINDS
         inventory.errors.append(f"default VPC lookup: {_describe_error(exc)}")
+    try:
+        inventory.attached_volume_ids = _attached_volume_ids(session)
+    except (ClientError, BotoCoreError, InventoryError) as exc:
+        inventory.failed_types.add("AWS::EC2::Volume")
+        inventory.errors.append(f"attached volume lookup: {_describe_error(exc)}")
+    try:
+        inventory.default_security_group_ids = _default_security_group_ids(session)
+    except (ClientError, BotoCoreError, InventoryError) as exc:
+        inventory.failed_types.add("AWS::EC2::SecurityGroup")
+        inventory.errors.append(f"default security group lookup: {_describe_error(exc)}")
     return inventory
 
 
@@ -536,8 +568,11 @@ def _is_reserved_role(res: LiveResource) -> bool:
 class Exclusions:
     """The reasons a live resource is never a finding. ``reason`` returns the first that applies, or None."""
 
-    def __init__(self, settings: Settings, ignores: list[DiscoveryIgnore], now: datetime) -> None:
+    def __init__(
+        self, settings: Settings, ignores: list[DiscoveryIgnore], now: datetime, state_buckets: frozenset[str] = frozenset(),
+    ) -> None:
         self.prefix = settings.role_prefix or "ballast-"
+        self.state_buckets = state_buckets
         self.patterns = [p for p in settings.discovery_exclude_patterns if p]
         self.ignores = [i for i in ignores if ignore_is_active(i, now)]
 
@@ -553,12 +588,22 @@ class Exclusions:
                 return ignore
         return None
 
-    def reason(self, res: LiveResource, default_vpc_ids: set[str]) -> str | None:
+    def reason(
+        self, res: LiveResource, default_vpc_ids: set[str], attached_volume_ids: set[str] | frozenset[str] = frozenset(),
+        default_security_group_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> str | None:
         if res.kind.cfn_type in _DEFAULT_VPC_KINDS and res.identifier in default_vpc_ids:
             return "default_vpc"
+        if res.kind.cfn_type == "AWS::EC2::SecurityGroup" and res.identifier in default_security_group_ids:
+            return "default_security_group"
+        if res.kind.cfn_type == "AWS::EC2::Volume" and res.identifier in attached_volume_ids:
+            return "attached_volume"
+        if res.kind.cfn_type == "AWS::S3::Bucket" and res.identifier in self.state_buckets:
+            return "state_bucket"
         if _is_reserved_role(res):
             return "service_linked_role"
-        if any(n.startswith(self.prefix) for n in res.names()) or "ballast:managed" in res.tags:
+        if (any(n.startswith(self.prefix) or f"/{self.prefix}" in n for n in res.names()) or "ballast:managed" in res.tags
+                or str(res.tags.get("Project") or "").startswith(self.prefix)):
             return "ballast"
         if "aws:cloudformation:stack-id" in res.tags:
             return "cloudformation"
@@ -857,7 +902,7 @@ def _process_region(
             row["managed"] += 1
             verdict[res.key] = ("adopted", matched)
             continue
-        reason = exclusions.reason(res, inventory.default_vpc_ids)
+        reason = exclusions.reason(res, inventory.default_vpc_ids, inventory.attached_volume_ids, inventory.default_security_group_ids)
         if reason:
             row["excluded"][reason] = row["excluded"].get(reason, 0) + 1
             verdict[res.key] = ("excluded", reason)
@@ -923,7 +968,10 @@ def discover(
     scopes = resolve_scopes(settings, targets, scope.get("account_id"), scope.get("region"))
     snapshots = store.list_managed_inventory_snapshots()
     index = ManagedIndex(store.list_managed_resources(), targets, settings.aws_region)
-    exclusions = Exclusions(settings, store.list_discovery_ignores(include_expired=True), now)
+    state_buckets = frozenset(
+        m.group(1) for t in targets if (m := re.match(r"s3://([^/]+)/", str(t.get("state_locator") or "")))
+    )
+    exclusions = Exclusions(settings, store.list_discovery_ignores(include_expired=True), now, state_buckets)
     summary: dict[str, Any] = {"scope": {"account_id": scope.get("account_id"), "region": scope.get("region")},
                                "regions": [], "skipped_accounts": [], "errors": [], "totals": {}}
     budget = [MAX_ATTRIBUTIONS_PER_RUN]
