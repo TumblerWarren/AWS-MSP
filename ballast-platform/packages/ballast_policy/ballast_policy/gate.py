@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-from .adoption import adoption_findings, at, equivalent, known, leaves
+from .adoption import MISSING, adoption_findings, at, equivalent, known, leaves
 from .changeset import ChangeSet, ResourceChange, _path_is_marked, terraform_plan_to_changeset
 from .drift import drift_hash
 from .plan import canonical_ordered
@@ -36,6 +36,14 @@ TASK_CODIFY_STATE = "codify_state"
 TASK_KINDS = (TASK_ADOPT, TASK_CODIFY_STATE)
 # Rules that keep blocking in update mode, where every other failed check is downgraded to a review item.
 BLOCKING_IN_UPDATE = frozenset({"STALE_COMMIT", "ADOPT_EXCLUSIVE", "CODIFY_STATE_NOOP", "CODIFY_STATE_EXCLUSIVE"})
+
+# Attributes an Adopt PR may add in the in-place update that Terraform plans next to an import. The provider leaves
+# these null in state after an import (tags stay empty when the provider has default_tags), or they are Terraform-only
+# flags with no AWS effect, so the first apply writes them. Only additions count: see ``_adopt_additive_paths``.
+ADOPT_ADDITIVE_ATTRIBUTES = frozenset({
+    "tags", "tags_all", "force_destroy", "force_detach_policies", "skip_destroy", "apply_immediately",
+    "skip_final_snapshot", "delete_automated_backups", "user_data_replace_on_change", "timeouts",
+})
 
 # Never destroy or replace these in automated reconciliation.
 # Exact AWS and AWSCC (Cloud Control API) stateful/critical resource types.
@@ -385,6 +393,37 @@ def _import_update_approved(c: ResourceChange, expected_values: list[dict[str, A
     return True
 
 
+def _adopt_additive_paths(c: ResourceChange) -> tuple[list[str] | None, str]:
+    """Paths an import's in-place update adds, when every changed path is additive and allow-listed.
+
+    Returns ``(paths, "")``, or ``(None, reason)`` for anything else. Fails closed when the before/after values
+    are missing, masked or unknown, because a change cannot then be shown to be additive.
+    """
+    if not isinstance(c.before, dict) or not isinstance(c.after, dict) or not c.before or not c.after:
+        return None, "before/after values are unavailable"
+    if c.after_unknown_paths:
+        return None, "planned values are unknown"
+    if not known(c.before) or not known(c.after):
+        return None, "before/after values are masked"
+    changed = list(leaves(c.before, c.after))
+    if not changed:
+        return None, "an update is planned but no attribute difference is visible"
+    sensitive = c.before_sensitive_paths + c.after_sensitive_paths
+    paths: list[str] = []
+    for path in changed:
+        label = ".".join(path)
+        if not path or path[0] not in ADOPT_ADDITIVE_ATTRIBUTES:
+            return None, f"{label or 'a change'} is not an allow-listed attribute"
+        if _path_is_marked(sensitive, path):
+            return None, f"{label} is sensitive"
+        if at(c.before, path) not in (MISSING, None):
+            return None, f"{label} changes an existing value"
+        if at(c.after, path) in (MISSING, None):
+            return None, f"{label} has no planned value"
+        paths.append(label)
+    return sorted(paths), ""
+
+
 def verification_unresolved(plan: ChangeSet | dict[str, Any], allowed: Iterable[str] = ()) -> list[str]:
     """List pending operations and drift. An empty scope means the entire unit.
 
@@ -461,8 +500,10 @@ def evaluate(
     which never blocks and is listed first in the PR output. ``collateral`` gates an environment the engineer
     did not select: every planned change there is a ``review`` item, except the hard blocks.
 
-    ``exclusive_import`` gates an Adopt PR: the only change the PR introduces is one pure import at the approved
-    address and type (``ADOPT_EXCLUSIVE``). ``codify_state`` gates a PR that writes the missing block of a
+    ``exclusive_import`` gates an Adopt PR: the only change the PR introduces is one import at the approved
+    address and type (``ADOPT_EXCLUSIVE``). Terraform may plan an in-place update next to it, but only when every
+    changed path is an addition on ``ADOPT_ADDITIVE_ATTRIBUTES`` (reported by ``ADOPT_ADDITIVE_ONLY``).
+    ``codify_state`` gates a PR that writes the missing block of a
     resource the state already tracks: every approved address plans as a no-op (``CODIFY_STATE_NOOP``) and the
     PR introduces no change anywhere else (``CODIFY_STATE_EXCLUSIVE``). These rules keep blocking in update mode.
     """
@@ -482,6 +523,9 @@ def evaluate(
     import_specs = _normalize_import_specs(allowed_imports)
     create_specs = _normalize_create_specs(approved_creates)
     checks: list[Check] = []
+    # Adopt: approved import addresses whose in-place update only adds allow-listed attributes, and why others fail.
+    additive_imports: dict[tuple[str, str], list[str]] = {}
+    additive_rejections: dict[tuple[str, str], str] = {}
 
     all_changes = list(cs.resource_changes)
     changes = [c for c in all_changes if not c.is_noop]
@@ -770,6 +814,16 @@ def evaluate(
                 matched_import_indices.add(m_idx)
                 if c.is_update:
                     spec = import_specs[m_idx]
+                    if (
+                        exclusive_import and not collateral and len(import_specs) == 1
+                        and spec["address"] and spec["resource_type"] and c.actions in (("update",), ("import", "update"))
+                    ):
+                        # An Adopt import may add allow-listed attributes. That is reported by ADOPT_ADDITIVE_ONLY.
+                        additive, why = _adopt_additive_paths(c)
+                        if additive is not None:
+                            additive_imports[c.instance_key] = additive
+                            continue
+                        additive_rejections[c.instance_key] = why
                     if spec["address"] and spec["resource_type"] and _import_update_approved(c, expected_val_list):
                         import_updates.append(c.address)
                     else:
@@ -855,27 +909,37 @@ def evaluate(
             for c in pr_introduced:
                 if (
                     approved_one and not collateral and c.is_import and not c.importing_unknown
-                    and not c.is_move and c.actions in (("import",), ("no-op",))
-                    and _match_import_spec(c, import_specs) is not None
+                    and not c.is_move and _match_import_spec(c, import_specs) is not None
                 ):
-                    pure_imports.append(c.address)
-                else:
-                    offenders.append(f"{c.address} ({'+'.join(c.actions)})")
+                    if c.actions in (("import",), ("no-op",)) or c.instance_key in additive_imports:
+                        pure_imports.append(c.address)
+                        continue
+                why = additive_rejections.get(c.instance_key)
+                offenders.append(f"{c.address} ({'+'.join(c.actions)}{': ' + why if why else ''})")
             offenders += [f"{address} (baseline change cleared)" for address in pr_cleared_baseline]
             offenders += changed_outputs
             problems = []
             if not collateral and not approved_one:
                 problems.append("The approval must name exactly one import with its address and resource type.")
             if not collateral and len(pure_imports) != 1:
-                problems.append("The PR plan must introduce exactly one pure import at the approved address and type.")
+                problems.append(
+                    "The PR plan must introduce exactly one pure import at the approved address and type, "
+                    "optionally with an in-place update that only adds allow-listed attributes."
+                )
             if offenders:
                 problems.append("The PR introduces other changes.")
             checks.append(
                 Check("ADOPT_EXCLUSIVE", "fail", " ".join(problems), sorted(set(offenders or pure_imports)))
                 if problems
-                else Check("ADOPT_EXCLUSIVE", "pass", "The PR introduces exactly one pure import and nothing else.",
+                else Check("ADOPT_EXCLUSIVE", "pass", "The PR introduces exactly one import and nothing else.",
                            pure_imports)
             )
+            if additive_imports and not problems:
+                checks.append(Check(
+                    "ADOPT_ADDITIVE_ONLY", "warn",
+                    "The first apply adds these attributes to the imported resource in AWS. Nothing existing changes.",
+                    sorted(path for paths in additive_imports.values() for path in paths),
+                ))
 
         if codify_state:
             # The resource already exists in state. Declaring it must plan no change for it and none elsewhere.
@@ -1151,14 +1215,17 @@ def evaluate(
         hash_cs = evidence_cs if evidence_cs.redacted else redact_changeset(evidence_cs)
         actual_hash = drift_hash(hash_cs, allowed_set)
         if actual_hash != expected_drift_hash:
-            checks.append(
-                Check(
-                    "STALE_EVIDENCE",
-                    "fail",
-                    "Live drift differs from the evidence the engineer approved.",
-                    sorted(allowed_set),
+            if allowed_set and allowed_set <= {address for address, _ in additive_imports}:
+                pass  # The only drift is the additive import update, which ADOPT_ADDITIVE_ONLY already reports.
+            else:
+                checks.append(
+                    Check(
+                        "STALE_EVIDENCE",
+                        "fail",
+                        "Live drift differs from the evidence the engineer approved.",
+                        sorted(allowed_set),
+                    )
                 )
-            )
         else:
             checks.append(Check("STALE_EVIDENCE", "pass", "Live drift matches the approved evidence."))
 

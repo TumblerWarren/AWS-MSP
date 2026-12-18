@@ -244,8 +244,9 @@ CloudFormation.
    equal the approval, exactly one added `resource` block at that address, no other added `resource`, `module` or `data`
    block. Failure stops the batch before a PR is opened.
 5. Gate: `task_kind == "adopt"` in the approval record sets `exclusive_import=True` in `ballast_policy.gate.evaluate`.
-   With it, the PR plan must contain exactly one change introduced by the PR, a pure import (`("import",)` or `no-op`
-   with `importing`) at the approved address and type. Any other introduced change, including `import+update`, output
+   With it, the PR plan must contain exactly one change introduced by the PR, an import (`("import",)` or `no-op`
+   with `importing`) at the approved address and type, optionally with an in-place update that only adds allow-listed
+   attributes (see the implementation notes). Any other introduced change, including any other `import+update`, output
    changes, moves and collateral environments, is a fail (`ADOPT_EXCLUSIVE`).
 6. After merge, the repository's own deploy workflow applies the import. The next scan's managed inventory contains the
    resource and the next discovery run resolves the finding.
@@ -315,6 +316,18 @@ Feature 4 and state ahead of code:
 - Update IaC for state ahead of code (`task_kind = "codify_state"`) gets its own PR group and supports root-module
   addresses without an index on Terraform and OpenTofu. Module-nested or indexed addresses and Terragrunt return 409.
 - A revised Adopt or codify PR skips the static check (the blocks already exist); the blocking gate rules still apply.
+- Adopt tolerates the in-place update Terraform plans next to a real import (found in live testing: `force_destroy`,
+  `tags` that the provider leaves empty after import when it has `default_tags`, and `tags_all.ManagedBy`). The approved
+  address may plan `import`, `no-op`, `update` or `import+update` when every changed leaf path is additive: its top-level
+  attribute is in `ADOPT_ADDITIVE_ATTRIBUTES` (`tags`, `tags_all`, `force_destroy`, `force_detach_policies`,
+  `skip_destroy`, `apply_immediately`, `skip_final_snapshot`, `delete_automated_backups`,
+  `user_data_replace_on_change`, `timeouts`), the `before` value is null or absent (per key for `tags` and `tags_all`)
+  and the `after` value is non-null. Any other path, a changed or removed value, or any change on another address stays
+  a fail. The rule fails closed when before/after are missing or empty, masked by redaction (`(sensitive)` anywhere in
+  the change, which also covers an imported resource with a secret attribute such as `user_data`), unknown after apply,
+  or when the update shows no visible difference. When the additions are accepted, `IMPORT_WITH_UPDATE` and
+  `STALE_EVIDENCE` are not emitted for the approved address, and `ADOPT_ADDITIVE_ONLY` (`warn`) lists the paths the
+  first apply writes in AWS, for example `tags_all.ManagedBy`.
 
 Not done yet:
 - No live run against AWS or GitHub. The CloudTrail, Resource Explorer, Cloud Control and GitHub run listing calls are
