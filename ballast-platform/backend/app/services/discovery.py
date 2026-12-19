@@ -942,6 +942,7 @@ def _process_region(
             _resolve(store, finding, "adopted", f"{finding.resource_id} is now managed by a target's state.",
                      details={"targets": sorted({m.target_id for m in detail}), "addresses": sorted({m.address for m in detail})})
             row["resolved"]["adopted"] += 1
+            context["adopted"].append(finding)
         elif what == "excluded":
             ignored = detail == "discovery_ignore"
             _resolve(store, finding, "unmanaged_ignored" if ignored else "unmanaged_excluded",
@@ -956,11 +957,27 @@ def _process_region(
     return row
 
 
+def _notify_adopted(store: Store, on_adopted: Callable[[Finding], Any], finding: Finding) -> None:
+    """Tell the caller that a finding resolved as adopted. A failure is logged and audited, never raised."""
+    try:
+        on_adopted(finding)
+    except Exception as exc:
+        logger.exception("Follow-up for the adopted finding %s failed", finding.id)
+        try:
+            store.record_audit(finding.id, "adopt_cleanup_skipped", f"Adopt cleanup skipped: unexpected {type(exc).__name__}.",
+                               actor="discovery", details={"reason": f"Unexpected {type(exc).__name__}."})
+        except Exception:
+            logger.exception("Could not audit the failed follow-up for %s", finding.id)
+
+
 def discover(
     store: Store, settings: Settings, scope: dict[str, Any] | None = None, *, session_factory: _SESSION_FACTORY | None = None,
-    now: datetime | None = None,
+    now: datetime | None = None, on_adopted: Callable[[Finding], Any] | None = None,
 ) -> dict[str, Any]:
-    """Run discovery over the active targets' accounts and regions and return the run summary. See the module docstring."""
+    """Run discovery over the active targets' accounts and regions and return the run summary. See the module docstring.
+
+    ``on_adopted`` is called once for every finding this run resolved as ``adopted``, after all regions are done. The
+    run never fails because of it."""
     scope = scope or {}
     now = _as_utc(now or _utcnow())
     factory = session_factory or readonly_session
@@ -975,6 +992,7 @@ def discover(
     summary: dict[str, Any] = {"scope": {"account_id": scope.get("account_id"), "region": scope.get("region")},
                                "regions": [], "skipped_accounts": [], "errors": [], "totals": {}}
     budget = [MAX_ATTRIBUTIONS_PER_RUN]
+    adopted: list[Finding] = []
     for account, entry in scopes.items():
         problems = coverage_problems(settings, entry["targets"], snapshots, now)
         if problems:
@@ -986,7 +1004,7 @@ def discover(
         home = _home_region(settings, entry["all_regions"])
         context = {
             "index": index, "exclusions": exclusions, "all_targets": targets,
-            "targets": [t for t in entry["targets"]],
+            "targets": [t for t in entry["targets"]], "adopted": adopted,
         }
         for region in entry["regions"]:
             try:
@@ -998,6 +1016,8 @@ def discover(
                 row = {"account_id": account, "region": region, "status": "error", "errors": [_describe_error(exc)]}
             summary["regions"].append(row)
             summary["errors"] += [{"account_id": account, "region": region, "message": m} for m in row.get("errors", [])]
+    for finding in adopted if on_adopted else ():
+        _notify_adopted(store, on_adopted, finding)
     regions = summary["regions"]
     summary["totals"] = {
         "accounts_scanned": len({r["account_id"] for r in regions if r["status"] == "scanned"}),
@@ -1018,10 +1038,11 @@ def start_run(store: Store, scope: dict[str, Any] | None = None) -> Any:
 def execute_run(
     store: Store, settings: Settings, run_id: str, scope: dict[str, Any] | None = None, *,
     session_factory: _SESSION_FACTORY | None = None, now: datetime | None = None,
+    on_adopted: Callable[[Finding], Any] | None = None,
 ) -> dict[str, Any]:
     """Do the work of a run that ``start_run`` created and close its record. Never raises."""
     try:
-        summary = discover(store, settings, scope, session_factory=session_factory, now=now)
+        summary = discover(store, settings, scope, session_factory=session_factory, now=now, on_adopted=on_adopted)
     except Exception as exc:
         logger.exception("Discovery run %s failed", run_id)
         store.finish_discovery_run(run_id, "failed", {"scope": scope or {}}, error=_describe_error(exc))

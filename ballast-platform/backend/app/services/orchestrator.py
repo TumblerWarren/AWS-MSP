@@ -86,7 +86,7 @@ from .approval_storage import approval_storage_error, canonical_json
 from .aws_session import readonly_session
 from .change_source import attribute_finding
 from . import patch_tasks
-from .patch_tasks import TASK_ADOPT, TASK_CODIFY_STATE
+from .patch_tasks import TASK_ADOPT, TASK_ADOPT_CLEANUP, TASK_CODIFY_STATE
 from .restore_authorization import issue_restore_authorization
 from .scan_evidence import normalize_legacy_evidence, normalize_typed_evidence, persisted_restore_evidence
 
@@ -106,6 +106,7 @@ TASK_ENGINE_REFUSAL = (
     "targets are not supported yet."
 )
 RESTORE_RUN_LOOKUP_DEADLINE_SECONDS = 900
+ADOPT_CLEANUP_MAX_FILES = 200  # configuration files read from a root module to find the import block
 
 
 def _utcnow() -> datetime:
@@ -2209,9 +2210,9 @@ class Orchestrator:
     @staticmethod
     def _patch_task(task_kind: str, finding: Finding, meta: dict[str, Any]) -> dict[str, Any]:
         """What the static check holds the patch to: the approved address, and for Adopt the approved import."""
-        if task_kind == TASK_ADOPT:
-            spec = (meta.get("allowed_imports") or [{}])[0]
-            return {"kind": TASK_ADOPT, "address": spec.get("address"), "import_id": spec.get("import_id")}
+        if task_kind in (TASK_ADOPT, TASK_ADOPT_CLEANUP):
+            spec = ((meta.get("allowed_imports") if task_kind == TASK_ADOPT else meta.get("removed_imports")) or [{}])[0]
+            return {"kind": task_kind, "address": spec.get("address"), "import_id": spec.get("import_id")}
         return {"kind": TASK_CODIFY_STATE, "address": finding.address}
 
     @staticmethod
@@ -2432,6 +2433,162 @@ class Orchestrator:
             "pr_url": remediation.pr_url if remediation else None,
             "operation_phase": operation.get("phase"),
         }
+
+    @staticmethod
+    def _adopt_import_specs(remediations: list[Remediation]) -> list[dict[str, Any]]:
+        """The approved imports of the Adopt PRs this finding opened (``task_kind = "adopt"``), without duplicates."""
+        specs: dict[tuple[str, str], dict[str, Any]] = {}
+        for rem in remediations:
+            try:
+                record = json.loads(rem.approval_record_json or "{}")
+            except ValueError:
+                continue
+            imports = record.get("allowed_imports") if isinstance(record, dict) else None
+            if not isinstance(record, dict) or record.get("task_kind") != TASK_ADOPT or not isinstance(imports, list):
+                continue
+            for spec in imports:
+                if isinstance(spec, dict) and all(isinstance(spec.get(k), str) and spec[k]
+                                                  for k in ("import_id", "resource_type", "address")):
+                    specs[(spec["address"], spec["import_id"])] = {
+                        k: spec[k] for k in ("import_id", "resource_type", "address")}
+        return list(specs.values())
+
+    async def cleanup_adopted_import(self, finding_id: str) -> dict[str, Any]:
+        """Open one PR that deletes the import block an Adopt PR left in the repository. Never raises.
+
+        Discovery calls this after it resolved an unmanaged finding as ``adopted``. A finding with no Adopt PR of ours is
+        ignored. Otherwise the outcome is audited on the finding: ``adopt_cleanup_opened`` (with the PR number),
+        ``adopt_cleanup_not_needed`` (the default branch no longer declares the import) or ``adopt_cleanup_skipped``
+        (with the reason: nothing is changed). It is deterministic code: the root module is read through GitHub, the one
+        matching ``import`` block is cut out, and the PR carries an ``adopt_cleanup`` approval that the gate holds to
+        deleting that block and planning no change. Opened and not-needed results are final: a second call does nothing.
+
+        Returns ``{"outcome": "ignored" | "opened" | "not_needed" | "skipped", ...}``.
+        """
+        try:
+            return await self._open_adopt_cleanup(finding_id)
+        except Exception as exc:  # discovery calls this: nothing may escape it
+            logger.exception("Adopt cleanup failed for %s", finding_id)
+            reason = str(exc.detail) if isinstance(exc, HTTPException) else f"Unexpected {type(exc).__name__}."
+            with suppress(Exception):
+                self.store.record_audit(finding_id, "adopt_cleanup_skipped", f"Adopt cleanup skipped: {reason}",
+                                        actor="discovery", details={"reason": reason})
+            return {"outcome": "skipped", "reason": reason}
+
+    async def _open_adopt_cleanup(self, finding_id: str) -> dict[str, Any]:
+        finding = self.store.get_finding(finding_id)
+        if not finding or finding.drift_kind != "unmanaged_resource" or finding.status != "resolved":
+            return {"outcome": "ignored"}
+        events = {event.event_type for event in self.store.list_audit(finding.id)}
+        if "adopted" not in events or events & {"adopt_cleanup_opened", "adopt_cleanup_not_needed"}:
+            return {"outcome": "ignored"}
+        specs = self._adopt_import_specs(self.store.list_remediations(finding.id))
+        if not specs:
+            return {"outcome": "ignored"}  # the resource was imported some other way
+
+        def record(event: str, summary: str, **details: Any) -> None:
+            self.store.record_audit(finding.id, event, summary, actor="discovery", details=details)
+
+        def skip(reason: str, **details: Any) -> dict[str, Any]:
+            record("adopt_cleanup_skipped", f"Adopt cleanup skipped: {reason}", reason=reason, **details)
+            return {"outcome": "skipped", "reason": reason}
+
+        managed = {row.address for row in self.store.list_managed_resources(target_id=finding.target_id)} \
+            if finding.target_id else set()
+        chosen = [spec for spec in specs if spec["address"] in managed]
+        if len(chosen) != 1:
+            return skip(f"Expected exactly one adopted address in the target's state, found {len(chosen)}.")
+        spec = chosen[0]
+        address, import_id = spec["address"], spec["import_id"]
+        target = self.store.get_target(finding.target_id)
+        if not target or target.get("status") != "verified":
+            return skip("The target is no longer active and verified.")
+        if (target.get("engine") or "terraform") not in patch_tasks.HCL_ENGINES:
+            return skip(TASK_ENGINE_REFUSAL.format(task="Adopt cleanup"))
+        if not self.settings.github_configured:
+            return skip("GitHub is not configured.")
+        reviewed = target.get("reviewed_scan_identity")
+        observation = self.store.latest_state_observation(target["id"])
+        if not reviewed or not observation or not observation.commit_sha:
+            return skip("The target has no reviewed scan to bind the cleanup PR to.")
+        state = reviewed.get("state") or {}
+        bound = finding.model_copy(update={
+            "repo": target.get("repo") or finding.repo, "root_dir": target.get("root_dir") or finding.root_dir,
+            "workspace": (target.get("workspace") or "default").strip() or "default",
+            "target_id": target["id"], "engine": target.get("engine") or "terraform",
+            "commit_sha": observation.commit_sha,
+            "state_lineage": state.get("lineage") or observation.lineage,
+            "state_serial": state.get("serial") if state else observation.serial,
+            "state_digest": state.get("digest") if state else observation.state_digest,
+            "reviewed_identity_json": json.dumps(reviewed, sort_keys=True),
+        })
+        gh = self._gh_for_finding(bound)
+        branch = f"ballast/drift-fix-adopt-cleanup-{finding.id}"
+        existing = await gh.find_branch_pull_request(branch)
+        if existing:  # an earlier attempt opened it and was interrupted before it could say so
+            record("adopt_cleanup_opened", f"Adopt cleanup PR #{existing['number']} already exists for {address}.",
+                   pr_number=existing["number"], pr_url=existing.get("html_url"), branch=branch, address=address,
+                   import_id=import_id, state=existing.get("state"))
+            return {"outcome": "opened", "pr_number": existing["number"], "pr_url": existing.get("html_url")}
+
+        head = await gh.get_branch_head(gh.default_branch)
+        if not head:
+            return skip(f"The branch {gh.default_branch} was not found.")
+        try:
+            files = await self._read_root_module(gh, bound.root_dir, head)
+            edit = patch_tasks.plan_import_removal(files, address, import_id)
+        except patch_tasks.ImportCleanupError as exc:
+            return skip(str(exc), address=address, import_id=import_id)
+        if edit is None:
+            record("adopt_cleanup_not_needed", f"{gh.default_branch} no longer declares the import for {address}.",
+                   address=address, import_id=import_id, head_sha=head)
+            return {"outcome": "not_needed"}
+        if head != bound.commit_sha:
+            return skip(f"{gh.default_branch} moved since the last reviewed scan. A fresh scan is needed.",
+                        head_sha=head, scanned_sha=bound.commit_sha)
+        path, updated = edit
+
+        with tempfile.TemporaryDirectory(prefix="ballast-cleanup-") as tmp:
+            work = Path(tmp) / "repo"
+            try:
+                await run_in_threadpool(self._prepare_repo_workspace, work, branch, bound)
+                file = work / path
+                if file.is_symlink() or not file.is_file() or file.read_bytes().decode("utf-8") != files[path]:
+                    return skip(f"{path} changed unexpectedly between reading and checking it out.")
+                file.write_bytes(updated.encode("utf-8"))
+                task = self._patch_task(TASK_ADOPT_CLEANUP, bound, {"removed_imports": [spec]})
+                verified, _ = self._validate_and_scan_patch_files(work, bound.root_dir, task=task)
+                if verified != {path}:
+                    return skip(f"The cleanup edit changed more than {path}.")
+            except (RuntimeError, UnicodeDecodeError, OSError, subprocess.SubprocessError) as exc:
+                return skip(f"The cleanup edit was not applied: {exc}", address=address, import_id=import_id)
+            summary = (f"Deleted the `import` block for `{address}` (`id = \"{import_id}\"`) from `{path}`. "
+                       "The resource is in state, so the plan shows no change.")
+            pr, base_sha, head_sha, _ = await self._commit_push_and_open_pr(
+                work, branch, bound, decided_by="discovery",
+                rationale=f"The import block for {address} did its job once the Adopt PR applied. Remove it.",
+                patch_summary=summary, verified_files=verified, scoped_addresses=[address],
+                approval_meta={"task_kind": TASK_ADOPT_CLEANUP, "removed_imports": [spec]},
+            )
+        record("adopt_cleanup_opened", f"Opened PR #{pr.get('number')} to remove the import block for {address}.",
+               pr_number=pr.get("number"), pr_url=pr.get("html_url"), branch=branch, address=address, import_id=import_id,
+               path=path, base_sha=base_sha, head_sha=head_sha)
+        return {"outcome": "opened", "pr_number": pr.get("number"), "pr_url": pr.get("html_url")}
+
+    async def _read_root_module(self, gh: GitHubClient, root_dir: str, ref: str) -> dict[str, str]:
+        """Every configuration file directly inside the root module at ``ref``, keyed by repository path."""
+        entries = await gh.list_directory(root_dir, ref)
+        paths = sorted(str(entry["path"]) for entry in entries if entry.get("type") == "file" and entry.get("path")
+                       and str(entry.get("name", "")).endswith(patch_tasks._CONFIG_SUFFIXES))
+        if len(paths) > ADOPT_CLEANUP_MAX_FILES:
+            raise patch_tasks.ImportCleanupError("The root module has too many configuration files to check.")
+        files: dict[str, str] = {}
+        for path in paths:
+            text = await gh.read_file(path, ref)
+            if text is None:
+                raise patch_tasks.ImportCleanupError(f"{path} disappeared while reading the root module.")
+            files[path] = text
+        return files
 
     async def decide_update_terraform(
         self,
@@ -2970,7 +3127,9 @@ class Orchestrator:
             )
         if meta.get("repository_decisions"):
             approval_record["repository_decisions"] = meta["repository_decisions"]
-        if self.settings.operation_table:
+        if meta.get("removed_imports"):
+            approval_record["removed_imports"] = meta["removed_imports"]
+        if self.settings.operation_table and task_kind != TASK_ADOPT_CLEANUP:  # a cleanup PR has no operation journal entry
             approval_record["operation_table"] = self.settings.operation_table
         verified_target = self._verified_target_for(finding)
         if finding.target_id and not verified_target:
@@ -3047,6 +3206,8 @@ class Orchestrator:
             return f"Adopt {record['allowed_imports'][0]['address']} into Terraform ({finding_id})"
         if record.get("task_kind") == TASK_CODIFY_STATE:
             return f"Declare {finding.address} in Terraform ({finding_id})"
+        if record.get("task_kind") == TASK_ADOPT_CLEANUP and (record.get("removed_imports") or [{}])[0].get("address"):
+            return f"Remove the import block for {record['removed_imports'][0]['address']} ({finding_id})"
         return f"Reconcile drift on {finding.address} ({finding_id})"
 
     async def _dispatch_central_pr_plan(

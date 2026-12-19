@@ -817,6 +817,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     # --- Unmanaged-resource discovery ---
+    def cleanup_adopted_import(finding: Finding) -> None:
+        """Runs in the discovery worker thread when a run resolves a finding as adopted. The method never raises."""
+        asyncio.run(orch.cleanup_adopted_import(finding.id))
+
     @app.post("/api/discovery/run", dependencies=[Depends(require_api_token)])
     def start_discovery(
         background: BackgroundTasks, body: DiscoveryRunRequest | None = None, s: Store = Depends(get_store),
@@ -832,6 +836,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(409, {"message": "A discovery run is already active", "run_id": active.id if active else None})
         background.add_task(
             discovery.execute_run, s, cfg, run.id, scope, session_factory=app.state.discovery_session_factory,
+            on_adopted=cleanup_adopted_import,
         )
         return {"run_id": run.id}
 
