@@ -33,6 +33,17 @@ class GitHubClient:
                 raise GitHubError("Could not read workflow file.", status_code=response.status_code)
             return base64.b64decode(response.json()["content"]).decode("utf-8", errors="replace")
 
+    async def list_directory(self, path: str, ref: str) -> list[dict[str, Any]]:
+        """The entries (``name``, ``path``, ``type``) directly inside a repository directory at a revision."""
+        clean = path.strip("/")
+        route = f"{self.base_url}/contents" if clean in ("", ".") else f"{self.base_url}/contents/{clean}"
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(route, headers=self._headers(), params={"ref": ref})
+            if response.status_code != 200:
+                raise GitHubError("Could not list the repository directory.", status_code=response.status_code)
+            entries = response.json()
+            return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+
     async def get_actions_variable(self, name: str) -> str | None:
         """The repository Actions variable's value, or None when it does not exist. Secrets are never read."""
         async with httpx.AsyncClient(timeout=30.0) as client:

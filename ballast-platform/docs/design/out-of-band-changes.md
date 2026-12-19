@@ -271,6 +271,8 @@ CloudFormation.
   account, candidate ranking, resolution, ignore with expiry, one active run.
 - Adopt: prompt branch, static check accept and reject cases, gate `exclusive_import` accept and each reject case,
   engine refusal.
+- Adopt cleanup: block removal accept and refuse cases (position, CRLF, comments, duplicates, missing resource block),
+  idempotence, the discovery hook, and the gate rules `ADOPT_CLEANUP_NOOP` and `ADOPT_CLEANUP_EXCLUSIVE`.
 
 ## Delivery order
 
@@ -328,6 +330,7 @@ Feature 4 and state ahead of code:
   or when the update shows no visible difference. When the additions are accepted, `IMPORT_WITH_UPDATE` and
   `STALE_EVIDENCE` are not emitted for the approved address, and `ADOPT_ADDITIVE_ONLY` (`warn`) lists the paths the
   first apply writes in AWS, for example `tags_all.ManagedBy`.
+- Adopt cleanup (`task_kind = "adopt_cleanup"`): when a discovery run resolves an unmanaged finding as `adopted` and the finding has an Adopt PR of ours (approval record with `task_kind = "adopt"`, whose approved address is in the target's managed inventory), `Orchestrator.cleanup_adopted_import` opens one PR that deletes exactly that `import` block. It is deterministic code, not the patcher. It reads the root module on the default branch through the GitHub client and requires the approved import (`to` and `id`) once and the resource block at the address once. A line-based parser then cuts the block out of its `.tf` or `.tofu` file, and only a plain `to`/`id` block qualifies. The PR uses the Update IaC publication path on `ballast/drift-fix-adopt-cleanup-<finding id>`. Its approval record carries `task_kind`, `removed_imports` and `approved_addresses`, and no `operation_*` keys, because the PR has no operation journal entry. The gate blocks unless the address plans as a no-op (`ADOPT_CLEANUP_NOOP`) and nothing else changes, apart from the no-op import of that address leaving the baseline plan (`ADOPT_CLEANUP_EXCLUSIVE`; collateral environments may change nothing). The outcome is audited on the finding as `adopt_cleanup_opened` (with `pr_number`), `adopt_cleanup_not_needed` (the default branch no longer declares the import) or `adopt_cleanup_skipped` (with the reason, for example a duplicate or oddly shaped block, a missing resource block, a default branch ahead of the last reviewed scan, or a GitHub error). Opened and not-needed are final, so a finding never gets a second cleanup. Discovery calls it after its regions are processed and never fails because of it; a skipped cleanup is not retried. The PR has no `Remediation` row and no Re-run policy gate action.
 
 Not done yet:
 - No live run against AWS or GitHub. The CloudTrail, Resource Explorer, Cloud Control and GitHub run listing calls are
@@ -337,7 +340,7 @@ Not done yet:
 
 Findings from the live test (18-19 December 2026):
 - Platform destroy failed on `ec2:DetachNetworkInterface`. The action was granted, but only under a `Project` resource-tag condition on `arn:aws:ec2:<region>:<account>:*`, and AWS authorizes this call against an untyped resource, so the condition never matched. Template 2026-12-19.1 grants it on `network-interface/*` (tag-conditioned) and on `instance/*` (no tag condition, because the instance may already be terminated). Update the StackSet to this template before the next deploy.
-- Adopt leaves the `import` block in the repository. It is a no-op once the resource is in state. If the state is later emptied (full destroy) and the object is gone, every scan of that root fails with "Cannot import non-existent remote object". Remove the block in a follow-up PR once the finding resolves as adopted. A follow-up could open that PR automatically.
+- Adopt leaves the `import` block in the repository, which later fails every scan with "Cannot import non-existent remote object" once the state is emptied and the object is gone. Discovery now opens a cleanup PR that removes it when the finding resolves as adopted (see the Feature 4 implementation notes).
 - A scan started during or just after an apply can fail once with "Terraform state changed during drift scan". That is the platform's consistency check. A rescan succeeds.
 - Restore AWS runs its plan from an API-token session but stops at `plan_ready`. Only a signed-in engineer session writes the apply authorization, by design.
 - Discovery: Resource Explorer and CloudTrail lag a few minutes behind real changes, so a new resource can take one or two discovery runs to appear.

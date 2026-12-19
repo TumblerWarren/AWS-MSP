@@ -111,7 +111,7 @@ from ballast_policy import (  # noqa: E402
     verification_unresolved,
     to_markdown,
 )
-from ballast_policy.gate import TASK_ADOPT, TASK_CODIFY_STATE  # noqa: E402
+from ballast_policy.gate import TASK_ADOPT, TASK_ADOPT_CLEANUP, TASK_CODIFY_STATE  # noqa: E402
 from ballast_policy.coverage import adoption_coverage, is_pinned_registry_module  # noqa: E402
 from ballast_policy.blast_radius import (  # noqa: E402
     ROLE_TARGET,
@@ -990,6 +990,8 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
             approved_adoptions=approved_adoptions,
             exclusive_import=task_kind == TASK_ADOPT,
             codify_state=task_kind == TASK_CODIFY_STATE,
+            adopt_cleanup=task_kind == TASK_ADOPT_CLEANUP,
+            removed_imports=intent.get("removed_imports") or [],
         )
         try:
             result["blast_radius"] = {
@@ -1000,9 +1002,12 @@ def cmd_pr_gate(target: dict[str, Any]) -> None:
         except (ValueError, KeyError, TypeError):
             result["blast_radius"] = {"role": ROLE_TARGET, "plan_digest": None, "changes": []}
     else:
-        consumer_gate = functools.partial(evaluate, exclusive_import=True) if (
-            intent.get("task_kind") == TASK_ADOPT and engine not in _NON_HCL_GATED
-        ) else evaluate  # an Adopt PR may not change any other environment
+        consumer_gate = functools.partial(
+            evaluate, exclusive_import=intent.get("task_kind") == TASK_ADOPT,
+            adopt_cleanup=intent.get("task_kind") == TASK_ADOPT_CLEANUP,
+        ) if (
+            intent.get("task_kind") in (TASK_ADOPT, TASK_ADOPT_CLEANUP) and engine not in _NON_HCL_GATED
+        ) else evaluate  # an Adopt or Adopt cleanup PR may not change any other environment
         result = evaluate_consumer(eval_target, eval_base, evaluate_fn=consumer_gate) if eval_base is not None else evaluate(eval_target, "update")
     if "approved_adoptions" in intent:
         if engine in _NON_HCL_GATED:

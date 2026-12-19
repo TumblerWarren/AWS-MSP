@@ -1,4 +1,4 @@
-"""Gate rules for the two dedicated approval kinds: Adopt (``exclusive_import``) and codify state."""
+"""Gate rules for the dedicated approval kinds: Adopt (``exclusive_import``), codify state and Adopt cleanup."""
 import copy
 import functools
 import json
@@ -493,9 +493,149 @@ def test_codify_rules_keep_blocking_in_update_mode():
     assert check(result, "CODIFY_STATE_NOOP")["status"] == "fail"
 
 
+# --- Adopt cleanup: the PR that deletes the import block Adopt left behind -------------------------------------
+
+def noop(address=ADDRESS):
+    return row(address, ["no-op"], before=VALUES, after=VALUES)
+
+
+def cleanup(head, baseline=None, *, allowed=(ADDRESS,), removed=(IMPORT,), **kwargs):
+    """The default branch still carries the import (it plans as a no-op import); the PR deletes the block."""
+    return evaluate(redact_plan(head), "update", list(allowed),
+                    baseline_plan=redact_plan(plan(pure_import()) if baseline is None else baseline),
+                    adopt_cleanup=True, removed_imports=list(removed), **kwargs)
+
+
+def cleanup_blocked(result, rule):
+    assert result["decision"] == "block" and check(result, rule)["status"] == "fail"
+    return check(result, rule)
+
+
+@pytest.mark.parametrize("baseline", [
+    plan(pure_import()),                                                   # Terraform plans the import as a no-op import
+    plan(noop()),                                                          # Terraform skips an import that is in state
+])
+def test_cleanup_accepts_the_removal_of_the_import_of_a_resource_that_plans_as_a_noop(baseline):
+    result = cleanup(plan(noop()), baseline)
+    assert result["decision"] == "allow"
+    assert check(result, "ADOPT_CLEANUP_NOOP")["status"] == "pass"
+    assert check(result, "ADOPT_CLEANUP_EXCLUSIVE")["status"] == "pass"
+    assert result["needs_review"] == [] and result["changes"] == []
+
+
+def test_cleanup_leaves_unrelated_baseline_changes_alone():
+    other = row("aws_instance.old", ["update"], before={"id": "i-1", "a": 1}, after={"id": "i-1", "a": 2})
+    result = cleanup(plan(noop(), other), plan(pure_import(), other))
+    assert result["decision"] == "allow"
+
+
+def test_cleanup_accepts_a_typed_changeset_and_an_unredacted_plan():
+    raw = plan(noop())
+    for head in (terraform_plan_to_changeset(redact_plan(raw)), raw):
+        result = evaluate(head, "update", [ADDRESS], baseline_plan=redact_plan(plan(pure_import())),
+                          adopt_cleanup=True, removed_imports=[IMPORT])
+        assert result["decision"] == "allow"
+
+
+@pytest.mark.parametrize("head", [
+    plan(pure_import()),                                                            # the block is still there
+    plan(row(ADDRESS, ["no-op"], importing=IMPORT_ID, before=VALUES, after=VALUES)),
+    plan(row(ADDRESS, ["create"], after=VALUES)),                                   # the resource is not in state
+    plan(row(ADDRESS, ["update"], before=VALUES, after={**VALUES, "bucket": "other"})),
+    plan(row(ADDRESS, ["delete"], before=VALUES)),
+    plan(row(ADDRESS, ["delete", "create"], before=VALUES, after=VALUES)),
+    plan(row(ADDRESS, ["no-op"], before=VALUES, after=VALUES, previous="aws_s3_bucket.old")),
+    plan(),                                                                         # not in the plan at all
+    plan(noop("aws_s3_bucket.elsewhere")),                                          # only another address
+])
+def test_cleanup_rejects_an_address_that_does_not_plan_as_a_noop(head):
+    cleanup_blocked(cleanup(head), "ADOPT_CLEANUP_NOOP")
+
+
+@pytest.mark.parametrize("extra", [
+    row("aws_s3_bucket.new", ["create"], after={"bucket": "x"}),
+    row("aws_instance.web", ["update"], before={"id": "i-1", "a": 1}, after={"id": "i-1", "a": 2}),
+    row("aws_instance.web", ["delete"], before={"id": "i-1"}),
+    row("aws_instance.web", ["delete", "create"], before={"id": "i-1"}, after={"ami": "x"}),
+    row("aws_s3_bucket.imp", ["no-op"], importing="other-bucket", before=VALUES, after=VALUES),
+    row("aws_s3_bucket.moved", ["no-op"], before=VALUES, after=VALUES, previous="aws_s3_bucket.old"),
+    row("aws_s3_bucket.gone", ["forget"], before=VALUES),
+])
+def test_cleanup_rejects_any_other_introduced_change(extra):
+    result = cleanup(plan(noop(), extra))
+    assert cleanup_blocked(result, "ADOPT_CLEANUP_EXCLUSIVE")["addresses"]
+    assert check(result, "ADOPT_CLEANUP_NOOP")["status"] == "pass"
+
+
+def test_cleanup_rejects_output_changes():
+    outputs = {"bucket_name": {"actions": ["create"], "before": None, "after": IMPORT_ID}}
+    assert "output.bucket_name" in cleanup_blocked(cleanup(plan(noop(), outputs=outputs)),
+                                                   "ADOPT_CLEANUP_EXCLUSIVE")["addresses"]
+
+
+@pytest.mark.parametrize("baseline,leaving", [
+    # Another pending change of the default branch disappears with the PR.
+    (plan(pure_import(), row("aws_s3_bucket.other", ["no-op"], importing="other-bucket", before=VALUES, after=VALUES)),
+     "aws_s3_bucket.other"),
+    (plan(pure_import(), row("aws_instance.web", ["delete"], before={"id": "i-1"}, reason="delete_because_no_resource_config")),
+     "aws_instance.web"),
+    # The approved address itself carried more than the bare import.
+    (plan(row(ADDRESS, ["update"], importing=IMPORT_ID, before=VALUES, after={**VALUES, "bucket": "other"})), ADDRESS),
+    (plan(pure_import(actions=("import",))), ADDRESS),                              # the baseline had not found it in state
+    (plan(row(ADDRESS, ["no-op"], importing="another-id", before=VALUES, after=VALUES)), ADDRESS),
+    (plan(row(ADDRESS, ["no-op"], importing=IMPORT_ID, before=VALUES, after=VALUES, previous="aws_s3_bucket.old")), ADDRESS),
+])
+def test_cleanup_rejects_clearing_anything_but_the_noop_import_of_the_approved_address(baseline, leaving):
+    result = cleanup(plan(noop()), baseline)
+    addresses = " ".join(cleanup_blocked(result, "ADOPT_CLEANUP_EXCLUSIVE")["addresses"])
+    assert leaving in addresses and "baseline change cleared" in addresses
+
+
+@pytest.mark.parametrize("allowed,removed", [
+    ((ADDRESS,), ()),                                                               # nothing approved
+    ((ADDRESS,), (IMPORT, {**IMPORT, "address": "aws_s3_bucket.two", "import_id": "two"})),
+    ((ADDRESS,), ({"import_id": IMPORT_ID},)),                                      # no address or type
+    ((ADDRESS,), ({**IMPORT, "resource_type": None},)),
+    ((), (IMPORT,)),                                                                # no approved address
+    ((ADDRESS, "aws_s3_bucket.two"), (IMPORT,)),                                    # approves more than the import
+    (("aws_s3_bucket.elsewhere",), (IMPORT,)),                                      # approves another address
+])
+def test_cleanup_needs_exactly_one_fully_specified_removed_import_for_the_approved_address(allowed, removed):
+    result = cleanup(plan(noop()), allowed=allowed, removed=removed)
+    assert "exactly one removed import" in cleanup_blocked(result, "ADOPT_CLEANUP_EXCLUSIVE")["message"]
+    assert check(result, "ADOPT_CLEANUP_NOOP")["status"] == "fail"
+
+
+def test_cleanup_rules_keep_blocking_in_update_mode_while_other_failures_become_review():
+    result = cleanup(plan(noop(), row("aws_s3_bucket.imp", ["no-op"], importing="other-bucket", before=VALUES, after=VALUES)))
+    assert result["decision"] == "block"
+    assert check(result, "ADOPT_CLEANUP_EXCLUSIVE")["status"] == "fail"
+    assert check(result, "UNAPPROVED_IMPORT")["status"] == "review"
+
+
+def test_cleanup_collateral_environment_may_change_nothing():
+    gate = functools.partial(evaluate, adopt_cleanup=True)
+    quiet = evaluate_consumer(redact_plan(plan()), redact_plan(plan()), evaluate_fn=gate)
+    assert quiet["decision"] == "allow" and check(quiet, "ADOPT_CLEANUP_NOOP") is None
+    changed = plan(row("aws_instance.web", ["update"], before={"id": "i-1", "a": 1}, after={"id": "i-1", "a": 2}))
+    loud = evaluate_consumer(redact_plan(changed), redact_plan(plan()), evaluate_fn=gate)
+    assert loud["decision"] == "block" and check(loud, "ADOPT_CLEANUP_EXCLUSIVE")["status"] == "fail"
+    # A pending change that disappears in another environment is a change too, even a bare no-op import of the address.
+    cleared = evaluate_consumer(redact_plan(plan()), redact_plan(plan(pure_import())), evaluate_fn=gate)
+    assert cleared["decision"] == "block" and check(cleared, "ADOPT_CLEANUP_EXCLUSIVE")["status"] == "fail"
+    # Without the flag the same change is only a review item.
+    assert evaluate_consumer(redact_plan(changed), redact_plan(plan()))["decision"] == "allow"
+
+
+def test_cleanup_rules_do_not_apply_without_the_flag():
+    result = evaluate(redact_plan(plan(noop())), "update", [ADDRESS], baseline_plan=redact_plan(plan(pure_import())),
+                      removed_imports=[IMPORT])
+    assert check(result, "ADOPT_CLEANUP_NOOP") is None and check(result, "ADOPT_CLEANUP_EXCLUSIVE") is None
+
+
 # --- Approval intent plumbing ------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("kind", ["adopt", "codify_state"])
+@pytest.mark.parametrize("kind", ["adopt", "codify_state", "adopt_cleanup"])
 def test_task_approvals_are_not_attribute_adoptions(kind):
     assert resolve_approved_adoptions({"task_kind": kind}, mode="update") is None
     assert resolve_approved_adoptions({"task_kind": kind, "approved_adoptions": []}, mode="update") is None
@@ -505,6 +645,7 @@ def test_task_approvals_are_not_attribute_adoptions(kind):
 @pytest.mark.parametrize("kind,head,baseline,allowed,intent_extra", [
     ("adopt", plan(pure_import()), plan(), [ADDRESS], {"allowed_imports": [IMPORT]}),
     ("codify_state", codified(), ahead(), [STATE_ADDRESS], {}),
+    ("adopt_cleanup", plan(noop()), plan(pure_import()), [ADDRESS], {"removed_imports": [IMPORT]}),
 ])
 def test_cli_reads_task_kind_from_the_approval_record(tmp_path, kind, head, baseline, allowed, intent_extra):
     files = {name: tmp_path / name for name in ("head", "base", "intent", "out")}

@@ -31,11 +31,16 @@ MODES = ("restore", "update", "apply", "verify")
 # Approval intent kinds whose approval is not an attribute-level adoption of live values.
 # adopt: one new resource block plus one import block for an unmanaged resource.
 # codify_state: the resource block of a resource that state tracks and the configuration omits.
+# adopt_cleanup: the follow-up that deletes the import block an Adopt PR left behind, once the resource is in state.
 TASK_ADOPT = "adopt"
 TASK_CODIFY_STATE = "codify_state"
-TASK_KINDS = (TASK_ADOPT, TASK_CODIFY_STATE)
+TASK_ADOPT_CLEANUP = "adopt_cleanup"
+TASK_KINDS = (TASK_ADOPT, TASK_CODIFY_STATE, TASK_ADOPT_CLEANUP)
 # Rules that keep blocking in update mode, where every other failed check is downgraded to a review item.
-BLOCKING_IN_UPDATE = frozenset({"STALE_COMMIT", "ADOPT_EXCLUSIVE", "CODIFY_STATE_NOOP", "CODIFY_STATE_EXCLUSIVE"})
+BLOCKING_IN_UPDATE = frozenset({
+    "STALE_COMMIT", "ADOPT_EXCLUSIVE", "CODIFY_STATE_NOOP", "CODIFY_STATE_EXCLUSIVE",
+    "ADOPT_CLEANUP_NOOP", "ADOPT_CLEANUP_EXCLUSIVE",
+})
 
 # Attributes an Adopt PR may add in the in-place update that Terraform plans next to an import. The provider leaves
 # these null in state after an import (tags stay empty when the provider has default_tags), or they are Terraform-only
@@ -493,6 +498,8 @@ def evaluate(
     collateral: bool = False,
     exclusive_import: bool = False,
     codify_state: bool = False,
+    adopt_cleanup: bool = False,
+    removed_imports: Iterable[Any] = (),
 ) -> dict[str, Any]:
     """Gate one plan.
 
@@ -505,7 +512,10 @@ def evaluate(
     changed path is an addition on ``ADOPT_ADDITIVE_ATTRIBUTES`` (reported by ``ADOPT_ADDITIVE_ONLY``).
     ``codify_state`` gates a PR that writes the missing block of a
     resource the state already tracks: every approved address plans as a no-op (``CODIFY_STATE_NOOP``) and the
-    PR introduces no change anywhere else (``CODIFY_STATE_EXCLUSIVE``). These rules keep blocking in update mode.
+    PR introduces no change anywhere else (``CODIFY_STATE_EXCLUSIVE``). ``adopt_cleanup`` gates the PR that deletes the
+    import block an Adopt PR left behind: ``removed_imports`` names exactly that one import, its address must plan as a
+    no-op (``ADOPT_CLEANUP_NOOP``), and the PR introduces no other change (``ADOPT_CLEANUP_EXCLUSIVE``). Only the
+    no-op import of the approved address may leave the baseline plan. These rules keep blocking in update mode.
     """
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; expected one of {MODES}")
@@ -573,7 +583,7 @@ def evaluate(
 
     is_scoped_update = mode == "update" and (
         bool(allowed_set) or bool(import_specs) or bool(create_specs) or baseline_cs is not None
-        or exclusive_import or codify_state
+        or exclusive_import or codify_state or adopt_cleanup
     )
 
     # 2. Global protected-resource guard (skipped here in baseline-aware scoped mode so unchanged baseline items are attributed cleanly)
@@ -968,6 +978,53 @@ def evaluate(
                       sorted(set(codify_offenders)))
                 if codify_offenders
                 else Check("CODIFY_STATE_EXCLUSIVE", "pass", "The PR introduces no change beyond the declared resource.")
+            )
+
+        if adopt_cleanup:
+            # The Adopt PR left its import block behind. Deleting it must change nothing: the resource is in state.
+            removed_specs = _normalize_import_specs(removed_imports)
+            approved_one = (
+                len(removed_specs) == 1 and bool(removed_specs[0]["address"]) and bool(removed_specs[0]["resource_type"])
+                and allowed_set == {removed_specs[0]["address"]}
+            )
+            cleanup_address = removed_specs[0]["address"] if approved_one else None
+
+            def _is_noop_import_of_approval(address: str) -> bool:
+                sigs = [s for s in base_sigs.values() if s["address"] == address]
+                return bool(sigs) and all(
+                    s["actions"] == ["no-op"] and s["importing_id"] == removed_specs[0]["import_id"]
+                    and not s["importing_unknown"] and not s["previous_address"]
+                    for s in sigs
+                )
+
+            if not collateral:
+                rows = [c for c in all_changes if c.address == cleanup_address]
+                if not approved_one or not rows or any(c.has_effective_operation for c in rows):
+                    checks.append(Check(
+                        "ADOPT_CLEANUP_NOOP", "fail",
+                        "The approved address must exist and plan as a no-op once its import block is removed.",
+                        sorted(allowed_set),
+                    ))
+                else:
+                    checks.append(Check("ADOPT_CLEANUP_NOOP", "pass", "The adopted resource plans as a no-op.",
+                                        [cleanup_address]))
+            cleanup_offenders = [f"{c.address} ({'+'.join(c.actions)})" for c in pr_introduced]
+            cleanup_offenders += [
+                f"{a} (baseline change cleared)" for a in pr_cleared_baseline
+                if collateral or not (approved_one and a == cleanup_address and _is_noop_import_of_approval(a))
+            ]
+            cleanup_offenders += changed_outputs
+            cleanup_problems = []
+            if not collateral and not approved_one:
+                cleanup_problems.append(
+                    "The approval must name exactly one removed import with its address and resource type, "
+                    "and approve that address only.")
+            if cleanup_offenders:
+                cleanup_problems.append("The PR introduces changes beyond removing the import block.")
+            checks.append(
+                Check("ADOPT_CLEANUP_EXCLUSIVE", "fail", " ".join(cleanup_problems), sorted(set(cleanup_offenders)))
+                if cleanup_problems
+                else Check("ADOPT_CLEANUP_EXCLUSIVE", "pass", "The PR introduces no change beyond removing the import block.")
             )
 
         checks.append(

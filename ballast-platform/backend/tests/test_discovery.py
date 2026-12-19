@@ -810,6 +810,93 @@ def test_a_finding_resolves_as_adopted_once_a_target_manages_the_resource(env):
     assert unmanaged(env.store, status="open") == []
 
 
+# --- Adopt cleanup hook: called once per finding that resolves as adopted ------------------------------------
+
+def adopted_by_target(env, name="acme-orphan"):
+    """An open finding for ``name`` that the target's state manages from the next run on."""
+    seed(env.store, target())
+    world = World({(ACCOUNT, REGION): FakeSession(cloud_control=one_bucket(name))})
+    discover(env.store, env.settings, world)
+    [finding] = unmanaged(env.store)
+    env.store.replace_managed_inventory("t1", [row("aws_s3_bucket", name, f"arn:aws:s3:::{name}", address="aws_s3_bucket.orphan")],
+                                        scan_run_id="run-2", observed_at=NOW, complete=True, truncated=False)
+    return finding, world
+
+
+def test_resolving_as_adopted_calls_the_follow_up_once_with_the_resolved_finding(env):
+    finding, world = adopted_by_target(env)
+    seen = []
+
+    def on_adopted(item):
+        seen.append((item.id, item.status, [e.event_type for e in env.store.list_audit(item.id)]))
+
+    summary = discovery.discover(env.store, env.settings, {}, session_factory=world, now=NOW, on_adopted=on_adopted)
+
+    assert len(seen) == 1 and seen[0][:2] == (finding.id, "resolved") and "adopted" in seen[0][2]
+    assert summary["totals"]["resolved"] == 1
+    # The finding is resolved now, so a later run never offers it again.
+    discovery.discover(env.store, env.settings, {}, session_factory=world, now=NOW, on_adopted=on_adopted)
+    assert len(seen) == 1
+
+
+def test_a_follow_up_that_raises_does_not_break_discovery(env):
+    finding, world = adopted_by_target(env)
+
+    def boom(item):
+        raise RuntimeError("secret detail that must not be copied around")
+
+    summary = discovery.discover(env.store, env.settings, {}, session_factory=world, now=NOW, on_adopted=boom)
+
+    assert summary["totals"]["resolved"] == 1 and summary["errors"] == []
+    assert env.store.get_finding(finding.id).status == "resolved"
+    [event] = [e for e in env.store.list_audit(finding.id) if e.event_type == "adopt_cleanup_skipped"]
+    assert json.loads(event.details_json) == {"reason": "Unexpected RuntimeError."} and "secret" not in event.summary
+
+
+def test_a_run_whose_follow_up_fails_still_completes(env):
+    adopted_by_target(env)
+    calls = []
+
+    def on_adopted(item):
+        calls.append(item.id)
+        raise ValueError("boom")
+
+    started = discovery.start_run(env.store)
+    result = discovery.execute_run(env.store, env.settings, started.id, {}, session_factory=World({(ACCOUNT, REGION): FakeSession(
+        cloud_control=one_bucket())}), now=NOW, on_adopted=on_adopted)
+    assert result["totals"]["resolved"] == 1 and len(calls) == 1
+    assert env.store.get_discovery_run(started.id).status == "completed"
+
+
+def test_a_finding_that_resolves_as_resource_gone_is_not_a_follow_up(env):
+    seed(env.store, target())
+    discover(env.store, env.settings, World({(ACCOUNT, REGION): FakeSession(cloud_control=one_bucket())}))
+    seen = []
+    summary = discovery.discover(env.store, env.settings, {}, now=NOW, on_adopted=seen.append,
+                                 session_factory=World({(ACCOUNT, REGION): FakeSession()}))
+    assert summary["totals"]["resolved"] == 1 and seen == []
+
+
+def test_the_run_endpoint_hands_adopted_findings_to_the_orchestrator(api, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    cleanup = AsyncMock(return_value={"outcome": "ignored"})
+    monkeypatch.setattr(Orchestrator, "cleanup_adopted_import", cleanup)
+    seed(api.store, target(), observed=fresh())
+    api.world.sessions[(ACCOUNT, REGION)] = FakeSession(cloud_control=one_bucket())
+    api.client.post("/api/discovery/run", json={}, headers=AUTH)
+    [finding] = unmanaged(api.store)
+    api.store.replace_managed_inventory("t1", [row("aws_s3_bucket", "acme-orphan", "arn:aws:s3:::acme-orphan", address="aws_s3_bucket.orphan")],
+                                        scan_run_id="run-2", observed_at=fresh(), complete=True, truncated=False)
+    cleanup.assert_not_awaited()
+
+    response = api.client.post("/api/discovery/run", json={}, headers=AUTH)
+
+    run = api.client.get(f"/api/discovery/runs/{response.json()['run_id']}", headers=AUTH).json()
+    assert run["status"] == "completed" and run["summary"]["totals"]["resolved"] == 1
+    cleanup.assert_awaited_once_with(finding.id)
+
+
 def test_a_finding_resolves_as_resource_gone_when_the_resource_disappears(env):
     seed(env.store, target())
     discover(env.store, env.settings, World({(ACCOUNT, REGION): FakeSession(cloud_control=one_bucket())}))
