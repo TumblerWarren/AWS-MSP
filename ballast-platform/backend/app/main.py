@@ -583,6 +583,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "message": " · ".join(messages),
                 "findings": [finding for result in results for finding in result["findings"]],
             }
+        await o.retry_attributions()  # CloudTrail lags: attribute again what came back empty (capped, never raises)
         return {
             "synced": res["synced"],
             "run_id": res["run_id"],

@@ -109,6 +109,13 @@ class Settings(BaseSettings):
     # from a trusted scan no older than this. ``discovery_exclude_patterns`` are fnmatch patterns on a resource ARN.
     discovery_max_inventory_age_hours: int = 48
     discovery_exclude_patterns: list[str] = Field(default_factory=list)
+    # Where discovery lists live resources. "cloud-control" lists the supported types live (Resource Explorer indexes in the
+    # background, so a deleted resource can stay listed for about an hour). "resource-explorer" and "auto" use the local index
+    # of the region when there is one and Cloud Control otherwise; what Resource Explorer lists is verified with GetResource.
+    discovery_source: Literal["cloud-control", "resource-explorer", "auto"] = "cloud-control"
+    # CloudTrail delivers events 5 to 15 minutes late: an open finding younger than this whose attribution came back "none" or
+    # "unavailable" is attributed again on later discovery runs (unmanaged resources) and syncs (drift).
+    attribution_retry_hours: int = 24
     aws_api_mcp_version: str = "1.6.1"
     cloudtrail_mcp_version: str = "0.1.2"
 

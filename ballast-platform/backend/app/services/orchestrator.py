@@ -18,7 +18,7 @@ from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -1529,8 +1529,11 @@ class Orchestrator:
             return inv if inv.bound_fingerprint == finding.fingerprint else None
         return inv if finding.status == "investigated" else None
 
-    async def compute_attribution(self, finding: Finding) -> dict[str, Any]:
-        """Work out, deterministically, who or what changed the finding's resource. Persists it and audits it. Never raises."""
+    async def compute_attribution(self, finding: Finding, *, audit_only_if_found: bool = False) -> dict[str, Any]:
+        """Work out, deterministically, who or what changed the finding's resource. Persists it and audits it. Never raises.
+
+        With `audit_only_if_found` the `change_attributed` event is written only when a change source was found (retries).
+        """
         try:
             targets = active_targets(self.store, finding.repo)
             attribution = await asyncio.to_thread(attribute_finding, finding, targets, self.settings, _utcnow())
@@ -1544,6 +1547,8 @@ class Orchestrator:
             }
         finding.change_attribution_json = json.dumps(attribution, default=str)
         self.store.save_finding(finding)
+        if audit_only_if_found and attribution["status"] != "found":
+            return attribution
         latest = attribution.get("latest") or {}
         self.store.record_audit(
             finding.id,
@@ -1562,6 +1567,38 @@ class Orchestrator:
             },
         )
         return attribution
+
+    async def retry_attributions(self, limit: int = 10) -> int:
+        """Attribute again the open drift findings whose attribution came back `none`, because CloudTrail delivers events
+        5 to 15 minutes late. At most `limit` per call, least recently attempted first, only within `attribution_retry_hours`.
+        Returns how many were attempted. Never raises."""
+        attempted = 0
+        try:
+            now = _utcnow()
+            window = timedelta(hours=self.settings.attribution_retry_hours)
+            pending: list[tuple[datetime, str, Finding]] = []
+            for finding in self.store.list_findings():
+                if finding.drift_kind == "unmanaged_resource" or finding.status == "resolved" or not finding.change_attribution_json:
+                    continue  # unmanaged findings are retried by discovery
+                created = finding.created_at if finding.created_at.tzinfo else finding.created_at.replace(tzinfo=timezone.utc)
+                stored = json.loads(finding.change_attribution_json)
+                if now - created >= window or not isinstance(stored, dict) or stored.get("status") != "none":
+                    continue
+                try:
+                    attempted_at = datetime.fromisoformat(str(stored.get("computed_at")))
+                    attempted_at = attempted_at if attempted_at.tzinfo else attempted_at.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    attempted_at = created
+                pending.append((attempted_at, finding.id, finding))
+            for _, _, finding in sorted(pending, key=lambda item: item[:2])[:limit]:
+                try:
+                    await self.compute_attribution(finding, audit_only_if_found=True)
+                    attempted += 1
+                except Exception:
+                    logger.exception("Attribution retry failed for %s", finding.id)
+        except Exception:
+            logger.exception("Attribution retry failed")
+        return attempted
 
     async def refresh_attribution(self, finding_id: str) -> Finding:
         finding = self.store.get_finding(finding_id)
