@@ -102,6 +102,13 @@ class Settings(BaseSettings):
     strands_model_id: str = DEFAULT_INVESTIGATION_MODEL_ID
     bedrock_models_json: str = ""
     aws_mcp_enabled: bool = True
+    # Change-source attribution: CloudTrail write events for a finding, looked up from this long before it was created.
+    change_source_enabled: bool = True
+    change_source_lookback_hours: int = 168
+    # Unmanaged-resource discovery: an account is scanned only while every target in it has a managed inventory
+    # from a trusted scan no older than this. ``discovery_exclude_patterns`` are fnmatch patterns on a resource ARN.
+    discovery_max_inventory_age_hours: int = 48
+    discovery_exclude_patterns: list[str] = Field(default_factory=list)
     aws_api_mcp_version: str = "1.6.1"
     cloudtrail_mcp_version: str = "0.1.2"
 

@@ -50,6 +50,9 @@ How to investigate:
 - Compare what you find in live AWS against the Terraform source code provided in context.
 - Be factual and cite concrete resource IDs, principals, timestamps, and API calls you observed.
   Never invent CloudTrail events or resource IDs you did not observe.
+- If the prompt has a "Change Source" block, Ballast computed it deterministically from CloudTrail. Treat its
+  category as fact: do not contradict it, and do not describe a change classified as out-of-band as made by the
+  repository pipeline (or the reverse). You may add detail it does not contain.
 
 How to populate `decision_items` (interactive engineer selection boxes):
 - Cover ANY drifted AWS service or parameter (EC2 `instance_type`/volumes/tags, ECS `cpu`/`memory`/
@@ -66,6 +69,43 @@ How to populate `decision_items` (interactive engineer selection boxes):
   `desired_count`/`memory`, narrowing a CIDR, or confirming restart/revision impact). If an option needs
   companion resource creation (such as `aws_volume_attachment`), declare it explicitly in `creates`.
 """
+
+
+def _fact(value: Any, limit: int = 200) -> str:
+    """One line of at most ``limit`` characters. CloudTrail fields such as the user agent are set by the caller."""
+    return re.sub(r"[\s`]+", " ", str(value if value not in (None, "") else "unknown")).strip()[:limit]
+
+
+def change_source_block(finding: Finding) -> list[str]:
+    """Prompt lines for the stored change attribution, or none when it is missing or unavailable."""
+    try:
+        attribution = json.loads(getattr(finding, "change_attribution_json", None) or "null")
+    except ValueError:
+        return []
+    if not isinstance(attribution, dict) or attribution.get("status") not in {"found", "none"}:
+        return []
+    lines = [
+        "## Change Source (facts computed by Ballast from CloudTrail; do not contradict the category)",
+        f"- **Lookup window:** `{attribution.get('window_start')}` to `{attribution.get('window_end')}`",
+    ]
+    latest = attribution.get("latest")
+    if attribution["status"] == "none" or not isinstance(latest, dict):
+        lines.append("- **Result:** no CloudTrail write events were found for this resource in the window.")
+        return lines
+    lines += [
+        f"- **Category:** `{latest.get('category')}` ({'outside' if attribution.get('out_of_band') else 'inside'} "
+        "the repository pipeline)",
+        f"- **Summary:** {_fact(attribution.get('summary'), 400)}",
+        f"- **Principal:** `{_fact(latest.get('principal_arn'))}` ({_fact(latest.get('principal_type'))})",
+        f"- **Role:** `{_fact(latest.get('role_arn'))}`",
+        f"- **Tool:** `{_fact(latest.get('tool'))}` (user agent `{_fact(latest.get('user_agent'))}`)",
+        f"- **Source IP:** `{_fact(latest.get('source_ip'))}`",
+        f"- **Event:** `{_fact(latest.get('event_name'))}` at `{_fact(latest.get('event_time'))}` "
+        f"(event id `{_fact(latest.get('event_id'))}`)",
+        f"- **Rule that matched:** {_fact(latest.get('reason'), 300)}",
+        f"- **Write events found:** {len(attribution.get('events') or [])}",
+    ]
+    return lines
 
 
 def build_investigation_prompt(finding: Finding, tf_context: str) -> str:
@@ -85,6 +125,9 @@ def build_investigation_prompt(finding: Finding, tf_context: str) -> str:
         "## Attribute Diff (Expected in Terraform -> Actual in Live AWS)",
         f"```json\n{json.dumps(changes, indent=2)}\n```",
     ]
+    change_source = change_source_block(finding)
+    if change_source:
+        sections.extend(["", *change_source])
     if tf_context:
         sections.extend(["", "## Relevant Terraform Source Files", tf_context])
     sections.extend(

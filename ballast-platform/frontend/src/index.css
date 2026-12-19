@@ -323,3 +323,22 @@
   background: var(--console-error-bg); color: var(--console-error);
   padding: 12px 14px;
 }
+
+/* Out-of-band changes, state notices and unmanaged resources */
+.console-alert.warning { background: var(--console-warning-bg); border-color: var(--console-warning); }
+.console-alert.tight { margin-bottom: 0; }
+.console-alert-body { min-width: 0; display: grid; gap: 6px; overflow-wrap: anywhere; }
+.console-kind-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border: 1px solid var(--console-border); border-radius: 2px; font-size: 12px; line-height: 20px; white-space: nowrap; font-weight: 400; }
+.console-kind-badge svg { width: 14px; height: 14px; flex-shrink: 0; stroke-width: 1.5; }
+.console-kind-badge.unmanaged { color: var(--console-warning); border-color: var(--console-warning); background: var(--console-warning-bg); }
+.console-kind-badge.state-ahead { color: var(--console-accent); border-color: var(--console-accent); background: var(--console-accent-bg); }
+.console-disclosure > summary { cursor: pointer; font-weight: 600; }
+.console-disclosure[open] > summary { margin-bottom: 12px; }
+.console-kind-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.console-inline-form { display: grid; gap: 16px; max-width: 640px; }
+.console-inline-form label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
+.console-inline-form input, .console-inline-form textarea, .console-inline-form .console-select { width: 100%; font-weight: 400; }
+.console-inline-form .console-hint { font-size: 12px; font-weight: 400; color: var(--console-secondary); }
+.console-field-error { font-size: 13px; color: var(--console-error); }.console-section-disclosure > summary { padding: 16px 20px; }
+.console-section-disclosure > summary > h2 { display: inline; }
+.console-section-disclosure[open] > summary { margin-bottom: 0; }

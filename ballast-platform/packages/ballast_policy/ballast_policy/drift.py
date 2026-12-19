@@ -18,7 +18,7 @@ class DriftEntry:
     type: str
     name: str
     module_address: str | None
-    kind: str  # "modified" | "deleted"
+    kind: str  # "modified" | "deleted" | "state_ahead_of_code"
     resource_id: str | None
     changes: list[AttrChange] = field(default_factory=list)
     restore_actions: tuple[str, ...] | None = None
@@ -97,6 +97,52 @@ def drift_entries(plan: ChangeSet | dict[str, Any]) -> list[DriftEntry]:
     return out
 
 
+
+
+STATE_AHEAD_KIND = "state_ahead_of_code"
+STATE_AHEAD_REASON = "delete_because_no_resource_config"
+
+
+def state_ahead_entries(plan: ChangeSet | dict[str, Any]) -> list[DriftEntry]:
+    """Resources the state tracks but the configuration no longer declares.
+
+    A local ``terraform apply`` from an unmerged branch writes a resource to the shared state. Planned from the
+    default branch, that resource is a plain delete whose reason is ``delete_because_no_resource_config``.
+    Other delete reasons (``delete_because_wrong_repetition``, ``delete_because_count_index``,
+    ``delete_because_each_key``) are changes in code shape and stay excluded, as does any address that also has
+    a ``resource_drift`` row (that is drift, not state ahead of code).
+
+    A raw or redacted plan dict is exact. A ``ChangeSet`` only knows the drift rows that survived volatile-noise
+    filtering, and only counts when it was produced in ``drift`` mode.
+    """
+    out: list[DriftEntry] = []
+    if isinstance(plan, ChangeSet):
+        if plan.mode != "drift":
+            return out
+        drifted = {e.address for e in plan.drift_entries}
+        for rc in plan.resource_changes:
+            if (rc.actions == ("delete",) and rc.action_reason == STATE_AHEAD_REASON and not rc.instance_disambiguator
+                    and rc.address not in drifted):
+                out.append(DriftEntry(
+                    address=rc.address, type=rc.resource_type, name=rc.name, module_address=rc.scope_path,
+                    kind=STATE_AHEAD_KIND, resource_id=rc.resource_id, restore_reason=rc.action_reason,
+                ))
+        return out
+    drifted = {row.get("address") for row in plan.get("resource_drift") or []}
+    for row in plan.get("resource_changes") or []:
+        change = row.get("change") or {}
+        before = change.get("before")
+        if (row.get("mode", "managed") == "managed" and not row.get("deposed")
+                and list(change.get("actions") or []) == ["delete"]
+                and (change.get("action_reason") or row.get("action_reason")) == STATE_AHEAD_REASON
+                and row.get("address") not in drifted):
+            ident = before.get("id") if isinstance(before, dict) else None
+            out.append(DriftEntry(
+                address=str(row["address"]), type=str(row.get("type") or ""), name=str(row.get("name") or ""),
+                module_address=row.get("module_address"), kind=STATE_AHEAD_KIND,
+                resource_id=ident if isinstance(ident, str) else None, restore_reason=STATE_AHEAD_REASON,
+            ))
+    return out
 
 
 def drift_hash(plan: ChangeSet | dict[str, Any], addresses: Iterable[str]) -> str:

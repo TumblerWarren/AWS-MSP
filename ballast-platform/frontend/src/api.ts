@@ -1,4 +1,6 @@
 import type {
+  DiscoveryIgnore,
+  DiscoveryRun,
   FindingDetail,
   FindingSummary,
   ModelPreferences,
@@ -15,6 +17,9 @@ import type {
   OnboardingTarget,
   RepoVariableResult,
   RepositoryChecklist,
+  StateHistory,
+  UnmanagedDecisionResponse,
+  UnmanagedEvidence,
 } from "./types";
 
 export interface SessionStatus {
@@ -22,7 +27,7 @@ export interface SessionStatus {
   authenticated: boolean;
 }
 
-function requestId() {
+export function requestId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
 }
 
@@ -113,6 +118,34 @@ export interface HistoryRow {
   account: string; region: string; direction: string; status: string; time: string;
 }
 
+/**
+ * The backend stores an unmanaged-resource finding's discovery evidence (a mapping) in `changes`, where every
+ * other finding has an attribute diff (a list). Keep `changes` a list and expose the evidence as `unmanaged`.
+ */
+export function normalizeFinding<T extends FindingSummary>(finding: T): T {
+  const raw = finding.changes as unknown;
+  if (Array.isArray(raw)) return finding;
+  const evidence = raw && typeof raw === "object" ? (raw as Partial<UnmanagedEvidence>) : null;
+  return {
+    ...finding,
+    changes: [],
+    unmanaged: evidence
+      ? {
+          arn: evidence.arn ?? "",
+          cfn_type: evidence.cfn_type ?? "",
+          tags: evidence.tags ?? {},
+          name: evidence.name ?? "",
+          candidates: evidence.candidates ?? [],
+          source: evidence.source ?? "",
+        }
+      : null,
+  };
+}
+
+function findingPath(id: string) {
+  return `/api/findings/${encodeURIComponent(id)}`;
+}
+
 export const api = {
   history: () => req<HistoryRow[]>("/api/remediations/history"),
   onboardingTargets: () => req<OnboardingTarget[]>("/api/onboarding/targets?include_archived=true"),
@@ -164,8 +197,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  listFindings: () => req<FindingSummary[]>("/api/findings"),
-  getFinding: (id: string) => req<FindingDetail>(`/api/findings/${id}`),
+  listFindings: () => req<FindingSummary[]>("/api/findings").then(items => items.map(normalizeFinding)),
+  getFinding: (id: string) => req<FindingDetail>(`/api/findings/${id}`).then(normalizeFinding),
   triggerScan: (options?: { ref?: string; repo?: string; target_id?: string }) =>
     req<{ mode: string; correlation_id: string; message: string; scan?: ScanProgress }>("/api/scans/trigger", {
       method: "POST",
@@ -178,9 +211,9 @@ export const api = {
     req<ModelTrace[]>(findingId ? `/api/traces?finding_id=${encodeURIComponent(findingId)}` : "/api/traces"),
   syncGitHub: () => req<{ synced: boolean; run_id: number | null; run_url?: string; message: string; findings: FindingSummary[] }>("/api/scans/sync", {
     method: "POST",
-  }),
+  }).then(result => ({ ...result, findings: (result.findings ?? []).map(normalizeFinding) })),
   investigate: (id: string) =>
-    req<FindingDetail>(`/api/findings/${id}/investigate`, { method: "POST" }),
+    req<FindingDetail>(`/api/findings/${id}/investigate`, { method: "POST" }).then(normalizeFinding),
   restoreWorkspace: (payload: { rationale: string; selections: { finding_id: string; fingerprint: string }[]; targeted?: boolean; decided_by?: string }) =>
     req<{ remediation: Remediation }>("/api/remediations/restore-workspace", {
       method: "POST",
@@ -203,7 +236,7 @@ export const api = {
     req<ReconcileResponse>(`/api/findings/${id}/reconcile`, {
       method: "POST",
       body: JSON.stringify({ ...payload, request_id: payload.request_id ?? requestId() }),
-    }),
+    }).then(result => ({ ...result, finding: normalizeFinding(result.finding) })),
   getRemediationPrStatus: (remId: string) =>
     req<RemediationPrStatus>(`/api/remediations/${remId}/pr-status`),
   getRemediationConsumers: (remId: string) =>
@@ -217,7 +250,7 @@ export const api = {
     req<{ remediation: Remediation; finding: FindingDetail | null; message: string }>(
       `/api/remediations/${remId}/rerun-gate`,
       { method: "POST" }
-    ),
+    ).then(result => ({ ...result, finding: result.finding ? normalizeFinding(result.finding) : null })),
   remediateUpdateTerraform: (
     id: string,
     payload: {
@@ -233,7 +266,7 @@ export const api = {
     req<FindingDetail>(`/api/findings/${id}/remediate/update-terraform`, {
       method: "POST",
       body: JSON.stringify({ ...payload, request_id: payload.request_id ?? requestId() }),
-    }),
+    }).then(normalizeFinding),
   verify: (id: string, simulateClean = false) =>
     req<FindingDetail>(`/api/findings/${id}/verify`, {
       method: "POST",
@@ -242,8 +275,37 @@ export const api = {
           ? { plan: { format_version: "1.2", terraform_version: "1.10.5", resource_drift: [], resource_changes: [], errored: false } }
           : {}
       ),
-    }),
+    }).then(normalizeFinding),
   refreshRemediation: (remId: string) => req<Remediation>(`/api/remediations/${remId}/refresh`),
+  /** Recompute who made the change from CloudTrail. */
+  refreshAttribution: (id: string) =>
+    req<FindingDetail>(`${findingPath(id)}/attribution`, { method: "POST" }).then(normalizeFinding),
+  /** State observations of a target, newest first, and the notice of the latest one. */
+  stateHistory: (targetId: string, limit = 50) =>
+    req<StateHistory>(`/api/targets/${encodeURIComponent(targetId)}/state-history?limit=${limit}`),
+  startDiscovery: (scope?: { account_id?: string; region?: string }) =>
+    req<{ run_id: string }>("/api/discovery/run", { method: "POST", body: JSON.stringify(scope ?? {}) }),
+  listDiscoveryRuns: () => req<DiscoveryRun[]>("/api/discovery/runs"),
+  getDiscoveryRun: (id: string) => req<DiscoveryRun>(`/api/discovery/runs/${encodeURIComponent(id)}`),
+  decideUnmanaged: (
+    id: string,
+    payload: {
+      decision: "adopt" | "ignore";
+      request_id?: string;
+      target_id?: string;
+      address?: string;
+      reason?: string;
+      expires_at?: string;
+    },
+  ) =>
+    req<UnmanagedDecisionResponse>(`${findingPath(id)}/unmanaged-decision`, {
+      method: "POST",
+      body: JSON.stringify({ ...payload, request_id: payload.request_id ?? requestId() }),
+    }).then(result => ({ ...result, finding: result.finding ? normalizeFinding(result.finding) : undefined })),
+  listDiscoveryIgnores: (includeExpired = false) =>
+    req<DiscoveryIgnore[]>(`/api/discovery/ignores?include_expired=${includeExpired}`),
+  deleteDiscoveryIgnore: (id: string) =>
+    req<{ deleted: string }>(`/api/discovery/ignores/${encodeURIComponent(id)}`, { method: "DELETE" }),
 };
 
 

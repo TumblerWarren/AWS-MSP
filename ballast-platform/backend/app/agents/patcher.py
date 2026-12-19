@@ -98,16 +98,99 @@ Guidelines:
   `lifecycle { create_before_destroy = true }` when modifying immutable resources such as
   `aws_ecs_task_definition` or standalone SG rules.
 - Preserve variables, formatting, comments, and conventions used in the repository.
+- A task section named "Adopt task" or "Codify state task" overrides the rules above where it says so. It names the
+  only blocks you may add. In those tasks you may write `lifecycle { ignore_changes = [...] }` for the secret
+  attributes it lists, and nowhere else.
 - Do not hardcode secrets or credentials. Never add or modify `backend {}`, `provider {}` exec/aliases,
   `local-exec`/`remote-exec` provisioners, `data "external"`, or module sources.
 - Never run `terraform apply` or touch remote AWS state.
 """
 
 
+def adopt_task_section(context: dict) -> list[str]:
+    """Prompt text for adopting one unmanaged resource: one resource block and one import block."""
+    address, import_id = context["address"], context["import_id"]
+    resource_type = address.split(".", 1)[0]
+    name = address.split(".", 1)[1]
+    return [
+        "## Adopt task",
+        "An engineer chose to bring an AWS resource that no Terraform state tracks under Terraform. "
+        "Write the code that imports it without changing it.",
+        f"- **Terraform address:** `{address}` (type `{resource_type}`)",
+        f"- **Import id:** `{import_id}`",
+        f"- **CloudFormation type:** `{context.get('cfn_type') or 'unknown'}`",
+        "",
+        "Live configuration read from AWS through Cloud Control (CloudFormation property names, secret-looking "
+        "keys removed, read-only data):",
+        f"```json\n{json.dumps(context.get('snapshot') or {}, indent=2, default=str)}\n```",
+        "",
+        "Write exactly these two blocks and nothing else:",
+        f'1. `resource "{resource_type}" "{name}" {{ ... }}` whose arguments reproduce the live configuration, '
+        "so `terraform plan` shows a pure import with no update.",
+        "2. An import block:",
+        f'```hcl\nimport {{\n  to = {address}\n  id = "{import_id}"\n}}\n```',
+        "",
+        "Rules:",
+        "- Map each CloudFormation property to the matching Terraform argument. Leave out read-only and computed "
+        "attributes. Do not guess values the snapshot does not show.",
+        "- Follow the repository's file layout, naming, variables, locals and tagging conventions. Put both blocks "
+        "in the file where this kind of resource already lives, or a new `.tf` file next to it.",
+        "- Add no other `resource`, `module`, `data`, `output`, `moved` or `removed` block. Change no existing block. "
+        "If the resource needs a dependency that is not in the configuration, reference its literal id and report the gap.",
+        "- Write no secret value. For an attribute that holds a secret and is not in the snapshot, write "
+        "`lifecycle { ignore_changes = [<attribute>] }` and name the attribute in your summary.",
+    ]
+
+
+def codify_state_task_section(finding: Finding, context: dict) -> list[str]:
+    """Prompt text for declaring a resource that state tracks and the configuration omits."""
+    address = context["address"]
+    resource_type, name = address.split(".", 1)
+    return [
+        "## Codify state task",
+        "Terraform state already tracks this resource, and the default branch does not declare it. Applying the "
+        "default branch as it is would delete the live resource. Write the missing resource block so the resource "
+        "stays and `terraform plan` shows no change for it.",
+        f"- **Terraform address:** `{address}` (type `{resource_type}`)",
+        f"- **AWS id:** `{finding.resource_id or 'unknown'}`",
+        "",
+        "Values state recorded for it (redacted, read-only data):",
+        f"```json\n{json.dumps(context.get('values') or {}, indent=2, default=str)}\n```",
+        f"Masked paths (their values are secret): {', '.join(context.get('masked_paths') or []) or 'none'}",
+        "",
+        "Write exactly one block and nothing else:",
+        f'- `resource "{resource_type}" "{name}" {{ ... }}` in `{finding.root_dir}/`.',
+        "",
+        "Rules:",
+        "- Write only configurable arguments. Leave out read-only and computed attributes such as `id`, `arn` and "
+        "`tags_all`.",
+        "- Follow the repository's file layout, naming, variables, locals and tagging conventions.",
+        "- Add no import block and no other `resource`, `module`, `data`, `output`, `moved` or `removed` block. "
+        "Change no existing block.",
+        "- Write no secret value. For each masked argument, write "
+        "`lifecycle { ignore_changes = [<attribute>] }` and name the attribute in your summary.",
+    ]
+
+
 def build_patch_prompt(
     finding: Finding, extra_instructions: str = "", *, approved_adoptions: list[dict] | None = None,
-    edit_plan: list[dict] | None = None,
+    edit_plan: list[dict] | None = None, task_kind: str | None = None, task_context: dict | None = None,
 ) -> str:
+    if task_kind in ("adopt", "codify_state"):
+        if not task_context or not task_context.get("address"):
+            raise ValueError("A dedicated patch task needs its address.")
+        lines = [
+            f"Edit the Terraform configuration in `{finding.root_dir}/`.",
+            "",
+            *(adopt_task_section(task_context) if task_kind == "adopt"
+              else codify_state_task_section(finding, task_context)),
+        ]
+        if extra_instructions.strip():
+            lines.extend(["", "## Additional Engineer Instructions", extra_instructions.strip()])
+        lines.extend(["", "Apply the minimal HCL change and conclude with a concise summary of what you changed and why."])
+        prompt = "\n".join(lines)
+        check_budget(SYSTEM_PROMPT + prompt)
+        return prompt
     changes = json.loads(finding.changes_json or "[]")
     lines = [
         f"Update the Terraform configuration in `{finding.root_dir}/` to reconcile drift on:",
@@ -206,6 +289,8 @@ async def patch_terraform_workspace(
     approved_adoptions: list[dict] | None = None,
     prepared_adoption: PreparedAdoption | None = None,
     allow_dirty: bool = False,
+    task_kind: str | None = None,
+    task_context: dict | None = None,
 ) -> PatchResult:
     """Run native SDK tools in Docker, then return verified Terraform changes."""
     root = finding.root_dir
@@ -213,12 +298,15 @@ async def patch_terraform_workspace(
     if not re.fullmatch(r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+", region):
         raise ValueError("Invalid Bedrock patcher source region.")
     edit_plan = None
+    task = {"task_kind": task_kind, "task_context": task_context}
     if prepared_adoption is None:
-        prompt = build_patch_prompt(finding, extra_instructions, approved_adoptions=approved_adoptions)
+        prompt = build_patch_prompt(finding, extra_instructions, approved_adoptions=approved_adoptions, **task)
         before = await asyncio.to_thread(snapshot_checkout, repo_dir, root)
     else:
         before, edit_plan = prepared_adoption.files, prepared_adoption.plan
-        prompt = build_patch_prompt(finding, extra_instructions, approved_adoptions=approved_adoptions, edit_plan=edit_plan)
+        prompt = build_patch_prompt(
+            finding, extra_instructions, approved_adoptions=approved_adoptions, edit_plan=edit_plan, **task,
+        )
     allowed_files = edit_plan_files(edit_plan) if edit_plan is not None else None
     if edit_plan is not None and not allowed_files:
         raise ValueError("No selected attribute has an editable source in the reviewed Terraform checkout.")
