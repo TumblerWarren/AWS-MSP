@@ -1979,24 +1979,7 @@
 ],
 "Resource": [
 {
-"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:network-interface/*"
-}
-],
-"Condition": {
-"StringEquals": {
-"aws:ResourceTag/Project": "ballast-platform"
-}
-}
-},
-{
-"Sid": "awsnetworkinterfaceDetachInstance",
-"Effect": "Allow",
-"Action": [
-"ec2:DetachNetworkInterface"
-],
-"Resource": [
-{
-"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:instance/*"
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
 }
 ]
 },
@@ -2054,19 +2037,7 @@
 "aws:RequestTag/Project": "ballast-platform"
 }
 }
-}
-]
-}
-}
 },
-"CiPermissions2": {
-"Type": "AWS::IAM::ManagedPolicy",
-"Condition": "IsHub",
-"Properties": {
-"ManagedPolicyName": "ballast-ci-permissions-2",
-"PolicyDocument": {
-"Version": "2012-10-17",
-"Statement": [
 {
 "Sid": "awsinstanceManage",
 "Effect": "Allow",
@@ -2087,7 +2058,19 @@
 "aws:ResourceTag/Project": "ballast-platform"
 }
 }
+}
+]
+}
+}
 },
+"CiPermissions2": {
+"Type": "AWS::IAM::ManagedPolicy",
+"Condition": "IsHub",
+"Properties": {
+"ManagedPolicyName": "ballast-ci-permissions-2",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
 {
 "Sid": "Ec2TagOnCreate",
 "Effect": "Allow",
@@ -2451,19 +2434,7 @@
 }
 }
 }
-}
-]
-}
-}
 },
-"CiPermissions3": {
-"Type": "AWS::IAM::ManagedPolicy",
-"Condition": "IsHub",
-"Properties": {
-"ManagedPolicyName": "ballast-ci-permissions-3",
-"PolicyDocument": {
-"Version": "2012-10-17",
-"Statement": [
 {
 "Sid": "AttachBoundedRuntimePolicies",
 "Effect": "Allow",
@@ -2485,7 +2456,19 @@
 ]
 }
 }
+}
+]
+}
+}
 },
+"CiPermissions3": {
+"Type": "AWS::IAM::ManagedPolicy",
+"Condition": "IsHub",
+"Properties": {
+"ManagedPolicyName": "ballast-ci-permissions-3",
+"PolicyDocument": {
+"Version": "2012-10-17",
+"Statement": [
 {
 "Sid": "MaintainPlatformRoles",
 "Effect": "Allow",
@@ -2839,7 +2822,7 @@
 }
 },
 "TemplateVersion": {
-"Value": "2026-12-19.1"
+"Value": "2026-12-19.2"
 },
 "PermissionsBoundaryArn": {
 "Condition": "IsHub",

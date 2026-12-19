@@ -1,4 +1,4 @@
-# Design: out-of-band changes, state written outside the pipeline, and unmanaged resources
+﻿# Design: out-of-band changes, state written outside the pipeline, and unmanaged resources
 
 Status: implemented on branch `feature/out-of-band-discovery`, tested locally only (no live AWS or GitHub run yet).
 Supersedes the proposal in [auto-discovery.md](auto-discovery.md) where they differ. See
@@ -339,7 +339,7 @@ Not done yet:
 - The writer of a state object cannot be named (`LookupEvents` has no S3 data events).
 
 Findings from the live test (18-19 December 2026):
-- Platform destroy failed on `ec2:DetachNetworkInterface`. The action was granted, but only under a `Project` resource-tag condition on `arn:aws:ec2:<region>:<account>:*`, and AWS authorizes this call against an untyped resource, so the condition never matched. Template 2026-12-19.1 grants it on `network-interface/*` (tag-conditioned) and on `instance/*` (no tag condition, because the instance may already be terminated). Update the StackSet to this template before the next deploy.
+- Platform destroy failed on `ec2:DetachNetworkInterface`. The action was granted, but only under a `Project` resource-tag condition on `arn:aws:ec2:<region>:<account>:*`, and AWS authorizes this call against an untyped resource, so the condition never matched. Terraform sends the request with an untyped `*/*` resource, which carries no tags, so neither a tag condition nor a typed ARN can match it. Template 2026-12-19.2 grants `DetachNetworkInterface` on this account and region without a tag condition. Detaching only unattaches an interface; `DeleteNetworkInterface` still requires the Project tag. Update the StackSet to this template before the next deploy.
 - Adopt leaves the `import` block in the repository, which later fails every scan with "Cannot import non-existent remote object" once the state is emptied and the object is gone. Discovery now opens a cleanup PR that removes it when the finding resolves as adopted (see the Feature 4 implementation notes).
 - A scan started during or just after an apply can fail once with "Terraform state changed during drift scan". That is the platform's consistency check. A rescan succeeds.
 - Restore AWS runs its plan from an API-token session but stops at `plan_ready`. Only a signed-in engineer session writes the apply authorization, by design.

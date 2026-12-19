@@ -1,5 +1,5 @@
 {
-  "template_version": "2026-12-19.1",
+  "template_version": "2026-12-19.2",
   "resource_types": {
     "aws_ecr_repository": [
       "ManagePlatformImages"
@@ -49,8 +49,7 @@
     "aws_network_interface": [
       "aws_network_interfaceCreate",
       "aws_network_interfaceManage",
-      "aws_network_interfaceDetach",
-      "aws_network_interfaceDetachInstance"
+      "aws_network_interfaceDetach"
     ],
     "aws_vpc_endpoint": [
       "aws_vpc_endpointCreate",
@@ -583,24 +582,7 @@
       ],
       "Resource": [
         {
-          "Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:network-interface/*"
-        }
-      ],
-      "Condition": {
-        "StringEquals": {
-          "aws:ResourceTag/Project": "ballast-platform"
-        }
-      }
-    },
-    {
-      "Sid": "aws_network_interfaceDetachInstance",
-      "Effect": "Allow",
-      "Action": [
-        "ec2:DetachNetworkInterface"
-      ],
-      "Resource": [
-        {
-          "Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:instance/*"
+          "Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
         }
       ]
     },
