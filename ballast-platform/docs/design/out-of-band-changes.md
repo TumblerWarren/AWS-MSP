@@ -334,3 +334,10 @@ Not done yet:
   covered by stub clients only.
 - No scheduled discovery; runs start from the UI or `POST /api/discovery/run`.
 - The writer of a state object cannot be named (`LookupEvents` has no S3 data events).
+
+Findings from the live test (18-19 December 2026):
+- Platform destroy failed on `ec2:DetachNetworkInterface`. The action was granted, but only under a `Project` resource-tag condition on `arn:aws:ec2:<region>:<account>:*`, and AWS authorizes this call against an untyped resource, so the condition never matched. Template 2026-12-19.1 grants it on `network-interface/*` (tag-conditioned) and on `instance/*` (no tag condition, because the instance may already be terminated). Update the StackSet to this template before the next deploy.
+- Adopt leaves the `import` block in the repository. It is a no-op once the resource is in state. If the state is later emptied (full destroy) and the object is gone, every scan of that root fails with "Cannot import non-existent remote object". Remove the block in a follow-up PR once the finding resolves as adopted. A follow-up could open that PR automatically.
+- A scan started during or just after an apply can fail once with "Terraform state changed during drift scan". That is the platform's consistency check. A rescan succeeds.
+- Restore AWS runs its plan from an API-token session but stops at `plan_ready`. Only a signed-in engineer session writes the apply authorization, by design.
+- Discovery: Resource Explorer and CloudTrail lag a few minutes behind real changes, so a new resource can take one or two discovery runs to appear.
