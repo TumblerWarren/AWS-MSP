@@ -55,6 +55,8 @@ _ID_LIKE = re.compile(r"^(?:i|sg|vpc|subnet|vol|rtb|acl|igw|eni|ami|snap)-[0-9a-
 _SERVICE_LINKED_NAMES = ("AWSServiceRoleFor", "AWSReservedSSO_", "stacksets-exec-")
 _RESERVED_ROLE_NAMES = ("OrganizationAccountAccessRole", "AWSCloudFormationStackSetExecutionRole")
 _RESERVED_ROLE_PATHS = ("/aws-service-role/", "/aws-reserved/")
+# The five roles ``cdk bootstrap`` creates: cdk-<qualifier>-<kind>-role-<account>-<region>. Never a workload resource.
+_CDK_BOOTSTRAP_ROLE = re.compile(r"^cdk-[a-z0-9]{1,10}-(?:cfn-exec|deploy|file-publishing|image-publishing|lookup)-role-\d{12}-[a-z0-9-]+$")
 _ARN_KEYS = ("Arn", "TopicArn", "DBInstanceArn", "FunctionArn")
 _TAG_PROJECT_KEYS = frozenset({"project", "environment", "stack"})
 
@@ -623,6 +625,13 @@ def _is_reserved_role(res: LiveResource) -> bool:
     )
 
 
+def _is_cdk_bootstrap_role(res: LiveResource) -> bool:
+    """A role of the CDK bootstrap stack, by its generated name or its ``aws-cdk:bootstrap-role`` tag."""
+    if res.kind.cfn_type != "AWS::IAM::Role":
+        return False
+    return bool(_CDK_BOOTSTRAP_ROLE.match(res.identifier)) or "aws-cdk:bootstrap-role" in res.tags
+
+
 class Exclusions:
     """The reasons a live resource is never a finding. ``reason`` returns the first that applies, or None."""
 
@@ -660,6 +669,8 @@ class Exclusions:
             return "state_bucket"
         if _is_reserved_role(res):
             return "service_linked_role"
+        if _is_cdk_bootstrap_role(res):
+            return "cdk_bootstrap_role"
         if (any(n.startswith(self.prefix) or f"/{self.prefix}" in n for n in res.names()) or "ballast:managed" in res.tags
                 or str(res.tags.get("Project") or "").startswith(self.prefix)):
             return "ballast"

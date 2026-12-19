@@ -172,6 +172,7 @@ A live resource is managed when its ARN or its identifier matches any `ManagedRe
 (region-agnostic for global types). Excluded, never a finding:
 
 - default VPC and its default security group, subnets, route tables, network ACLs and internet gateway;
+- the five CDK bootstrap roles (`cdk-<qualifier>-{cfn-exec,deploy,file-publishing,image-publishing,lookup}-role-<account>-<region>`, or the `aws-cdk:bootstrap-role` tag; reason `cdk_bootstrap_role`). Cloud Control lists IAM roles, which Resource Explorer never did, so these would otherwise be high-severity findings in every CDK account;
 - service-linked and AWS-reserved roles (`/aws-service-role/`, `AWSReservedSSO_`, `OrganizationAccountAccessRole`,
   `stacksets-exec-*`, `AWSCloudFormationStackSetExecutionRole`);
 - names or role names starting with the Ballast role prefix, or tagged `ballast:managed`;

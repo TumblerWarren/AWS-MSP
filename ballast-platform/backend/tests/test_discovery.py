@@ -497,6 +497,9 @@ EXCLUDED = {
     "reserved_sso_role": dict(cloud_control={"AWS::IAM::Role": [[cc_resource("AWSReservedSSO_Admin_0abc")]]}, reason="service_linked_role"),
     "reserved_sso_arn": dict(cloud_control={"AWS::IAM::Role": [[cc_resource("sso-admin", Arn="arn:aws:iam::111122223333:role/aws-reserved/sso.amazonaws.com/sso-admin")]]}, reason="service_linked_role"),
     "organization_role": dict(cloud_control={"AWS::IAM::Role": [[cc_resource("OrganizationAccountAccessRole")]]}, reason="service_linked_role"),
+    "cdk_deploy_role": dict(cloud_control={"AWS::IAM::Role": [[cc_resource("cdk-hnb659fds-deploy-role-111122223333-us-east-1")]]}, reason="cdk_bootstrap_role"),
+    "cdk_lookup_role_custom_qualifier": dict(cloud_control={"AWS::IAM::Role": [[cc_resource("cdk-myqual01-lookup-role-111122223333-eu-west-1")]]}, reason="cdk_bootstrap_role"),
+    "cdk_tagged_role": dict(cloud_control={"AWS::IAM::Role": [[cc_resource("renamed-bootstrap-role", Tags=[{"Key": "aws-cdk:bootstrap-role", "Value": "deploy"}])]]}, reason="cdk_bootstrap_role"),
     "stackset_exec": dict(cloud_control={"AWS::IAM::Role": [[cc_resource("stacksets-exec-0123456789abcdef")]]}, reason="service_linked_role"),
     "stackset_execution_role": dict(cloud_control={"AWS::IAM::Role": [[cc_resource("AWSCloudFormationStackSetExecutionRole")]]}, reason="service_linked_role"),
     "ballast_role_name": dict(cloud_control={"AWS::IAM::Role": [[cc_resource("ballast-member-plan")]]}, reason="ballast"),
@@ -510,6 +513,20 @@ EXCLUDED = {
         reason="cloudformation"),
     "ballast_ignore_tag": dict(cloud_control={"AWS::DynamoDB::Table": [[cc_resource("t", Tags=[{"Key": "ballast:ignore", "Value": "true"}])]]}, reason="ballast_ignore"),
 }
+
+
+@pytest.mark.parametrize("name", [
+    "cdk-hnb659fds-deploy-role",                                    # no account or region
+    "cdk-hnb659fds-admin-role-111122223333-us-east-1",              # not one of the five bootstrap kinds
+    "my-cdk-hnb659fds-deploy-role-111122223333-us-east-1",          # prefix before cdk-
+    "cdk-hnb659fds-deploy-role-1111-us-east-1",                     # account is not 12 digits
+    "cdk-app-role",
+])
+def test_roles_that_only_resemble_cdk_bootstrap_roles_are_still_findings(env, name):
+    seed(env.store, target())
+    session = FakeSession(cloud_control={"AWS::IAM::Role": [[cc_resource(name)]]})
+    discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    assert [f.resource_id for f in unmanaged(env.store)] == [name]
 
 
 @pytest.mark.parametrize("case", sorted(EXCLUDED))
