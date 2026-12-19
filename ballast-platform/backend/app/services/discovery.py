@@ -1,7 +1,9 @@
 """Unmanaged-resource discovery: live AWS inventory minus what the targets' state files claim.
 
-Deterministic, no AI. Per account and region of the active targets, the live inventory comes from Resource Explorer
-when a local index exists and from Cloud Control otherwise. A live resource that no ``ManagedResource`` row claims,
+Deterministic, no AI. Per account and region of the active targets, the live inventory comes from Cloud Control
+(``settings.discovery_source`` = ``cloud-control``, the default) or from Resource Explorer when a local index exists
+(``resource-explorer``, ``auto``). Resource Explorer indexes in the background, so every candidate it lists is checked with
+a Cloud Control GetResource before it becomes or stays a finding. A live resource that no ``ManagedResource`` row claims,
 that no exclusion covers, becomes a ``drift_kind = "unmanaged_resource"`` finding. An account is scanned only while
 every target deploying into it has a fresh, complete managed inventory (the coverage rule), so a missing inventory
 never produces false findings. See docs/design/out-of-band-changes.md, Feature 3.
@@ -34,8 +36,12 @@ from .onboarding import _ACTIVE_TARGET_STATUSES
 logger = logging.getLogger(__name__)
 
 DRIFT_KIND = "unmanaged_resource"
-#: Attribution (a CloudTrail lookup per finding) runs for at most this many new findings per run.
+#: Attribution (a CloudTrail lookup per finding) runs for at most this many findings per run: new ones first, then retries.
 MAX_ATTRIBUTIONS_PER_RUN = 25
+#: Resource Explorer candidates are verified with one Cloud Control GetResource each, at most this many per region run.
+MAX_EXISTENCE_CHECKS = 200
+_MAX_EXISTENCE_ERRORS_LISTED = 10
+_NOT_FOUND_CODES = frozenset({"ResourceNotFoundException", "NotFound", "ResourceNotFound"})
 #: Engines whose scans report a managed inventory (``ManagedResource`` rows).
 HCL_ENGINES = frozenset({"terraform", "opentofu", "terragrunt"})
 #: Engines whose resources carry the ``aws:cloudformation:stack-id`` tag, so the tag exclusion covers them.
@@ -472,19 +478,27 @@ def _default_security_group_ids(session: Any) -> set[str]:
     return ids
 
 
-def scan_region(session: Any, account: str, region: str, home: bool) -> RegionInventory:
-    """Live inventory of one account and region: Resource Explorer when it has a local index here, else Cloud Control.
+def scan_region(session: Any, account: str, region: str, home: bool, source: str = "cloud-control") -> RegionInventory:
+    """Live inventory of one account and region.
+
+    ``source`` is ``discovery_source``. ``cloud-control`` never touches Resource Explorer: it lists the supported types
+    live through Cloud Control and reads tags from the Resource Groups Tagging API. ``resource-explorer`` and ``auto``
+    search Resource Explorer when it has a local index here and fall back to Cloud Control otherwise. The inventory
+    reports the source actually used.
 
     ``home`` is True for the one region per account that also lists global types (IAM roles).
     """
     inventory = RegionInventory()
-    try:
-        if _has_local_index(session, region):
-            inventory.resources = _search_resource_explorer(session, account, region, home)
-            inventory.source = "resource-explorer"
-    except (ClientError, BotoCoreError, InventoryError) as exc:
-        inventory.notes.append(f"Resource Explorer search failed ({_describe_error(exc)}); used Cloud Control instead.")
-        inventory.resources = []
+    if source != "cloud-control":
+        try:
+            if _has_local_index(session, region):
+                inventory.resources = _search_resource_explorer(session, account, region, home)
+                inventory.source = "resource-explorer"
+            elif source == "resource-explorer":
+                inventory.notes.append("No local Resource Explorer index in this region; used Cloud Control instead.")
+        except (ClientError, BotoCoreError, InventoryError) as exc:
+            inventory.notes.append(f"Resource Explorer search failed ({_describe_error(exc)}); used Cloud Control instead.")
+            inventory.resources = []
     if not inventory.source:
         inventory.source = "cloud-control"
         _list_cloud_control(session, account, region, home, inventory)
@@ -511,6 +525,50 @@ def scan_region(session: Any, account: str, region: str, home: bool) -> RegionIn
         inventory.failed_types.add("AWS::EC2::SecurityGroup")
         inventory.errors.append(f"default security group lookup: {_describe_error(exc)}")
     return inventory
+
+
+@dataclass
+class Verification:
+    """Result of the existence check of Resource Explorer candidates."""
+
+    exists: set[tuple[str, str]] = field(default_factory=set)
+    gone: set[tuple[str, str]] = field(default_factory=set)
+    errors: list[str] = field(default_factory=list)
+    #: Candidates beyond the call cap: nothing is concluded about them.
+    unchecked: int = 0
+
+
+def verify_existence(session: Any, resources: list[LiveResource], limit: int | None = None) -> Verification:
+    """Ask Cloud Control GetResource whether each resource still exists, at most ``limit`` calls.
+
+    ``ResourceNotFoundException`` or ``NotFound`` means the resource is gone. Any other failure (throttling after the
+    retries, access denied, a network error) means nothing is concluded about that resource.
+    """
+    limit = MAX_EXISTENCE_CHECKS if limit is None else limit
+    result = Verification()
+    failures: list[str] = []
+    try:
+        client = session.client("cloudcontrol", config=_CLIENT_CONFIG)
+    except (ClientError, BotoCoreError) as exc:
+        result.errors.append(f"existence check: {_describe_error(exc)}")
+        result.unchecked = len(resources)
+        return result
+    for res in resources[:limit]:
+        try:
+            change_source._call_with_retry(client.get_resource, TypeName=res.kind.cfn_type, Identifier=res.identifier)
+            result.exists.add(res.key)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in _NOT_FOUND_CODES:
+                result.gone.add(res.key)
+            else:
+                failures.append(f"existence check {res.kind.cfn_type} {res.identifier}: {_describe_error(exc)}")
+        except BotoCoreError as exc:
+            failures.append(f"existence check {res.kind.cfn_type} {res.identifier}: {_describe_error(exc)}")
+    result.errors += failures[:_MAX_EXISTENCE_ERRORS_LISTED]
+    if len(failures) > _MAX_EXISTENCE_ERRORS_LISTED:
+        result.errors.append(f"existence check: {len(failures) - _MAX_EXISTENCE_ERRORS_LISTED} more resources could not be verified.")
+    result.unchecked = max(len(resources) - limit, 0)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -787,9 +845,11 @@ def attribute_creation(
     return result
 
 
-def _store_attribution(store: Store, finding: Finding, attribution: dict[str, Any]) -> None:
+def _store_attribution(store: Store, finding: Finding, attribution: dict[str, Any], *, audit: bool = True) -> None:
     finding.change_attribution_json = json.dumps(attribution, default=str)
     store.save_finding(finding)
+    if not audit:
+        return
     latest = attribution.get("latest") or {}
     store.record_audit(
         finding.id, "change_attributed",
@@ -908,7 +968,6 @@ def _process_region(
             verdict[res.key] = ("excluded", reason)
             continue
         unmanaged.append(res)
-    row["unmanaged"] = len(unmanaged)
 
     # A global type is listed in the account's home region only, and the home region can move when targets change.
     open_findings: dict[str, Finding] = {}
@@ -916,6 +975,24 @@ def _process_region(
         kind = _kind_of(finding.address)
         if finding.account_id == account and kind and (region == home_region if kind.is_global else finding.region == region):
             open_findings[finding.address] = finding
+
+    # Resource Explorer lags behind AWS (a deleted resource can stay listed for about an hour): confirm each of its
+    # candidates directly before a finding is created or kept open. Candidates without a finding come first, so a long
+    # list cannot keep new resources waiting behind the ones already reported.
+    from_index = sorted((r for r in unmanaged if r.source == "resource-explorer"), key=lambda r: r.address in open_findings)
+    if from_index:
+        check = verify_existence(session, from_index)
+        row["errors"] += check.errors
+        if check.unchecked:
+            row["notes"].append(
+                f"Existence check cap reached: {check.unchecked} Resource Explorer resources were not verified this run "
+                "and their findings were left unchanged.")
+        if check.gone:
+            row["excluded"]["not_found"] = len(check.gone)
+        unmanaged = [r for r in unmanaged if r.source != "resource-explorer" or r.key in check.exists]
+        for key in check.gone:
+            live_by_key.pop(key, None)  # the open finding of a resource that is gone resolves as resource_gone below
+    row["unmanaged"] = len(unmanaged)
 
     references = _reference_leaves(live, index)
     new: list[tuple[Finding, LiveResource]] = []
@@ -953,8 +1030,100 @@ def _process_region(
         if budget[0] <= 0:
             break
         budget[0] -= 1
+        context["attributed"].add(finding.id)
         _store_attribution(store, finding, attribute_creation(session, res, finding, context["all_targets"], settings, now))
     return row
+
+
+def _stored_attribution(finding: Finding) -> dict[str, Any] | None:
+    try:
+        value = json.loads(finding.change_attribution_json or "null")
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _parse_time(value: Any) -> datetime | None:
+    try:
+        return _as_utc(datetime.fromisoformat(str(value)))
+    except ValueError:
+        return None
+
+
+def pending_attribution(findings: list[Finding], settings: Settings, now: datetime, scope: dict[str, Any] | None = None) -> list[Finding]:
+    """Open findings younger than ``attribution_retry_hours`` whose stored attribution is ``none`` or ``unavailable``.
+
+    CloudTrail delivers events 5 to 15 minutes late, so an attribution computed right after a finding appears often
+    comes back empty. Least recently attempted first, so a long list cannot starve its newest entries.
+    """
+    scope = scope or {}
+    window = timedelta(hours=settings.attribution_retry_hours)
+    pending: list[tuple[datetime, str, Finding]] = []
+    for finding in findings:
+        if finding.status == "resolved" or now - _as_utc(finding.created_at) >= window:
+            continue
+        if (scope.get("account_id") and finding.account_id != scope["account_id"]) or (scope.get("region") and finding.region != scope["region"]):
+            continue
+        stored = _stored_attribution(finding)
+        if stored is None or stored.get("status") not in ("none", "unavailable"):
+            continue
+        attempted = _parse_time(stored.get("computed_at")) or _as_utc(finding.created_at)
+        pending.append((attempted, finding.id, finding))
+    return [f for _, _, f in sorted(pending, key=lambda item: item[:2])]
+
+
+def _live_from_finding(finding: Finding) -> LiveResource | None:
+    """The identifiers attribution needs, rebuilt from the finding's own evidence."""
+    kind = _kind_of(finding.address)
+    if kind is None or not finding.resource_id:
+        return None
+    evidence = _evidence_of(finding)
+    arn = str(evidence.get("arn") or "") or arn_for(kind, finding.resource_id, finding.account_id, finding.region)
+    return LiveResource(kind, finding.resource_id, arn, finding.account_id, finding.region, _tags_from(evidence.get("tags")), str(evidence.get("source") or ""))
+
+
+def retry_attributions(
+    store: Store, settings: Settings, factory: _SESSION_FACTORY, targets: list[dict[str, Any]], budget: list[int], now: datetime,
+    scope: dict[str, Any] | None = None, skip: frozenset[str] | set[str] = frozenset(),
+) -> dict[str, int]:
+    """Attribute again the open unmanaged findings that have none yet, within the run's shared ``budget``. Never raises.
+
+    The result is always stored; the ``change_attributed`` audit event is written only once a change source is found.
+    ``skip`` holds findings already attributed in this run.
+    """
+    outcome = {"attempted": 0, "found": 0}
+    if not getattr(settings, "change_source_enabled", True):
+        return outcome
+    try:
+        pending = [f for f in pending_attribution(unmanaged_findings(store), settings, now, scope) if f.id not in skip]
+        sessions: dict[tuple[str, str], Any] = {}
+        for finding in pending:
+            if budget[0] <= 0:
+                break
+            try:
+                res = _live_from_finding(finding)
+                if res is None:
+                    continue
+                key = (finding.account_id, finding.region)
+                if key not in sessions:
+                    try:
+                        sessions[key] = factory(finding.account_id, finding.region, settings)
+                    except Exception as exc:
+                        logger.warning("No session to retry attribution in %s/%s: %s", key[0], key[1], exc)
+                        sessions[key] = None
+                if sessions[key] is None:
+                    continue
+                budget[0] -= 1
+                outcome["attempted"] += 1
+                attribution = attribute_creation(sessions[key], res, finding, targets, settings, now)
+                found = attribution["status"] == "found"
+                _store_attribution(store, finding, attribution, audit=found)
+                outcome["found"] += int(found)
+            except Exception:
+                logger.exception("Attribution retry failed for %s", finding.id)
+    except Exception:
+        logger.exception("Attribution retry failed")
+    return outcome
 
 
 def _notify_adopted(store: Store, on_adopted: Callable[[Finding], Any], finding: Finding) -> None:
@@ -993,6 +1162,7 @@ def discover(
                                "regions": [], "skipped_accounts": [], "errors": [], "totals": {}}
     budget = [MAX_ATTRIBUTIONS_PER_RUN]
     adopted: list[Finding] = []
+    attributed: set[str] = set()
     for account, entry in scopes.items():
         problems = coverage_problems(settings, entry["targets"], snapshots, now)
         if problems:
@@ -1004,18 +1174,19 @@ def discover(
         home = _home_region(settings, entry["all_regions"])
         context = {
             "index": index, "exclusions": exclusions, "all_targets": targets,
-            "targets": [t for t in entry["targets"]], "adopted": adopted,
+            "targets": [t for t in entry["targets"]], "adopted": adopted, "attributed": attributed,
         }
         for region in entry["regions"]:
             try:
                 session = factory(account, region, settings)
-                inventory = scan_region(session, account, region, home == region)
+                inventory = scan_region(session, account, region, home == region, settings.discovery_source)
                 row = _process_region(store, settings, session, account, region, home, inventory, context, budget, now)
             except Exception as exc:  # one account or region failing must not stop the others
                 logger.warning("Discovery failed for %s/%s: %s", account, region, exc)
                 row = {"account_id": account, "region": region, "status": "error", "errors": [_describe_error(exc)]}
             summary["regions"].append(row)
             summary["errors"] += [{"account_id": account, "region": region, "message": m} for m in row.get("errors", [])]
+    summary["attribution_retries"] = retry_attributions(store, settings, factory, targets, budget, now, scope, attributed)
     for finding in adopted if on_adopted else ():
         _notify_adopted(store, on_adopted, finding)
     regions = summary["regions"]

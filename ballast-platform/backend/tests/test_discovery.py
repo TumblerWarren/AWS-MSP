@@ -64,8 +64,10 @@ def cc_resource(identifier, **props):
 class FakeSession:
     """What ``readonly_session`` returns: ``client(name)`` gives the canned API of that service."""
 
-    def __init__(self, *, indexes=(), search=None, cloud_control=None, tags=(), ec2=None, cloudtrail=None):
+    def __init__(self, *, indexes=(), search=None, cloud_control=None, tags=(), ec2=None, cloudtrail=None, gone=(), get_errors=None):
         self.requested: list[str] = []
+        # GetResource: identifiers in ``gone`` are not found; ``get_errors`` maps an identifier to an error code. Others exist.
+        self.gone, self.get_errors, self.get_calls = set(gone), dict(get_errors or {}), []
         self.list_indexes = Pages({"Indexes": list(indexes)})
         self.search = search or Pages({"Resources": []})
         # cloud_control: {cfn type: [page, ...]} where a page is a list of descriptions or an Exception
@@ -82,11 +84,20 @@ class FakeSession:
         pages = self.cc_pages.get(kwargs["TypeName"])
         return pages(**kwargs) if pages else {"ResourceDescriptions": []}
 
+    def get_resource(self, **kwargs):
+        self.get_calls.append(kwargs)
+        identifier = kwargs["Identifier"]
+        if identifier in self.gone:
+            raise client_error("ResourceNotFoundException", "GetResource")
+        if identifier in self.get_errors:
+            raise client_error(self.get_errors[identifier], "GetResource")
+        return {"TypeName": kwargs["TypeName"], "ResourceDescription": {"Identifier": identifier, "Properties": "{}"}}
+
     def client(self, name, **kwargs):
         self.requested.append(name)
         return {
             "resource-explorer-2": SimpleNamespace(list_indexes=self.list_indexes, search=self.search),
-            "cloudcontrol": SimpleNamespace(list_resources=self.list_resources),
+            "cloudcontrol": SimpleNamespace(list_resources=self.list_resources, get_resource=self.get_resource),
             "resourcegroupstaggingapi": SimpleNamespace(get_resources=self.tags),
             "ec2": self.ec2,
             "cloudtrail": SimpleNamespace(lookup_events=self.cloudtrail),
@@ -130,6 +141,11 @@ def make_settings(tmp_path, **overrides):
                   agent_token="agent-test", dry_run_github=True)
     values.update(overrides)
     return Settings(**values)
+
+
+def explorer(env, source="resource-explorer"):
+    """Make the test's settings read the live inventory from Resource Explorer (the default is Cloud Control)."""
+    env.settings = env.settings.model_copy(update={"discovery_source": source})
 
 
 def make_store(settings):
@@ -211,7 +227,7 @@ def test_cloud_control_path_lists_every_type_and_follows_pagination(env):
     assert [c.get("NextToken") for c in session.cc_pages["AWS::S3::Bucket"].calls] == [None, "1"]
     assert region_row(summary)["source"] == "cloud-control" and region_row(summary)["unmanaged"] == 5
     assert summary["totals"]["created"] == 5 and summary["errors"] == []
-    assert "resource-explorer-2" in session.requested
+    assert "resource-explorer-2" not in session.requested and session.get_calls == []
 
 
 def test_cloud_control_derives_arns_and_reads_tags_from_properties_and_the_tagging_api(env):
@@ -239,6 +255,7 @@ def re_item(arn, rtype, *, region=REGION, owner=ACCOUNT, tags=None):
 
 def test_resource_explorer_path_searches_and_filters(env):
     seed(env.store, target())
+    explorer(env)
     search = Pages(
         {"Resources": [
             re_item("arn:aws:ec2:us-east-1:111122223333:security-group/sg-live", "ec2:security-group", tags={"Name": "web"}),
@@ -272,12 +289,16 @@ def test_resource_explorer_path_searches_and_filters(env):
     sg = next(f for f in unmanaged(env.store) if f.resource_id == "sg-live")
     assert json.loads(sg.changes_json)["source"] == "resource-explorer" and json.loads(sg.changes_json)["tags"] == {"Name": "web"}
     assert region_row(summary)["source"] == "resource-explorer"
-    assert "cloudcontrol" not in session.requested and "resourcegroupstaggingapi" not in session.requested
+    assert "resourcegroupstaggingapi" not in session.requested  # nothing is listed through Cloud Control or the tagging API
+    # Every candidate is confirmed with one GetResource call, by Cloud Control type and identifier.
+    assert len(session.get_calls) == 13 and {"TypeName": "AWS::S3::Bucket", "Identifier": "bucket-a"} in session.get_calls
+    assert {"TypeName": "AWS::EC2::SecurityGroup", "Identifier": "sg-live"} in session.get_calls
     assert [c.get("NextToken") for c in search.calls] == [None, "1"] and search.calls[0]["QueryString"] == "*"
 
 
 def test_volumes_attached_to_an_instance_are_not_findings(env):
     seed(env.store, target())
+    explorer(env)
     volumes = Pages({"Volumes": [{"VolumeId": "vol-root", "Attachments": [{"InstanceId": "i-1", "Device": "/dev/xvda"}]},
                                  {"VolumeId": "vol-free", "Attachments": []}]})
     search = Pages({"Resources": [re_item("arn:aws:ec2:us-east-1:111122223333:volume/vol-root", "ec2:volume"),
@@ -290,6 +311,7 @@ def test_volumes_attached_to_an_instance_are_not_findings(env):
 
 def test_a_failing_volume_lookup_concludes_nothing_about_volumes(env):
     seed(env.store, target())
+    explorer(env)
     search = Pages({"Resources": [re_item("arn:aws:ec2:us-east-1:111122223333:volume/vol-x", "ec2:volume"),
                                   re_item("arn:aws:s3:::bucket-a", "s3:bucket")]})
     ec2 = default_ec2(volumes=Pages(client_error("UnauthorizedOperation", "DescribeVolumes")))
@@ -301,6 +323,7 @@ def test_a_failing_volume_lookup_concludes_nothing_about_volumes(env):
 
 def test_the_default_security_group_of_any_vpc_is_never_a_finding(env):
     seed(env.store, target())
+    explorer(env)
     search = Pages({"Resources": [re_item("arn:aws:ec2:us-east-1:111122223333:security-group/sg-vpcdefault", "ec2:security-group"),
                                   re_item("arn:aws:ec2:us-east-1:111122223333:security-group/sg-app", "ec2:security-group")]})
     ec2 = default_ec2()
@@ -315,6 +338,7 @@ def test_the_default_security_group_of_any_vpc_is_never_a_finding(env):
 
 def test_a_failing_default_security_group_lookup_concludes_nothing_about_security_groups(env):
     seed(env.store, target())
+    explorer(env)
     search = Pages({"Resources": [re_item("arn:aws:ec2:us-east-1:111122223333:security-group/sg-x", "ec2:security-group"),
                                   re_item("arn:aws:s3:::bucket-a", "s3:bucket")]})
     calls = []
@@ -335,6 +359,7 @@ def test_a_failing_default_security_group_lookup_concludes_nothing_about_securit
 
 def test_platform_resources_are_recognized_by_project_tag_and_log_group_path(env):
     seed(env.store, target())
+    explorer(env)
     search = Pages({"Resources": [
         re_item("arn:aws:ec2:us-east-1:111122223333:security-group/sg-platform", "ec2:security-group", tags={"Project": "ballast-platform"}),
         re_item("arn:aws:logs:us-east-1:111122223333:log-group:/ecs/ballast-platform:*", "logs:log-group"),
@@ -348,6 +373,7 @@ def test_platform_resources_are_recognized_by_project_tag_and_log_group_path(env
 
 def test_the_state_bucket_of_an_onboarded_target_is_not_a_finding(env):
     seed(env.store, target(state_locator="s3://acme-tfstate/infra/terraform.tfstate"))
+    explorer(env)
     search = Pages({"Resources": [re_item("arn:aws:s3:::acme-tfstate", "s3:bucket"), re_item("arn:aws:s3:::acme-orphan", "s3:bucket")]})
     session = FakeSession(indexes=[{"Region": REGION, "Type": "LOCAL"}], search=search)
     summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
@@ -357,6 +383,7 @@ def test_the_state_bucket_of_an_onboarded_target_is_not_a_finding(env):
 
 def test_resource_explorer_is_used_only_with_a_local_index_in_the_region(env):
     seed(env.store, target())
+    explorer(env)
     aggregator_only = FakeSession(indexes=[{"Region": REGION, "Type": "AGGREGATOR"}, {"Region": "eu-west-1", "Type": "LOCAL"}],
                                   cloud_control=one_bucket())
     discover(env.store, env.settings, World({(ACCOUNT, REGION): aggregator_only}))
@@ -366,6 +393,7 @@ def test_resource_explorer_is_used_only_with_a_local_index_in_the_region(env):
 
 def test_a_failing_resource_explorer_search_falls_back_to_cloud_control(env):
     seed(env.store, target())
+    explorer(env)
     session = FakeSession(indexes=[{"Region": REGION, "Type": "LOCAL"}], search=Pages(client_error("UnauthorizedException", "Search")),
                           cloud_control=one_bucket())
     summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
@@ -1098,16 +1126,396 @@ def test_attribution_can_be_switched_off(tmp_path):
 def test_only_the_first_25_new_findings_of_a_run_are_attributed(env):
     seed(env.store, target())
     buckets = [[cc_resource(f"bucket-{i:02d}") for i in range(30)]]
-    session = FakeSession(cloud_control={"AWS::S3::Bucket": buckets}, cloudtrail=Pages({"Events": []}))
+    trail = Pages({"Events": [trail_event("e1", "CreateBucket", when="2026-05-30T10:00:00Z")]})
+    session = FakeSession(cloud_control={"AWS::S3::Bucket": buckets}, cloudtrail=trail)
     summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
     findings = unmanaged(env.store)
     assert len(findings) == 30 and summary["totals"]["created"] == 30
     assert sum(1 for f in findings if f.change_attribution_json) == discovery.MAX_ATTRIBUTIONS_PER_RUN == 25
-    # Existing findings are not attributed again on later runs.
+    # Findings with a change source are not attributed again on later runs, and the 5 without one are not retried
+    # (a retry only covers findings whose attribution came back empty).
     calls = len(session.cloudtrail.calls)
     discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
     assert len(session.cloudtrail.calls) == calls
 
+
+# ---------------------------------------------------------------------------
+# Discovery source and the existence check of Resource Explorer candidates
+# ---------------------------------------------------------------------------
+
+
+def indexed(**kwargs):
+    """A session whose region has a local Resource Explorer index."""
+    return FakeSession(indexes=[{"Region": REGION, "Type": "LOCAL"}], **kwargs)
+
+
+def explorer_buckets(*names):
+    return Pages({"Resources": [re_item(f"arn:aws:s3:::{name}", "s3:bucket") for name in names]})
+
+
+def get_calls_for(session, identifier):
+    return [c for c in session.get_calls if c["Identifier"] == identifier]
+
+
+def test_the_default_source_is_cloud_control_and_never_calls_resource_explorer(env):
+    assert env.settings.discovery_source == "cloud-control"
+    seed(env.store, target())
+    session = indexed(search=explorer_buckets("from-the-index"), cloud_control=one_bucket("live-bucket"))
+
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+
+    assert [f.resource_id for f in unmanaged(env.store)] == ["live-bucket"]
+    assert region_row(summary)["source"] == "cloud-control"
+    assert "resource-explorer-2" not in session.requested and session.list_indexes.calls == [] and session.search.calls == []
+    assert "resourcegroupstaggingapi" in session.requested  # tags come from the Resource Groups Tagging API
+    assert session.get_calls == []  # what Cloud Control lists is not verified again
+
+
+def test_the_discovery_source_setting_accepts_only_known_values(tmp_path):
+    assert make_settings(tmp_path, discovery_source="auto").discovery_source == "auto"
+    with pytest.raises(ValueError):
+        make_settings(tmp_path, discovery_source="elasticsearch")
+    assert make_settings(tmp_path).attribution_retry_hours == 24
+
+
+@pytest.mark.parametrize("source", ["resource-explorer", "auto"])
+def test_resource_explorer_and_auto_use_the_local_index_and_otherwise_cloud_control(env, source):
+    explorer(env, source)
+    seed(env.store, target())
+    with_index = indexed(search=explorer_buckets("indexed-bucket"))
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): with_index}))
+    assert [f.resource_id for f in unmanaged(env.store)] == ["indexed-bucket"]
+    assert region_row(summary)["source"] == "resource-explorer" and with_index.search.calls
+
+    without_index = FakeSession(cloud_control=one_bucket("live-bucket"))
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): without_index}))
+    assert [f.resource_id for f in unmanaged(env.store, status="open")] == ["live-bucket"]
+    assert region_row(summary)["source"] == "cloud-control" and without_index.get_calls == []
+
+
+def test_a_resource_explorer_search_that_fails_falls_back_to_cloud_control_without_verifying(env):
+    explorer(env)
+    seed(env.store, target())
+    session = indexed(search=Pages(client_error("UnauthorizedException", "Search")), cloud_control=one_bucket())
+    discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    assert [f.resource_id for f in unmanaged(env.store)] == ["acme-orphan"] and session.get_calls == []
+
+
+def test_a_listed_resource_that_get_resource_reports_gone_creates_no_finding(env):
+    explorer(env)
+    seed(env.store, target())
+    session = indexed(search=explorer_buckets("deleted-bucket", "live-bucket"), gone={"deleted-bucket"})
+
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+
+    assert [f.resource_id for f in unmanaged(env.store)] == ["live-bucket"]
+    result = region_row(summary)
+    assert result["excluded"] == {"not_found": 1} and result["unmanaged"] == 1 and result["errors"] == [] and summary["errors"] == []
+    assert sorted(c["Identifier"] for c in session.get_calls) == ["deleted-bucket", "live-bucket"]
+    assert {c["TypeName"] for c in session.get_calls} == {"AWS::S3::Bucket"}
+
+
+def test_a_gone_resource_resolves_its_open_finding_as_resource_gone(env):
+    explorer(env)
+    seed(env.store, target())
+    session = indexed(search=explorer_buckets("deleted-bucket", "live-bucket"))
+    discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    assert {f.resource_id for f in unmanaged(env.store, status="open")} == {"deleted-bucket", "live-bucket"}
+
+    session.gone.add("deleted-bucket")  # Resource Explorer still lists it, AWS says it is gone
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+
+    assert [f.resource_id for f in unmanaged(env.store, status="open")] == ["live-bucket"]
+    [gone] = [f for f in unmanaged(env.store, status="resolved")]
+    assert gone.resource_id == "deleted-bucket"
+    assert env.store.list_audit(gone.id)[0].event_type == "resource_gone"  # newest first
+    result = region_row(summary)
+    assert result["resolved"]["resource_gone"] == 1 and result["excluded"] == {"not_found": 1}
+
+
+@pytest.mark.parametrize("code", ["AccessDeniedException", "ThrottlingException", "GeneralServiceException"])
+def test_a_failed_existence_check_creates_no_finding_and_is_an_error(env, code):
+    explorer(env)
+    seed(env.store, target())
+    session = indexed(search=explorer_buckets("flaky-bucket", "live-bucket"), get_errors={"flaky-bucket": code})
+
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+
+    assert [f.resource_id for f in unmanaged(env.store)] == ["live-bucket"]
+    result = region_row(summary)
+    assert any(f"existence check AWS::S3::Bucket flaky-bucket: {code}" in e for e in result["errors"])
+    assert "not_found" not in result["excluded"] and summary["errors"] and result["status"] == "scanned"
+    if code == "ThrottlingException":
+        assert len(get_calls_for(session, "flaky-bucket")) == 5  # retried with backoff before giving up
+
+
+def test_a_failed_existence_check_leaves_an_open_finding_as_it_is(env):
+    explorer(env)
+    seed(env.store, target())
+    session = indexed(search=explorer_buckets("acme-orphan"))
+    discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    [finding] = unmanaged(env.store)
+
+    session.get_errors["acme-orphan"] = "AccessDeniedException"
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+
+    kept = env.store.get_finding(finding.id)
+    assert kept.status == "open" and kept.address == finding.address
+    assert not any(e.event_type == "resource_gone" for e in env.store.list_audit(finding.id))
+    assert region_row(summary)["resolved"]["resource_gone"] == 0 and region_row(summary)["errors"]
+
+
+def test_existence_checks_are_capped_per_region_and_the_cap_is_noted(env, monkeypatch):
+    monkeypatch.setattr(discovery, "MAX_EXISTENCE_CHECKS", 3)
+    explorer(env)
+    seed(env.store, target())
+    session = indexed(search=explorer_buckets("b1", "b2", "b3", "b4", "b5"))
+
+    first = region_row(discover(env.store, env.settings, World({(ACCOUNT, REGION): session})))
+
+    assert len(session.get_calls) == 3 and {f.resource_id for f in unmanaged(env.store)} == {"b1", "b2", "b3"}
+    assert any("cap" in note and "2 Resource Explorer resources" in note for note in first["notes"])
+    assert first["unmanaged"] == 3 and first["errors"] == []
+
+    # The next run checks the resources that have no finding first, so a long list cannot starve the new ones.
+    second = region_row(discover(env.store, env.settings, World({(ACCOUNT, REGION): session})))
+    assert len(session.get_calls) == 6 and {c["Identifier"] for c in session.get_calls[3:]} >= {"b4", "b5"}
+    assert {f.resource_id for f in unmanaged(env.store, status="open")} == {"b1", "b2", "b3", "b4", "b5"}
+    assert any("2 Resource Explorer resources" in note for note in second["notes"])
+
+
+def test_no_note_when_every_candidate_fits_in_the_cap(env):
+    explorer(env)
+    seed(env.store, target())
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): indexed(search=explorer_buckets("b1", "b2"))}))
+    assert region_row(summary)["notes"] == []
+
+
+def test_a_resource_that_is_managed_or_excluded_is_not_verified(env):
+    explorer(env)
+    seed(env.store, target(), inventory={"t1": [row("aws_s3_bucket", "managed-bucket", "arn:aws:s3:::managed-bucket")]})
+    session = indexed(search=explorer_buckets("managed-bucket", "ballast-internal", "other"))
+    discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    assert [c["Identifier"] for c in session.get_calls] == ["other"]
+
+
+# ---------------------------------------------------------------------------
+# Attribution retries
+# ---------------------------------------------------------------------------
+
+NO_EVENTS = {"Events": []}
+CREATED = {"Events": [trail_event("e1", "CreateBucket", when="2026-05-30T10:00:00Z")]}
+
+
+def set_created(store, created, *findings):
+    with Session(store.engine) as session:
+        for finding in findings:
+            record = session.get(Finding, finding.id)
+            record.created_at = created
+            session.add(record)
+        session.commit()
+
+
+def attribution_of(store, finding):
+    return json.loads(store.get_finding(finding.id).change_attribution_json)
+
+
+def change_events(store, finding):
+    return [e for e in store.list_audit(finding.id) if e.event_type == "change_attributed"]
+
+
+def lookups(session):
+    return [c["LookupAttributes"][0]["AttributeValue"] for c in session.cloudtrail.calls]
+
+
+def test_an_empty_attribution_is_retried_and_audited_only_once_it_is_found(env):
+    seed(env.store, target())
+    session = FakeSession(cloud_control=one_bucket(), cloudtrail=Pages(NO_EVENTS))
+    world = World({(ACCOUNT, REGION): session})
+    first = discover(env.store, env.settings, world)
+    [finding] = unmanaged(env.store)
+    set_created(env.store, NOW, finding)
+    assert attribution_of(env.store, finding)["status"] == "none" and len(change_events(env.store, finding)) == 1
+    assert first["attribution_retries"] == {"attempted": 0, "found": 0}
+
+    later = NOW + timedelta(minutes=10)
+    second = discover(env.store, env.settings, world, now=later)  # CloudTrail has nothing yet
+    stored = attribution_of(env.store, finding)
+    assert stored["status"] == "none" and stored["computed_at"] == later.isoformat()
+    assert len(change_events(env.store, finding)) == 1 and second["attribution_retries"] == {"attempted": 1, "found": 0}
+
+    session.cloudtrail = Pages(CREATED)  # the event has been delivered
+    third = discover(env.store, env.settings, world, now=NOW + timedelta(minutes=20))
+    stored = attribution_of(env.store, finding)
+    assert stored["status"] == "found" and stored["latest"]["event_name"] == "CreateBucket"
+    assert third["attribution_retries"] == {"attempted": 1, "found": 1}
+    event = change_events(env.store, finding)[0]  # newest first
+    assert len(change_events(env.store, finding)) == 2
+    assert json.loads(event.details_json)["status"] == "found" and json.loads(event.details_json)["category"] == "sdk_cli"
+
+    calls = len(session.cloudtrail.calls)  # a found attribution is final
+    fourth = discover(env.store, env.settings, world, now=NOW + timedelta(minutes=30))
+    assert len(session.cloudtrail.calls) == calls and fourth["attribution_retries"] == {"attempted": 0, "found": 0}
+
+
+def test_an_unavailable_attribution_is_retried(env):
+    seed(env.store, target())
+    session = FakeSession(cloud_control=one_bucket(), cloudtrail=Pages(client_error("AccessDeniedException", "LookupEvents")))
+    world = World({(ACCOUNT, REGION): session})
+    discover(env.store, env.settings, world)
+    [finding] = unmanaged(env.store)
+    set_created(env.store, NOW, finding)
+    assert attribution_of(env.store, finding)["status"] == "unavailable"
+
+    session.cloudtrail = Pages(CREATED)
+    discover(env.store, env.settings, world, now=NOW + timedelta(minutes=10))
+
+    assert attribution_of(env.store, finding)["status"] == "found" and len(change_events(env.store, finding)) == 2
+
+
+def test_the_retry_skips_old_findings_and_findings_that_already_have_a_change_source(env):
+    seed(env.store, target())
+    session = FakeSession(
+        cloud_control={"AWS::S3::Bucket": [[cc_resource("young"), cc_resource("old"), cc_resource("done")]]}, cloudtrail=Pages(NO_EVENTS))
+    world = World({(ACCOUNT, REGION): session})
+    discover(env.store, env.settings, world)
+    young, old, done = (next(f for f in unmanaged(env.store) if f.resource_id == name) for name in ("young", "old", "done"))
+    set_created(env.store, NOW - timedelta(hours=1), young)
+    set_created(env.store, NOW - timedelta(hours=25), old)
+    set_created(env.store, NOW - timedelta(hours=1), done)
+    found = {**attribution_of(env.store, done), "status": "found", "summary": "Created by someone"}
+    stored = env.store.get_finding(done.id)
+    stored.change_attribution_json = json.dumps(found)
+    env.store.save_finding(stored)
+    before = {f.resource_id: env.store.get_finding(f.id).change_attribution_json for f in (old, done)}
+
+    session.cloudtrail = Pages(CREATED)
+    summary = discover(env.store, env.settings, world, now=NOW)
+
+    assert attribution_of(env.store, young)["status"] == "found" and summary["attribution_retries"] == {"attempted": 1, "found": 1}
+    assert {f.resource_id: env.store.get_finding(f.id).change_attribution_json for f in (old, done)} == before
+    assert set(lookups(session)) == {"young", "arn:aws:s3:::young"}
+
+
+@pytest.mark.parametrize("hours, retried", [(1, False), (3, True)])
+def test_the_retry_window_is_a_setting(tmp_path, hours, retried):
+    settings = make_settings(tmp_path, attribution_retry_hours=hours)
+    store = make_store(settings)
+    seed(store, target())
+    session = FakeSession(cloud_control=one_bucket(), cloudtrail=Pages(NO_EVENTS))
+    world = World({(ACCOUNT, REGION): session})
+    discover(store, settings, world)
+    [finding] = unmanaged(store)
+    set_created(store, NOW - timedelta(hours=2), finding)
+    calls = len(session.cloudtrail.calls)
+
+    summary = discover(store, settings, world, now=NOW)
+
+    assert (len(session.cloudtrail.calls) > calls) is retried and summary["attribution_retries"]["attempted"] == int(retried)
+
+
+def test_new_findings_and_retries_share_one_attribution_budget(env, monkeypatch):
+    seed(env.store, target())
+    session = FakeSession(cloud_control={"AWS::S3::Bucket": [[cc_resource(f"old-{i}") for i in range(3)]]}, cloudtrail=Pages(NO_EVENTS))
+    world = World({(ACCOUNT, REGION): session})
+    discover(env.store, env.settings, world)
+    set_created(env.store, NOW, *unmanaged(env.store))
+    session.cc_pages["AWS::S3::Bucket"] = Pages({"ResourceDescriptions": [cc_resource(n) for n in ("old-0", "old-1", "old-2", "new-0", "new-1")]})
+    monkeypatch.setattr(discovery, "MAX_ATTRIBUTIONS_PER_RUN", 3)
+    calls = len(session.cloudtrail.calls)
+
+    summary = discover(env.store, env.settings, world, now=NOW + timedelta(hours=1))
+
+    # The two new findings are attributed first; the third unit of budget goes to one retry.
+    assert summary["totals"]["created"] == 2 and summary["attribution_retries"]["attempted"] == 1
+    assert len(session.cloudtrail.calls) - calls == 3 * 2  # three attributions, one lookup per identifier (id and ARN)
+    assert {f.resource_id for f in unmanaged(env.store) if f.change_attribution_json} == {"old-0", "old-1", "old-2", "new-0", "new-1"}
+
+
+def test_retries_start_with_the_least_recently_attempted_so_none_starve(env, monkeypatch):
+    seed(env.store, target())
+    names = [f"b{i}" for i in range(5)]
+    session = FakeSession(cloud_control={"AWS::S3::Bucket": [[cc_resource(n) for n in names]]}, cloudtrail=Pages(NO_EVENTS))
+    world = World({(ACCOUNT, REGION): session})
+    discover(env.store, env.settings, world)
+    findings = unmanaged(env.store)
+    set_created(env.store, NOW, *findings)
+    monkeypatch.setattr(discovery, "MAX_ATTRIBUTIONS_PER_RUN", 3)
+
+    one = discover(env.store, env.settings, world, now=NOW + timedelta(hours=1))
+    two = discover(env.store, env.settings, world, now=NOW + timedelta(hours=2))
+
+    assert one["attribution_retries"]["attempted"] == two["attribution_retries"]["attempted"] == 3
+    attempted = {f.resource_id: attribution_of(env.store, f)["computed_at"] for f in findings}
+    assert all(value >= (NOW + timedelta(hours=1)).isoformat() for value in attempted.values())  # every finding was retried
+    assert sorted(attempted.values()).count((NOW + timedelta(hours=2)).isoformat()) == 3
+
+
+def test_a_failing_retry_never_breaks_discovery(env, monkeypatch):
+    seed(env.store, target())
+    session = FakeSession(cloud_control=one_bucket(), cloudtrail=Pages(NO_EVENTS))
+    world = World({(ACCOUNT, REGION): session})
+    discover(env.store, env.settings, world)
+    [finding] = unmanaged(env.store)
+    set_created(env.store, NOW, finding)
+    before = env.store.get_finding(finding.id).change_attribution_json
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("cloudtrail exploded")
+
+    monkeypatch.setattr(discovery, "attribute_creation", boom)
+    summary = discover(env.store, env.settings, world, now=NOW + timedelta(hours=1))
+
+    assert region_row(summary)["status"] == "scanned" and summary["totals"]["unmanaged"] == 1
+    assert env.store.get_finding(finding.id).change_attribution_json == before and env.store.get_finding(finding.id).status == "open"
+    assert len(change_events(env.store, finding)) == 1
+
+
+def test_a_retry_that_cannot_open_a_session_is_skipped(env):
+    seed(env.store, target())
+    session = FakeSession(cloud_control=one_bucket(), cloudtrail=Pages(NO_EVENTS))
+    discover(env.store, env.settings, World({(ACCOUNT, REGION): session}))
+    [finding] = unmanaged(env.store)
+    set_created(env.store, NOW, finding)
+    before = env.store.get_finding(finding.id).change_attribution_json
+
+    summary = discover(env.store, env.settings, World({(ACCOUNT, REGION): RuntimeError("no credentials")}), now=NOW + timedelta(hours=1))
+
+    assert region_row(summary)["status"] == "error" and summary["attribution_retries"] == {"attempted": 0, "found": 0}
+    assert env.store.get_finding(finding.id).change_attribution_json == before
+
+
+def test_a_resolved_finding_is_not_retried(env):
+    seed(env.store, target())
+    session = FakeSession(cloud_control=one_bucket(), cloudtrail=Pages(NO_EVENTS))
+    world = World({(ACCOUNT, REGION): session})
+    discover(env.store, env.settings, world)
+    [finding] = unmanaged(env.store)
+    set_created(env.store, NOW, finding)
+    session.cc_pages["AWS::S3::Bucket"] = Pages({"ResourceDescriptions": []})  # the bucket is gone: the finding resolves in this run
+    calls = len(session.cloudtrail.calls)
+
+    summary = discover(env.store, env.settings, world, now=NOW + timedelta(hours=1))
+
+    assert env.store.get_finding(finding.id).status == "resolved" and len(session.cloudtrail.calls) == calls
+    assert summary["attribution_retries"]["attempted"] == 0
+
+
+def test_the_retry_does_nothing_when_attribution_is_switched_off(tmp_path):
+    settings = make_settings(tmp_path, change_source_enabled=False)
+    store = make_store(settings)
+    seed(store, target())
+    session = FakeSession(cloud_control=one_bucket())
+    world = World({(ACCOUNT, REGION): session})
+    discover(store, settings, world)
+    [finding] = unmanaged(store)
+    set_created(store, NOW, finding)
+    before = store.get_finding(finding.id).change_attribution_json
+
+    summary = discover(store, settings, world, now=NOW + timedelta(hours=1))
+
+    assert summary["attribution_retries"] == {"attempted": 0, "found": 0} and store.get_finding(finding.id).change_attribution_json == before
+    assert session.cloudtrail.calls == []
 
 # ---------------------------------------------------------------------------
 # One active run, run records
@@ -1160,7 +1568,7 @@ def test_run_summary_shape(env):
     assert payload["status"] == "completed" and payload["started_at"] and payload["finished_at"]
     summary = payload["summary"]
     assert summary["scope"] == {"account_id": ACCOUNT, "region": REGION}
-    assert set(summary) == {"scope", "regions", "skipped_accounts", "errors", "totals"}
+    assert set(summary) == {"scope", "regions", "skipped_accounts", "errors", "totals", "attribution_retries"}
     assert set(region_row(summary)) >= {"account_id", "region", "status", "source", "listed", "managed", "excluded", "unmanaged",
                                         "created", "updated", "resolved", "failed_types", "errors", "notes"}
     assert summary["totals"] == {"accounts_scanned": 1, "accounts_skipped": 0, "unmanaged": 1, "created": 1, "updated": 0, "resolved": 0}

@@ -157,8 +157,8 @@ New module `backend/app/services/discovery.py`. Accounts and regions come from a
 
 Per account and region, through `readonly_session`:
 
-1. Resource Explorer `search(QueryString="*")` when `list_indexes` shows a local index in that region.
-2. Otherwise Cloud Control `list_resources` for the supported type list (below), plus `tag:get_resources` for tags.
+1. Cloud Control `list_resources` for the supported type list (below), plus `tag:get_resources` for tags. This is the default (`discovery_source = cloud-control`).
+2. Resource Explorer `search(QueryString="*")` when `discovery_source` is `resource-explorer` or `auto` and `list_indexes` shows a local index in that region; Cloud Control otherwise.
 
 Supported types (MVP): `AWS::EC2::Instance`, `AWS::EC2::SecurityGroup`, `AWS::EC2::VPC`, `AWS::EC2::Subnet`,
 `AWS::EC2::Volume`, `AWS::S3::Bucket`, `AWS::SQS::Queue`, `AWS::SNS::Topic`, `AWS::Lambda::Function`,
@@ -307,6 +307,23 @@ Feature 3:
   marked failed.
 - A finding also resolves when its resource becomes excluded (`unmanaged_excluded`, `unmanaged_ignored`). Nothing
   resolves as `resource_gone` for a type whose listing failed or was truncated.
+- Index lag. `settings.discovery_source` (`cloud-control` by default, `resource-explorer`, `auto`) chooses where live
+  resources come from. `cloud-control` lists the supported types live (paged, retried on throttling; a failed
+  type goes to `failed_types` and nothing is concluded about it) and reads tags from the Resource Groups Tagging API.
+  `resource-explorer` and `auto` search the local index when the region has one and fall back to Cloud Control. The
+  region row reports the source actually used. Resource Explorer indexes in the background, so every resource it lists
+  that would become or stay a finding is first checked with one Cloud Control `get_resource` (at most 200 per region
+  run; a note records the cap and the unverified findings stay as they are). `ResourceNotFoundException` or `NotFound`
+  skips the resource, counts it as `excluded.not_found` and resolves its open finding as `resource_gone`. Any other
+  error (throttling after the retries, access denied) creates nothing, resolves nothing and is listed in the region
+  errors. Resources that Cloud Control listed are not checked again.
+- Attribution retry. CloudTrail delivers `LookupEvents` results 5 to 15 minutes late, so the attribution computed
+  when a finding appears often has status `none`. Each discovery run attributes again the open unmanaged findings
+  younger than `settings.attribution_retry_hours` (24) whose stored status is `none` or `unavailable`, least recently
+  attempted first, from the same 25-lookup budget as new findings (new findings go first). The result is stored every
+  time; `change_attributed` is audited only once the status is `found`, and a `found` attribution is final.
+  `POST /api/scans/sync` does the same for open drift findings with status `none`, at most 10 per call. Failures are
+  logged and never stop a run or a sync.
 - Unmanaged evidence is returned as `unmanaged` on findings; `changes` is always a list.
 
 Feature 4 and state ahead of code:
@@ -343,4 +360,4 @@ Findings from the live test (18-19 December 2026):
 - Adopt leaves the `import` block in the repository, which later fails every scan with "Cannot import non-existent remote object" once the state is emptied and the object is gone. Discovery now opens a cleanup PR that removes it when the finding resolves as adopted (see the Feature 4 implementation notes).
 - A scan started during or just after an apply can fail once with "Terraform state changed during drift scan". That is the platform's consistency check. A rescan succeeds.
 - Restore AWS runs its plan from an API-token session but stops at `plan_ready`. Only a signed-in engineer session writes the apply authorization, by design.
-- Discovery: Resource Explorer and CloudTrail lag a few minutes behind real changes, so a new resource can take one or two discovery runs to appear.
+- Discovery lists live resources through Cloud Control by default, verifies anything Resource Explorer reports with `get_resource` before it becomes a finding, and attributes again the findings whose CloudTrail lookup came back empty (see the Feature 3 implementation notes). A deleted resource no longer raises a finding, and a new resource appears on the next run.

@@ -17,6 +17,7 @@ from app.demo_fixtures import combined_demo_plan
 from app.main import create_app
 from app.models import Finding
 from app.services import aws_session, change_source
+from app.services.orchestrator import Orchestrator
 from app.services.change_source import attribute_finding, classify_event, lookup_write_events
 from app.store import Store
 
@@ -510,6 +511,7 @@ def test_attribute_finding_never_raises_on_garbage_input():
 
 def test_default_settings():
     cfg = settings()
+    assert cfg.attribution_retry_hours == 24
     assert cfg.change_source_lookback_hours == 168
     assert cfg.change_source_enabled is True
 
@@ -728,3 +730,161 @@ def test_attribution_endpoint_requires_the_api_token(tmp_path):
         assert client.post("/api/findings/x/attribution").status_code == 401
         assert client.post("/api/findings/x/attribution", headers={"Authorization": "Bearer agent-test"}).status_code == 401
         assert client.post("/api/findings/x/attribution", headers={"Authorization": "Bearer engineer-test"}).status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Retry of an empty attribution (CloudTrail delivers events 5 to 15 minutes late)
+# ---------------------------------------------------------------------------
+
+
+def stored_attribution(status: str, computed_at: datetime | None = None) -> str:
+    return json.dumps({
+        "status": status, "window_start": None, "window_end": None, "events": [], "latest": None, "out_of_band": False,
+        "summary": "", "error": None, "computed_at": (computed_at or datetime.now(timezone.utc)).isoformat(),
+    })
+
+
+def retry_orchestrator(tmp_path, **overrides) -> tuple[Orchestrator, Store]:
+    cfg = Settings(_env_file=None, database_url=f"sqlite:///{tmp_path / 'retry.db'}", dry_run_github=True, **overrides)
+    store = Store(cfg.database_url)
+    store.init_db()
+    return Orchestrator(store, cfg), store
+
+
+def save_drift(store: Store, name: str, *, status: str | None = "none", age_hours: float = 1, computed_at: datetime | None = None, **overrides) -> Finding:
+    values = dict(
+        address=f"aws_security_group.{name}", resource_type="aws_security_group", resource_id=f"sg-{name}", account_id=ACCOUNT,
+        region="us-east-1", repo="acme/infra", drift_hash=name, fingerprint=name,
+        created_at=datetime.now(timezone.utc) - timedelta(hours=age_hours),
+        change_attribution_json=stored_attribution(status, computed_at) if status else None,
+    )
+    values.update(overrides)
+    return store.save_finding(Finding(**values))
+
+
+@pytest.fixture
+def attribute(monkeypatch):
+    """Stub attribute_finding in the orchestrator. ``.status`` is what it reports; ``.calls`` the finding ids it saw."""
+
+    class State:
+        status = "found"
+        calls: list[str] = []
+
+    state = State()
+
+    def fake(finding, targets, cfg, now):
+        state.calls.append(finding.id)
+        if state.status == "found":
+            return found_attribution()
+        return {**json.loads(stored_attribution(state.status)), "computed_at": now.isoformat()}
+
+    monkeypatch.setattr("app.services.orchestrator.attribute_finding", fake)
+    return state
+
+
+def run_retry(orch: Orchestrator, **kwargs) -> int:
+    import asyncio
+
+    return asyncio.run(orch.retry_attributions(**kwargs))
+
+
+def audit_types(store: Store, finding: Finding) -> list[str]:
+    return [e.event_type for e in store.list_audit(finding.id) if e.event_type == "change_attributed"]
+
+
+def test_retry_attributes_an_open_drift_finding_whose_attribution_was_none(tmp_path, attribute):
+    orch, store = retry_orchestrator(tmp_path)
+    finding = save_drift(store, "app")
+    assert run_retry(orch) == 1
+    saved = store.get_finding(finding.id)
+    assert json.loads(saved.change_attribution_json)["status"] == "found" and attribute.calls == [finding.id]
+    assert audit_types(store, finding) == ["change_attributed"]
+
+
+def test_retry_stores_a_still_empty_result_without_an_audit_event(tmp_path, attribute):
+    attribute.status = "none"
+    orch, store = retry_orchestrator(tmp_path)
+    before = datetime.now(timezone.utc) - timedelta(minutes=30)
+    finding = save_drift(store, "app", computed_at=before)
+    assert run_retry(orch) == 1
+    stored = json.loads(store.get_finding(finding.id).change_attribution_json)
+    assert stored["status"] == "none" and stored["computed_at"] > before.isoformat()
+    assert audit_types(store, finding) == []
+
+
+def test_retry_leaves_other_findings_alone(tmp_path, attribute):
+    orch, store = retry_orchestrator(tmp_path)
+    save_drift(store, "found", status="found")
+    save_drift(store, "unavailable", status="unavailable")
+    save_drift(store, "never", status=None)
+    save_drift(store, "old", age_hours=25)
+    resolved = save_drift(store, "done")
+    resolved.status = "resolved"
+    store.save_finding(resolved)
+    save_drift(store, "unmanaged", drift_kind="unmanaged_resource")  # discovery retries those
+    assert run_retry(orch) == 0 and attribute.calls == []
+
+
+def test_retry_window_is_a_setting(tmp_path, attribute):
+    orch, store = retry_orchestrator(tmp_path, attribution_retry_hours=3)
+    save_drift(store, "inside", age_hours=2)
+    save_drift(store, "outside", age_hours=4)
+    assert run_retry(orch) == 1
+
+
+def test_retry_is_capped_and_starts_with_the_least_recently_attempted(tmp_path, attribute):
+    attribute.status = "none"
+    orch, store = retry_orchestrator(tmp_path)
+    base = datetime.now(timezone.utc) - timedelta(hours=2)
+    findings = [save_drift(store, f"f{i:02d}", computed_at=base + timedelta(minutes=i)) for i in range(12)]
+    assert run_retry(orch) == 10 and attribute.calls == [f.id for f in findings[:10]]
+    attribute.calls.clear()
+    assert run_retry(orch) == 10
+    # The two that waited go first now, then the oldest of the others.
+    assert attribute.calls[:2] == [findings[10].id, findings[11].id]
+
+
+def test_retry_never_raises(tmp_path, monkeypatch, attribute):
+    orch, store = retry_orchestrator(tmp_path)
+    first = save_drift(store, "a")
+    second = save_drift(store, "b")
+    original = Orchestrator.compute_attribution
+
+    async def flaky(self, finding, **kwargs):
+        if finding.id == first.id:
+            raise RuntimeError("database is locked")
+        return await original(self, finding, **kwargs)
+
+    monkeypatch.setattr(Orchestrator, "compute_attribution", flaky)
+    assert run_retry(orch) == 1  # the failure is logged and the next finding is still attributed
+    assert json.loads(store.get_finding(second.id).change_attribution_json)["status"] == "found"
+
+    def broken(self):
+        raise RuntimeError("store is down")
+
+    monkeypatch.setattr(Store, "list_findings", broken)
+    assert run_retry(orch) == 0
+
+
+def test_retry_survives_an_unavailable_cloudtrail(tmp_path):
+    # No stub: the autouse fixture makes readonly_session fail, so attribution comes back unavailable.
+    orch, store = retry_orchestrator(tmp_path)
+    finding = save_drift(store, "app")
+    assert run_retry(orch) == 1
+    assert json.loads(store.get_finding(finding.id).change_attribution_json)["status"] == "unavailable"
+    assert audit_types(store, finding) == []
+
+
+def test_sync_retries_empty_attributions(tmp_path, attribute):
+    sync = AsyncMock(return_value={"synced": False, "run_id": None, "message": "nothing to sync", "findings": []})
+    with patch.object(Orchestrator, "sync_latest_drift_run", sync), _make_client(tmp_path) as client:
+        store = Store(f"sqlite:///{tmp_path / 'test.db'}")
+        finding = save_drift(store, "app")
+        response = client.post("/api/scans/sync")
+        assert response.status_code == 200
+        detail = client.get(f"/api/findings/{finding.id}").json()
+        assert detail["change_attribution"]["status"] == "found"
+        audit = [a for a in client.get(f"/api/findings/{finding.id}/audit").json() if a["event_type"] == "change_attributed"]
+        assert len(audit) == 1 and attribute.calls == [finding.id]
+        client.post("/api/scans/sync")  # found is final: no second lookup
+        assert attribute.calls == [finding.id]
