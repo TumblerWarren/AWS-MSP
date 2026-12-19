@@ -66,6 +66,16 @@ flowchart LR
          └─ Verifies S3 restore authorization ──▶ OIDC ──▶ Repo's own apply role ──▶ AWS
 ```
 
+## Changes Outside the Pipeline
+
+Plan-based scans only see resources your IaC declares. Ballast adds three read-only checks for everything else, none of which adds a write role or any agent IAM:
+
+- **Change source.** CloudTrail write events for a resource are classified deterministically (repository pipeline, console, local IaC tool, local SDK/CLI, AWS service, unknown). The AI investigator is told the category and may not contradict it.
+- **State written outside the pipeline.** Each scan records the Terraform state serial and lineage. A change with no GitHub Actions run that could have written state raises a notice, and a resource in state but not in code becomes a **State ahead of code** finding (Update IaC or Defer only, never Restore).
+- **Unmanaged resources.** Scans send only the ids and ARNs of resources in state. Discovery lists live resources through the read-only `member-investigator` role, removes managed ones and known exclusions, and raises a finding per leftover. **Adopt into IaC** opens an `import` PR that goes through the same gate and the same two checkpoints; a later cleanup PR removes the `import` block.
+
+See [unmanaged-and-out-of-band.md](unmanaged-and-out-of-band.md).
+
 ## Roles and Responsibilities
 
 | Identity | Where created | Who owns it | Access scope |

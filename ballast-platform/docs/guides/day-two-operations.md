@@ -97,3 +97,16 @@ If Bedrock returns `429 Too many requests` (for example on the default `in.moons
   ```
 
 > Note: Runtime model preferences are stored in SQLite (`/data/ballast.db`). They survive ordinary restarts/redeploys via EFS, but are reset if you run `destroy-platform-infra.yml` and recreate the database. Set `BALLAST_PATCHER_MODEL_ID` in GitHub Repository Variables to make the default permanent.
+
+---
+
+## 8. Unmanaged Resources and Out-of-Band Changes
+
+Run **Run discovery** on the findings page (or `POST /api/discovery/run`) after you onboard or rescan a repository, and on a schedule that suits you. Discovery skips an account until every target in it has a complete managed inventory from a scan in the last 48 hours, so rescan new targets first.
+
+- Review each **Unmanaged** finding: **Adopt into IaC** (Terraform and OpenTofu), or **Ignore** with a reason and an optional expiry.
+- After an Adopt PR merges and applies, rescan and rerun discovery. The finding resolves as `adopted` and a cleanup PR removes the leftover `import` block. Merge it.
+- A **state written outside the pipeline** notice on a repository means someone ran Terraform from a workstation or script. Check the **Change source** on the related findings, then decide: Update IaC for resources that exist only in state, or Defer.
+- Upgrade note: the current permission template is `2026-12-19.2`. Update the StackSet to it before the next **Deploy Platform AWS Infrastructure** run, otherwise the platform destroy workflow can fail on `ec2:DetachNetworkInterface`.
+
+Details, settings and limits: [unmanaged-and-out-of-band.md](unmanaged-and-out-of-band.md).

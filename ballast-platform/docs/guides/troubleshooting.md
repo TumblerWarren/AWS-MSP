@@ -156,3 +156,22 @@ This guide catalogs errors encountered during deployment, onboarding, and live o
 | OpenTofu `-minimal` fails TLS / certificate checks | `-minimal` image is `FROM scratch` without `/etc/ssl/certs` | Fixed in `docker_exec.py` (`b8af6fa`): mounts host CA certs |
 | Extensionless `tfplan` discovery duplicates | CI inference missed `out=tfplan` | Fixed in `ci_inference.py` (`fd88439`) |
 | EC2 `terraform destroy` fails with `OperationNotPermitted` | Instance has `disable_api_termination = true` | Disable termination protection via AWS CLI or IaC before destroying |
+
+---
+
+## 13. Out-of-Band Detection and Discovery
+
+| Symptom | Cause and fix |
+|---|---|
+| Scan fails with `Terraform state changed during drift scan` | The state serial moved between the scan's two reads, usually because an apply was still finishing. Rescan. |
+| Scan fails with `Cannot import non-existent remote object` | An adopted resource was deleted but its `import` block is still in the repository. Remove the block (the automatic cleanup PR normally does this after the finding resolves as `adopted`). |
+| Discovery run lists an account under `skipped_accounts` | A target in that account has no complete inventory from the last 48 hours. Rescan the listed targets. Pulumi targets block the account because they send no inventory. |
+| Unmanaged finding for a resource that no longer exists | Only possible with `BALLAST_DISCOVERY_SOURCE=resource-explorer` or `auto`. Each candidate is checked with Cloud Control `GetResource`; if the check could not run (throttled or denied) the region errors list it. Rerun, or use the default `cloud-control` source. |
+| New resource does not appear | Resource Explorer indexes lag by minutes. Use the default `cloud-control` source, which lists live. |
+| Change source shows "none" | CloudTrail delivers events 5 to 15 minutes late. Discovery and **Sync GitHub** retry for 24 hours, or use **Refresh**. |
+| State notice `unknown` | GitHub could not be queried for workflow runs. Check the `BALLAST_GITHUB_PAT` token has Actions read access. |
+| Update IaC on a state-ahead finding returns `HTTP 409` | The address is module-nested or indexed, or the target is not Terraform or OpenTofu. Edit the code by hand. |
+| Adopt PR blocked with `ADOPT_EXCLUSIVE` | The plan changes something other than the allow-listed additive attributes (or a value is masked or missing). Read the check detail on the PR comment. |
+| `rerun-gate` returns `HTTP 409` after the base moved | See section 4. Close the PR and adopt again after a fresh scan. |
+| Restore AWS stops at `plan_ready` and the apply job is skipped | The decision came from an API token. Only a signed-in engineer session writes the apply authorization. Resubmit from the console. |
+| **Destroy Platform AWS Infrastructure** fails with `UnauthorizedOperation` on `ec2:DetachNetworkInterface` | The StackSet is older than template `2026-12-19.2`. Update the StackSet and rerun. |

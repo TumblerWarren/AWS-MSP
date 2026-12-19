@@ -1,6 +1,6 @@
 ﻿# Design: out-of-band changes, state written outside the pipeline, and unmanaged resources
 
-Status: implemented on branch `feature/out-of-band-discovery`, tested locally only (no live AWS or GitHub run yet).
+Status: implemented on branch `feature/out-of-band-discovery` ([PR #12](https://github.com/TumblerWarren/AWS-MSP/pull/12)), verified live on a Terraform root in the sandbox hub account on 18 to 20 December 2026. Results, defects found and what was not covered: [out-of-band-live-test.md](../validation/out-of-band-live-test.md). Operator guide: [unmanaged-and-out-of-band.md](../guides/unmanaged-and-out-of-band.md).
 Supersedes the proposal in [auto-discovery.md](auto-discovery.md) where they differ. See
 [Implementation notes](#implementation-notes) for where the code differs from this design.
 
@@ -350,9 +350,9 @@ Feature 4 and state ahead of code:
   first apply writes in AWS, for example `tags_all.ManagedBy`.
 - Adopt cleanup (`task_kind = "adopt_cleanup"`): when a discovery run resolves an unmanaged finding as `adopted` and the finding has an Adopt PR of ours (approval record with `task_kind = "adopt"`, whose approved address is in the target's managed inventory), `Orchestrator.cleanup_adopted_import` opens one PR that deletes exactly that `import` block. It is deterministic code, not the patcher. It reads the root module on the default branch through the GitHub client and requires the approved import (`to` and `id`) once and the resource block at the address once. A line-based parser then cuts the block out of its `.tf` or `.tofu` file, and only a plain `to`/`id` block qualifies. The PR uses the Update IaC publication path on `ballast/drift-fix-adopt-cleanup-<finding id>`. Its approval record carries `task_kind`, `removed_imports` and `approved_addresses`, and no `operation_*` keys, because the PR has no operation journal entry. The gate blocks unless the address plans as a no-op (`ADOPT_CLEANUP_NOOP`) and nothing else changes, apart from the no-op import of that address leaving the baseline plan (`ADOPT_CLEANUP_EXCLUSIVE`; collateral environments may change nothing). The outcome is audited on the finding as `adopt_cleanup_opened` (with `pr_number`), `adopt_cleanup_not_needed` (the default branch no longer declares the import) or `adopt_cleanup_skipped` (with the reason, for example a duplicate or oddly shaped block, a missing resource block, a default branch ahead of the last reviewed scan, or a GitHub error). Opened and not-needed are final, so a finding never gets a second cleanup. Discovery calls it after its regions are processed and never fails because of it; a skipped cleanup is not retried. The PR has no `Remediation` row and no Re-run policy gate action.
 
-Not done yet:
-- No live run against AWS or GitHub. The CloudTrail, Resource Explorer, Cloud Control and GitHub run listing calls are
-  covered by stub clients only.
+Not covered by live testing (see the live-test report):
+- The Resource Explorer path and its existence check, the coverage rule, Ignore, the member account and non-Terraform engines ran against stub clients only.
+- The UI screens were not opened in a browser, and Restore AWS was not completed through a signed-in session.
 - No scheduled discovery; runs start from the UI or `POST /api/discovery/run`.
 - The writer of a state object cannot be named (`LookupEvents` has no S3 data events).
 

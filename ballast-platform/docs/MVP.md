@@ -19,6 +19,9 @@ It is a working MVP, not a hardened product.
 | Update IaC | One PR per repository by default or approved root group; the agent patches the code; a policy check posts **Needs your review** items and blocks only the hard-safety violations |
 | Restore AWS | A saved plan for only the selected resources is checked, applied and verified in GitHub Actions. No deletes or replacements |
 | Mixed decisions | Restore on other resources runs at once; a Restore on the same resource as an Update waits for the merge, then rescans and continues |
+| Change source | CloudTrail write events for a drifted or unmanaged resource are classified deterministically (pipeline, console, local IaC tool, local SDK/CLI, AWS service). The AI is told the category and may not contradict it |
+| State outside the pipeline | Each scan records the state serial and lineage. A change with no workflow run that could have written it raises a notice. A resource in state but not in code becomes a **State ahead of code** finding (Update IaC or Defer only) |
+| Unmanaged resources | Discovery lists live resources through Cloud Control with the read-only investigator role, removes managed ones and known exclusions, and raises a finding with ranked repo and root candidates. **Adopt into IaC** opens an `import` PR (Terraform and OpenTofu); **Ignore** records a reason and expiry. A cleanup PR later removes the `import` block |
 | Multi-account | Several state files and AWS accounts per repo; central state accounts; one root deploying into several accounts via provider aliases |
 | Setup kit | A CloudFormation StackSet puts read-only roles into every account of an organization (or one-click links without Organizations) |
 
@@ -174,3 +177,5 @@ plus processing, but ECR and Secrets Manager would need public HTTPS via a publi
 worker address and internet route (retaining Docker ingress restrictions), or a
 NAT gateway. Public IPv4 costs about $3.65/month; NAT hourly and processing charges
 can exceed endpoint savings. That isolation change needs a separate decision.
+
+Out-of-band detection (change source, state written outside the pipeline, unmanaged discovery, Adopt into IaC) was verified live on a Terraform root in the hub account on 19 December 2026. The Resource Explorer path, the coverage rule, Ignore, other engines, the member account, the new UI screens and Restore through a signed-in session were not exercised live. See [out-of-band-live-test.md](validation/out-of-band-live-test.md) and [unmanaged-and-out-of-band.md](guides/unmanaged-and-out-of-band.md).

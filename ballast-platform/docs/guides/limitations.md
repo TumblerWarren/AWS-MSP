@@ -74,6 +74,13 @@ Every limitation and boundary below reflects the implementation on `origin/maste
 3. **Update IaC refused for CloudFormation, SAM, CDK, and Pulumi:** Refused cleanly (`HTTP 409`) until stack-bound approvals are supported.
 4. **Terragrunt PR checks are single-unit only:** `_prepare_tg_pr` blocks if a PR touches multiple Terragrunt units or opaque dependencies.
 5. **Restore `AWS_ROLE_ARN` fallback (`e64faae`):** `ballast-restore.yml` still falls back to repository variable `AWS_ROLE_ARN` when `AWS_CI_APPLY_ROLE_ARN` is unset; keep `AWS_ROLE_ARN` set accurately and confirm this behavior matches your team's policy.
+6. **Out-of-band detection is Terraform and OpenTofu only.** Adopt into IaC and the state-ahead-of-code Update IaC refuse CloudFormation, SAM, CDK, Pulumi and Terragrunt targets (`HTTP 409`), and only root-module addresses without an index are supported. CloudFormation, SAM, CDK and Pulumi scans send no managed inventory.
+7. **Discovery needs a recent complete inventory.** An account is skipped until every target in it has a complete inventory from a trusted scan in the last 48 hours. A new target gives no unmanaged findings until it has been scanned once.
+8. **Live listing also returns IAM roles** that no repository manages (for example a deploy role used by test repositories). They show as high-severity findings. CDK bootstrap roles, service-linked roles and Ballast's own resources are excluded. Ignore the rest or add an exclude pattern.
+9. **Adopt output depends on the coding model.** The gate and static checks verify the result (one import, one resource, additive-only plan changes), but a different model can write different code.
+10. **Change source is limited by CloudTrail.** `LookupEvents` covers management events for 90 days, can lag 5 to 15 minutes, and cannot name who wrote a state file (no S3 data events). Ballast retries a "none" result for 24 hours.
+11. **Restore AWS needs a signed-in engineer session.** A scripted API-token call can plan a restore but cannot authorize the apply; the apply stays skipped at `plan_ready`.
+12. **A scan during or just after an apply can fail once** with `Terraform state changed during drift scan`. Rescan.
 
 ---
 
@@ -98,3 +105,9 @@ Every limitation and boundary below reflects the implementation on `origin/maste
   - CloudFormation (`cloudformation/`), SAM (`sam/`), and CDK (`msp-iac-test-cdk`): [ballast-cfn-sam-cdk.md](../validation/ballast-cfn-sam-cdk.md), [live-pulumi-cdk.md](../validation/live-pulumi-cdk.md)
 - **Partial / dropped by decision (not verified end-to-end):**
   - Pulumi (`msp-iac-test-pulumi`): [live-pulumi-cdk.md](../validation/live-pulumi-cdk.md), [STATUS-AND-RESUME.md](../STATUS-AND-RESUME.md)
+
+## 8. Live Verification Status for Out-of-Band Detection (19 December 2026, branch `feature/out-of-band-discovery`)
+
+- **Verified live (Terraform root in the hub account):** change source for a CLI-made bucket, CLI security-group change and local `terraform apply`; `outside_pipeline` and `pipeline` state classifications; state ahead of code and its Update IaC PR; unmanaged discovery with a live Cloud Control source, existence checks on deletion and automatic attribution retry; Adopt into IaC through the gate, apply and `adopted` resolution; the cleanup PR; the platform destroy workflow after the permission fix. Report: [out-of-band-live-test.md](../validation/out-of-band-live-test.md).
+- **Tests only (not run live):** Resource Explorer existence checks, the coverage rule, Ignore, the gate rejection cases, other engines and the member account.
+- **Not tested:** the new UI screens in a browser, and Restore AWS through a signed-in session.

@@ -1,5 +1,28 @@
 # Status and resume guide
 
+## Out-of-band detection (20 December 2026, branch `feature/out-of-band-discovery`, [PR #12](https://github.com/TumblerWarren/AWS-MSP/pull/12))
+
+**State: built, tested, open for review, not merged. Nothing is deployed.** The sandbox platform and the test infrastructure were destroyed after the last live test. The hub holds only the state and CDK buckets and the free StackSet roles. The UI allow-list variable `BALLAST_ALLOWED_UI_CIDRS` is back to its original value.
+
+What the branch adds: change-source attribution, state written outside the pipeline, State ahead of code findings, unmanaged-resource discovery (Cloud Control by default, with an existence check for Resource Explorer candidates and a 24-hour attribution retry), Adopt into IaC with an automatic cleanup PR, new gate rules (`ADOPT_*`, `CODIFY_STATE_*`, `ADOPT_CLEANUP_*`), and CI permission template `2026-12-19.2`. Backend suite: 2207 passed, 2 skipped. Live results, defects found and what was not covered: [out-of-band-live-test.md](validation/out-of-band-live-test.md). Operator guide: [unmanaged-and-out-of-band.md](guides/unmanaged-and-out-of-band.md). Design: [design/out-of-band-changes.md](design/out-of-band-changes.md).
+
+Before merging PR #12:
+1. Set the StackSet `MSP-ReadOnly` parameter `PlatformBranch` back to `master`. It currently trusts `feature/out-of-band-discovery` so the platform could be deployed from the branch for testing. The StackSet is already on template `2026-12-19.2`.
+2. Merge the PR.
+3. Redeploy once from `master` and run **Destroy Platform AWS Infrastructure** as a smoke test. The `DetachNetworkInterface` fix was verified on the branch only.
+
+To resume testing later: update the StackSet if `template_version` changed, add your IP to `BALLAST_ALLOWED_UI_CIDRS`, run **Deploy Platform AWS Infrastructure** from the branch (`host_on_aws_fargate=true`), apply the test repository through its own deploy workflow, request workflow installation for each target if the workflow pin moved (`BALLAST_WORKFLOWS_REF` follows the last commit that changed `scripts/` or `packages/`), merge the install PRs, Verify and rescan. Then restore the allow-list and destroy everything.
+
+Not yet done:
+- Open the new UI screens in a browser (kind badges and filter, Run discovery, Change source card, Adopt and Ignore panel, state notices and history, ignore list).
+- Complete **Restore AWS** through a signed-in console session. A scripted call can only plan; the apply needs an engineer session.
+- Run the Resource Explorer existence check, the discovery coverage rule, Ignore, the member account and non-Terraform engines against live AWS. They are covered by tests only.
+
+Known follow-ups:
+- `msp-ci-terraform`-style deploy roles that no onboarded repository manages show up as high-severity unmanaged findings. Ignore them or add an exclude pattern. A default policy for them has not been decided.
+- The cleanup PR gate shows `STALE_EVIDENCE` as a harmless review item.
+
+
 ## Final acceptance (15 December 2026, fresh Ballast install, master `6846d67`)
 
 All areas passed A to F on the fresh install: the three original Terraform repositories, OpenTofu, Terragrunt, CloudFormation, SAM, CDK (Update IaC refused cleanly for CFN/SAM/CDK) and multi-account. The last open test, multi-account Update IaC, passed: `msp-iac-test-multi` PRs #7, #8 and #9 (one per root, gate runs 49497532776, 49497551017, 49497569942) merged serially, each rescan resolved its finding while deferred findings stayed deferred, and `msp-iac-test-member` PRs #10 and #11 cover both roots. Final `deploy.yml` apply on all five roots, AWS readback matched IaC, and final scans show zero open findings ([report](validation/ballast-multi-account.md)). Pulumi was dropped by decision and stays partial (not verified). Full backend suite on master: **1558 passed, 2 skipped**.
