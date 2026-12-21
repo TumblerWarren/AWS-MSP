@@ -10,6 +10,7 @@ Application and platform infrastructure for the AWS AI Infrastructure Drift Inve
   - `app/agents/investigator.py` — **AWS Strands Agents SDK** (`BedrockModel`) mounting official AWS Labs MCP servers (`awslabs.aws-api-mcp-server` in `READ_OPERATIONS_ONLY=true` mode + `awslabs.cloudtrail-mcp-server`) under the read-only STS role.
   - `app/agents/patcher.py` — **OpenAI Agents SDK SandboxAgent** with built-in coding tools on an isolated checkout for **Update Terraform** PRs.
   - `app/services/orchestrator.py` — End-to-end orchestration: drift ingestion, investigation, fingerprint-bound decisions (`restore` vs `update_terraform`), deterministic policy checks, verification, and audit logging.
+  - `app/services/change_source.py`, `state_observations.py`, `discovery.py`, `patch_tasks.py` - change source attribution, state written outside the pipeline, unmanaged-resource discovery and the Adopt, codify-state and import-cleanup tasks. See [docs/guides/unmanaged-and-out-of-band.md](docs/guides/unmanaged-and-out-of-band.md).
 - `frontend/` — React + TypeScript + Vite + Tailwind Cloudscape-themed console UI.
 - `scripts/` — `central_runner.py`, `verify_target.py`, `destroy.ps1`.
 

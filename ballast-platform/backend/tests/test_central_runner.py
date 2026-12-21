@@ -953,3 +953,66 @@ def test_restore_verify_passes_targeted_flags_to_terraform_plan(monkeypatch, tmp
             runner.cmd_restore_verify(target)
     assert len(plan_cmds) == 1
     assert f"-target={address}" in plan_cmds[0]
+
+
+def _drift_plan_runner(tmp_path, monkeypatch, engine, inventory):
+    """Run cmd_drift_plan with a stand-in adapter that leaves ``inventory`` in the context, as hcl_base.drift does."""
+    from ballast_policy.changeset import terraform_plan_to_changeset
+
+    class Adapter:
+        def drift(self, unit, ctx):
+            ctx.metadata["last_raw_plan"] = {"format_version": "1.2", "terraform_version": "1.10.5", "complete": True,
+                                             "errored": False, "resource_changes": [], "resource_drift": []}
+            if inventory is not None:
+                ctx.metadata["managed_inventory"] = inventory
+            return terraform_plan_to_changeset(ctx.metadata["last_raw_plan"], unit=unit.identity,
+                                               state=StateSnapshot(lineage="lin-1", serial=3), mode="drift")
+
+    adapter = Adapter()
+    for key, value in {"RUNNER_TEMP": str(tmp_path), "BALLAST_COMMIT_SHA": "a" * 40, "GITHUB_RUN_ID": "1"}.items():
+        monkeypatch.setenv(key, value)
+    target = central_runner.parse_target({
+        "repo": "acme/app", "target_id": "target", "root": ".", "account_id": "123456789012", "region": "us-east-1",
+        "state_bucket": "acme-tfstate", "state_key": "app.tfstate", "terraform_version": "1.10.5",
+        "plan_role_arn": "arn:aws:iam::123456789012:role/ballast-plan",
+    })
+    unit = central_runner.target_to_bound_unit(target)
+    if engine not in ("terraform", "opentofu"):
+        # Non-HCL engines hold no Terraform state: a stray context value must not reach meta.json. The engine is
+        # switched after parsing so the binding stays a plain Terraform one.
+        monkeypatch.setattr(central_runner, "_resolve_engine", lambda raw: engine)
+        monkeypatch.setattr(central_runner, "target_to_bound_unit", lambda raw, engine=engine: unit)
+    (tmp_path / "ballast-projection").mkdir()
+    (tmp_path / "region-vars.json").write_text("[]")
+    (tmp_path / "configuration-warnings.json").write_text("[]")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(central_runner, "get_adapter", lambda name: adapter)
+    monkeypatch.setattr(central_runner.subprocess, "check_output", lambda *a, **k: "123456789012\n")
+    monkeypatch.setenv("BALLAST_ENGINE", engine)
+    central_runner.cmd_drift_plan(target)
+    meta = json.loads((tmp_path / "out" / "meta.json").read_text())
+    report = json.loads((tmp_path / "out" / "report.json").read_text())
+    return meta, report
+
+
+@pytest.mark.parametrize("engine", ["terraform", "opentofu"])
+def test_drift_meta_carries_managed_inventory_for_hcl_engines(tmp_path, monkeypatch, engine):
+    from ballast_adapters.managed_inventory import build_managed_inventory
+
+    inventory = build_managed_inventory({"resources": [{
+        "mode": "managed", "type": "aws_s3_bucket", "name": "logs",
+        "instances": [{"attributes": {"id": "acme-logs", "arn": "arn:aws:s3:::acme-logs", "bucket_policy": "secret-ish"}}]}]})
+    meta, report = _drift_plan_runner(tmp_path, monkeypatch, engine, inventory)
+    assert meta["managed_inventory"] == {"complete": True, "truncated": False, "resources": [
+        {"address": "aws_s3_bucket.logs", "type": "aws_s3_bucket", "id": "acme-logs", "arn": "arn:aws:s3:::acme-logs"}]}
+    assert report["meta.json"]["managed_inventory"] == meta["managed_inventory"]
+    # The redacted plan stays free of it: the inventory travels only in meta.json.
+    assert "acme-logs" not in json.dumps({k: v for k, v in report.items() if k != "meta.json"})
+
+
+@pytest.mark.parametrize("engine", ["terraform", "pulumi", "cloudformation"])
+def test_drift_meta_omits_managed_inventory_when_the_scan_has_none(tmp_path, monkeypatch, engine):
+    inventory = None if engine == "terraform" else {
+        "complete": True, "truncated": False, "resources": [{"address": "a.b", "type": "a", "id": "x", "arn": None}]}
+    meta, report = _drift_plan_runner(tmp_path, monkeypatch, engine, inventory)
+    assert "managed_inventory" not in meta and "managed_inventory" not in report["meta.json"]

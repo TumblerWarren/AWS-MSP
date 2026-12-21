@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from typing import Any, NoReturn
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
@@ -89,16 +91,54 @@ def build_readonly_mcp_env(region: str, role_arn: str) -> dict[str, str]:
         env.pop("AWS_PROFILE", None)
         logger.info("Assumed read-only investigator role %s for MCP subprocesses.", role_arn)
     except (NoCredentialsError, ClientError, BotoCoreError) as exc:
-        code = exc.response.get("Error", {}).get("Code", "") if isinstance(exc, ClientError) else ""
-        from ballast_adapters.account_setup import role_setup_error
-
-        guidance = role_setup_error(code, role_arn, region)
-        if guidance:
-            raise RuntimeError(
-                guidance.replace("Deploy the Ballast StackSet to it.", "Deploy the Ballast read-only role stack to it.")
-            ) from None
-        raise RuntimeError(
-            f"Refusing to run MCP investigation without assuming configured read-only role {role_arn}: {exc}"
-        ) from exc
+        _raise_assume_role_error(exc, role_arn, region, "Refusing to run MCP investigation")
 
     return env
+
+
+def _raise_assume_role_error(exc: Exception, role_arn: str, region: str, action: str) -> NoReturn:
+    """Raise the RuntimeError for a failed assume-role of the read-only investigator role."""
+    code = exc.response.get("Error", {}).get("Code", "") if isinstance(exc, ClientError) else ""
+    from ballast_adapters.account_setup import role_setup_error
+
+    guidance = role_setup_error(code, role_arn, region)
+    if guidance:
+        raise RuntimeError(
+            guidance.replace("Deploy the Ballast StackSet to it.", "Deploy the Ballast read-only role stack to it.")
+        ) from None
+    raise RuntimeError(f"{action} without assuming configured read-only role {role_arn}: {exc}") from exc
+
+
+ATTRIBUTION_SESSION_NAME = "ballast-attribution"
+
+
+def readonly_session(account_id: str, region: str, settings: Any) -> boto3.Session:
+    """A boto3 session in ``account_id`` under ``<role_prefix>member-investigator``, for Ballast's own CloudTrail reads.
+
+    Same role and credential source as `build_readonly_mcp_env`; the session name is ``ballast-attribution``. Raises
+    RuntimeError when the account is not a real 12-digit account or the role cannot be assumed.
+    """
+    if not re.fullmatch(r"\d{12}", account_id or ""):
+        raise RuntimeError(f"Cannot assume the read-only role: {account_id or 'no account'!r} is not a 12-digit AWS account ID.")
+    prefix = getattr(settings, "role_prefix", "ballast-") or "ballast-"
+    role_arn = f"arn:aws:iam::{account_id}:role/{prefix}member-investigator"
+    region = region or getattr(settings, "aws_region", "") or "us-east-1"
+    try:
+        sts = boto3.client(
+            "sts",
+            region_name=region,
+            aws_access_key_id=os.environ.get("AWS_ACCESS_KEY_ID") or None,
+            aws_secret_access_key=os.environ.get("AWS_SECRET_ACCESS_KEY") or None,
+            aws_session_token=os.environ.get("AWS_SESSION_TOKEN") or None,
+        )
+        creds = sts.assume_role(RoleArn=role_arn, RoleSessionName=ATTRIBUTION_SESSION_NAME, DurationSeconds=900)[
+            "Credentials"
+        ]
+    except (NoCredentialsError, ClientError, BotoCoreError) as exc:
+        _raise_assume_role_error(exc, role_arn, region, "Refusing to read CloudTrail")
+    return boto3.Session(
+        aws_access_key_id=creds["AccessKeyId"],
+        aws_secret_access_key=creds["SecretAccessKey"],
+        aws_session_token=creds["SessionToken"],
+        region_name=region,
+    )

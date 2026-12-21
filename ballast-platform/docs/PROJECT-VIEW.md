@@ -117,6 +117,10 @@ Purposes come from module docstrings. `workflow_contracts.json` is a data file t
 | `repo_workflows.py` | Renders Ballast caller workflows, drift guidance and idempotent installation PRs. |
 | `restore_authorization.py` | Writes the write-once restore authorization that a Restore AWS selection represents. |
 | `scan_evidence.py` | Normalizes scan evidence before it enters finding storage or review. |
+| `change_source.py` | Classifies CloudTrail write events (pipeline, console, local IaC tool, SDK/CLI, AWS service) and builds a finding's change attribution. |
+| `state_observations.py` | Records the state serial and lineage per scan, classifies them against GitHub workflow runs, and builds state notices. |
+| `discovery.py` | Unmanaged-resource discovery: live inventory (Cloud Control or Resource Explorer), matching, exclusions, coverage rule, findings, ignores, attribution retry and the adopted-finding cleanup hook. |
+| `patch_tasks.py` | Adopt, codify-state and import-cleanup helpers: address checks, live snapshot scrubbing, static checks and deterministic import-block removal. |
 
 ### 5.2 Backend agents
 
@@ -139,6 +143,7 @@ Purposes come from module docstrings. `workflow_contracts.json` is a data file t
 - Model and gate: `changeset.py` (engine-neutral ChangeSet and signature), `gate.py` (deterministic policy gate),
   `plan.py` (Terraform plan parsing and attribute diffs), `risk.py` (high-risk changes and control-plane self-tamper
   guards), `resource_types.py` (canonical AWS resource types).
+- Task gates: `gate.py` also carries the `ADOPT_EXCLUSIVE`, `ADOPT_ADDITIVE_ONLY`, `CODIFY_STATE_*` and `ADOPT_CLEANUP_*` rules.
 - Evidence and redaction: `redact.py` (keeps sensitive values out of CI output and agents), `drift.py` (drift
   extraction and evidence hashing), `adoption.py` (scoped comparison for adopting live values), `coverage.py`
   (Terraform roots affected by an adoption PR).
@@ -154,6 +159,7 @@ Purposes come from module docstrings. `workflow_contracts.json` is a data file t
 - Engine adapters: `terraform.py`, `opentofu.py` (both on `hcl_base.py`), `terragrunt.py` (with `_tg_static.py`
   for static analysis and `_tg_exec.py` for hardened execution), `cloudformation.py` (with `_cfn_inputs.py`),
   `sam.py`, `cdk.py`, `pulumi.py` (with `_pulumi_changes.py`, `_pulumi_inputs.py`, `_pulumi_sandbox.py`).
+- Inventory: `managed_inventory.py` (ids and ARNs of managed resources from state, sent in `meta.json`).
 - Onboarding: `detection.py` (engine detection), `ci_inference.py` (hints from checked-in CI), `account_inference.py`
   (account proposals), `account_setup.py` (setup guidance), `blast_radius.py` (units a PR can change),
   `target_payload.py` (target to runner payload).

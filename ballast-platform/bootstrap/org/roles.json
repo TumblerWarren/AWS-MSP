@@ -1958,8 +1958,7 @@
 "Action": [
 "ec2:DeleteNetworkInterface",
 "ec2:ModifyNetworkInterfaceAttribute",
-"ec2:AttachNetworkInterface",
-"ec2:DetachNetworkInterface"
+"ec2:AttachNetworkInterface"
 ],
 "Resource": [
 {
@@ -1971,6 +1970,18 @@
 "aws:ResourceTag/Project": "ballast-platform"
 }
 }
+},
+{
+"Sid": "awsnetworkinterfaceDetach",
+"Effect": "Allow",
+"Action": [
+"ec2:DetachNetworkInterface"
+],
+"Resource": [
+{
+"Fn::Sub": "arn:aws:ec2:${Region}:${AWS::AccountId}:*"
+}
+]
 },
 {
 "Sid": "awsvpcendpointCreate",
@@ -2811,7 +2822,7 @@
 }
 },
 "TemplateVersion": {
-"Value": "2026-12-15.2"
+"Value": "2026-12-19.2"
 },
 "PermissionsBoundaryArn": {
 "Condition": "IsHub",

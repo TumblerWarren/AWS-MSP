@@ -171,7 +171,7 @@ class Finding(SQLModel, table=True):
     resource_name: str = ""
     resource_id: str | None = Field(default=None, index=True)
     aws_identity_key: str = Field(default="", index=True)  # Phase-2-ready: account:region:resource_id
-    drift_kind: str = "modified"  # modified | deleted | unmanaged_created
+    drift_kind: str = "modified"  # modified | deleted | unmanaged_created | state_ahead_of_code | unmanaged_resource
     severity: str = "medium"  # low | medium | high | critical
     status: str = Field(default="open", index=True)
     # open | investigating | investigated | remediating | resolved | blocked
@@ -190,6 +190,8 @@ class Finding(SQLModel, table=True):
     reviewed_identity_json: str | None = None
     # A Restore/Update choice waiting for Ballast's own refresh scan (JSON).
     pending_decision_json: str | None = None
+    # Who changed the resource, from CloudTrail (JSON, see services/change_source.py).
+    change_attribution_json: str | None = None
 
     drift_hash: str
     fingerprint: str = Field(index=True)
@@ -256,6 +258,25 @@ class AuditEvent(SQLModel, table=True):
     summary: str
     details_json: str = "{}"
     created_at: datetime = Field(default_factory=_utcnow)
+
+
+class StateObservation(SQLModel, table=True):
+    """One trusted scan's view of a target's state (lineage and serial), classified against the previous row."""
+
+    id: str = Field(default_factory=lambda: _uid("sto"), primary_key=True)
+    target_id: str = Field(index=True)
+    repo: str = ""
+    root_dir: str = ""
+    workspace: str = "default"
+    lineage: str | None = None
+    serial: int | None = Field(default=None, sa_type=Integer)
+    state_digest: str | None = None
+    commit_sha: str | None = None
+    run_id: str | None = None
+    observed_at: datetime = Field(default_factory=_utcnow, index=True)
+    # baseline | unchanged | state_replaced | pipeline | outside_pipeline | unknown
+    classification: str = "baseline"
+    evidence_json: str = "{}"
 
 
 class ModelPreferences(SQLModel, table=True):
@@ -422,6 +443,70 @@ class ScanRecord(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=_utcnow)
 
 
+class ManagedResource(SQLModel, table=True):
+    """One resource a target's Terraform/OpenTofu state claims: identifiers only, no attributes.
+
+    The rows of a target are replaced as a set on every trusted scan ingest (``Store.replace_managed_inventory``).
+    ``account_id`` and ``region`` come from the ARN when it has them, else from the target.
+    """
+
+    id: int | None = Field(default=None, primary_key=True)
+    target_id: str = Field(index=True)
+    account_id: str = Field(index=True)
+    region: str = ""
+    address: str
+    resource_type: str
+    resource_id: str | None = Field(default=None, index=True)
+    arn: str | None = Field(default=None, index=True)
+    scan_run_id: str = ""
+    observed_at: datetime = Field(default_factory=_utcnow)
+
+
+class ManagedInventorySnapshot(SQLModel, table=True):
+    """Metadata of the latest stored inventory per target; written in the same transaction as its ManagedResource rows.
+
+    Discovery's coverage rule reads ``observed_at``, ``complete`` and ``truncated`` from here.
+    """
+
+    target_id: str = Field(primary_key=True)
+    scan_run_id: str = ""
+    observed_at: datetime = Field(default_factory=_utcnow)
+    complete: bool = False
+    truncated: bool = False
+    resource_count: int = 0
+
+
+class DiscoveryRun(SQLModel, table=True):
+    """One unmanaged-resource discovery run. ``summary_json`` holds the scope, per account/region counts, skips and errors.
+
+    ``active_key`` is ``"discovery"`` while the run is active and NULL afterwards. Its unique constraint is what
+    allows one active run at a time, even across processes.
+    """
+
+    id: str = Field(default_factory=lambda: _uid("dsc"), primary_key=True)
+    status: str = Field(default="running", index=True)  # running | completed | failed
+    started_at: datetime = Field(default_factory=_utcnow, index=True)
+    finished_at: datetime | None = None
+    summary_json: str = "{}"
+    error: str | None = None
+    active_key: str | None = Field(default=None, unique=True)
+
+
+class DiscoveryIgnore(SQLModel, table=True):
+    """An engineer's decision to leave a live resource alone. Discovery skips it until ``expires_at`` (None: no expiry)."""
+
+    id: str = Field(default_factory=lambda: _uid("ign"), primary_key=True)
+    account_id: str = Field(index=True)
+    region: str = ""
+    arn: str | None = Field(default=None, index=True)
+    identifier: str | None = Field(default=None, index=True)
+    resource_type: str = ""
+    reason: str = ""
+    actor: str = "engineer"
+    created_at: datetime = Field(default_factory=_utcnow)
+    expires_at: datetime | None = None
+
+
 class RepositoryFindingDecision(BaseModel):
     finding_id: str
     decision: ExecuteDecisionSurfaceRequest
@@ -430,3 +515,18 @@ class RepositoryFindingDecision(BaseModel):
 class RepositoryDecisionRequest(BaseModel):
     request_id: str = PydanticField(min_length=1, max_length=128)
     findings: list[RepositoryFindingDecision] = PydanticField(default_factory=list, max_length=1000)
+
+class DiscoveryRunRequest(BaseModel):
+    account_id: str | None = PydanticField(default=None, pattern=r"^\d{12}$")
+    region: str | None = PydanticField(default=None, pattern=r"^[a-z]{2}(?:-[a-z]+)+-\d$")
+
+
+class UnmanagedDecisionRequest(BaseModel):
+    """The engineer's choice for an unmanaged-resource finding: ``adopt`` into IaC, or ``ignore`` it."""
+
+    decision: Literal["adopt", "ignore"]
+    request_id: str = PydanticField(min_length=1, max_length=128)
+    target_id: str | None = PydanticField(default=None, max_length=256)
+    address: str | None = PydanticField(default=None, max_length=1024)
+    reason: str = PydanticField(default="", max_length=2000)
+    expires_at: datetime | None = None

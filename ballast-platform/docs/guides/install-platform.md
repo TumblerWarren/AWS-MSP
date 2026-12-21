@@ -185,7 +185,7 @@ Open the **CloudFormation Console in the hub account** (region `ap-south-1`) -> 
 | `StateBucketName` | `ballast-tfstate-135443845882` (or `msp-sandbox-tfstate-135443845882`) | Step 2 GitHub Variable `TF_STATE_BUCKET` |
 | `HubPlanRoleArn` | `arn:aws:iam::135443845882:role/ballast-ci-plan-readonly` | Step 4 verification (written automatically by Ballast onboarding) |
 | `PermissionsBoundaryArn` | `arn:aws:iam::135443845882:policy/ballast-platform-boundary` | Verified automatically by `deploy-platform-infra.yml` |
-| `TemplateVersion` | `2026-12-15.2` | Track which permission release is installed |
+| `TemplateVersion` | `2026-12-19.2` | Track which permission release is installed |
 
 ### Updating the StackSet for Future Releases (`template_version` Bumps)
 

@@ -1,6 +1,6 @@
 # Plan: auto-discovery of unmanaged AWS resources and adoption into Terraform
 
-Status: proposal, not built. Written 15 December 2026 after the final acceptance run.
+Status: built and superseded by [out-of-band-changes.md](out-of-band-changes.md) (19 December 2026). This file is kept as the original proposal. Differences: discovery lists through Cloud Control by default, Adopt writes the code with the coding agent and checks it with the `ADOPT_*` gate rules, and a deterministic cleanup PR removes the leftover `import` block.
 
 ## Problem
 

@@ -7,6 +7,7 @@ import { BindingForm, Field, GenericBindingForm } from "./onboarding/BindingForm
 import { OnboardingChecklist } from "./onboarding/OnboardingChecklist";
 import { OnboardingSteps, Prerequisites } from "./onboarding/OnboardingPanels";
 import { BindingSummary, DiscoveryEvidence, TargetActions, TargetDetails, TargetsTable, VerificationResult } from "./onboarding/TargetReview";
+import { StateHistoryPanel, StateNotices } from "./onboarding/StateHistory";
 import { editableStatuses, isHclTarget } from "./onboarding/targets";
 
 export interface OnboardingFiltersProps {
@@ -226,6 +227,7 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
           || (target.status === "needs_input" && !target.compatibility)) && <div className="console-actions">
           <button className="console-button" disabled={busy} onClick={() => rediscover(target)}>Re-discover branch</button>
         </div>}
+        {!["needs_input", "discovered_blocked", "detected_unsupported"].includes(target.status) && <StateHistoryPanel key={target.id} targetId={target.id} />}
         <TargetDetails target={target} />
         {showBinding ? (isHclTarget(target) ? <BindingForm key={target.id} target={target} region={config?.aws_region} busy={busy} errors={fieldErrors} draft={draft}
           editing={editing} canRebind={needsRebind} onSave={binding => save(target, binding)} onRebind={binding => rebind(target, binding)}
@@ -260,6 +262,7 @@ export function RepositoryPage({ config, onScanTarget, scanBusy }: OnboardingFil
           </div>
           <TargetsTable targets={visible} loading={busy} onSelect={select} onVerify={verify} onScan={onScanTarget} scanBusy={scanBusy} />
         </section>
+        <StateNotices targets={targets} onReview={select} />
         {[...new Set(visible.filter(item => !["needs_input", "discovered_blocked", "detected_unsupported", "archived"].includes(item.status)).map(item => item.repo))].map(repo =>
           checklistRepos.includes(repo)
             ? <OnboardingChecklist key={repo} repo={repo} reloadKey={checklistKey(repo)} onChanged={reloadTargets} onScan={onScanTarget} />

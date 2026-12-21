@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 
 from ..models import RepositoryDecisionBatch, RepositoryDecisionRequest, RestoreSelection, Remediation
 from .a2ui_compiler import compile_decision_surface
+from . import patch_tasks
 from ballast_policy.adoption import json_collection
 
 
@@ -41,8 +42,9 @@ class RepositoryDecisions:
         self.store = orchestrator.store
 
     def findings(self, repo):
+        # Unmanaged-resource findings have their own endpoint (Adopt or Ignore) and are never part of a batch.
         return sorted((f for f in self.store.list_findings() if f.repo.lower() == repo.lower()
-                       and f.status not in {"resolved", "deferred"}),
+                       and f.drift_kind != "unmanaged_resource" and f.status not in {"resolved", "deferred"}),
                       key=lambda f: (f.target_id or "", f.root_dir, f.workspace, f.address))
 
     def surface(self, finding):
@@ -368,9 +370,11 @@ class RepositoryDecisions:
             if f.fingerprint != update["expected_fingerprint"]:
                 raise RuntimeError("Evidence changed during repository patch generation")
             meta = dict(update.get("approval_meta") or {})
-            dedicated = any(meta.get(k) for k in ("allowed_imports", "approved_creates", "expected_values"))
+            task_kind = meta.get("task_kind")
+            dedicated = bool(task_kind) or any(meta.get(k) for k in ("allowed_imports", "approved_creates", "expected_values"))
             adoptions = None if dedicated else _approved_adoptions(f, update.get("adoption_paths"))
-            meta["approved_adoptions"] = adoptions or []
+            if not task_kind:
+                meta["approved_adoptions"] = adoptions or []
             target = self.o._verified_target_for(f)
             reviewed = self.o.reviewed_identity(f, target) if target else None
             prepared = {}
@@ -381,6 +385,15 @@ class RepositoryDecisions:
                     tuple(payload.get("var_files") or []), adoptions,
                     runtime_names=frozenset(payload.get("provider_variables") or {}) | secret_names,
                     secret_names=secret_names)
+            task = None
+            if task_kind:
+                # A dedicated task is published alone, and the patch may add only its approved block.
+                if task_kind != "codify_state" or len(updates) != 1:
+                    raise RuntimeError("A dedicated patch task is published alone, in its own PR.")
+                prepared.update(task_kind=task_kind, task_context={
+                    "address": f.address, **patch_tasks.state_values(f)})
+                task = self.o._patch_task(task_kind, f, meta)
+                config_before = await asyncio.to_thread(patch_tasks.config_snapshot, work)
             instructions = update["extra_instructions"]
             if update.get("engineer_prompt", "").strip():
                 instructions += "\nEngineer implementation request within the approved scope:\n" + update["engineer_prompt"].strip()
@@ -389,6 +402,11 @@ class RepositoryDecisions:
                 approved_adoptions=adoptions, allow_dirty=True, **prepared)
             if not patch.modified_files or not patch.diff.strip():
                 raise RuntimeError("Patcher saved no changes for a selected finding")
+            if task:
+                config_after = await asyncio.to_thread(patch_tasks.config_snapshot, work)
+                task_errors = patch_tasks.snapshot_patch_errors(task, config_before, config_after)
+                if task_errors:
+                    raise RuntimeError("Patch rejected by deterministic task checks: " + "; ".join(task_errors))
             scope.update(update["scoped_addresses"])
             summaries.append(patch.summary)
             approvals.append({"finding_id": f.id, "fingerprint": f.fingerprint,
@@ -402,6 +420,8 @@ class RepositoryDecisions:
         for key in ("approved_adoptions", "allowed_imports", "approved_creates", "approved_replaces",
                     "expected_values", "scoped_custom_addresses"):
             meta[key] = [v for a in same for v in a.get(key, [])]
+        if meta.get("task_kind"):
+            meta.pop("approved_adoptions")  # a task approval is never an attribute-level adoption
         meta["repository_decisions"] = approvals
         for approval in approvals:
             current = self.store.get_finding(approval["finding_id"])
@@ -415,7 +435,10 @@ class RepositoryDecisions:
         for update in updates:
             finding = self.store.get_finding(update["finding_id"])
             target = self.o._verified_target_for(finding) or {}
-            key = "root:" + target.get("root_dir", finding.root_dir) if target.get("pr_group") == "root" else "repo"
+            if (update.get("approval_meta") or {}).get("task_kind"):
+                key = "task:" + finding.id  # Gated by its own rules, so never combined with other updates.
+            else:
+                key = "root:" + target.get("root_dir", finding.root_dir) if target.get("pr_group") == "root" else "repo"
             groups.setdefault(key, []).append(update)
         return groups
 
@@ -467,6 +490,11 @@ class RepositoryDecisions:
                     merged = []
                     for group in groups:
                         overlaps = [other for other in merged if set(other["files"]) & set(group["files"])]
+                        if overlaps and any(g["group"].startswith("task:") for g in (group, *overlaps)):
+                            raise RuntimeError(
+                                "A resource declared from state shares file paths with another update. "
+                                "Decide them in separate batches."
+                            )
                         for other in overlaps:
                             merged.remove(other)
                             group["members"] += other["members"]
@@ -485,6 +513,8 @@ class RepositoryDecisions:
                         for key in ("approved_adoptions", "allowed_imports", "approved_creates", "approved_replaces",
                                     "expected_values", "scoped_custom_addresses"):
                             group["meta"][key] = [v for a in same for v in a.get(key, [])]
+                        if group["meta"].get("task_kind"):
+                            group["meta"].pop("approved_adoptions")
                 overlaps = [g["members"] for g in groups if len(g["members"]) > 1]
                 if overlaps:
                     audit = json.loads(batch.audit_json)

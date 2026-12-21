@@ -10,8 +10,9 @@ Ballast detects configuration drift between your AWS infrastructure and your IaC
 | 2 | [install-platform.md](install-platform.md) | Prerequisites, Step 1 AWS (`ballast-organization-roles` StackSet), Step 2 GitHub (repo secrets & variables), Step 3 Deploy (`deploy-platform-infra.yml`, App URL, login, power/cost, teardown) |
 | 3 | [onboard-repository.md](onboard-repository.md) | Step 4 Onboard an IaC repo (engine/pattern matrix, repo setup, Discover, binding, caller PR, checklist, Verify, scan, findings, Restore/Update/Defer, PR gate, multi-account, monorepo) |
 | 4 | [day-two-operations.md](day-two-operations.md) | Step 5 Day-two operations: session refresh, adding repos & accounts, upgrading (`template_version`), stuck batch recovery, secret handling, Bedrock model switching |
-| 5 | [limitations.md](limitations.md) | Per-engine limits, StackSet/KMS/6,144-char IAM/2,048-char STS boundaries, runtime limits, session expiry, known gaps, and verification status |
-| 6 | [troubleshooting.md](troubleshooting.md) | Live deployment, onboarding, OIDC, KMS, sandbox, Bedrock, and recovery errors with exact fixes |
+| 5 | [unmanaged-and-out-of-band.md](unmanaged-and-out-of-band.md) | Change source (who made a change), state written outside the pipeline, state ahead of code, unmanaged-resource discovery, Adopt into IaC and its cleanup PR, settings and limits |
+| 6 | [limitations.md](limitations.md) | Per-engine limits, StackSet/KMS/6,144-char IAM/2,048-char STS boundaries, runtime limits, session expiry, known gaps, and verification status |
+| 7 | [troubleshooting.md](troubleshooting.md) | Live deployment, onboarding, OIDC, KMS, sandbox, Bedrock, and recovery errors with exact fixes |
 
 ## Pattern Guides (Choose Your Engine & Layout)
 

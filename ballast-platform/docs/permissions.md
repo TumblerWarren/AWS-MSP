@@ -10,6 +10,8 @@ EC2/EFS/ECS creation requires `aws:RequestTag/Project=ballast-platform`; mutatio
 
 CI cannot write approvals or restore-authorizations. It can read them and delete them during full teardown; the report bucket policy additionally protects writes and immutable records. It can read/write state and lock files only in the configured backend bucket. Customer IaC writes remain in customer-owned repository roles.
 
+Platform teardown note (template `2026-12-19.2`): the Terraform AWS provider calls `ec2:DetachNetworkInterface` with an untyped `arn:aws:ec2:<region>:<account>:*/*` resource, which has no tags, so neither a `Project` tag condition nor a typed ARN can match it. The grant is therefore scoped to the hub account and region without a tag condition. It only unattaches an interface; `ec2:DeleteNetworkInterface` still requires the `Project=ballast-platform` tag.
+
 ## IAM escalation controls
 
 CreateRole, PutRolePolicy and AttachRolePolicy require `iam:PermissionsBoundary` to match the StackSet boundary. Attachments are limited to AmazonECSTaskExecutionRolePolicy. Every Terraform runtime role (task, execution and worker) sets that boundary. CI may set only this boundary on platform roles and may never remove one. PassRole permits `ballast-*` roles only to `ecs-tasks.amazonaws.com` or `ec2.amazonaws.com`. The AWS ECS service-linked role is the only service-linked creation exception.

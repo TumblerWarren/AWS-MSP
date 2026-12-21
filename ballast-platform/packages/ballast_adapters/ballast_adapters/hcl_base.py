@@ -58,6 +58,7 @@ from .base import (
     UnregisteredConsumer,
 )
 from .docker_exec import run_container
+from .managed_inventory import build_managed_inventory
 from .provider_lock import (
     LOCK_PLATFORM,
     MANAGED_LOCK_KEYS,
@@ -2505,6 +2506,8 @@ class HclPlanAdapter:
         )
         raw_plan = json.loads(runner(projection, target, "show", "-json", ".ballast-drift.tfplan").stdout)
         ctx.metadata["last_raw_plan"] = raw_plan
+        # Identifiers only; the redacted plan drops prior_state, so the runner reports this through meta.json.
+        ctx.metadata["managed_inventory"] = build_managed_inventory(state_after)
         state = StateSnapshot(
             commit_sha=ctx.metadata.get("commit_sha") or unit.revision or None,
             lineage=lineage_before,
